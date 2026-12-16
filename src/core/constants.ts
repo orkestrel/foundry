@@ -1,4 +1,4 @@
-import type { FoundryHygieneRule, FoundryScope, FoundryTier, FoundryTrack } from './types.js'
+import type { FoundryHygieneRule, FoundryScope } from './types.js'
 
 /** Lists supported Foundry curation tracks (`symbolic` vs `language`). */
 export const FOUNDRY_TRACKS = Object.freeze(['symbolic', 'language'] as const)
@@ -127,22 +127,6 @@ export const FOUNDRY_ERROR_CODES = Object.freeze([
 	'PUBLISH',
 ] as const)
 
-/** Bounds allowed tier mix share `[floor, ceiling]` per curation track. */
-export const FOUNDRY_SHARES: Readonly<
-	Record<FoundryTrack, Readonly<Record<FoundryTier, readonly [floor: number, ceiling: number]>>>
-> = Object.freeze({
-	symbolic: Object.freeze({
-		verified: Object.freeze([0.8, 1] as const),
-		audited: Object.freeze([0, 0.2] as const),
-		synthetic: Object.freeze([0, 0.2] as const),
-	}),
-	language: Object.freeze({
-		verified: Object.freeze([0.3, 0.4] as const),
-		audited: Object.freeze([0, 0.6] as const),
-		synthetic: Object.freeze([0, 0.15] as const),
-	}),
-})
-
 /** Assigns distinct SQLite `PRAGMA application_id` signatures per trust zone. */
 export const FOUNDRY_APPLICATION_IDS = Object.freeze({
 	sovereign: 1_330_336_561,
@@ -264,6 +248,9 @@ export const FOUNDRY_SECRET_PII_PATTERN =
 
 /** Matches leading `v` prefixes preceding semantic version numbers. */
 export const FOUNDRY_VERSION_PREFIX_PATTERN = /(?:^|[\s([{"'])v$/iu
+
+/** Matches CRLF line endings and excessive blank lines inside code-formatted hygiene scans. */
+export const FOUNDRY_CODE_SPACING_PATTERN = /\r\n|\n{3,}/gu
 
 /** Lists regular-expression hygiene rules evaluated by `scanHygiene`. */
 export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freeze([

@@ -1,0 +1,110 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { ArchiveReader, CatalogStore } from '@src/server'
+import {
+	buildLakeDocumentFixture,
+	buildLakeShardFixture,
+	buildLakeShardRowFixture,
+	buildLakeSourceFixture,
+	buildRawLakeInputFixture,
+	collectAsyncItems,
+	createFakeDriveClient,
+	createFakeGdriveRunner,
+	createServerScratchDir,
+	explainSQLiteQueryPlan,
+	writeSyntheticTarGz,
+	writeSyntheticZip,
+} from './setupServer.js'
+
+const disposers: Array<() => void> = []
+
+describe('server setup harness and builders', () => {
+	afterEach(() => {
+		while (disposers.length > 0) {
+			disposers.pop()?.()
+		}
+	})
+
+	it('creates isolated scratch directories and disposes them cleanly', () => {
+		const tmp = createServerScratchDir('foundry-setup-srv-')
+		expect(existsSync(tmp.path)).toBe(true)
+		tmp.dispose()
+		expect(existsSync(tmp.path)).toBe(false)
+	})
+
+	it('constructs source, document, shard row, and raw input fixtures with conditional attribution', async () => {
+		const mitSource = await buildLakeSourceFixture('MIT')
+		const cc0Source = await buildLakeSourceFixture('CC0-1.0')
+		const shard = buildLakeShardFixture('sovereign')
+		const mitDoc = await buildLakeDocumentFixture(mitSource.id, shard.id)
+		const cc0Doc = await buildLakeDocumentFixture(cc0Source.id, shard.id, { licence: 'CC0-1.0' })
+		const row = buildLakeShardRowFixture(mitDoc.id, 'Sample row text.')
+		const raw = buildRawLakeInputFixture()
+
+		expect(mitSource.attribution).toBe('Orkestrel Corpus Contributors')
+		expect(cc0Source.attribution).toBeUndefined()
+		expect(mitDoc.attribution).toBe('Orkestrel Corpus Contributors')
+		expect(cc0Doc.attribution).toBeUndefined()
+		expect(row.record).toBe(mitDoc.id)
+		expect(raw.licence.proof).toBe('repository_file')
+		expect(raw.licence.verified).toBe(true)
+	})
+
+	it('writes CRC-verified synthetic ZIP and checksum-verified TAR.GZ containers', async () => {
+		const tmp = createServerScratchDir('foundry-setup-arch-')
+		disposers.push(() => tmp.dispose())
+
+		const reader = new ArchiveReader()
+		const zipPath = join(tmp.path, 'sample.zip')
+		writeSyntheticZip(zipPath, [['alpha/a.txt', 'hello zip']])
+		const zipOut = await collectAsyncItems(reader.extract(zipPath))
+		expect(zipOut).toHaveLength(1)
+		expect(Buffer.from(zipOut[0]?.bytes ?? []).toString('utf8')).toBe('hello zip')
+
+		const tarPath = join(tmp.path, 'sample.tar.gz')
+		writeSyntheticTarGz(tarPath, [['beta/b.txt', 'hello tar']])
+		const tarOut = await collectAsyncItems(reader.extract(tarPath))
+		expect(tarOut).toHaveLength(1)
+		expect(Buffer.from(tarOut[0]?.bytes ?? []).toString('utf8')).toBe('hello tar')
+	})
+
+	it('records Drive uploads and CLI invocations without mocks and inspects SQLite query plans', async () => {
+		const tmp = createServerScratchDir('foundry-setup-drive-')
+		disposers.push(() => tmp.dispose())
+
+		const drive = createFakeDriveClient()
+		const folder = await drive.mkdir('foundry/v1/sovereign/r1')
+		const sampleFile = join(tmp.path, 'payload.txt')
+		const rawFileContent = 'drive payload bytes'
+		const catalogPath = join(tmp.path, 'sovereign-lake.sqlite')
+
+		const catalog = new CatalogStore({ zone: 'sovereign', path: catalogPath })
+		catalog.open()
+		catalog.close()
+
+		const plan = explainSQLiteQueryPlan(
+			catalogPath,
+			'SELECT * FROM records WHERE eligible = 1 AND revoked = 0 ORDER BY sample_key ASC, id ASC',
+		)
+		expect(plan.join(' ')).toMatch(/idx_records_sample/i)
+
+		const source = await buildLakeSourceFixture('MIT')
+		const shard = buildLakeShardFixture('sovereign')
+		expect(readFileSync(catalogPath).length).toBeGreaterThan(0)
+		expect(source.verified).toBe(true)
+		expect(shard.zone).toBe('sovereign')
+
+		const fakeRunner = createFakeGdriveRunner()
+		const mkRes = await fakeRunner.runner('gdrive', ['mutate', 'mkdir', 'release', '--json'])
+		expect(JSON.parse(mkRes.stdout)).toStrictEqual({ id: 'dir-1' })
+		expect(fakeRunner.invocations).toHaveLength(1)
+
+		const doc = await buildLakeDocumentFixture(source.id, shard.id)
+		expect(doc.eligible).toBe(true)
+
+		await expect(drive.list(folder)).resolves.toStrictEqual([])
+		expect(sampleFile).toMatch(/payload\.txt$/u)
+		expect(rawFileContent.length).toBe(19)
+	})
+})

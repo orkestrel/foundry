@@ -26,7 +26,6 @@ import type {
 	FoundryReceipt,
 	FoundryReceiptInput,
 	FoundryRecord,
-	FoundryRecordInput,
 	FoundryScope,
 	FoundryScorerOptions,
 	FoundrySemanticDriftResult,
@@ -34,6 +33,7 @@ import type {
 	FoundryTrace,
 	FoundryTracebackInput,
 	LakeLicenceClassification,
+	LakeSourceFormat,
 	LakeTokenBucket,
 	PIIScrubOptions,
 	PIIScrubResult,
@@ -41,7 +41,9 @@ import type {
 import {
 	canonicalStringify,
 	defaultOption,
+	isArray,
 	isFiniteNumber,
+	isRecord,
 	isSafeInteger,
 	isString,
 	optionFaultToError,
@@ -62,12 +64,12 @@ import {
 import {
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_CHUNK_CHAR_LIMIT,
+	FOUNDRY_CODE_SPACING_PATTERN,
 	FOUNDRY_DIGEST_PATTERN,
 	FOUNDRY_EMAIL_PII_PATTERN,
 	FOUNDRY_EVALUATION_LICENCES,
 	FOUNDRY_HYGIENE,
 	FOUNDRY_HYGIENE_RULES,
-	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_ID_WIDTH,
 	FOUNDRY_LABELED_PHONE_PII_PATTERN,
 	FOUNDRY_LOOK_LIMIT,
@@ -82,8 +84,8 @@ import {
 	FOUNDRY_VERSION_PREFIX_PATTERN,
 	FOUNDRY_ZERO_DIGEST,
 } from './constants.js'
-import { FoundryError } from './errors.js'
-import { isFoundryDigestString, isFoundryNonEmptyText } from './validators.js'
+import { FoundryError, isFoundryError } from './errors.js'
+import { isFoundryDigestString, isFoundryNonEmptyText, isLakeSourceFormat } from './validators.js'
 
 /** Computes the canonical SHA-256 hex digest of any JSON-canonicalizable Foundry payload. */
 export async function computeCanonicalDigest(payload: unknown): Promise<Digest> {
@@ -94,26 +96,6 @@ export async function computeCanonicalDigest(payload: unknown): Promise<Digest> 
 		})
 	}
 	return digestBytes(UTF8_ENCODER.encode(encoded))
-}
-
-/** Computes the canonical SHA-256 content address of an unhashed `FoundryRecordInput`. */
-export function computeRecordDigest(input: FoundryRecordInput): Promise<Digest> {
-	return computeCanonicalDigest(input)
-}
-
-/** Computes the canonical SHA-256 digest of a declarative `FoundryPolicy`. */
-export function computePolicyDigest(policy: FoundryPolicy): Promise<Digest> {
-	return computeCanonicalDigest(policy)
-}
-
-/** Computes the canonical SHA-256 digest of a `FoundryChunkInput`. */
-export function computeChunkDigest(input: FoundryChunkInput): Promise<Digest> {
-	return computeCanonicalDigest(input)
-}
-
-/** Computes the canonical SHA-256 config digest for `HygieneScorer`. */
-export function computeHygieneConfigDigest(version = FOUNDRY_HYGIENE_VERSION): Promise<Digest> {
-	return computeCanonicalDigest({ name: 'hygiene', version })
 }
 
 /** Maps `(clean, high)` booleans into one orthogonal `FoundryDiagnosticBucket`. */
@@ -219,7 +201,7 @@ export function resolveFoundryScorerOptions(
 	fallbackConfig: Digest,
 ): { readonly version: string; readonly config: Digest } {
 	return resolveOptions(
-		options ?? {},
+		options === undefined ? {} : options,
 		{
 			version: defaultOption(isFoundryNonEmptyText, fallbackVersion),
 			config: defaultOption(isFoundryDigestString, fallbackConfig),
@@ -231,6 +213,14 @@ export function resolveFoundryScorerOptions(
 					code: 'ARGUMENT',
 					context: { key: fault.key, reason: fault.reason },
 				}),
+			check: (resolved) => {
+				if (resolved.version !== fallbackVersion && options?.config === undefined) {
+					throw new FoundryError('Non-default scorer version requires an explicit config digest.', {
+						code: 'ARGUMENT',
+						context: { version: resolved.version },
+					})
+				}
+			},
 		},
 	)
 }
@@ -383,15 +373,18 @@ export function classifyFoundryLicence(licence: {
 		return Object.freeze({ zone: 'adapter', eligible: false })
 	}
 	if (FOUNDRY_SOVEREIGN_LICENCES.includes(identifier)) {
+		if (licence.verified !== true) {
+			return Object.freeze({
+				zone: 'quarantine',
+				eligible: false,
+				reason: 'licence_unverified_wrapper',
+			})
+		}
 		const needsAttribution =
 			identifier !== 'CC0-1.0' &&
 			identifier !== 'Unlicense' &&
 			identifier !== 'LicenseRef-US-Gov-PD'
-		if (
-			needsAttribution &&
-			licence.attribution !== undefined &&
-			licence.attribution.trim().length === 0
-		) {
+		if (needsAttribution && (licence.attribution ?? '').trim().length === 0) {
 			return Object.freeze({
 				zone: 'quarantine',
 				eligible: false,
@@ -459,7 +452,7 @@ export function computeAdmission(
 		lineageState.chain = collectLineage(record.id, (targetId) => byId.get(targetId))
 	} catch (error) {
 		reasons.push(Object.freeze({ cause: 'lineage' }))
-		if (error instanceof FoundryError && error.code !== 'LINEAGE') {
+		if (isFoundryError(error) && error.code !== 'LINEAGE') {
 			throw error
 		}
 	}
@@ -467,6 +460,18 @@ export function computeAdmission(
 	const lineageIds = new Set(lineageState.chain.map((entry) => entry.id))
 	if (evidence.tombstones.some((tomb) => lineageIds.has(tomb.record))) {
 		reasons.push(Object.freeze({ cause: 'tombstone' }))
+	}
+
+	if (record.origin === 'model' && !reasons.some((r) => r.cause === 'lineage')) {
+		const parentRecord = record.parent !== undefined ? byId.get(record.parent) : undefined
+		if (parentRecord === undefined) {
+			reasons.push(Object.freeze({ cause: 'lineage' }))
+		} else {
+			const parentAdmission = computeAdmission(parentRecord, policy, evidence, policyDigest)
+			if (parentAdmission.tier !== 'verified') {
+				reasons.push(Object.freeze({ cause: 'lineage' }))
+			}
+		}
 	}
 
 	const hasBadLicence = lineageState.chain.some((entry) => {
@@ -487,18 +492,6 @@ export function computeAdmission(
 			policy: policyDigest,
 			reasons: Object.freeze(reasons),
 		})
-	}
-
-	if (record.origin === 'model' && !reasons.some((r) => r.cause === 'lineage')) {
-		const parentRecord = record.parent !== undefined ? byId.get(record.parent) : undefined
-		if (parentRecord === undefined) {
-			reasons.push(Object.freeze({ cause: 'lineage' }))
-		} else {
-			const parentAdmission = computeAdmission(parentRecord, policy, evidence, policyDigest)
-			if (parentAdmission.tier !== 'verified') {
-				reasons.push(Object.freeze({ cause: 'lineage' }))
-			}
-		}
 	}
 
 	const gradeReasons: FoundryReason[] = []
@@ -549,6 +542,9 @@ export async function buildChunk(
 	policy: FoundryPolicy,
 	options: FoundryChunkOptions,
 ): Promise<FoundryChunk> {
+	if (!isRecord(options)) {
+		throw new FoundryError('Chunk options must be a plain object.', { code: 'ARGUMENT' })
+	}
 	if (!isSafeInteger(options.budget) || options.budget < 1) {
 		throw new FoundryError('Chunk token budget must be a positive safe integer.', {
 			code: 'ARGUMENT',
@@ -561,27 +557,39 @@ export async function buildChunk(
 			context: { seed: options.seed },
 		})
 	}
-	if (
-		options.replay !== undefined &&
-		(!isFiniteNumber(options.replay.share) || options.replay.share < 0 || options.replay.share > 1)
-	) {
-		throw new FoundryError('Replay share must be a finite number between 0 and 1.', {
-			code: 'ARGUMENT',
-			context: { share: options.replay.share },
-		})
+	if (options.spent !== undefined && !isArray(options.spent)) {
+		throw new FoundryError('Chunk spent records must be an array.', { code: 'ARGUMENT' })
+	}
+	if (options.replay !== undefined) {
+		if (
+			!isRecord(options.replay) ||
+			!isArray(options.replay.records) ||
+			!isFiniteNumber(options.replay.share) ||
+			options.replay.share < 0 ||
+			options.replay.share > 1
+		) {
+			throw new FoundryError('Replay share must be a finite number between 0 and 1.', {
+				code: 'ARGUMENT',
+				context: { replay: options.replay },
+			})
+		}
 	}
 
+	const validCandidates = candidates.filter(
+		(cand) => isSafeInteger(cand.tokens) && cand.tokens >= 1,
+	)
 	const spentSet = new Set<Digest>(options.spent ?? [])
-	const freshPool = candidates.filter((cand) => !spentSet.has(cand.record))
 	const replaySet = new Set<Digest>(options.replay?.records ?? [])
 	const replayShare = options.replay?.share ?? 0
+	// Draw replay eligibility from the full candidate pool before excluding spent records.
+	const replayPool = validCandidates.filter((cand) => replaySet.has(cand.record))
+	const freshPool = validCandidates.filter((cand) => !spentSet.has(cand.record))
 
 	const tiers = new Map<FoundryTier, FoundryCandidate[]>()
 	for (const tier of FOUNDRY_TIERS) {
 		tiers.set(tier, [])
 	}
 	for (const cand of freshPool) {
-		if (!isSafeInteger(cand.tokens) || cand.tokens < 1) continue
 		tiers.get(cand.tier)?.push(cand)
 	}
 
@@ -592,6 +600,7 @@ export async function buildChunk(
 		tierCeilings.set(grade.tier, Math.floor(grade.share[1] * options.budget))
 	}
 
+	const selectedSet = new Set<Digest>()
 	const selectedRecords: Digest[] = []
 	const selectedReplay: Digest[] = []
 	const groupSet = new Set<string>()
@@ -600,15 +609,14 @@ export async function buildChunk(
 
 	if (replaySet.size > 0 && replayShare > 0) {
 		const replayCap = Math.floor(options.budget * replayShare)
-		const replayCandidates = shuffleDeterministic(
-			freshPool.filter((c) => replaySet.has(c.record) && c.tokens > 0),
-			options.seed ^ 0x9e37,
-		)
+		const replayCandidates = shuffleDeterministic(replayPool, options.seed ^ 0x9e37)
 		for (const cand of replayCandidates) {
+			if (selectedSet.has(cand.record)) continue
 			const ceil = tierCeilings.get(cand.tier) ?? options.budget
 			if (totalState.used + cand.tokens > options.budget) continue
 			if (totalState.replayUsed + cand.tokens > replayCap) continue
 			if (tokens[cand.tier] + cand.tokens > ceil) continue
+			selectedSet.add(cand.record)
 			selectedRecords.push(cand.record)
 			selectedReplay.push(cand.record)
 			spentSet.add(cand.record)
@@ -623,9 +631,10 @@ export async function buildChunk(
 		const shuffled = shuffleDeterministic(tiers.get(tier) ?? [], options.seed + offset + 1)
 		const ceil = tierCeilings.get(tier) ?? options.budget
 		for (const cand of shuffled) {
-			if (spentSet.has(cand.record)) continue
+			if (spentSet.has(cand.record) || selectedSet.has(cand.record)) continue
 			if (totalState.used + cand.tokens > options.budget) continue
 			if (tokens[tier] + cand.tokens > ceil) continue
+			selectedSet.add(cand.record)
 			selectedRecords.push(cand.record)
 			spentSet.add(cand.record)
 			tokens[tier] += cand.tokens
@@ -664,7 +673,7 @@ export async function buildChunk(
 		tokens: Object.freeze(tokens),
 		groups: groupSet.size,
 	}
-	const digest = await computeChunkDigest(chunkInput)
+	const digest = await computeCanonicalDigest(chunkInput)
 	return Object.freeze({ digest, ...chunkInput })
 }
 
@@ -740,10 +749,22 @@ export function renderAttribution(records: readonly FoundryRecord[]): string {
 }
 
 /** Scans text across every deterministic Foundry hygiene dimension and returns sorted findings. */
-export function scanHygiene(text: string): readonly FoundryFinding[] {
+export function scanHygiene(
+	text: string,
+	options?: { readonly format?: LakeSourceFormat },
+): readonly FoundryFinding[] {
 	if (!isString(text)) {
 		throw new FoundryError('Hygiene scan input must be a string.', { code: 'ARGUMENT' })
 	}
+	if (
+		options !== undefined &&
+		(!isRecord(options) || (options.format !== undefined && !isLakeSourceFormat(options.format)))
+	) {
+		throw new FoundryError('Hygiene scan options format must be a valid LakeSourceFormat.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const isCode = options?.format === 'code'
 	const findings: FoundryFinding[] = []
 	if (text.trim().length === 0) {
 		findings.push(Object.freeze({ code: 'empty', span: Object.freeze([0, text.length] as const) }))
@@ -764,14 +785,16 @@ export function scanHygiene(text: string): readonly FoundryFinding[] {
 		}
 	}
 	for (const rule of FOUNDRY_HYGIENE_RULES) {
-		rule.pattern.lastIndex = 0
-		for (let match = rule.pattern.exec(text); match !== null; match = rule.pattern.exec(text)) {
+		if (isCode && rule.code === 'markup') continue
+		const pattern = isCode && rule.code === 'spacing' ? FOUNDRY_CODE_SPACING_PATTERN : rule.pattern
+		pattern.lastIndex = 0
+		for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
 			const start = match.index
 			const matched = match[0] ?? ''
 			const end = start + Math.max(1, matched.length)
 			findings.push(Object.freeze({ code: rule.code, span: Object.freeze([start, end] as const) }))
 			if (matched.length === 0) {
-				rule.pattern.lastIndex = start + 1
+				pattern.lastIndex = start + 1
 			}
 		}
 	}
@@ -852,16 +875,21 @@ export function normalizeCanonicalText(text: string): string {
  * or semantic `v1.2.3.4` version tokens stay intact unless contact-labeled.
  */
 export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScrubResult {
+	if (!isString(text)) {
+		throw new FoundryError('PII scrub input must be a string.', { code: 'ARGUMENT' })
+	}
 	const counts = { emails: 0, ssns: 0, phones: 0, ips: 0, secrets: 0 }
 	const allowUnlabeled = (options?.tables ?? true) && options?.modality !== 'tabular'
 
-	const lines = text.split('\n')
+	// Scrub multi-line secrets (such as PEM private keys) across the full text before splitting lines.
+	const secretScrubbed = text.replace(FOUNDRY_SECRET_PII_PATTERN, () => {
+		counts.secrets += 1
+		return '[SECRET]'
+	})
+
+	const lines = secretScrubbed.split('\n')
 	const scrubbedLines = lines.map((line) => {
 		const updated = { value: line }
-		updated.value = updated.value.replace(FOUNDRY_SECRET_PII_PATTERN, () => {
-			counts.secrets += 1
-			return '[SECRET]'
-		})
 		updated.value = updated.value.replace(FOUNDRY_EMAIL_PII_PATTERN, () => {
 			counts.emails += 1
 			return '[EMAIL]'
@@ -948,7 +976,7 @@ export async function chunkFoundryText(
 			const lineBreak = windowSlice.lastIndexOf('\n')
 			const spaceBreak = windowSlice.lastIndexOf(' ')
 			const minKeep = Math.floor(limit * 0.5)
-			const cutOffset =
+			const rawCut =
 				paraBreak >= minKeep
 					? paraBreak + 2
 					: lineBreak >= minKeep
@@ -956,6 +984,16 @@ export async function chunkFoundryText(
 						: spaceBreak >= minKeep
 							? spaceBreak + 1
 							: limit
+			const splitAt = cursor.offset + rawCut
+			const prevCode = text.charCodeAt(splitAt - 1)
+			const nextCode = text.charCodeAt(splitAt)
+			const isSurrogateBoundary =
+				rawCut > 1 &&
+				prevCode >= 0xd800 &&
+				prevCode <= 0xdbff &&
+				nextCode >= 0xdc00 &&
+				nextCode <= 0xdfff
+			const cutOffset = isSurrogateBoundary ? rawCut - 1 : rawCut
 			pieces.push(text.slice(cursor.offset, cursor.offset + cutOffset).trimEnd())
 			cursor.offset += cutOffset
 		}
@@ -1259,16 +1297,15 @@ export function checkFoundrySemanticDrift(
 
 /** Aggregates per-row loss events by chunk digest into causal traceback rankings. */
 export function computeFoundryTraces(input: FoundryTracebackInput): readonly FoundryTrace[] {
-	const totals = new Map<Digest, { lossSum: number; tokenSum: number; count: number }>()
+	const totals = new Map<Digest, { lossSum: number; tokenSum: number }>()
 	const overall = { lossSum: 0, tokenSum: 0 }
 	for (const event of input.events) {
 		overall.lossSum += event.loss * event.count
 		overall.tokenSum += event.count
 		if (event.group === undefined || !FOUNDRY_DIGEST_PATTERN.test(event.group)) continue
-		const bucket = totals.get(event.group) ?? { lossSum: 0, tokenSum: 0, count: 0 }
+		const bucket = totals.get(event.group) ?? { lossSum: 0, tokenSum: 0 }
 		bucket.lossSum += event.loss * event.count
 		bucket.tokenSum += event.count
-		bucket.count += 1
 		totals.set(event.group, bucket)
 	}
 	const overallMean = overall.tokenSum > 0 ? overall.lossSum / overall.tokenSum : 0

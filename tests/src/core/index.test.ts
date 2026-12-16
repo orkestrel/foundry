@@ -9,7 +9,7 @@ import {
 	classifyDiagnosticBucket,
 	classifyFoundryLicence,
 	classifyTokenBucket,
-	computePolicyDigest,
+	computeCanonicalDigest,
 	computeSampleKey,
 	countDiagnosticBuckets,
 	createFoundry,
@@ -27,13 +27,34 @@ import {
 	scrubFoundryPII,
 	stripLatexPreamble,
 } from '@src/core'
-import { buildFoundryPolicyFixture, buildFoundryRecordFixture } from '../../setup.js'
+import {
+	buildFoundryPolicyFixture,
+	buildFoundryRecordFixture,
+	buildFoundryThrowingProxy,
+	FoundryTestSubError,
+} from '../../setup.js'
 
 describe('foundry core surface', () => {
-	it('exports branded FoundryError and core helpers cleanly', () => {
-		const err = new FoundryError('Bad digest.', { code: 'DIGEST' })
+	it('exports branded FoundryError, validates constructor options, and rejects non-instances', () => {
+		const err = new FoundryError('Bad digest.', {
+			code: 'DIGEST',
+			context: { key: 'id' },
+			cause: new Error('root'),
+		})
 		expect(isFoundryError(err)).toBe(true)
+		expect(err.code).toBe('DIGEST')
+		expect(err.context).toStrictEqual({ key: 'id' })
+		expect(isFoundryError(new FoundryTestSubError('Sub.', { code: 'ARGUMENT' }))).toBe(true)
 		expect(isFoundryError(new Error('Plain'))).toBe(false)
+		expect(isFoundryError(buildFoundryThrowingProxy())).toBe(false)
+		expect(() => Reflect.construct(FoundryError, ['Bad', undefined])).toThrow(/FoundryError/)
+		expect(() => Reflect.construct(FoundryError, ['Bad', {}])).toThrow(/FoundryError: code/)
+		expect(() => Reflect.construct(FoundryError, ['Bad', { code: 'NOPE' }])).toThrow(
+			/FoundryError: code/,
+		)
+		expect(() =>
+			Reflect.construct(FoundryError, ['Bad', { code: 'ARGUMENT', context: 'bad' }]),
+		).toThrow(/FoundryError: context/)
 		expect(FOUNDRY_LOOK_LIMIT).toBe(2)
 		expect(FOUNDRY_SOVEREIGN_LICENCES.includes('LicenseRef-US-Gov-PD')).toBe(true)
 	})
@@ -73,12 +94,11 @@ describe('foundry core surface', () => {
 		)
 		expect(cleaned).toBe('Revenue rose 14%.')
 
-		const paragraphs: string[] = []
-		for (let i = 0; i < 8; i += 1) {
-			paragraphs.push(
+		const paragraphs = Array.from(
+			{ length: 8 },
+			(_unused, i) =>
 				`Paragraph ${String(i)}: clause ${String(100 + i)} dollars payable net thirty days.`,
-			)
-		}
+		)
 		const chunks = await chunkFoundryText(paragraphs.join('\n\n'), 160)
 		expect(chunks.length).toBeGreaterThan(1)
 		expect(new Set(chunks.map((c) => c.digest)).size).toBe(chunks.length)
@@ -90,6 +110,7 @@ describe('foundry core surface', () => {
 			classifyFoundryLicence({
 				identifier: 'LicenseRef-US-Gov-PD',
 				evidence: '17 U.S.C. s.105 federal work',
+				verified: true,
 			}),
 		).toStrictEqual({ zone: 'sovereign', eligible: true })
 
@@ -97,6 +118,7 @@ describe('foundry core surface', () => {
 			classifyFoundryLicence({
 				identifier: 'US-Gov-PD',
 				evidence: '17 U.S.C. § 105',
+				verified: true,
 			}).zone,
 		).toBe('quarantine')
 
@@ -123,7 +145,7 @@ describe('foundry core surface', () => {
 				date: '2026-12-16',
 				digest: 'b'.repeat(64),
 			}),
-		).toThrow(FoundryError)
+		).toThrow(/is not permitted in target admission scope/i)
 	})
 
 	it('enforces admission, lineage, overlap gates, MinHash dedup, receipts, and sampling keys', async () => {
@@ -208,7 +230,7 @@ describe('foundry core surface', () => {
 
 		await expect(
 			buildReceipt({
-				manifests: [await computePolicyDigest(policy)],
+				manifests: [await computeCanonicalDigest(policy)],
 				base: FOUNDRY_ZERO_DIGEST,
 				checkpoint: FOUNDRY_ZERO_DIGEST,
 				config: FOUNDRY_ZERO_DIGEST,
@@ -218,6 +240,6 @@ describe('foundry core surface', () => {
 				looks: 3,
 				traces: [],
 			}),
-		).rejects.toThrow(FoundryError)
+		).rejects.toThrow(/Receipt look count 3 exceeds limit 2/i)
 	})
 })

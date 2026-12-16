@@ -1174,10 +1174,39 @@ export const POLICY_MANIFEST_FILE = 'package.json'
 export const POLICY_PROSE_EXCLUSIONS: readonly string[] = Object.freeze([
 	'.git',
 	'.orkestrel',
+	'.venv',
 	'dist',
 	'node_modules',
 	'tmp',
 ])
+
+/** Lists workspace-relative directory paths the prose sweep never descends into. */
+export const POLICY_PROSE_EXCLUSION_PATHS: readonly string[] = Object.freeze(['.claude/worktrees'])
+
+/** Names the workspace ignore file supplying local prose-exclusion directories. */
+export const POLICY_PROSE_IGNORE_FILE = '.gitignore'
+
+/** Lists the top-level directories no local workspace ignore rule may silence. */
+export const POLICY_PROSE_PROTECTED: readonly string[] = Object.freeze([
+	'.agents',
+	'.claude',
+	'.codex',
+	'.cursor',
+	'.gemini',
+	'.github',
+	'app',
+	'configs',
+	'guides',
+	'scripts',
+	'src',
+	'tests',
+])
+
+/** Holds unanchored directory names and anchored relative paths excluded from prose reads. */
+export interface PolicyProseExclusions {
+	readonly names: ReadonlySet<string>
+	readonly paths: ReadonlySet<string>
+}
 
 /** Matches a top-level guide path and captures the package short name it is written for. */
 export const POLICY_MIRROR_PATTERN = /^guides\/([^/]+)\.md$/u
@@ -3452,28 +3481,90 @@ export function inspectPolicyShells(root: string): readonly PolicyViolation[] {
 }
 
 /**
+ * Parses literal directory exclusions from ignore-file content while refusing protected roots.
+ *
+ * @param content - The raw `.gitignore` text to parse.
+ * @returns Frozen unanchored directory names and anchored relative paths safe to skip.
+ */
+export function parsePolicyProseExclusions(content: string): PolicyProseExclusions {
+	const names = new Set<string>()
+	const paths = new Set<string>()
+	for (const raw of content.replaceAll('\r\n', '\n').split('\n')) {
+		const trimmed = raw.trim()
+		if (
+			trimmed === '' ||
+			trimmed.startsWith('#') ||
+			trimmed.startsWith('!') ||
+			POLICY_GLOB_CHARACTER.test(trimmed)
+		) {
+			continue
+		}
+		const rawNormalized = normalizePolicyPath(trimmed)
+		const anchored = rawNormalized.startsWith('/') || rawNormalized.startsWith('./')
+		const normalized = rawNormalized
+			.replace(/^(?:\.\/)+/u, '')
+			.replace(/^\/+/u, '')
+			.replace(/\/+$/u, '')
+		if (normalized === '') continue
+		const segments = normalized.split('/')
+		if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+			continue
+		}
+		if (POLICY_PROSE_PROTECTED.includes(segments[0] ?? '')) continue
+		if (anchored || segments.length > 1) paths.add(normalized)
+		else names.add(normalized)
+	}
+	return Object.freeze({ names, paths })
+}
+
+/**
+ * Reads workspace-local prose directory exclusions from `.gitignore` when present.
+ *
+ * @param root - The workspace root directory to inspect.
+ * @returns Parsed local directory exclusions, or empty sets when absent.
+ */
+export function readPolicyProseExclusions(root: string): PolicyProseExclusions {
+	if (!isPolicyFile(root, POLICY_PROSE_IGNORE_FILE)) {
+		return Object.freeze({ names: new Set<string>(), paths: new Set<string>() })
+	}
+	return parsePolicyProseExclusions(readFileSync(join(root, POLICY_PROSE_IGNORE_FILE), 'utf8'))
+}
+
+/**
  * Reads every authored Markdown path in one workspace, sorted by path.
  *
  * @remarks
  * The walk descends the whole tree apart from the directory names
- * {@link POLICY_PROSE_EXCLUSIONS} lists, which hold installed packages, built output, scratch
- * work, and campaign records rather than prose this workspace authors.
+ * {@link POLICY_PROSE_EXCLUSIONS} lists, the relative paths {@link POLICY_PROSE_EXCLUSION_PATHS}
+ * lists, and non-protected local directory exclusions from {@link readPolicyProseExclusions}, which
+ * hold installed packages, virtual environments, agent worktrees, built output, scratch work, and
+ * campaign records rather than prose this workspace authors. Entries from `.gitignore` never
+ * exclude directories inside {@link POLICY_PROSE_PROTECTED} roots.
  *
  * @param root - The workspace root to read.
  * @returns Every workspace-relative Markdown path, sorted by path.
  */
 export function readPolicyProse(root: string): readonly string[] {
+	const exclusions = readPolicyProseExclusions(root)
 	const paths: string[] = []
 	const pending: string[] = ['']
 	while (pending.length > 0) {
 		const relative = pending.pop() ?? ''
 		for (const entry of readdirSync(join(root, relative), { withFileTypes: true })) {
-			const path = relative === '' ? entry.name : `${relative}/${entry.name}`
+			const path = normalizePolicyPath(relative === '' ? entry.name : `${relative}/${entry.name}`)
 			if (entry.isDirectory()) {
-				if (!POLICY_PROSE_EXCLUSIONS.includes(entry.name)) pending.push(path)
+				const [top = ''] = path.split('/')
+				const underProtected = POLICY_PROSE_PROTECTED.includes(top)
+				if (
+					!POLICY_PROSE_EXCLUSIONS.includes(entry.name) &&
+					!POLICY_PROSE_EXCLUSION_PATHS.includes(path) &&
+					(underProtected || (!exclusions.names.has(entry.name) && !exclusions.paths.has(path)))
+				) {
+					pending.push(path)
+				}
 				continue
 			}
-			if (entry.name.endsWith('.md')) paths.push(normalizePolicyPath(path))
+			if (entry.name.endsWith('.md')) paths.push(path)
 		}
 	}
 	return paths.sort()
@@ -6172,6 +6263,48 @@ export const PROSE_POLICY_CONTROLS: readonly PolicyControl[] = Object.freeze([
 			{ path: POLICY_MANIFEST_FILE, content: PROSE_POLICY_MANIFEST },
 			{ path: 'README.md', content: '# Front page\n\nA reader arrives via this term.\n' },
 			{ path: 'tmp/notes.md', content: '# Notes\n\nA reader should meet this term.\n' },
+		],
+	},
+	{
+		label: 'accepts a banned term inside a virtual environment',
+		membership: 'Markdown below a virtual environment directory the sweep never descends into',
+		rule: 'prose',
+		line: 3,
+		message: 'prose carries no banned term: via (through, by using)',
+		files: [
+			{ path: POLICY_MANIFEST_FILE, content: PROSE_POLICY_MANIFEST },
+			{ path: 'README.md', content: '# Front page\n\nA reader arrives via this term.\n' },
+			{
+				path: '.venv/lib/README.md',
+				content: '# Virtual env\n\nA reader should meet this term.\n',
+			},
+		],
+	},
+	{
+		label: 'accepts a banned term inside a workspace-ignored directory',
+		membership: 'Markdown below non-protected directories excluded by workspace .gitignore',
+		rule: 'prose',
+		line: 3,
+		message: 'prose carries no banned term: via (through, by using)',
+		files: [
+			{ path: POLICY_MANIFEST_FILE, content: PROSE_POLICY_MANIFEST },
+			{ path: '.gitignore', content: 'vendor/\n/local-docs/\ndata/cache/\n' },
+			{ path: 'README.md', content: '# Front page\n\nA reader arrives via this term.\n' },
+			{ path: 'vendor/pkg/README.md', content: '# Vendor\n\nA reader should meet this term.\n' },
+			{ path: 'local-docs/notes.md', content: '# Local\n\nA reader should meet this term.\n' },
+			{ path: 'data/cache/README.md', content: '# Cache\n\nA reader should meet this term.\n' },
+		],
+	},
+	{
+		label: 'rejects a banned term when workspace ignore targets a protected directory or wildcard',
+		membership: 'authored Markdown inside governed directories refused by POLICY_PROSE_PROTECTED',
+		rule: 'prose',
+		line: 3,
+		message: 'prose carries no banned term: should (must, can, might, or the imperative)',
+		files: [
+			{ path: POLICY_MANIFEST_FILE, content: PROSE_POLICY_MANIFEST },
+			{ path: '.gitignore', content: 'guides/\n*\n.*\n' },
+			{ path: 'guides/sample.md', content: '# Sample\n\nA reader should meet this term.\n' },
 		],
 	},
 ])

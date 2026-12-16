@@ -1,15 +1,60 @@
-import type { DriveClientInterface, DriveRemoteEntry } from '../types.js'
-import { isArray, isRecord, parseJSON } from '@orkestrel/contract'
+import type {
+	DriveClientInterface,
+	DriveRemoteEntry,
+	ExternalCommandFunction,
+	GdriveClientOptions,
+} from '../types.js'
+import {
+	defaultOption,
+	isArray,
+	isRecord,
+	optionFaultToError,
+	parseJSON,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { FoundryError } from '@src/core'
+import { basename, resolve } from 'node:path'
+import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
 import { runExternalCommand } from '../helpers.js'
+import { parseGdriveEntryList } from '../parsers.js'
+import { isExternalCommandFunction, isGdriveBufferLimit, isGdriveTimeout } from '../validators.js'
 
 /** Provides an external `gdrive` CLI transport implementing `DriveClientInterface`. */
 export class GdriveClient implements DriveClientInterface {
+	readonly #timeout: number
+	readonly #limit: number
+	readonly #runner: ExternalCommandFunction
+
+	/** Creates a Google Drive CLI adapter configured with timeout, buffer cap, and command runner. */
+	constructor(options?: GdriveClientOptions) {
+		const resolved = resolveOptions(
+			options ?? {},
+			{
+				timeout: defaultOption(isGdriveTimeout, DEFAULT_GDRIVE_TIMEOUT),
+				limit: defaultOption(isGdriveBufferLimit, DEFAULT_GDRIVE_BUFFER_LIMIT),
+				runner: defaultOption(isExternalCommandFunction, runExternalCommand),
+			},
+			{
+				door: 'GdriveClient',
+				refuse: (fault) =>
+					new FoundryError(optionFaultToError(fault).message, {
+						code: 'PUBLISH',
+						context: { key: fault.key, reason: fault.reason },
+					}),
+			},
+		)
+		this.#timeout = resolved.timeout
+		this.#limit = resolved.limit
+		this.#runner = resolved.runner
+	}
+
 	/** Creates nested Google Drive folders recursively and returns the leaf folder id. */
 	async mkdir(path: string): Promise<string> {
 		const segments = path.split('/').filter((seg) => seg.length > 0)
+		if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
+			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
+		}
 		const state: { parent: string | undefined } = { parent: undefined }
 		for (const segment of segments) {
 			const existing = await this.#findFolderId(segment, state.parent)
@@ -24,9 +69,12 @@ export class GdriveClient implements DriveClientInterface {
 				...(state.parent === undefined ? [] : ['--parent', state.parent]),
 				'--json',
 			]
-			const res = await runExternalCommand('gdrive', args)
+			const res = await this.#runner('gdrive', args, {
+				timeout: this.#timeout,
+				limit: this.#limit,
+			})
 			const parsed = parseJSON(res.stdout)
-			const id = isRecord(parsed) && typeof parsed['id'] === 'string' ? parsed['id'] : undefined
+			const id = isRecord(parsed) && isFoundryNonEmptyText(parsed['id']) ? parsed['id'] : undefined
 			if (id === undefined) {
 				throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
 					code: 'PUBLISH',
@@ -42,66 +90,86 @@ export class GdriveClient implements DriveClientInterface {
 		return state.parent
 	}
 
-	/** Uploads one local file into a target Drive folder and returns its remote metadata. */
+	/** Uploads one local file into a target Drive folder and renames it when remote name differs. */
 	async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
 		const full = resolve(localPath)
 		if (!existsSync(full)) {
 			throw new FoundryError(`Cannot upload missing file "${full}".`, { code: 'PUBLISH' })
 		}
+		if (
+			!isFoundryNonEmptyText(name) ||
+			name.includes('/') ||
+			name.includes('\\') ||
+			name === '..'
+		) {
+			throw new FoundryError(`Invalid remote upload file name "${name}".`, { code: 'PUBLISH' })
+		}
 		const args = ['mutate', 'upload', full, '--parent', folderId, '--json']
-		const res = await runExternalCommand('gdrive', args)
+		const res = await this.#runner('gdrive', args, {
+			timeout: this.#timeout,
+			limit: this.#limit,
+		})
 		const parsed = parseJSON(res.stdout)
-		if (!isRecord(parsed) || typeof parsed['id'] !== 'string') {
+		if (!isRecord(parsed) || !isFoundryNonEmptyText(parsed['id'])) {
 			throw new FoundryError(`Unexpected gdrive upload response for "${full}".`, {
 				code: 'PUBLISH',
 			})
 		}
-		const sizeVal = Number(parsed['size'] ?? 0)
+		const fileId = parsed['id']
+		const uploadedName = isFoundryNonEmptyText(parsed['name']) ? parsed['name'] : basename(full)
+		if (uploadedName !== name) {
+			await this.#runner('gdrive', ['mutate', 'rename', fileId, name, '--json'], {
+				timeout: this.#timeout,
+				limit: this.#limit,
+			})
+		}
+		const rawBytes = Number(parsed['bytes'] ?? parsed['size'] ?? 0)
 		return Object.freeze({
-			id: parsed['id'],
-			name: typeof parsed['name'] === 'string' ? parsed['name'] : name,
-			bytes: Number.isFinite(sizeVal) ? sizeVal : 0,
+			id: fileId,
+			name,
+			bytes: Number.isSafeInteger(rawBytes) && rawBytes >= 0 ? rawBytes : 0,
 		})
 	}
 
-	/** Lists file entries directly inside a Drive folder id. */
+	/** Lists validated file entries inside `folderId`, failing closed on malformed JSON output. */
 	async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
-		const res = await runExternalCommand('gdrive', ['readonly', 'ls', folderId, '--json'])
-		const parsed = parseJSON(res.stdout)
-		const items = isArray(parsed)
-			? parsed
-			: isRecord(parsed) && isArray(parsed['files'])
-				? parsed['files']
-				: []
-		const out: DriveRemoteEntry[] = []
-		for (const item of items) {
-			if (!isRecord(item) || typeof item['id'] !== 'string') continue
-			out.push(
-				Object.freeze({
-					id: item['id'],
-					name: typeof item['name'] === 'string' ? item['name'] : '',
-					bytes: Number(item['size'] ?? 0),
-				}),
-			)
-		}
-		return Object.freeze(out)
+		const res = await this.#runner('gdrive', ['readonly', 'ls', folderId, '--json'], {
+			timeout: this.#timeout,
+			limit: this.#limit,
+		})
+		return Object.freeze(parseGdriveEntryList(res.stdout))
 	}
 
 	async #findFolderId(name: string, parent: string | undefined): Promise<string | undefined> {
 		const args = ['readonly', 'ls', ...(parent === undefined ? [] : [parent]), '--json']
-		const res = await runExternalCommand('gdrive', args)
-		const parsed = parseJSON(res.stdout)
-		const items = isArray(parsed)
-			? parsed
-			: isRecord(parsed) && isArray(parsed['files'])
-				? parsed['files']
-				: []
+		const res = await this.#runner('gdrive', args, {
+			timeout: this.#timeout,
+			limit: this.#limit,
+		})
+		const trimmed = res.stdout.trim()
+		if (trimmed.length === 0) {
+			throw new FoundryError('Drive CLI returned empty folder lookup output.', { code: 'PUBLISH' })
+		}
+		const parsed = parseJSON(trimmed)
+		const items =
+			parsed === null
+				? []
+				: isArray(parsed)
+					? parsed
+					: isRecord(parsed) && isArray(parsed['files'])
+						? parsed['files']
+						: undefined
+		if (items === undefined) {
+			throw new FoundryError('Drive CLI returned malformed folder lookup JSON.', {
+				code: 'PUBLISH',
+			})
+		}
 		for (const item of items) {
 			if (
 				isRecord(item) &&
 				item['name'] === name &&
 				item['mimeType'] === 'application/vnd.google-apps.folder' &&
-				typeof item['id'] === 'string'
+				isFoundryNonEmptyText(item['id'])
 			) {
 				return item['id']
 			}

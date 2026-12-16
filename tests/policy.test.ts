@@ -8,6 +8,7 @@ import {
 	CONTRACT_POLICY_CONTROLS,
 	createPolicyScratch,
 	createPolicyCatalog,
+	createPolicyRuleMap,
 	createPolicySurfaceFixture,
 	createPolicySurfaceGuide,
 	describeSurfaceCollision,
@@ -23,6 +24,7 @@ import {
 	inspectPolicyMirrorPaths,
 	inspectPolicyMirrors,
 	inspectPolicyPortability,
+	inspectPolicyProse,
 	inspectPolicyShellPaths,
 	inspectPolicySettings,
 	inspectPolicyShells,
@@ -35,10 +37,13 @@ import {
 	isPolicyMirror,
 	isPolicyStray,
 	matchesSkillTrigger,
+	parsePolicyProseExclusions,
 	parseSkillFrontmatter,
 	POLICY_CATALOG_FILE,
 	POLICY_CEILINGS,
 	POLICY_MAX_BULLET_LENGTH,
+	POLICY_PROSE_PROTECTED,
+	POLICY_RULE_ROOT,
 	POLICY_SURFACE_HOST,
 	POLICY_SURFACE_CATALOG,
 	POLICY_CONTROLS,
@@ -60,6 +65,7 @@ import {
 	readPolicyPackage,
 	readPolicyPaths,
 	readPolicyProse,
+	readPolicyProseExclusions,
 	renderPolicySettings,
 	readPolicyTerms,
 	readSkillFamily,
@@ -995,6 +1001,147 @@ describe('prose policy', () => {
 		expect(paths.some((path) => path.startsWith('dist/'))).toBe(false)
 		expect(paths.some((path) => path.startsWith('tmp/'))).toBe(false)
 		expect(paths.some((path) => path.startsWith('.orkestrel/'))).toBe(false)
+		expect(paths.some((path) => path.startsWith('.venv/'))).toBe(false)
+	})
+
+	it('parses workspace ignore directory exclusions while skipping globs, negations, and protected roots', () => {
+		const parsed = parsePolicyProseExclusions(
+			[
+				'# comment',
+				'',
+				'!keep/',
+				'*.md',
+				'build*',
+				'../outside/',
+				'./anchored-dir/',
+				'/root-only/',
+				'vendor/',
+				'data/cache/',
+				'guides/',
+				'.claude/rules/',
+				'src/',
+				'tests/',
+				...POLICY_PROSE_PROTECTED.map((directory) => `${directory}/`),
+			].join('\n'),
+		)
+		expect([...parsed.names].sort()).toEqual(['vendor'])
+		expect([...parsed.paths].sort()).toEqual(['anchored-dir', 'data/cache', 'root-only'])
+	})
+
+	it('applies anchored workspace ignore paths only at the repository root and returns empty sets without .gitignore', () => {
+		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-gitignore-' })
+		try {
+			expect(readPolicyProseExclusions(scratch.path)).toEqual({
+				names: new Set(),
+				paths: new Set(),
+			})
+			scratch.write('package.json', PROSE_POLICY_MANIFEST)
+			writePolicySurfaceHost(scratch)
+			scratch.write('.gitignore', '/cache/\n')
+			scratch.write('cache/README.md', '# Root cache\n\nA reader should skip this directory.\n')
+			scratch.write('docs/cache/README.md', '# Nested cache\n\nA reader arrives via this term.\n')
+			expect(readPolicyProse(scratch.path)).toEqual(['docs/cache/README.md'])
+			expect(inspectPolicyWorkspace(scratch.path)).toEqual([
+				{
+					rule: 'prose',
+					path: 'docs/cache/README.md',
+					line: 3,
+					message: 'prose carries no banned term: via (through, by using)',
+				},
+			])
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('refuses to let .gitignore silence protected directories, wildcards, or README.md', () => {
+		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-protected-ignore-' })
+		try {
+			scratch.write('package.json', PROSE_POLICY_MANIFEST)
+			scratch.write('.gitignore', 'guides/\n.claude/\nsrc/\n*\n.*\nREADME.md\n')
+			scratch.write('AGENTS.md', createPolicyRuleMap([`${POLICY_RULE_ROOT}/local.md`]))
+			scratch.write(`${POLICY_RULE_ROOT}/local.md`, '# Local\n\nA reader should see this.\n')
+			scratch.write('guides/sample.md', '# Sample\n\nA reader arrives via this term.\n')
+			scratch.write('README.md', '# Front page\n\nA reader should read this.\n')
+			const prosePaths = inspectPolicyWorkspace(scratch.path)
+				.filter((violation) => violation.rule === 'prose')
+				.map((violation) => violation.path)
+			expect(prosePaths).toEqual([`${POLICY_RULE_ROOT}/local.md`, 'README.md', 'guides/sample.md'])
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('excludes .venv and .gitignore-excluded non-protected directories from text integrity sweeps', () => {
+		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-venv-text-' })
+		try {
+			scratch.write('package.json', PROSE_POLICY_MANIFEST)
+			scratch.write('.gitignore', 'vendor/\n')
+			scratch.write('.venv/pkg/README.md', '# Env\n\nbell \u0007\n')
+			scratch.write('vendor/README.md', '# Vendor\n\nbell \u0007\n')
+			scratch.write('README.md', '# Front page\n\ncolor \u001B[31m\n')
+			expect(inspectPolicyText(scratch.path)).toEqual([
+				{
+					rule: 'text',
+					path: 'README.md',
+					line: 3,
+					message: 'text carries no replacement, byte-order, or control character: \\u001B',
+				},
+			])
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('keeps unanchored workspace ignore names from excluding directories inside protected roots', () => {
+		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-protected-nested-' })
+		try {
+			scratch.write('package.json', PROSE_POLICY_MANIFEST)
+			scratch.write('.gitignore', 'references/\n')
+			scratch.write(
+				'vendor/references/README.md',
+				'# Vendor\n\nA reader should skip this directory.\n',
+			)
+			scratch.write(
+				'.agents/skills/sample/references/guide.md',
+				'# Ref\n\nA reader arrives via this term.\n',
+			)
+			expect(readPolicyProse(scratch.path)).toEqual(['.agents/skills/sample/references/guide.md'])
+			expect(inspectPolicyProse(scratch.path)).toEqual([
+				{
+					rule: 'prose',
+					path: '.agents/skills/sample/references/guide.md',
+					line: 3,
+					message: 'prose carries no banned term: via (through, by using)',
+				},
+			])
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('excludes agent worktrees under .claude/worktrees while still inspecting .claude/rules', () => {
+		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-worktrees-' })
+		try {
+			scratch.write('package.json', PROSE_POLICY_MANIFEST)
+			scratch.write('AGENTS.md', createPolicyRuleMap([`${POLICY_RULE_ROOT}/local.md`]))
+			scratch.write(`${POLICY_RULE_ROOT}/local.md`, '# Local\n\nA reader arrives via this term.\n')
+			scratch.write(
+				'.claude/worktrees/lane/README.md',
+				'# Worktree\n\nA reader should stay excluded.\n',
+			)
+			expect(readPolicyProse(scratch.path)).toEqual(['.claude/rules/local.md', 'AGENTS.md'])
+			expect(inspectPolicyProse(scratch.path)).toEqual([
+				{
+					rule: 'prose',
+					path: '.claude/rules/local.md',
+					line: 3,
+					message: 'prose carries no banned term: via (through, by using)',
+				},
+			])
+		} finally {
+			scratch.destroy()
+		}
 	})
 })
 

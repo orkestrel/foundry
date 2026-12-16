@@ -1,0 +1,247 @@
+import { createHash } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+	assembleChunkRecords,
+	attachSpoolEntryLocation,
+	buildCatalogQuerySQL,
+	buildExportProjectionSQL,
+	buildZoneCatalogDDL,
+	collectSealedFileTexts,
+	computeFileDigestSync,
+	createAsyncRowChannel,
+	createEmptySealBloom,
+	deriveSealBloomSeeds,
+	evaluateChunkHygiene,
+	evaluateChunkSignals,
+	extractSealEntityCandidates,
+	iterateSpoolBatches,
+	matchesSealBloomBit,
+	normalizeSealEntity,
+	resolveContainedReleasePath,
+	setSealBloomBit,
+} from '@src/server'
+import { parseLayoutProvenance } from '@orkestrel/markdown'
+import {
+	buildRawLakeInputFixture,
+	collectAsyncItems,
+	createServerScratchDir,
+	verifySymlinkContainmentIfSupported,
+} from '../../setupServer.js'
+
+const disposers: Array<() => void> = []
+
+describe('server helper utilities', () => {
+	afterEach(() => {
+		while (disposers.length > 0) {
+			disposers.pop()?.()
+		}
+	})
+
+	it('generates aligned zone DDL, sovereign default queries, and export projections', () => {
+		const sovDdl = buildZoneCatalogDDL('sovereign')
+		expect(sovDdl).toContain('idx_records_sample')
+		expect(sovDdl).toContain('17 u.s.c. 105')
+
+		const defaultQuery = buildCatalogQuerySQL({})
+		expect(defaultQuery.sql).toContain('eligible = 1')
+		expect(defaultQuery.sql).toContain('revoked = 0')
+
+		const offsetQuery = buildCatalogQuerySQL({ offset: 5 })
+		expect(offsetQuery.sql).toContain('LIMIT -1 OFFSET 5')
+		expect(() => buildCatalogQuerySQL({ limit: 0 })).toThrow(/positive safe integer/i)
+
+		const exportSql = buildExportProjectionSQL({ domain: 'finance', offset: 2 })
+		expect(exportSql.sql).toContain('FROM trainable')
+		expect(exportSql.sql).toContain('LIMIT -1 OFFSET 2')
+	})
+
+	it('streams multi-MiB file digests synchronously and preserves nested/entity seal normalization', () => {
+		const tmp = createServerScratchDir('foundry-hlp-')
+		disposers.push(() => tmp.dispose())
+
+		const filePath = join(tmp.path, 'large.bin')
+		const bytes = Buffer.alloc(3 * 1024 * 1024, 0x41)
+		writeFileSync(filePath, bytes)
+		expect(computeFileDigestSync(filePath)).toBe(createHash('sha256').update(bytes).digest('hex'))
+
+		const bloom = createEmptySealBloom()
+		const seeds = deriveSealBloomSeeds(Buffer.alloc(32, 7))
+		setSealBloomBit(bloom, seeds, 'consolidated', 'revenue')
+		expect(matchesSealBloomBit(bloom, seeds, 'consolidated', 'revenue')).toBe(true)
+
+		expect(normalizeSealEntity('BRK.A')).toBe('brk.a')
+		expect(normalizeSealEntity('0000320193')).toBe('cik:320193')
+		expect(extractSealEntityCandidates('Filing CIK 0000320193 for BRK.A shares')).toContain('brk.a')
+		expect(extractSealEntityCandidates('Filing CIK 0000320193 for BRK.A shares')).toContain(
+			'cik:320193',
+		)
+
+		const nestedJson = join(tmp.path, 'nested.json')
+		writeFileSync(
+			nestedJson,
+			JSON.stringify({ items: [{ outer: { prompt: 'Secret nested prompt sentence.' } }] }),
+		)
+		expect(collectSealedFileTexts(nestedJson)).toContain('Secret nested prompt sentence.')
+	})
+
+	it('respects format during code hygiene evaluation and supports 58,000-char signal ceiling', async () => {
+		const codeSample = [
+			'export function add(a: number, b: number): number {',
+			'\treturn a + b',
+			'}',
+			'',
+			'export const tag = "<T extends Record<string, string>>"',
+		].join('\n')
+		expect(evaluateChunkHygiene(codeSample, 'code').status).toBe('clean')
+
+		const longFinancial = `${'Revenue was 42 million dollars. '.repeat(1200)}`
+		expect(longFinancial.length).toBeGreaterThan(32_768)
+		expect(longFinancial.length).toBeLessThanOrEqual(58_000)
+		const [layout] = parseLayoutProvenance(longFinancial)
+		const raw = buildRawLakeInputFixture({ payload: longFinancial })
+		const signals = evaluateChunkSignals(raw, 'text', longFinancial, layout)
+		expect(signals.metrics.declarations).toBeGreaterThan(0)
+
+		const assembled = await assembleChunkRecords({
+			raw,
+			sourceRecord: {
+				id: 'a'.repeat(64),
+				name: 'unit-source',
+				locator: 'https://example.org/corpus',
+				digest: 'b'.repeat(64),
+				date: '2026-12-16',
+				publisher: 'Orkestrel',
+				licence: 'MIT',
+				evidence: 'Repository root LICENSE',
+				attribution: 'Orkestrel Corpus Contributors',
+				verified: true,
+			},
+			format: 'text',
+			zone: 'sovereign',
+			eligible: true,
+			sealedDigest: 'c'.repeat(64),
+			cleanedText: 'First cleaned text.',
+			chunkIndex: 0,
+			chunkCount: 1,
+			chunkDigest: 'd'.repeat(64),
+			parentDigest: 'e'.repeat(64),
+			piiReplacements: 0,
+			hygiene: { status: 'clean', total: 0, score: 1 },
+			signals,
+			tokenCount: 4,
+			tokenMode: 'estimated',
+			nowIso: '2026-12-16T00:00:00.000Z',
+		})
+		const assembledChangedText = await assembleChunkRecords({
+			raw,
+			sourceRecord: {
+				id: 'a'.repeat(64),
+				name: 'unit-source',
+				locator: 'https://example.org/corpus',
+				digest: 'b'.repeat(64),
+				date: '2026-12-16',
+				publisher: 'Orkestrel',
+				licence: 'MIT',
+				evidence: 'Repository root LICENSE',
+				attribution: 'Orkestrel Corpus Contributors',
+				verified: true,
+			},
+			format: 'text',
+			zone: 'sovereign',
+			eligible: true,
+			sealedDigest: 'c'.repeat(64),
+			cleanedText: 'Re-cleaned updated text.',
+			chunkIndex: 0,
+			chunkCount: 1,
+			chunkDigest: 'f'.repeat(64),
+			parentDigest: 'e'.repeat(64),
+			piiReplacements: 1,
+			hygiene: { status: 'clean', total: 0, score: 1 },
+			signals,
+			tokenCount: 4,
+			tokenMode: 'estimated',
+			nowIso: '2026-12-16T00:00:00.000Z',
+		})
+		expect(assembled.document.id).toBe(assembledChangedText.document.id)
+	})
+
+	it('preserves U+2028 in spool streaming, blocks traversal escapes, and applies channel backpressure', async () => {
+		const tmp = createServerScratchDir('foundry-sp-')
+		disposers.push(() => tmp.dispose())
+
+		const outsideDir = createServerScratchDir('foundry-outside-')
+		disposers.push(() => outsideDir.dispose())
+		const outsideTarget = join(outsideDir.path, 'secret.txt')
+		writeFileSync(outsideTarget, 'secret')
+		verifySymlinkContainmentIfSupported(tmp.path, outsideTarget, resolveContainedReleasePath)
+		expect(() => resolveContainedReleasePath(tmp.path, '../outside.txt')).toThrow(
+			/unsafe relative release path/i,
+		)
+
+		const channel = createAsyncRowChannel<number>(2)
+		await channel.push(1)
+		const secondPush = channel.push(2)
+		const drained = collectAsyncItems(channel.iterate())
+		await secondPush
+		channel.close()
+		await expect(drained).resolves.toStrictEqual([1, 2])
+
+		const badSpoolPath = join(tmp.path, 'bad-spool.ndjson')
+		writeFileSync(badSpoolPath, '{invalid json\n', 'utf8')
+		await expect(collectAsyncItems(iterateSpoolBatches(badSpoolPath, 10))).rejects.toThrow(
+			/Failed parsing pipeline spool/i,
+		)
+
+		const spoolPath = join(tmp.path, 'spool.ndjson')
+		const sepLine = `Line\u2028separator\u2029here`
+		const baseDoc = {
+			id: '1'.repeat(64),
+			source: '2'.repeat(64),
+			key: 'k1',
+			cluster: '1'.repeat(16),
+			licence: 'CC0-1.0',
+			evidence: 'Public domain',
+			proof: 'repository_file',
+			zone: 'sovereign',
+			eligible: true,
+			tier: 'verified',
+			revoked: false,
+			seal: { verified: true, digest: '3'.repeat(64), date: '2026-12-16' },
+			taxonomy: {
+				category: 'prose-clean',
+				domain: 'test',
+				subdomain: '',
+				language: 'en',
+				modality: 'text',
+				structure: 'prose',
+				format: 'text',
+				origin: 'human',
+				generator: 'foundry',
+				text: sepLine,
+			},
+			hygiene: { status: 'clean', total: 0, score: 1 },
+			pii: { scrubbed: true, replacements: 0 },
+			metrics: { declarations: 0, tables: 0, grouped: 0, unreadable: 0, foreign: 0 },
+			signals: { numeric: false, threshold: false, worked: false, density: 'prose-clean' },
+			digests: { content: '4'.repeat(64), parent: '5'.repeat(64), signature: '' },
+			chunk: { index: 0, count: 1 },
+			tokens: { count: 4, mode: 'estimated', bucket: 'xs' },
+			sample: 1,
+		}
+		writeFileSync(spoolPath, `${JSON.stringify({ document: baseDoc, characters: 10 })}\n`, 'utf8')
+		const batches = await collectAsyncItems(iterateSpoolBatches(spoolPath, 10))
+		expect(batches).toHaveLength(1)
+		const firstEntry = batches[0]?.[0]
+		expect(firstEntry).toBeDefined()
+		const hydrated = attachSpoolEntryLocation(firstEntry ?? {}, {
+			record: '1'.repeat(64),
+			shard: 'sovereign-00000',
+			line: 1,
+			offset: 0,
+			length: 100,
+		})
+		expect(hydrated.document.id).toBe('1'.repeat(64))
+	})
+})

@@ -1,6 +1,7 @@
 import {
 	arrayShape,
 	booleanShape,
+	dateShape,
 	integerShape,
 	literalShape,
 	numberShape,
@@ -9,7 +10,6 @@ import {
 	stringShape,
 } from '@orkestrel/contract'
 import {
-	FOUNDRY_DATE_PATTERN,
 	FOUNDRY_DIGEST_PATTERN,
 	FOUNDRY_OPERATIONS,
 	FOUNDRY_ORIGINS,
@@ -20,8 +20,15 @@ import {
 /** Validates a 64-character lowercase hexadecimal Foundry digest string. */
 export const foundryDigestShape = stringShape({ pattern: FOUNDRY_DIGEST_PATTERN })
 
-/** Validates a `YYYY-MM-DD` calendar date string. */
-export const foundryDateShape = stringShape({ pattern: FOUNDRY_DATE_PATTERN })
+/** Validates a calendar-valid `YYYY-MM-DD` date string. */
+export const foundryDateShape = dateShape()
+
+/** Validates a safe relative manifest path without traversal segments, leading slashes, backslashes, or drive prefixes. */
+export const foundryManifestPathShape = stringShape({
+	min: 1,
+	pattern:
+		/^(?!.*[\0\\])(?!.*[A-Za-z]:)(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?(?:\/|$))(?:[^/]+(?:\/[^/]+)*)$/,
+})
 
 /** Validates a non-empty text field. */
 export const foundryNonEmptyTextShape = stringShape({ min: 1 })
@@ -94,7 +101,7 @@ export const lakeShardShape = objectShape({
 	id: foundryNonEmptyTextShape,
 	release: foundryNonEmptyTextShape,
 	zone: literalShape(FOUNDRY_ZONES),
-	path: foundryNonEmptyTextShape,
+	path: foundryManifestPathShape,
 	compression: literalShape(['zstd', 'none'] as const),
 	rows: integerShape({ min: 0 }),
 	bytes: objectShape({

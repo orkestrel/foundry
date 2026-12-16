@@ -4,6 +4,7 @@ import type {
 	ArchiveReaderInterface,
 	ArchiveReaderOptions,
 } from '../types.js'
+import { optionalOption, optionFaultToError, resolveOptions } from '@orkestrel/contract'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
@@ -12,11 +13,17 @@ import {
 	DEFAULT_ARCHIVE_ENTRIES,
 	DEFAULT_ARCHIVE_ENTRY_BYTES,
 	DEFAULT_ARCHIVE_RATIO_LIMIT,
+	ZIP_LOCAL_SIGNATURE,
 } from '../constants.js'
-import { collectGunzippedTar, parseTarEntries, readZipCentralDirectory } from '../helpers.js'
+import {
+	computeArchiveCRC32,
+	iterateTarArchiveEntries,
+	readZipCentralDirectory,
+} from '../helpers.js'
+import { isArchiveReaderLimits } from '../validators.js'
 
 /**
- * Reads ZIP and gzipped TAR containers with path-traversal and decompression-bomb safeguards.
+ * Reads ZIP, ZIP64, and gzipped TAR containers with strict traversal, CRC-32, and zip-bomb caps.
  */
 export class ArchiveReader implements ArchiveReaderInterface {
 	readonly #maxEntries: number
@@ -24,12 +31,26 @@ export class ArchiveReader implements ArchiveReaderInterface {
 	readonly #maxTotalBytes: number
 	readonly #maxRatio: number
 
-	/** Creates an `ArchiveReader` enforcing configured entry, byte, and ratio caps. */
+	/** Creates a bounded streaming container reader enforcing entry, byte, and ratio ceilings. */
 	constructor(options?: ArchiveReaderOptions) {
-		this.#maxEntries = options?.limits?.entries ?? DEFAULT_ARCHIVE_ENTRIES
-		this.#maxEntryBytes = options?.limits?.entry ?? DEFAULT_ARCHIVE_ENTRY_BYTES
-		this.#maxTotalBytes = options?.limits?.total ?? DEFAULT_ARCHIVE_ENTRY_BYTES * 8
-		this.#maxRatio = options?.limits?.ratio ?? DEFAULT_ARCHIVE_RATIO_LIMIT
+		const resolved = resolveOptions(
+			options ?? {},
+			{
+				limits: optionalOption(isArchiveReaderLimits),
+			},
+			{
+				door: 'ArchiveReader',
+				refuse: (fault) =>
+					new FoundryError(optionFaultToError(fault).message, {
+						code: 'ARCHIVE',
+						context: { key: fault.key, reason: fault.reason },
+					}),
+			},
+		)
+		this.#maxEntries = resolved.limits?.entries ?? DEFAULT_ARCHIVE_ENTRIES
+		this.#maxEntryBytes = resolved.limits?.entry ?? DEFAULT_ARCHIVE_ENTRY_BYTES
+		this.#maxTotalBytes = resolved.limits?.total ?? DEFAULT_ARCHIVE_ENTRY_BYTES * 8
+		this.#maxRatio = resolved.limits?.ratio ?? DEFAULT_ARCHIVE_RATIO_LIMIT
 	}
 
 	/** Lists validated non-directory member entries inside a `.zip` or `.tar.gz`/`.tgz` archive. */
@@ -37,30 +58,47 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const full = resolve(archivePath)
 		const lower = full.toLowerCase()
 		if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
-			const tar = await collectGunzippedTar(full, this.#maxTotalBytes)
-			return Object.freeze(
-				parseTarEntries(tar, this.#maxEntries, this.#maxEntryBytes).map((item) => item.entry),
-			)
+			const entries: ArchiveEntry[] = []
+			for await (const item of iterateTarArchiveEntries(full, {
+				entries: this.#maxEntries,
+				entry: this.#maxEntryBytes,
+				total: this.#maxTotalBytes,
+				ratio: this.#maxRatio,
+			})) {
+				entries.push(item.entry)
+			}
+			return Object.freeze(entries)
 		}
 		const stats = statSync(full)
 		const fd = openSync(full, 'r')
 		try {
 			return Object.freeze(
-				readZipCentralDirectory(fd, stats.size, this.#maxEntries).map((item) => item.entry),
+				readZipCentralDirectory(fd, stats.size, this.#maxEntries, this.#maxTotalBytes).map((item) =>
+					Object.freeze({
+						path: item.path,
+						bytes: Object.freeze({ compressed: item.compressed, raw: item.raw }),
+					}),
+				),
 			)
 		} finally {
 			closeSync(fd)
 		}
 	}
 
-	/** Streams extracted member buffers safely while enforcing decompression byte and ratio limits. */
+	/** Streams extracted member payloads while validating spans, CRC-32 checksums, and bomb caps. */
 	async *extract(archivePath: string): AsyncGenerator<ArchivePayload> {
 		const full = resolve(archivePath)
 		const lower = full.toLowerCase()
 		if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
-			const tar = await collectGunzippedTar(full, this.#maxTotalBytes)
-			for (const item of parseTarEntries(tar, this.#maxEntries, this.#maxEntryBytes)) {
-				yield Object.freeze({ path: item.entry.path, bytes: item.bytes })
+			for await (const item of iterateTarArchiveEntries(full, {
+				entries: this.#maxEntries,
+				entry: this.#maxEntryBytes,
+				total: this.#maxTotalBytes,
+				ratio: this.#maxRatio,
+			})) {
+				if (item.bytes !== undefined) {
+					yield Object.freeze({ path: item.entry.path, bytes: item.bytes })
+				}
 			}
 			return
 		}
@@ -68,46 +106,78 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const stats = statSync(full)
 		const fd = openSync(full, 'r')
 		try {
-			const entries = readZipCentralDirectory(fd, stats.size, this.#maxEntries)
+			const entries = readZipCentralDirectory(fd, stats.size, this.#maxEntries, this.#maxTotalBytes)
 			const totalExtracted = { bytes: 0 }
-			for (const { entry, method, localOffset } of entries) {
-				if (entry.bytes.raw > this.#maxEntryBytes) {
+			for (const entry of entries) {
+				if (entry.raw > this.#maxEntryBytes || entry.compressed > this.#maxEntryBytes) {
 					throw new FoundryError(`Entry "${entry.path}" exceeds maxEntryBytes.`, {
 						code: 'ARCHIVE',
 					})
 				}
 				if (
-					entry.bytes.compressed > 0 &&
-					entry.bytes.raw / entry.bytes.compressed > this.#maxRatio
+					(entry.compressed === 0 && entry.raw > 0 && entry.method !== 0) ||
+					(entry.compressed > 0 && entry.raw > Math.max(65_536, entry.compressed * this.#maxRatio))
 				) {
 					throw new FoundryError(`Entry "${entry.path}" exceeds maxRatio bomb cap.`, {
 						code: 'ARCHIVE',
 					})
 				}
+				if (entry.offset < 0 || entry.offset + 30 > stats.size) {
+					throw new FoundryError(`Local ZIP header out of bounds for "${entry.path}".`, {
+						code: 'ARCHIVE',
+					})
+				}
 				const localHeader = Buffer.allocUnsafe(30)
-				readSync(fd, localHeader, 0, 30, localOffset)
-				if (localHeader.readUInt32LE(0) !== 0x04034b50) {
+				if (readSync(fd, localHeader, 0, 30, entry.offset) !== 30) {
+					throw new FoundryError(`Truncated local ZIP header for "${entry.path}".`, {
+						code: 'ARCHIVE',
+					})
+				}
+				if (localHeader.readUInt32LE(0) !== ZIP_LOCAL_SIGNATURE) {
 					throw new FoundryError(`Malformed local ZIP header for "${entry.path}".`, {
 						code: 'ARCHIVE',
 					})
 				}
 				const nameLen = localHeader.readUInt16LE(26)
 				const extraLen = localHeader.readUInt16LE(28)
-				const payloadOffset = localOffset + 30 + nameLen + extraLen
-				const compressed = Buffer.allocUnsafe(entry.bytes.compressed)
-				if (entry.bytes.compressed > 0) {
-					readSync(fd, compressed, 0, entry.bytes.compressed, payloadOffset)
+				const payloadOffset = entry.offset + 30 + nameLen + extraLen
+				if (payloadOffset < 0 || payloadOffset + entry.compressed > stats.size) {
+					throw new FoundryError(`ZIP payload slice out of bounds for "${entry.path}".`, {
+						code: 'ARCHIVE',
+					})
+				}
+				const compressed = Buffer.allocUnsafe(entry.compressed)
+				if (entry.compressed > 0) {
+					const readBytes = readSync(fd, compressed, 0, entry.compressed, payloadOffset)
+					if (readBytes !== entry.compressed) {
+						throw new FoundryError(`Truncated ZIP payload for "${entry.path}".`, {
+							code: 'ARCHIVE',
+						})
+					}
 				}
 				const rawBytes =
-					method === 0
+					entry.method === 0
 						? new Uint8Array(compressed)
-						: method === 8
+						: entry.method === 8
 							? new Uint8Array(inflateRawSync(compressed, { maxOutputLength: this.#maxEntryBytes }))
 							: undefined
 				if (rawBytes === undefined) {
-					throw new FoundryError(`Unsupported ZIP compression method ${String(method)}.`, {
+					throw new FoundryError(`Unsupported ZIP compression method ${String(entry.method)}.`, {
 						code: 'ARCHIVE',
 					})
+				}
+				if (rawBytes.length !== entry.raw) {
+					throw new FoundryError(
+						`ZIP entry "${entry.path}" size mismatch: declared ${String(entry.raw)}, extracted ${String(rawBytes.length)}.`,
+						{ code: 'ARCHIVE' },
+					)
+				}
+				const actualCrc = computeArchiveCRC32(rawBytes)
+				if (actualCrc !== entry.crc32) {
+					throw new FoundryError(
+						`ZIP entry "${entry.path}" CRC-32 mismatch: expected ${entry.crc32.toString(16)}, got ${actualCrc.toString(16)}.`,
+						{ code: 'ARCHIVE' },
+					)
 				}
 				totalExtracted.bytes += rawBytes.length
 				if (totalExtracted.bytes > this.#maxTotalBytes) {

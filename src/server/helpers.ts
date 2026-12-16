@@ -1,15 +1,14 @@
 import type { IntakeInterface } from '@orkestrel/intake'
 import type { DocumentDeclaration, ReadNumber } from '@orkestrel/interpret'
 import type { LayoutDocument, LayoutNode, LayoutTable } from '@orkestrel/markdown'
+import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteRow, SQLiteValue } from '@orkestrel/sqlite'
 import type {
 	FoundryScore,
-	FoundryTier,
 	FoundryZone,
 	LakeDensityClass,
 	LakeDocument,
 	LakeFeedRow,
-	LakeLicenceProof,
 	LakeModality,
 	LakeRecleanDiff,
 	LakeReleaseManifest,
@@ -18,16 +17,23 @@ import type {
 	LakeSource,
 	LakeSourceFormat,
 	LakeStructure,
-	LakeTokenBucket,
 	LakeTokenCount,
 } from '@src/core'
-import type { ShardStore } from './archives/ShardStore.js'
 import type {
-	ArchiveEntry,
+	AsyncRowChannel,
 	CatalogQuarantine,
 	CatalogQuery,
+	ExportScratchIndex,
+	LakeParquetFunction,
 	LakeRawInput,
+	PublishSeenIndex,
+	RecleanScratchIndex,
 	ShardRowLocation,
+	ShardStoreInterface,
+	StreamingDedupIndex,
+	TarArchiveItem,
+	ZipCentralEntry,
+	ZoneWorkspacePaths,
 } from './types.js'
 import {
 	isArray,
@@ -48,6 +54,7 @@ import {
 	renderMarkdown,
 } from '@orkestrel/markdown'
 import { createMSG, messageToHTML, parseEML } from '@orkestrel/msg'
+import { createNDJSONParser } from '@orkestrel/ndjson'
 import {
 	createPDFDocument,
 	createPDFInMemorySource,
@@ -55,6 +62,7 @@ import {
 	inferPDFPageCategory,
 	renderPDFText,
 } from '@orkestrel/pdf'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeMinHashSignature } from '@orkestrel/train'
 import { execFile } from 'node:child_process'
 import { createHash, createHmac } from 'node:crypto'
@@ -65,41 +73,88 @@ import {
 	openSync,
 	readFileSync,
 	readSync,
+	realpathSync,
+	statSync,
 	writeFileSync,
 	writeSync,
 } from 'node:fs'
-import { resolve } from 'node:path'
-import { createInterface } from 'node:readline'
-import { createGunzip } from 'node:zlib'
+import { isAbsolute, relative, resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { crc32, createGunzip } from 'node:zlib'
 import {
-	classifyFoundryLicence,
 	classifyTokenBucket,
 	computeCanonicalDigest,
 	computeSampleKey,
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_APPLICATION_IDS,
+	FOUNDRY_CHUNK_CHAR_LIMIT,
+	FOUNDRY_EVALUATION_LICENCES,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
+	isFoundryDigestString,
 	isLakeReleaseManifest,
+	isSafeRelativeManifestPath,
 	measureMinHashSimilarity,
 	normalizeCanonicalText,
 	scanHygiene,
 	stripLatexPreamble,
 } from '@src/core'
-import { CFB_MAGIC_PREFIX, DEFAULT_SEAL_BLOOM_BYTES, PDF_MAGIC_PREFIX } from './constants.js'
+import {
+	CFB_MAGIC_PREFIX,
+	DEFAULT_CATALOG_BATCH_LIMIT,
+	DEFAULT_CHANNEL_HIGH_WATER,
+	DEFAULT_DIGEST_CHUNK_BYTES,
+	DEFAULT_MINHASH_BAND_WIDTH,
+	DEFAULT_MINHASH_THRESHOLD,
+	DEFAULT_SEAL_BLOOM_BYTES,
+	DEFAULT_SEAL_BLOOM_SEED_LABEL,
+	PDF_MAGIC_PREFIX,
+	TAR_BLOCK_BYTES,
+	ZIP_CENTRAL_SIGNATURE,
+	ZIP_EOCD_SIGNATURE,
+	ZIP64_EOCD_LOCATOR_SIGNATURE,
+	ZIP64_EOCD_SIGNATURE,
+	ZIP64_EXTRA_ID,
+} from './constants.js'
+import {
+	parseFoundryOriginValue,
+	parseFoundryTierValue,
+	parseFoundryZoneValue,
+	parseHygieneStatusValue,
+	parseLakeBucketValue,
+	parseLakeDensityValue,
+	parseLakeLicenceProof,
+	parseLakeModalityValue,
+	parseLakeSourceFormatValue,
+	parseLakeStructureValue,
+	parsePAXHeaderRecords,
+	parseShardCompressionValue,
+	parseTarHeaderBlock,
+	parseTokenModeValue,
+} from './parsers.js'
+import { isSafeArchiveMember } from './validators.js'
 
-/** Converts an array of string literals into an escaped SQLite `IN (...)` list. */
+/** Formats string literals into an SQLite `IN (...)` clause list. */
 export function buildSQLStringList(values: readonly string[]): string {
 	return values.map((entry) => `'${entry}'`).join(', ')
 }
 
-/** Builds the canonical zone-isolated SQLite DDL shared across sovereign, adapter, and stress catalogs. */
+/** Constructs zone-isolated SQLite DDL with strict provenance, licence, and attribution checks. */
 export function buildZoneCatalogDDL(zone: FoundryZone): string {
 	const sovereignList = buildSQLStringList(FOUNDRY_SOVEREIGN_LICENCES)
 	const adapterAndSovereignList = buildSQLStringList([
 		...FOUNDRY_SOVEREIGN_LICENCES,
 		...FOUNDRY_ADAPTER_LICENCES,
 	])
+	const waivedAttributionList = buildSQLStringList(
+		zone === 'stress'
+			? ['CC0-1.0', 'Unlicense', 'LicenseRef-US-Gov-PD', ...FOUNDRY_EVALUATION_LICENCES]
+			: ['CC0-1.0', 'Unlicense', 'LicenseRef-US-Gov-PD'],
+	)
+	const statuteClause =
+		"(lower(evidence) LIKE '%17 u.s.c. 105%' OR lower(evidence) LIKE '%17 u.s.c. § 105%' OR lower(evidence) LIKE '%17 u.s.c. §105%' OR lower(evidence) LIKE '%17 u.s.c. s. 105%' OR lower(evidence) LIKE '%17 u.s.c. s.105%' OR lower(evidence) LIKE '%17 u.s.c.105%')"
+	const attributionClause = `licence IN (${waivedAttributionList}) OR (attribution IS NOT NULL AND length(trim(attribution)) > 0)`
 
 	const sourceLicenceCheck =
 		zone === 'sovereign'
@@ -139,10 +194,8 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			compilation TEXT,
 			verified INTEGER NOT NULL DEFAULT 1 CHECK (verified IN (0, 1)),
 			CHECK (licence != 'US-Gov-PD'),
-			CHECK (
-				licence != 'LicenseRef-US-Gov-PD'
-				OR (evidence LIKE '%17 U.S.C.%105%' OR evidence LIKE '%17 USC%105%')
-			)
+			CHECK (licence != 'LicenseRef-US-Gov-PD' OR ${statuteClause}),
+			CHECK (${attributionClause})
 		) STRICT;
 
 		CREATE TABLE IF NOT EXISTS shards (
@@ -215,6 +268,9 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			tokenizer TEXT,
 			token_bucket TEXT NOT NULL CHECK (token_bucket IN ('xs', 's', 'm', 'l', 'xl')),
 			sample_key INTEGER NOT NULL,
+			CHECK (licence != 'US-Gov-PD'),
+			CHECK (licence != 'LicenseRef-US-Gov-PD' OR ${statuteClause}),
+			CHECK (${attributionClause}),
 			${recordZoneConstraint},
 			CHECK (parent IS NULL OR parent != id)
 		) STRICT;
@@ -256,6 +312,7 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 		) STRICT;
 
 		CREATE UNIQUE INDEX IF NOT EXISTS uq_records_content_sha256 ON records (content_sha256);
+		CREATE INDEX IF NOT EXISTS idx_records_sample ON records (sample_key, id) WHERE eligible = 1 AND revoked = 0;
 		CREATE INDEX IF NOT EXISTS idx_records_curriculum ON records (category, domain, token_bucket, density, sample_key, id) WHERE eligible = 1 AND revoked = 0;
 		CREATE INDEX IF NOT EXISTS idx_records_shard ON records (shard, line_number, byte_offset);
 		CREATE INDEX IF NOT EXISTS idx_records_parent ON records (parent_sha256, chunk_index);
@@ -269,115 +326,37 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 	`
 }
 
-/** Reads a required string column value from a `SQLiteRow`. */
+/** Reads a required string column value from an SQLite row map. */
 export function readSQLiteString(row: SQLiteRow | undefined, key: string, fallback = ''): string {
-	const value = row?.[key]
-	return typeof value === 'string' ? value : fallback
+	const raw = row?.[key]
+	return typeof raw === 'string' ? raw : fallback
 }
 
-/** Reads an optional string column value from a `SQLiteRow`. */
+/** Reads an optional string column value from an SQLite row map. */
 export function readSQLiteOptionalString(
 	row: SQLiteRow | undefined,
 	key: string,
 ): string | undefined {
-	const value = row?.[key]
-	return typeof value === 'string' ? value : undefined
+	const raw = row?.[key]
+	return typeof raw === 'string' ? raw : undefined
 }
 
-/** Reads a required numeric column value from a `SQLiteRow`. */
+/** Reads a finite numeric column value from an SQLite row map. */
 export function readSQLiteNumber(row: SQLiteRow | undefined, key: string, fallback = 0): number {
-	const value = row?.[key]
-	return typeof value === 'number' ? value : fallback
+	const raw = row?.[key]
+	return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback
 }
 
-/** Reads an optional numeric column value from a `SQLiteRow`. */
+/** Reads an optional numeric column value from an SQLite row map. */
 export function readSQLiteOptionalNumber(
 	row: SQLiteRow | undefined,
 	key: string,
 ): number | undefined {
-	const value = row?.[key]
-	return typeof value === 'number' ? value : undefined
+	const raw = row?.[key]
+	return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined
 }
 
-/** Parses an unknown string into a valid `LakeLicenceProof`. */
-export function parseLakeLicenceProof(value: unknown): LakeLicenceProof {
-	if (
-		value === 'file_header' ||
-		value === 'repository_file' ||
-		value === 'row_metadata' ||
-		value === 'article_xml' ||
-		value === 'statute' ||
-		value === 'publisher_statement'
-	) {
-		return value
-	}
-	return 'generated'
-}
-
-/** Parses an unknown string into a valid `FoundryTier`. */
-export function parseFoundryTierValue(value: unknown): FoundryTier {
-	if (value === 'audited' || value === 'synthetic') return value
-	return 'verified'
-}
-
-/** Parses an unknown string into a valid `LakeModality`. */
-export function parseLakeModalityValue(value: unknown): LakeModality {
-	if (value === 'code' || value === 'tabular' || value === 'symbolic' || value === 'mixed') {
-		return value
-	}
-	return 'text'
-}
-
-/** Parses an unknown string into a valid `LakeStructure`. */
-export function parseLakeStructureValue(value: unknown): LakeStructure {
-	if (
-		value === 'brief' ||
-		value === 'list' ||
-		value === 'table' ||
-		value === 'record' ||
-		value === 'dialogue' ||
-		value === 'source' ||
-		value === 'commit'
-	) {
-		return value
-	}
-	return 'prose'
-}
-
-/** Parses an unknown string into a valid `LakeSourceFormat`. */
-export function parseLakeSourceFormatValue(value: unknown): LakeSourceFormat {
-	if (
-		value === 'html' ||
-		value === 'csv' ||
-		value === 'tsv' ||
-		value === 'markdown' ||
-		value === 'pdf' ||
-		value === 'msg' ||
-		value === 'eml' ||
-		value === 'parquet' ||
-		value === 'code' ||
-		value === 'ndjson'
-	) {
-		return value
-	}
-	return 'text'
-}
-
-/** Parses an unknown string into a valid `LakeDensityClass`. */
-export function parseLakeDensityValue(value: unknown): LakeDensityClass {
-	if (value === 'dense-table' || value === 'rule-threshold' || value === 'worked-math') {
-		return value
-	}
-	return 'prose-clean'
-}
-
-/** Parses an unknown string into a valid `LakeTokenBucket`. */
-export function parseLakeBucketValue(value: unknown): LakeTokenBucket {
-	if (value === 's' || value === 'm' || value === 'l' || value === 'xl') return value
-	return 'xs'
-}
-
-/** Converts one `sources` SQLite row into a frozen `LakeSource`. */
+/** Converts one `sources` SQLite row into a frozen `LakeSource` object. */
 export function rowToLakeSource(row: SQLiteRow): LakeSource {
 	const attribution = readSQLiteOptionalString(row, 'attribution')
 	const compilation = readSQLiteOptionalString(row, 'compilation')
@@ -396,18 +375,15 @@ export function rowToLakeSource(row: SQLiteRow): LakeSource {
 	})
 }
 
-/** Converts one `shards` SQLite row into a frozen `LakeShard`. */
+/** Converts one `shards` SQLite row into a frozen `LakeShard` descriptor. */
 export function rowToLakeShard(row: SQLiteRow): LakeShard {
-	const zoneVal = readSQLiteString(row, 'zone')
-	const zone: FoundryZone = zoneVal === 'adapter' || zoneVal === 'stress' ? zoneVal : 'sovereign'
-	const compression = readSQLiteString(row, 'compression') === 'none' ? 'none' : 'zstd'
 	const compressedDigest = readSQLiteOptionalString(row, 'sha256_compressed')
 	return Object.freeze({
 		id: readSQLiteString(row, 'id'),
 		release: readSQLiteString(row, 'release'),
-		zone,
+		zone: parseFoundryZoneValue(row['zone']),
 		path: readSQLiteString(row, 'path'),
-		compression,
+		compression: parseShardCompressionValue(row['compression']),
 		rows: readSQLiteNumber(row, 'rows'),
 		bytes: Object.freeze({
 			raw: readSQLiteNumber(row, 'bytes_raw'),
@@ -421,17 +397,12 @@ export function rowToLakeShard(row: SQLiteRow): LakeShard {
 	})
 }
 
-/** Converts one `records` SQLite row into a frozen `LakeDocument`. */
+/** Converts one `records` SQLite row into a frozen `LakeDocument` model. */
 export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
-	const zoneVal = readSQLiteString(row, 'zone')
-	const zone: FoundryZone = zoneVal === 'adapter' || zoneVal === 'stress' ? zoneVal : 'sovereign'
 	const parent = readSQLiteOptionalString(row, 'parent')
 	const attribution = readSQLiteOptionalString(row, 'attribution')
 	const coverage = readSQLiteOptionalNumber(row, 'interpret_coverage')
 	const tokenizer = readSQLiteOptionalString(row, 'tokenizer')
-	const hygieneVal = readSQLiteString(row, 'hygiene_status')
-	const hygieneStatus =
-		hygieneVal === 'flagged' || hygieneVal === 'quarantined' ? hygieneVal : 'clean'
 	return Object.freeze({
 		id: readSQLiteString(row, 'id'),
 		...(parent === undefined ? {} : { parent }),
@@ -440,11 +411,11 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 		cluster: readSQLiteString(row, 'cluster'),
 		licence: readSQLiteString(row, 'licence'),
 		evidence: readSQLiteString(row, 'evidence'),
-		proof: parseLakeLicenceProof(readSQLiteString(row, 'proof')),
+		proof: parseLakeLicenceProof(row['proof']),
 		...(attribution === undefined ? {} : { attribution }),
-		zone,
+		zone: parseFoundryZoneValue(row['zone']),
 		eligible: readSQLiteNumber(row, 'eligible') === 1,
-		tier: parseFoundryTierValue(readSQLiteString(row, 'tier')),
+		tier: parseFoundryTierValue(row['tier']),
 		revoked: readSQLiteNumber(row, 'revoked') === 1,
 		seal: Object.freeze({
 			verified: readSQLiteNumber(row, 'seal_verified') === 1,
@@ -456,14 +427,14 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 			domain: readSQLiteString(row, 'domain'),
 			subdomain: readSQLiteString(row, 'subdomain'),
 			language: readSQLiteString(row, 'language'),
-			modality: parseLakeModalityValue(readSQLiteString(row, 'modality')),
-			structure: parseLakeStructureValue(readSQLiteString(row, 'structure')),
-			format: parseLakeSourceFormatValue(readSQLiteString(row, 'format')),
-			origin: readSQLiteString(row, 'origin') === 'symbolic' ? 'symbolic' : 'human',
+			modality: parseLakeModalityValue(row['modality']),
+			structure: parseLakeStructureValue(row['structure']),
+			format: parseLakeSourceFormatValue(row['format']),
+			origin: parseFoundryOriginValue(row['origin']),
 			generator: readSQLiteString(row, 'generator'),
 		}),
 		hygiene: Object.freeze({
-			status: hygieneStatus,
+			status: parseHygieneStatusValue(row['hygiene_status']),
 			total: readSQLiteNumber(row, 'hygiene_total'),
 			score: readSQLiteNumber(row, 'quality_score'),
 		}),
@@ -483,7 +454,7 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 			numeric: readSQLiteNumber(row, 'signal_numeric') === 1,
 			threshold: readSQLiteNumber(row, 'signal_threshold') === 1,
 			worked: readSQLiteNumber(row, 'signal_worked') === 1,
-			density: parseLakeDensityValue(readSQLiteString(row, 'density')),
+			density: parseLakeDensityValue(row['density']),
 		}),
 		digests: Object.freeze({
 			content: readSQLiteString(row, 'content_sha256'),
@@ -503,21 +474,45 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 		}),
 		tokens: Object.freeze({
 			count: readSQLiteNumber(row, 'token_count'),
-			mode: readSQLiteString(row, 'token_mode') === 'exact' ? 'exact' : 'estimated',
+			mode: parseTokenModeValue(row['token_mode']),
 			...(tokenizer === undefined ? {} : { tokenizer }),
-			bucket: parseLakeBucketValue(readSQLiteString(row, 'token_bucket')),
+			bucket: parseLakeBucketValue(row['token_bucket']),
 		}),
 		sample: readSQLiteNumber(row, 'sample_key'),
 	})
 }
 
-/** Builds a parameterized `SELECT` statement matching `CatalogQuery` filters cleanly. */
-export function buildCatalogQuerySQL(filter: CatalogQuery): {
+/** Builds a parameterized `SELECT` statement over `records` with strict limit and index alignment. */
+export function buildCatalogQuerySQL(
+	filter: CatalogQuery,
+	zone: FoundryZone = 'sovereign',
+): {
 	readonly sql: string
 	readonly params: readonly SQLiteValue[]
 } {
+	if (
+		filter.limit !== undefined &&
+		(!isSafeInteger(filter.limit) || filter.limit < 1 || filter.limit > DEFAULT_CATALOG_BATCH_LIMIT)
+	) {
+		throw new FoundryError('Catalog query limit must be a positive safe integer.', {
+			code: 'CATALOG',
+		})
+	}
+	if (filter.offset !== undefined && (!isSafeInteger(filter.offset) || filter.offset < 0)) {
+		throw new FoundryError('Catalog query offset must be a non-negative safe integer.', {
+			code: 'CATALOG',
+		})
+	}
+	if (filter.ceiling !== undefined && (!isSafeInteger(filter.ceiling) || filter.ceiling < 0)) {
+		throw new FoundryError('Catalog query ceiling must be a non-negative safe integer.', {
+			code: 'CATALOG',
+		})
+	}
 	const clauses: string[] = []
 	const params: SQLiteValue[] = []
+	if (zone === 'sovereign') {
+		clauses.push('eligible = 1')
+	}
 	if (filter.revoked !== true) {
 		clauses.push('revoked = 0')
 	}
@@ -555,15 +550,85 @@ export function buildCatalogQuerySQL(filter: CatalogQuery): {
 	}
 	const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
 	const limitSql =
-		filter.limit !== undefined && isSafeInteger(filter.limit)
-			? `LIMIT ${String(Math.max(1, filter.limit))}`
-			: ''
-	const offsetSql =
-		filter.offset !== undefined && isSafeInteger(filter.offset)
-			? `OFFSET ${String(Math.max(0, filter.offset))}`
-			: ''
+		filter.limit !== undefined
+			? `LIMIT ${String(filter.limit)}`
+			: filter.offset !== undefined
+				? 'LIMIT -1'
+				: ''
+	const offsetSql = filter.offset !== undefined ? `OFFSET ${String(filter.offset)}` : ''
 	return {
 		sql: `SELECT * FROM records ${whereSql} ORDER BY sample_key ASC, id ASC ${limitSql} ${offsetSql}`.trim(),
+		params,
+	}
+}
+
+/** Builds a lean projection query against the `trainable` sovereign view for curriculum export. */
+export function buildExportProjectionSQL(filter: CatalogQuery): {
+	readonly sql: string
+	readonly params: readonly SQLiteValue[]
+} {
+	if (
+		filter.limit !== undefined &&
+		(!isSafeInteger(filter.limit) || filter.limit < 1 || filter.limit > DEFAULT_CATALOG_BATCH_LIMIT)
+	) {
+		throw new FoundryError('Export query limit must be a positive safe integer.', {
+			code: 'CATALOG',
+		})
+	}
+	if (filter.offset !== undefined && (!isSafeInteger(filter.offset) || filter.offset < 0)) {
+		throw new FoundryError('Export query offset must be a non-negative safe integer.', {
+			code: 'CATALOG',
+		})
+	}
+	if (filter.ceiling !== undefined && (!isSafeInteger(filter.ceiling) || filter.ceiling < 0)) {
+		throw new FoundryError('Export query ceiling must be a non-negative safe integer.', {
+			code: 'CATALOG',
+		})
+	}
+	const clauses: string[] = []
+	const params: SQLiteValue[] = []
+	if (filter.domain !== undefined) {
+		clauses.push('domain = ?')
+		params.push(filter.domain)
+	}
+	if (filter.category !== undefined) {
+		clauses.push('category = ?')
+		params.push(filter.category)
+	}
+	if (filter.language !== undefined) {
+		clauses.push('language = ?')
+		params.push(filter.language)
+	}
+	if (filter.modality !== undefined) {
+		clauses.push('modality = ?')
+		params.push(filter.modality)
+	}
+	if (filter.licence !== undefined) {
+		clauses.push('licence = ?')
+		params.push(filter.licence)
+	}
+	if (filter.bucket !== undefined) {
+		clauses.push('token_bucket = ?')
+		params.push(filter.bucket)
+	}
+	if (filter.density !== undefined) {
+		clauses.push('density = ?')
+		params.push(filter.density)
+	}
+	if (filter.ceiling !== undefined) {
+		clauses.push('sample_key <= ?')
+		params.push(filter.ceiling)
+	}
+	const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+	const limitSql =
+		filter.limit !== undefined
+			? `LIMIT ${String(filter.limit)}`
+			: filter.offset !== undefined
+				? 'LIMIT -1'
+				: ''
+	const offsetSql = filter.offset !== undefined ? `OFFSET ${String(filter.offset)}` : ''
+	return {
+		sql: `SELECT id, shard, sample_key, token_count, content_sha256 FROM trainable ${whereSql} ORDER BY sample_key ASC, id ASC ${limitSql} ${offsetSql}`.trim(),
 		params,
 	}
 }
@@ -573,85 +638,226 @@ export function computeKeyedHmac(key: Uint8Array, value: string): string {
 	return createHmac('sha256', key).update(value, 'utf8').digest('hex')
 }
 
-/** Computes the SHA-256 hex digest of a local file path. */
+/** Streams a local file in fixed 1 MiB chunks to compute its SHA-256 digest without 2 GiB caps. */
 export function computeFileDigestSync(filePath: string): string {
-	return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+	const hash = createHash('sha256')
+	const chunk = Buffer.allocUnsafe(DEFAULT_DIGEST_CHUNK_BYTES)
+	const fd = openSync(filePath, 'r')
+	try {
+		while (true) {
+			const bytesRead = readSync(fd, chunk, 0, chunk.length, null)
+			if (bytesRead === 0) break
+			hash.update(chunk.subarray(0, bytesRead))
+		}
+		return hash.digest('hex')
+	} finally {
+		closeSync(fd)
+	}
 }
 
-/** Sets a bit in the keyed 2-word shingle prefix bloom filter (`DEFAULT_SEAL_BLOOM_BYTES`). */
+/** Derives four 32-bit keyed Bloom hash seeds once per vault key using HMAC-SHA256. */
+export function deriveSealBloomSeeds(key: Uint8Array): readonly [number, number, number, number] {
+	const derived = createHmac('sha256', key).update(DEFAULT_SEAL_BLOOM_SEED_LABEL, 'utf8').digest()
+	return Object.freeze([
+		derived.readUInt32LE(0),
+		derived.readUInt32LE(4),
+		derived.readUInt32LE(8),
+		derived.readUInt32LE(12),
+	])
+}
+
+/** Computes two keyed 32-bit bit indices for a normalized word pair without crypto allocations. */
+export function hashSealBloomPair(
+	seeds: readonly [number, number, number, number],
+	firstWord: string,
+	secondWord: string,
+	bitCount: number,
+): readonly [number, number] {
+	const state = { h1: seeds[0] ^ 0x9e3779b9, h2: seeds[1] ^ 0x85ebca6b }
+	const c1 = { idx: 0 }
+	while (c1.idx < firstWord.length) {
+		const code = firstWord.charCodeAt(c1.idx)
+		state.h1 = Math.imul(state.h1 ^ code, 0x01000193) >>> 0
+		state.h2 = Math.imul(state.h2 ^ (code + seeds[2]), 0x85ebca6b) >>> 0
+		c1.idx += 1
+	}
+	state.h1 = Math.imul(state.h1 ^ 0xff, 0x01000193) >>> 0
+	state.h2 = Math.imul(state.h2 ^ 0x55, 0xc2b2ae35) >>> 0
+	const c2 = { idx: 0 }
+	while (c2.idx < secondWord.length) {
+		const code = secondWord.charCodeAt(c2.idx)
+		state.h1 = Math.imul(state.h1 ^ (code + seeds[3]), 0x01000193) >>> 0
+		state.h2 = Math.imul(state.h2 ^ code, 0x27d4eb2f) >>> 0
+		c2.idx += 1
+	}
+	state.h1 ^= state.h1 >>> 16
+	state.h2 ^= state.h2 >>> 15
+	return Object.freeze([(state.h1 >>> 0) % bitCount, (state.h2 >>> 0) % bitCount])
+}
+
+/** Marks a normalized 2-word shingle prefix in the keyed Bloom filter. */
 export function setSealBloomBit(
 	bloom: Uint8Array,
-	key: Uint8Array,
+	keyOrSeeds: Uint8Array | readonly [number, number, number, number],
 	firstWord: string,
 	secondWord: string,
 ): void {
-	const digest = createHmac('sha256', key).update(`${firstWord}\0${secondWord}`, 'utf8').digest()
-	const bitCount = bloom.length * 8
-	const h1 = digest.readUInt32LE(0) % bitCount
-	const h2 = digest.readUInt32LE(4) % bitCount
+	const seeds = keyOrSeeds instanceof Uint8Array ? deriveSealBloomSeeds(keyOrSeeds) : keyOrSeeds
+	const [h1, h2] = hashSealBloomPair(seeds, firstWord, secondWord, bloom.length * 8)
 	bloom[h1 >>> 3] = (bloom[h1 >>> 3] ?? 0) | (1 << (h1 & 7))
 	bloom[h2 >>> 3] = (bloom[h2 >>> 3] ?? 0) | (1 << (h2 & 7))
 }
 
-/** Checks whether a 2-word normalized pair is present in the keyed prefix bloom filter. */
+/** Checks whether a normalized 2-word prefix matches the keyed Bloom filter bits. */
 export function matchesSealBloomBit(
 	bloom: Uint8Array,
-	key: Uint8Array,
+	keyOrSeeds: Uint8Array | readonly [number, number, number, number],
 	firstWord: string,
 	secondWord: string,
 ): boolean {
-	const digest = createHmac('sha256', key).update(`${firstWord}\0${secondWord}`, 'utf8').digest()
-	const bitCount = bloom.length * 8
-	const h1 = digest.readUInt32LE(0) % bitCount
-	const h2 = digest.readUInt32LE(4) % bitCount
+	const seeds = keyOrSeeds instanceof Uint8Array ? deriveSealBloomSeeds(keyOrSeeds) : keyOrSeeds
+	const [h1, h2] = hashSealBloomPair(seeds, firstWord, secondWord, bloom.length * 8)
 	return (
 		((bloom[h1 >>> 3] ?? 0) & (1 << (h1 & 7))) !== 0 &&
 		((bloom[h2 >>> 3] ?? 0) & (1 << (h2 & 7))) !== 0
 	)
 }
 
-/** Extracts text fields from a parsed sealed JSON object into `out`. */
-export function extractSealedRecordStrings(record: unknown, out: string[]): void {
-	if (!isRecord(record)) return
-	const candidateKeys = ['text', 'prompt', 'completion', 'context', 'question', 'answer', 'raw']
-	const parts: string[] = []
-	for (const key of candidateKeys) {
-		const val = record[key]
-		if (isString(val) && val.trim().length > 0) parts.push(val)
+/** Normalizes a ticker symbol, dotted share class, or numeric SEC CIK into canonical entity tokens. */
+export function normalizeSealEntity(rawEntity: string): string {
+	const trimmed = rawEntity.trim().toLowerCase()
+	if (trimmed.length === 0) return ''
+	const cikMatch = /^cik[-_:\s]*0*(\d{1,10})$/iu.exec(trimmed)
+	if (cikMatch !== null) {
+		const digits = (cikMatch[1] ?? '').replace(/^0+/u, '')
+		return `cik:${digits.length === 0 ? '0' : digits}`
 	}
-	if (parts.length > 0) {
-		out.push(parts.join('\n'))
+	if (/^\d{4,10}$/u.test(trimmed)) {
+		const digits = trimmed.replace(/^0+/u, '')
+		return `cik:${digits.length === 0 ? '0' : digits}`
+	}
+	return trimmed
+}
+
+/** Extracts normalized alphanumeric tickers, dotted share classes, and SEC CIK tokens from text. */
+export function extractSealEntityCandidates(text: string): readonly string[] {
+	const out = new Set<string>()
+	const tokenPattern = /[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/gu
+	for (const match of text.matchAll(tokenPattern)) {
+		const token = match[0].toLowerCase()
+		out.add(token)
+		if (/^\d{4,10}$/u.test(token)) {
+			const digits = token.replace(/^0+/u, '')
+			out.add(`cik:${digits.length === 0 ? '0' : digits}`)
+		}
+	}
+	const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/giu
+	for (const match of text.matchAll(cikPattern)) {
+		const digits = (match[1] ?? '').replace(/^0+/u, '')
+		out.add(`cik:${digits.length === 0 ? '0' : digits}`)
+	}
+	return [...out]
+}
+
+/** Walks nested objects and arrays recursively to extract sealed record text payloads safely. */
+export function extractSealedRecordStrings(
+	record: unknown,
+	out: string[],
+	seen: WeakSet<object> = new WeakSet(),
+	depth = 0,
+): void {
+	if (depth > 32) return
+	if (isString(record)) {
+		if (record.trim().length > 0) out.push(record)
+		return
+	}
+	if (isArray(record)) {
+		if (seen.has(record)) return
+		seen.add(record)
+		for (const item of record) {
+			extractSealedRecordStrings(item, out, seen, depth + 1)
+		}
+		return
+	}
+	if (!isRecord(record) || seen.has(record)) return
+	seen.add(record)
+	const primaryKeys = [
+		'text',
+		'prompt',
+		'completion',
+		'context',
+		'question',
+		'answer',
+		'raw',
+		'body',
+		'content',
+		'passage',
+		'response',
+		'input',
+		'output',
+		'instruction',
+	]
+	const primaryParts: string[] = []
+	for (const key of primaryKeys) {
+		const val = record[key]
+		if (isString(val) && val.trim().length > 0) {
+			primaryParts.push(val)
+		}
+	}
+	if (primaryParts.length > 0) {
+		out.push(primaryParts.join('\n'))
+	}
+	for (const [key, value] of Object.entries(record)) {
+		if (isArray(value) || isRecord(value)) {
+			extractSealedRecordStrings(value, out, seen, depth + 1)
+			continue
+		}
+		if (
+			primaryParts.length === 0 &&
+			isString(value) &&
+			value.trim().length >= 3 &&
+			key !== 'id' &&
+			key !== 'sha256' &&
+			key !== 'digest' &&
+			key !== 'date'
+		) {
+			out.push(value)
+		}
 	}
 }
 
-/** Collects candidate text strings from JSON, NDJSON, or plain-text sealed suites. */
+/** Collects candidate text payloads from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
 export function collectSealedFileTexts(filePath: string): readonly string[] {
 	const raw = readFileSync(filePath, 'utf8').trim()
 	if (raw.length === 0) return []
 	const texts: string[] = []
 	if (raw.startsWith('[') || raw.startsWith('{')) {
-		const parsed = parseJSON(raw)
-		if (isArray(parsed)) {
-			for (const entry of parsed) extractSealedRecordStrings(entry, texts)
-			if (texts.length > 0) return texts
-		} else if (isRecord(parsed)) {
-			for (const value of Object.values(parsed)) {
-				if (isArray(value)) {
-					for (const item of value) extractSealedRecordStrings(item, texts)
-				}
+		try {
+			const parsed = parseJSON(raw)
+			if (isArray(parsed) || isRecord(parsed)) {
+				extractSealedRecordStrings(parsed, texts)
+				if (texts.length > 0) return texts
 			}
-			extractSealedRecordStrings(parsed, texts)
-			if (texts.length > 0) return texts
+		} catch {
+			// Multi-line NDJSON objects start with `{` yet parse line-by-line rather than as one document.
 		}
 	}
+	const parser = createNDJSONParser({ strict: false })
 	for (const line of raw.split(/\r?\n/u)) {
 		const trimmed = line.trim()
 		if (trimmed.length === 0) continue
-		if (trimmed.startsWith('{')) {
-			const obj = parseJSON(trimmed)
-			const prevLen = texts.length
-			extractSealedRecordStrings(obj, texts)
-			if (texts.length === prevLen) texts.push(trimmed)
+		if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+			try {
+				const parsed = parseJSON(trimmed)
+				const prevLen = texts.length
+				extractSealedRecordStrings(parsed, texts)
+				if (texts.length === prevLen) texts.push(trimmed)
+			} catch {
+				const parsedLines = parser.parse(`${trimmed}\n`)
+				for (const item of parsedLines) {
+					extractSealedRecordStrings(item, texts)
+				}
+			}
 		} else {
 			texts.push(trimmed)
 		}
@@ -685,7 +891,11 @@ export function initializeSealVaultSchema(db: SQLiteDatabaseInterface): void {
 			shingles INTEGER NOT NULL,
 			entities INTEGER NOT NULL,
 			ledgers_json TEXT NOT NULL,
-			bloom BLOB NOT NULL DEFAULT X'00'
+			windows_json TEXT NOT NULL,
+			bloom_bytes INTEGER NOT NULL,
+			normalizer_version INTEGER NOT NULL,
+			key_check_hmac TEXT NOT NULL,
+			bloom BLOB NOT NULL
 		) STRICT;
 		CREATE TABLE IF NOT EXISTS sealed_file_digests (
 			sha256 TEXT PRIMARY KEY CHECK (length(sha256) = 64)
@@ -704,80 +914,227 @@ export function initializeSealVaultSchema(db: SQLiteDatabaseInterface): void {
 	`)
 }
 
-/** Allocates a clean zeroed `DEFAULT_SEAL_BLOOM_BYTES` filter buffer. */
+/** Verifies isolated read-only vault identity and tables without issuing DDL or PRAGMA writes. */
+export function verifySealVaultSchema(db: SQLiteDatabaseInterface): void {
+	const databases = db.prepare('PRAGMA database_list').all()
+	if (databases.length !== 1) {
+		throw new FoundryError(`Seal vault refused ${databases.length} attached databases.`, {
+			code: 'SEAL',
+		})
+	}
+	const appRow = db.prepare('PRAGMA application_id').get()
+	const current = readSQLiteNumber(appRow, 'application_id')
+	if (current !== FOUNDRY_APPLICATION_IDS.seal) {
+		throw new FoundryError(
+			`Seal vault read-only check failed: expected application_id ${FOUNDRY_APPLICATION_IDS.seal}, got ${current}.`,
+			{ code: 'SEAL' },
+		)
+	}
+	const tables = db
+		.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+		.all()
+		.map((row) => readSQLiteString(row, 'name'))
+	const requiredTables = [
+		'seal_snapshot',
+		'sealed_file_digests',
+		'sealed_record_hmacs',
+		'sealed_shingle_hmacs',
+		'sealed_entity_hmacs',
+	]
+	for (const table of requiredTables) {
+		if (!tables.includes(table)) {
+			throw new FoundryError(`Seal vault missing required table "${table}".`, { code: 'SEAL' })
+		}
+	}
+}
+
+/** Allocates a clean zeroed prefix Bloom filter buffer of size `DEFAULT_SEAL_BLOOM_BYTES`. */
 export function createEmptySealBloom(): Uint8Array {
 	return new Uint8Array(DEFAULT_SEAL_BLOOM_BYTES)
 }
 
-/** Validates that an archive member path contains no directory traversal or drive root. */
-export function isSafeArchiveMember(memberPath: string): boolean {
-	if (memberPath.length === 0 || memberPath.includes('\0')) return false
-	if (memberPath.startsWith('/') || memberPath.startsWith('\\')) return false
-	if (/^[A-Za-z]:/u.test(memberPath)) return false
-	const segments = memberPath.replaceAll('\\', '/').split('/')
-	return !segments.some((seg) => seg === '..')
+/** Computes unsigned IEEE CRC-32 checksum over raw archive entry bytes. */
+export function computeArchiveCRC32(bytes: Uint8Array): number {
+	return crc32(bytes) >>> 0
 }
 
-/** Locates the ZIP End-of-Central-Directory signature inside a trailing tail buffer. */
+/** Locates the ZIP End-of-Central-Directory signature inside a trailing file buffer. */
 export function findZipEndOffset(tail: Buffer): number {
-	for (let i = tail.length - 22; i >= 0; i -= 1) {
-		if (tail[i] === 0x50 && tail[i + 1] === 0x4b && tail[i + 2] === 0x05 && tail[i + 3] === 0x06) {
-			return i
+	const cursor = { offset: tail.length - 22 }
+	while (cursor.offset >= 0) {
+		if (tail.readUInt32LE(cursor.offset) === ZIP_EOCD_SIGNATURE) {
+			return cursor.offset
 		}
+		cursor.offset -= 1
 	}
 	return -1
 }
 
-/** Reads ZIP central directory headers while enforcing entry caps and path traversal refusal. */
+/** Reads ZIP64 64-bit size and offset overrides from an extended information extra field. */
+export function readZip64ExtraField(
+	extra: Buffer,
+	raw32: number,
+	compressed32: number,
+	offset32: number,
+): { readonly raw: number; readonly compressed: number; readonly offset: number } {
+	const state = { raw: raw32, compressed: compressed32, offset: offset32 }
+	const cursor = { pos: 0 }
+	while (cursor.pos + 4 <= extra.length) {
+		const headerId = extra.readUInt16LE(cursor.pos)
+		const dataLen = extra.readUInt16LE(cursor.pos + 2)
+		cursor.pos += 4
+		if (cursor.pos + dataLen > extra.length) break
+		if (headerId === ZIP64_EXTRA_ID) {
+			const fieldCursor = { offset: cursor.pos }
+			if (raw32 === 0xffff_ffff && fieldCursor.offset + 8 <= cursor.pos + dataLen) {
+				state.raw = Number(extra.readBigUInt64LE(fieldCursor.offset))
+				fieldCursor.offset += 8
+			}
+			if (compressed32 === 0xffff_ffff && fieldCursor.offset + 8 <= cursor.pos + dataLen) {
+				state.compressed = Number(extra.readBigUInt64LE(fieldCursor.offset))
+				fieldCursor.offset += 8
+			}
+			if (offset32 === 0xffff_ffff && fieldCursor.offset + 8 <= cursor.pos + dataLen) {
+				state.offset = Number(extra.readBigUInt64LE(fieldCursor.offset))
+			}
+			if (
+				!Number.isSafeInteger(state.raw) ||
+				!Number.isSafeInteger(state.compressed) ||
+				!Number.isSafeInteger(state.offset)
+			) {
+				throw new FoundryError('ZIP64 size or offset exceeded safe integer bounds.', {
+					code: 'ARCHIVE',
+				})
+			}
+			return state
+		}
+		cursor.pos += dataLen
+	}
+	if (raw32 === 0xffff_ffff || compressed32 === 0xffff_ffff || offset32 === 0xffff_ffff) {
+		throw new FoundryError('ZIP entry uses 0xFFFFFFFF sentinel without ZIP64 extra field.', {
+			code: 'ARCHIVE',
+		})
+	}
+	return state
+}
+
+/** Reads ZIP and ZIP64 central directory headers strictly bounded before allocation. */
 export function readZipCentralDirectory(
 	fd: number,
 	fileSize: number,
 	maxEntries: number,
-): ReadonlyArray<{
-	readonly entry: ArchiveEntry
-	readonly method: number
-	readonly localOffset: number
-}> {
+	maxTotalBytes: number,
+): readonly ZipCentralEntry[] {
 	const tailLength = Math.min(fileSize, 65_557)
+	if (tailLength < 22) {
+		throw new FoundryError('Archive smaller than minimum ZIP end-of-central-directory size.', {
+			code: 'ARCHIVE',
+		})
+	}
 	const tail = Buffer.allocUnsafe(tailLength)
-	readSync(fd, tail, 0, tailLength, fileSize - tailLength)
+	const tailRead = readSync(fd, tail, 0, tailLength, fileSize - tailLength)
+	if (tailRead !== tailLength) {
+		throw new FoundryError('Truncated ZIP tail read.', { code: 'ARCHIVE' })
+	}
 	const eocdOffset = findZipEndOffset(tail)
 	if (eocdOffset < 0) {
 		throw new FoundryError('Archive missing ZIP end-of-central-directory marker.', {
 			code: 'ARCHIVE',
 		})
 	}
-	const entryTotal = tail.readUInt16LE(eocdOffset + 10)
-	const cdSize = tail.readUInt32LE(eocdOffset + 12)
-	const cdOffset = tail.readUInt32LE(eocdOffset + 16)
-	if (entryTotal > maxEntries || cdOffset + cdSize > fileSize) {
-		throw new FoundryError('ZIP central directory exceeds entry or file bounds.', {
+
+	const rawMeta = {
+		entries: tail.readUInt16LE(eocdOffset + 10),
+		cdSize: tail.readUInt32LE(eocdOffset + 12),
+		cdOffset: tail.readUInt32LE(eocdOffset + 16),
+	}
+
+	if (
+		rawMeta.entries === 0xffff ||
+		rawMeta.cdSize === 0xffff_ffff ||
+		rawMeta.cdOffset === 0xffff_ffff
+	) {
+		if (eocdOffset < 20 || tail.readUInt32LE(eocdOffset - 20) !== ZIP64_EOCD_LOCATOR_SIGNATURE) {
+			throw new FoundryError('Archive uses ZIP64 sentinels without ZIP64 EOCD locator.', {
+				code: 'ARCHIVE',
+			})
+		}
+		const zip64EocdOffset = Number(tail.readBigUInt64LE(eocdOffset - 12))
+		if (
+			!Number.isSafeInteger(zip64EocdOffset) ||
+			zip64EocdOffset < 0 ||
+			zip64EocdOffset + 56 > fileSize
+		) {
+			throw new FoundryError('Malformed ZIP64 end-of-central-directory offset.', {
+				code: 'ARCHIVE',
+			})
+		}
+		const zip64Buf = Buffer.allocUnsafe(56)
+		if (readSync(fd, zip64Buf, 0, 56, zip64EocdOffset) !== 56) {
+			throw new FoundryError('Truncated ZIP64 end-of-central-directory read.', { code: 'ARCHIVE' })
+		}
+		if (zip64Buf.readUInt32LE(0) !== ZIP64_EOCD_SIGNATURE) {
+			throw new FoundryError('Invalid ZIP64 end-of-central-directory signature.', {
+				code: 'ARCHIVE',
+			})
+		}
+		rawMeta.entries = Number(zip64Buf.readBigUInt64LE(32))
+		rawMeta.cdSize = Number(zip64Buf.readBigUInt64LE(40))
+		rawMeta.cdOffset = Number(zip64Buf.readBigUInt64LE(48))
+	}
+
+	if (
+		!Number.isSafeInteger(rawMeta.entries) ||
+		!Number.isSafeInteger(rawMeta.cdSize) ||
+		!Number.isSafeInteger(rawMeta.cdOffset) ||
+		rawMeta.entries < 0 ||
+		rawMeta.cdSize < 0 ||
+		rawMeta.cdOffset < 0 ||
+		rawMeta.entries > maxEntries ||
+		rawMeta.cdOffset + rawMeta.cdSize > fileSize ||
+		rawMeta.cdSize > maxTotalBytes
+	) {
+		throw new FoundryError('ZIP central directory exceeds entry, memory, or file bounds.', {
 			code: 'ARCHIVE',
 		})
 	}
 
-	const cd = Buffer.allocUnsafe(cdSize)
-	readSync(fd, cd, 0, cdSize, cdOffset)
-	const out: Array<{
-		readonly entry: ArchiveEntry
-		readonly method: number
-		readonly localOffset: number
-	}> = []
-	const cursor = { offset: 0 }
+	const cd = Buffer.allocUnsafe(rawMeta.cdSize)
+	const cdRead = readSync(fd, cd, 0, rawMeta.cdSize, rawMeta.cdOffset)
+	if (cdRead !== rawMeta.cdSize) {
+		throw new FoundryError('Truncated ZIP central directory read.', { code: 'ARCHIVE' })
+	}
 
-	for (let idx = 0; idx < entryTotal && cursor.offset + 46 <= cd.length; idx += 1) {
-		if (cd.readUInt32LE(cursor.offset) !== 0x02014b50) {
+	const out: ZipCentralEntry[] = []
+	const cursor = { index: 0, offset: 0 }
+	while (cursor.index < rawMeta.entries) {
+		if (
+			cursor.offset + 46 > cd.length ||
+			cd.readUInt32LE(cursor.offset) !== ZIP_CENTRAL_SIGNATURE
+		) {
 			throw new FoundryError('Malformed ZIP central directory header.', { code: 'ARCHIVE' })
 		}
 		const method = cd.readUInt16LE(cursor.offset + 10)
-		const compressedBytes = cd.readUInt32LE(cursor.offset + 20)
-		const uncompressedBytes = cd.readUInt32LE(cursor.offset + 24)
+		const entryCrc = cd.readUInt32LE(cursor.offset + 16)
+		const compressed32 = cd.readUInt32LE(cursor.offset + 20)
+		const raw32 = cd.readUInt32LE(cursor.offset + 24)
 		const nameLen = cd.readUInt16LE(cursor.offset + 28)
 		const extraLen = cd.readUInt16LE(cursor.offset + 30)
 		const commentLen = cd.readUInt16LE(cursor.offset + 32)
-		const localOffset = cd.readUInt32LE(cursor.offset + 42)
+		const offset32 = cd.readUInt32LE(cursor.offset + 42)
+		const nextOffset = cursor.offset + 46 + nameLen + extraLen + commentLen
+		if (nextOffset > cd.length) {
+			throw new FoundryError('ZIP central directory entry overruns buffer bounds.', {
+				code: 'ARCHIVE',
+			})
+		}
 		const memberPath = cd.toString('utf8', cursor.offset + 46, cursor.offset + 46 + nameLen)
-		cursor.offset += 46 + nameLen + extraLen + commentLen
+		const extraBuf = cd.subarray(
+			cursor.offset + 46 + nameLen,
+			cursor.offset + 46 + nameLen + extraLen,
+		)
+		cursor.offset = nextOffset
+		cursor.index += 1
 
 		if (!isSafeArchiveMember(memberPath)) {
 			throw new FoundryError(`Refused unsafe archive path "${memberPath}".`, {
@@ -785,155 +1142,226 @@ export function readZipCentralDirectory(
 				context: { path: memberPath },
 			})
 		}
+		const sizes = readZip64ExtraField(extraBuf, raw32, compressed32, offset32)
 		if (memberPath.endsWith('/')) continue
-		out.push({
-			entry: Object.freeze({
+		out.push(
+			Object.freeze({
 				path: memberPath,
-				bytes: Object.freeze({ compressed: compressedBytes, raw: uncompressedBytes }),
+				method,
+				crc32: entryCrc,
+				compressed: sizes.compressed,
+				raw: sizes.raw,
+				offset: sizes.offset,
 			}),
-			method,
-			localOffset,
-		})
+		)
 	}
-
 	return out
 }
 
-/** Reads a NUL-terminated UTF-8 field from a 512-byte tar header block. */
-export function readTarHeaderString(header: Buffer, start: number, length: number): string {
-	const slice = header.subarray(start, start + length)
-	const zeroIdx = slice.indexOf(0)
-	return (zeroIdx >= 0 ? slice.subarray(0, zeroIdx) : slice).toString('utf8').trim()
-}
-
-/** Reads an octal integer field from a 512-byte tar header block. */
-export function readTarHeaderOctal(header: Buffer, start: number, length: number): number {
-	const raw = readTarHeaderString(header, start, length).replace(/\0.*$/u, '').trim()
-	if (raw.length === 0) return 0
-	const parsed = Number.parseInt(raw, 8)
-	return Number.isSafeInteger(parsed) ? parsed : 0
-}
-
-/** Decompresses a `.tar.gz`/`.tgz` stream bounded by `maxTotalBytes`. */
-export async function collectGunzippedTar(
+/** Streams a `.tar.gz` archive block-by-block with checksum validation, PAX, GNU longname, and zip-bomb caps. */
+export async function* iterateTarArchiveEntries(
 	archivePath: string,
-	maxTotalBytes: number,
-): Promise<Buffer> {
-	const chunks: Buffer[] = []
-	const totalState = { bytes: 0 }
+	limits: {
+		readonly entries: number
+		readonly entry: number
+		readonly total: number
+		readonly ratio: number
+	},
+): AsyncGenerator<TarArchiveItem> {
+	const compressedSize = statSync(archivePath).size
+	const readStream = createReadStream(archivePath)
 	const gunzip = createGunzip()
-	const stream = createReadStream(archivePath).pipe(gunzip)
-	for await (const chunk of stream) {
-		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-		totalState.bytes += buf.length
-		if (totalState.bytes > maxTotalBytes) {
-			stream.destroy()
-			throw new FoundryError(
-				`Decompressed tar.gz exceeded safe ceiling ${String(maxTotalBytes)} bytes.`,
-				{ code: 'ARCHIVE' },
-			)
+	const pass = new PassThrough()
+	const streamState = { aborted: false }
+	const pipePromise = pipeline(readStream, gunzip, pass).catch((error: unknown) => {
+		if (!streamState.aborted) {
+			throw error
 		}
-		chunks.push(buf)
+	})
+
+	const parserState: {
+		buffer: Buffer
+		mode: 'header' | 'payload' | 'padding'
+		zeroBlocks: number
+		totalDecompressed: number
+		entriesSeen: number
+		padBytes: number
+		currentHeader: ReturnType<typeof parseTarHeaderBlock> | undefined
+		nextLongName: string | undefined
+		nextLongLink: string | undefined
+		nextPax: ReadonlyMap<string, string> | undefined
+		globalPax: ReadonlyMap<string, string> | undefined
+	} = {
+		buffer: Buffer.alloc(0),
+		mode: 'header',
+		zeroBlocks: 0,
+		totalDecompressed: 0,
+		entriesSeen: 0,
+		padBytes: 0,
+		currentHeader: undefined,
+		nextLongName: undefined,
+		nextLongLink: undefined,
+		nextPax: undefined,
+		globalPax: undefined,
 	}
-	return Buffer.concat(chunks)
-}
 
-/** Parses POSIX ustar entries from an uncompressed tar buffer while enforcing bomb caps. */
-export function parseTarEntries(
-	tar: Buffer,
-	maxEntries: number,
-	maxEntryBytes: number,
-): ReadonlyArray<{ readonly entry: ArchiveEntry; readonly bytes: Uint8Array }> {
-	const out: Array<{ readonly entry: ArchiveEntry; readonly bytes: Uint8Array }> = []
-	const cursor = { offset: 0 }
+	try {
+		for await (const rawChunk of pass) {
+			const chunkBuf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+			parserState.totalDecompressed += chunkBuf.length
+			if (
+				parserState.totalDecompressed > limits.total ||
+				parserState.totalDecompressed > Math.max(1024 * 1024, compressedSize * limits.ratio)
+			) {
+				streamState.aborted = true
+				throw new FoundryError(
+					`Decompressed tar.gz exceeded safe limit (${String(limits.total)} bytes / ${String(limits.ratio)}x ratio).`,
+					{ code: 'ARCHIVE' },
+				)
+			}
+			parserState.buffer =
+				parserState.buffer.length === 0 ? chunkBuf : Buffer.concat([parserState.buffer, chunkBuf])
 
-	while (cursor.offset + 512 <= tar.length) {
-		const header = tar.subarray(cursor.offset, cursor.offset + 512)
-		cursor.offset += 512
-		if (header.every((byte) => byte === 0)) break
-		const name = readTarHeaderString(header, 0, 100)
-		const prefix = readTarHeaderString(header, 345, 155)
-		const fullPath = prefix.length > 0 ? `${prefix}/${name}` : name
-		const rawSize = readTarHeaderOctal(header, 124, 12)
-		const typeFlag = readTarHeaderString(header, 156, 1) || '0'
-		const blocks = Math.ceil(rawSize / 512) * 512
+			while (true) {
+				if (parserState.mode === 'header') {
+					if (parserState.buffer.length < TAR_BLOCK_BYTES) break
+					const headerBlock = parserState.buffer.subarray(0, TAR_BLOCK_BYTES)
+					parserState.buffer = parserState.buffer.subarray(TAR_BLOCK_BYTES)
+					if (headerBlock.every((byte) => byte === 0)) {
+						parserState.zeroBlocks += 1
+						if (parserState.zeroBlocks >= 2) {
+							streamState.aborted = true
+							return
+						}
+						continue
+					}
+					parserState.zeroBlocks = 0
+					const parsed = parseTarHeaderBlock(headerBlock)
+					const paxSizeRaw = parserState.nextPax?.get('size') ?? parserState.globalPax?.get('size')
+					const resolvedSize =
+						paxSizeRaw !== undefined && /^\d+$/u.test(paxSizeRaw)
+							? Number.parseInt(paxSizeRaw, 10)
+							: parsed.size
+					if (
+						!Number.isSafeInteger(resolvedSize) ||
+						resolvedSize < 0 ||
+						resolvedSize > limits.entry
+					) {
+						streamState.aborted = true
+						throw new FoundryError(
+							`Archive tar entry "${parsed.name}" exceeds size cap ${String(limits.entry)}.`,
+							{ code: 'ARCHIVE' },
+						)
+					}
+					parserState.currentHeader = Object.freeze({
+						name: parsed.name,
+						size: resolvedSize,
+						typeFlag: parsed.typeFlag,
+						linkName: parsed.linkName,
+					})
+					parserState.padBytes =
+						(TAR_BLOCK_BYTES - (resolvedSize % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES
+					parserState.mode = 'payload'
+				}
 
-		if (rawSize > maxEntryBytes || cursor.offset + rawSize > tar.length) {
-			throw new FoundryError(`Archive tar entry "${fullPath}" exceeds bounds.`, {
-				code: 'ARCHIVE',
-			})
-		}
-		if (!isSafeArchiveMember(fullPath)) {
-			throw new FoundryError(`Refused unsafe tar path "${fullPath}".`, { code: 'ARCHIVE' })
-		}
-		const payload = new Uint8Array(tar.subarray(cursor.offset, cursor.offset + rawSize))
-		cursor.offset += blocks
+				if (parserState.mode === 'payload') {
+					const hdr = parserState.currentHeader
+					if (hdr === undefined || parserState.buffer.length < hdr.size) break
+					const payload = new Uint8Array(parserState.buffer.subarray(0, hdr.size))
+					parserState.buffer = parserState.buffer.subarray(hdr.size)
+					parserState.mode = parserState.padBytes > 0 ? 'padding' : 'header'
 
-		if (typeFlag === '5' || fullPath.endsWith('/')) continue
-		if (typeFlag === '0' || typeFlag === '\0') {
-			out.push({
-				entry: Object.freeze({
-					path: fullPath,
-					bytes: Object.freeze({ compressed: rawSize, raw: rawSize }),
-				}),
-				bytes: payload,
-			})
-			if (out.length > maxEntries) {
-				throw new FoundryError('Archive exceeded maximum entry limit.', { code: 'ARCHIVE' })
+					if (hdr.typeFlag === 'x') {
+						parserState.nextPax = parsePAXHeaderRecords(payload)
+					} else if (hdr.typeFlag === 'g') {
+						parserState.globalPax = parsePAXHeaderRecords(payload)
+					} else if (hdr.typeFlag === 'L') {
+						const endZero = payload.indexOf(0)
+						const nameSlice = endZero >= 0 ? payload.subarray(0, endZero) : payload
+						parserState.nextLongName = Buffer.from(nameSlice).toString('utf8')
+					} else if (hdr.typeFlag === 'K') {
+						const endZero = payload.indexOf(0)
+						const linkSlice = endZero >= 0 ? payload.subarray(0, endZero) : payload
+						parserState.nextLongLink = Buffer.from(linkSlice).toString('utf8')
+					} else {
+						const finalPath =
+							parserState.nextPax?.get('path') ??
+							parserState.nextLongName ??
+							parserState.globalPax?.get('path') ??
+							hdr.name
+						const finalLink =
+							parserState.nextPax?.get('linkpath') ?? parserState.nextLongLink ?? hdr.linkName
+						parserState.nextPax = undefined
+						parserState.nextLongName = undefined
+						parserState.nextLongLink = undefined
+
+						if (!isSafeArchiveMember(finalPath)) {
+							streamState.aborted = true
+							throw new FoundryError(`Refused unsafe tar path "${finalPath}".`, {
+								code: 'ARCHIVE',
+								context: { path: finalPath },
+							})
+						}
+						if (
+							(hdr.typeFlag === '1' || hdr.typeFlag === '2') &&
+							finalLink.length > 0 &&
+							!isSafeArchiveMember(finalLink)
+						) {
+							streamState.aborted = true
+							throw new FoundryError(`Refused unsafe tar link target "${finalLink}".`, {
+								code: 'ARCHIVE',
+							})
+						}
+						if (
+							hdr.typeFlag !== '5' &&
+							!finalPath.endsWith('/') &&
+							(hdr.typeFlag === '0' || hdr.typeFlag === '\0')
+						) {
+							parserState.entriesSeen += 1
+							if (parserState.entriesSeen > limits.entries) {
+								streamState.aborted = true
+								throw new FoundryError('Archive exceeded maximum entry limit.', {
+									code: 'ARCHIVE',
+								})
+							}
+							yield {
+								entry: Object.freeze({
+									path: finalPath,
+									bytes: Object.freeze({ compressed: hdr.size, raw: hdr.size }),
+								}),
+								bytes: payload,
+							}
+						}
+					}
+					parserState.currentHeader = undefined
+				}
+
+				if (parserState.mode === 'padding') {
+					if (parserState.buffer.length < parserState.padBytes) break
+					parserState.buffer = parserState.buffer.subarray(parserState.padBytes)
+					parserState.padBytes = 0
+					parserState.mode = 'header'
+				}
 			}
 		}
-	}
 
-	return out
+		if (parserState.mode === 'payload') {
+			throw new FoundryError('Truncated tar archive entry payload.', { code: 'ARCHIVE' })
+		}
+		await pipePromise
+	} catch (error) {
+		streamState.aborted = true
+		throw error
+	} finally {
+		streamState.aborted = true
+		readStream.destroy()
+		gunzip.destroy()
+		pass.destroy()
+		await pipePromise
+	}
 }
 
-/** Parses one decoded JSON object into a frozen `LakeShardRow`. */
-export function parseShardRowObject(value: object, shardPath: string): LakeShardRow {
-	const rec = Reflect.get(value, 'record')
-	const text = Reflect.get(value, 'text')
-	if (typeof rec !== 'string' || typeof text !== 'string') {
-		throw new FoundryError(`Invalid LakeShardRow payload in "${shardPath}".`, {
-			code: 'ARCHIVE',
-		})
-	}
-	const chunkRaw = Reflect.get(value, 'chunk')
-	const chunkIndex =
-		typeof chunkRaw === 'object' && chunkRaw !== null
-			? Number(Reflect.get(chunkRaw, 'index') ?? 0)
-			: 0
-	const chunkCount =
-		typeof chunkRaw === 'object' && chunkRaw !== null
-			? Number(Reflect.get(chunkRaw, 'count') ?? 1)
-			: 1
-	const attributionRaw = Reflect.get(value, 'attribution')
-	return Object.freeze({
-		record: rec,
-		text,
-		source: String(Reflect.get(value, 'source') ?? ''),
-		key: String(Reflect.get(value, 'key') ?? ''),
-		domain: String(Reflect.get(value, 'domain') ?? ''),
-		category: String(Reflect.get(value, 'category') ?? ''),
-		language: String(Reflect.get(value, 'language') ?? 'en'),
-		modality: parseLakeModalityValue(Reflect.get(value, 'modality')),
-		structure: parseLakeStructureValue(Reflect.get(value, 'structure')),
-		format: parseLakeSourceFormatValue(Reflect.get(value, 'format')),
-		origin: Reflect.get(value, 'origin') === 'symbolic' ? 'symbolic' : 'human',
-		generator: String(Reflect.get(value, 'generator') ?? 'foundry'),
-		date: String(Reflect.get(value, 'date') ?? ''),
-		licence: String(Reflect.get(value, 'licence') ?? ''),
-		evidence: String(Reflect.get(value, 'evidence') ?? ''),
-		...(typeof attributionRaw === 'string' ? { attribution: attributionRaw } : {}),
-		digest: String(Reflect.get(value, 'digest') ?? ''),
-		content: String(Reflect.get(value, 'content') ?? ''),
-		parent: String(Reflect.get(value, 'parent') ?? ''),
-		chunk: Object.freeze({ index: chunkIndex, count: chunkCount }),
-		seal: String(Reflect.get(value, 'seal') ?? ''),
-		characters: Number(Reflect.get(value, 'characters') ?? text.length),
-		tokens: Number(Reflect.get(value, 'tokens') ?? Math.max(1, Math.ceil(text.length / 4))),
-	})
-}
-
-/** Collects every `LayoutTable` recursively from `@orkestrel/markdown` document nodes. */
+/** Collects every `LayoutTable` recursively from document layout tree nodes. */
 export function collectLayoutTables(
 	nodes: readonly LayoutNode[],
 	out: LayoutTable[] = [],
@@ -950,7 +1378,7 @@ export function collectLayoutTables(
 	return out
 }
 
-/** Computes a deterministic structural table signature over `@orkestrel/interpret` declarations. */
+/** Computes a deterministic structural table signature over normalized declarations. */
 export function computeTableSignature(declarations: readonly DocumentDeclaration[]): string {
 	const hasTableForm = declarations.some((decl) => decl.form === 'table')
 	if (!hasTableForm && declarations.length < 2) return ''
@@ -962,32 +1390,44 @@ export function computeTableSignature(declarations: readonly DocumentDeclaration
 	return createHash('sha256').update(keys.join('\n'), 'utf8').digest('hex')
 }
 
-/** Checks whether a binary byte buffer opens with a given magic byte sequence. */
+/** Checks whether a binary byte buffer starts with an exact magic byte sequence. */
 export function matchesBinaryPrefix(bytes: Uint8Array, prefix: readonly number[]): boolean {
 	if (bytes.length < prefix.length) return false
-	for (let i = 0; i < prefix.length; i += 1) {
-		if (bytes[i] !== prefix[i]) return false
+	const cursor = { index: 0 }
+	while (cursor.index < prefix.length) {
+		if (bytes[cursor.index] !== prefix[cursor.index]) return false
+		cursor.index += 1
 	}
 	return true
 }
 
-/** Runs an external CLI executable safely without spawning a shell and returns captured output. */
+/** Executes an external executable directly without a shell and captures bounded output. */
 export function runExternalCommand(
 	command: string,
 	args: readonly string[],
+	options?: { readonly timeout?: number; readonly limit?: number },
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
 	return new Promise((resolvePromise, rejectPromise) => {
-		execFile(command, args, { encoding: 'utf8' }, (error, stdout, stderr) => {
-			if (error !== null) {
-				rejectPromise(error)
-				return
-			}
-			resolvePromise({ stdout, stderr })
-		})
+		execFile(
+			command,
+			args,
+			{
+				encoding: 'utf8',
+				...(options?.timeout === undefined ? {} : { timeout: options.timeout }),
+				...(options?.limit === undefined ? {} : { maxBuffer: options.limit }),
+			},
+			(error, stdout, stderr) => {
+				if (error !== null) {
+					rejectPromise(error)
+					return
+				}
+				resolvePromise({ stdout, stderr })
+			},
+		)
 	})
 }
 
-/** Returns the fail-closed `InterpretScorer` score object when length limits or scans refuse. */
+/** Returns a fail-closed score payload when input length caps or scans fail. */
 export function failClosedInterpretScore(): FoundryScore {
 	return Object.freeze({
 		metrics: Object.freeze({
@@ -1004,7 +1444,7 @@ export function failClosedInterpretScore(): FoundryScore {
 	})
 }
 
-/** Scans numbers and declarations with signed/interrupted modes across text. */
+/** Scans numeric tokens and contextual declarations with signed and interrupted modes. */
 export function runInterpretScans(text: string): {
 	readonly numbers: readonly ReadNumber[]
 	readonly declarations: readonly DocumentDeclaration[]
@@ -1014,7 +1454,7 @@ export function runInterpretScans(text: string): {
 	return { numbers, declarations }
 }
 
-/** Decodes strict UTF-8 bytes or returns undefined on invalid sequences. */
+/** Decodes strict UTF-8 bytes into text or returns undefined on invalid byte sequences. */
 export function decodeStrictUTF8(bytes: Uint8Array): string | undefined {
 	try {
 		return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
@@ -1023,7 +1463,7 @@ export function decodeStrictUTF8(bytes: Uint8Array): string | undefined {
 	}
 }
 
-/** Decodes Windows-1252 bytes strictly or returns undefined on decode failure. */
+/** Decodes strict Windows-1252 bytes into text or returns undefined on invalid byte sequences. */
 export function decodeWindows1252Text(bytes: Uint8Array): string | undefined {
 	try {
 		return new TextDecoder('windows-1252', { fatal: true }).decode(bytes)
@@ -1032,7 +1472,7 @@ export function decodeWindows1252Text(bytes: Uint8Array): string | undefined {
 	}
 }
 
-/** Detects RFC 5322 email header markers near the beginning of raw bytes. */
+/** Detects RFC 5322 email header markers near the beginning of raw payload bytes. */
 export function matchesEmlBytes(bytes: Uint8Array): boolean {
 	const head = decodeStrictUTF8(bytes.slice(0, Math.min(bytes.length, 4096)))
 	if (head === undefined) return false
@@ -1042,7 +1482,7 @@ export function matchesEmlBytes(bytes: Uint8Array): boolean {
 	)
 }
 
-/** Creates the `@orkestrel/intake` format classifier shared across ingestion and re-cleaning. */
+/** Creates a shared intake format classifier across ingestion and re-cleaning. */
 export function buildFoundryIntake(): IntakeInterface {
 	return createIntake({
 		binaries: [
@@ -1061,12 +1501,16 @@ export function buildFoundryIntake(): IntakeInterface {
 			{ name: 'code', parse: (text) => (text.trim().length > 0 ? text : undefined) },
 			{ name: 'ndjson', parse: (text) => (text.trim().length > 0 ? text : undefined) },
 			{ name: 'markdown', parse: (text) => (text.trim().length > 0 ? text : undefined) },
-			{ name: 'text', parse: (text) => (text.trim().length > 0 ? text : undefined) },
+			{
+				name: 'text',
+				discover: true,
+				parse: (text) => (text.trim().length > 0 ? text : undefined),
+			},
 		],
 	})
 }
 
-/** Extracts text and layout structure from a binary PDF payload or returns a quarantine reason. */
+/** Extracts text and structural layout from a digital PDF buffer or returns a quarantine reason. */
 export async function extractPDFPayload(
 	bytes: Uint8Array,
 ): Promise<
@@ -1081,15 +1525,16 @@ export async function extractPDFPayload(
 			return { ok: false, reason: 'pdf_scanned_or_blank', detail: 'zero pages' }
 		}
 		const pages: string[] = []
-		for (let i = 0; i < doc.count; i += 1) {
-			const page = await doc.page(i)
+		const cursor = { index: 0 }
+		while (cursor.index < doc.count) {
+			const page = await doc.page(cursor.index)
 			const analyzer = createPDFPageAnalyzer(page)
 			const profile = await analyzer.profile()
 			if (profile.hidden > 0) {
-				return { ok: false, reason: 'pdf_hidden_glyphs', detail: `page=${String(i)}` }
+				return { ok: false, reason: 'pdf_hidden_glyphs', detail: `page=${String(cursor.index)}` }
 			}
 			if (profile.unmapped > 0) {
-				return { ok: false, reason: 'pdf_unmapped_glyphs', detail: `page=${String(i)}` }
+				return { ok: false, reason: 'pdf_unmapped_glyphs', detail: `page=${String(cursor.index)}` }
 			}
 			const category = inferPDFPageCategory(profile)
 			if (category !== 'digital' && category !== 'mixed') {
@@ -1097,6 +1542,7 @@ export async function extractPDFPayload(
 			}
 			const textPage = await analyzer.text()
 			pages.push(renderPDFText(textPage))
+			cursor.index += 1
 		}
 		const canonical = normalizeCanonicalText(pages.join('\n\n'))
 		if (canonical.length === 0) {
@@ -1113,7 +1559,7 @@ export async function extractPDFPayload(
 	}
 }
 
-/** Decodes and extracts structured text and `@orkestrel/markdown` layout across all supported formats. */
+/** Decodes raw or canonical payloads into normalized text while preserving original format metadata. */
 export async function extractRawInputContent(
 	raw: LakeRawInput,
 	intake: IntakeInterface,
@@ -1133,6 +1579,27 @@ export async function extractRawInputContent(
 	  }
 > {
 	const fmt = raw.format
+	if (raw.canonical === true) {
+		const rawText = typeof raw.payload === 'string' ? raw.payload : decodeStrictUTF8(raw.payload)
+		const targetFmt: LakeSourceFormat = fmt ?? 'text'
+		if (rawText === undefined) {
+			return {
+				ok: false,
+				stage: 'decode',
+				reason: 'decode_invalid_bytes',
+				format: targetFmt,
+			}
+		}
+		const cleaned = normalizeCanonicalText(
+			targetFmt === 'code' ? rawText : stripLatexPreamble(rawText),
+		)
+		if (cleaned.length === 0) {
+			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
+		}
+		const [layout] = parseLayoutProvenance(targetFmt === 'code' ? cleaned.slice(0, 8192) : cleaned)
+		return { ok: true, format: targetFmt, text: cleaned, layout }
+	}
+
 	const binaryFmt = fmt === 'pdf' || fmt === 'msg' || fmt === 'eml'
 	const decodedPayload: { value: string | Uint8Array | undefined } = { value: undefined }
 	if (typeof raw.payload === 'string') {
@@ -1332,7 +1799,7 @@ export function evaluateChunkSignals(
 		foreign: number
 	} = { declarations: [], eligible: 0, bound: 0, unreadable: 0, foreign: 0 }
 
-	if (!isCode && chunkText.length <= 32_768) {
+	if (!isCode && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT) {
 		const numbers = scanNumbers(chunkText, { signed: true })
 		const decls = scanDeclarations(chunkText, { signed: true, interrupted: true })
 		const declSpans = new Set(decls.map((d) => `${d.reading.start}:${d.reading.end}`))
@@ -1413,13 +1880,16 @@ export function evaluateChunkSignals(
 	}
 }
 
-/** Evaluates hygiene counts using `scanHygiene` and returns status plus quality score in `[0, 1]`. */
-export function evaluateChunkHygiene(text: string): {
+/** Evaluates hygiene findings conditioned on format and computes status plus normalized score. */
+export function evaluateChunkHygiene(
+	text: string,
+	format?: LakeSourceFormat,
+): {
 	readonly status: 'clean' | 'flagged' | 'quarantined'
 	readonly total: number
 	readonly score: number
 } {
-	const findings = scanHygiene(text)
+	const findings = scanHygiene(text, format === undefined ? undefined : { format })
 	const nonForeignFindings = findings.filter((item) => item.code !== 'foreign')
 	const total = nonForeignFindings.length
 	const status = total === 0 ? 'clean' : total <= 3 ? 'flagged' : 'quarantined'
@@ -1427,7 +1897,37 @@ export function evaluateChunkHygiene(text: string): {
 	return { status, total, score }
 }
 
-/** Writes `SHA256SUMS`, `attribution.csv`, and `manifest.json` for an immutable release directory. */
+/** Resolves a safe relative path strictly within `baseDir` and verifies physical containment against symlinks. */
+export function resolveContainedReleasePath(baseDir: string, relativePath: string): string {
+	if (!isSafeRelativeManifestPath(relativePath)) {
+		throw new FoundryError(`Refused unsafe relative release path "${relativePath}".`, {
+			code: 'PUBLISH',
+			context: { path: relativePath },
+		})
+	}
+	const resolvedBase = resolve(baseDir)
+	const candidate = resolve(resolvedBase, relativePath)
+	const lexRel = relative(resolvedBase, candidate)
+	if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
+		throw new FoundryError(`Path "${relativePath}" escaped release directory "${baseDir}".`, {
+			code: 'PUBLISH',
+		})
+	}
+	if (existsSync(resolvedBase) && existsSync(candidate)) {
+		const realBase = realpathSync(resolvedBase)
+		const realCandidate = realpathSync(candidate)
+		const realRel = relative(realBase, realCandidate)
+		if (realRel.startsWith('..') || isAbsolute(realRel)) {
+			throw new FoundryError(`Symlink "${relativePath}" escaped release root "${baseDir}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		return realCandidate
+	}
+	return candidate
+}
+
+/** Writes `SHA256SUMS`, `attribution.csv`, and `manifest.json` strictly last inside a release root. */
 export function writeReleaseArtifacts(
 	releaseDir: string,
 	manifest: LakeReleaseManifest,
@@ -1435,11 +1935,15 @@ export function writeReleaseArtifacts(
 ): void {
 	const sumLines: string[] = []
 	for (const shard of manifest.shards) {
+		resolveContainedReleasePath(releaseDir, shard.path)
 		const digest = shard.digest.compressed ?? shard.digest.raw
 		sumLines.push(`${digest}  ${shard.path}`)
 	}
+	resolveContainedReleasePath(releaseDir, manifest.catalog.path)
 	sumLines.push(`${manifest.catalog.digest}  ${manifest.catalog.path}`)
-	writeFileSync(resolve(releaseDir, manifest.sums), `${sumLines.join('\n')}\n`, 'utf8')
+
+	const sumsPath = resolveContainedReleasePath(releaseDir, manifest.sums)
+	writeFileSync(sumsPath, `${sumLines.join('\n')}\n`, 'utf8')
 
 	const uniqueSources = new Map<string, LakeSource>()
 	for (const src of sources) {
@@ -1456,15 +1960,14 @@ export function writeReleaseArtifacts(
 			attribution: src.attribution ?? '',
 			compilation: src.compilation ?? '',
 		}))
-	writeFileSync(resolve(releaseDir, manifest.attribution), renderCSV(attributionRows), 'utf8')
-	writeFileSync(
-		resolve(releaseDir, 'manifest.json'),
-		`${JSON.stringify(manifest, null, 2)}\n`,
-		'utf8',
-	)
+	const attrPath = resolveContainedReleasePath(releaseDir, manifest.attribution)
+	writeFileSync(attrPath, renderCSV(attributionRows), 'utf8')
+
+	const manifestPath = resolveContainedReleasePath(releaseDir, 'manifest.json')
+	writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
 }
 
-/** Builds a clean `LakeDocument` (excluding `location`) + `LakeShardRow` pair for a chunk. */
+/** Builds a deterministically keyed `LakeDocument` (excluding location) paired with a `LakeShardRow`. */
 export async function assembleChunkRecords(params: {
 	readonly raw: LakeRawInput
 	readonly sourceRecord: LakeSource
@@ -1492,11 +1995,21 @@ export async function assembleChunkRecords(params: {
 	readonly document: Omit<LakeDocument, 'location'>
 	readonly shardRow: LakeShardRow
 }> {
+	const canonicalChunk =
+		params.raw.canonical === true && params.chunkCount === 1 ? params.raw.chunk : undefined
+	const effectiveChunkIndex =
+		canonicalChunk !== undefined ? canonicalChunk.index : params.chunkIndex
+	const effectiveChunkCount =
+		canonicalChunk !== undefined ? canonicalChunk.count : params.chunkCount
+	const effectiveParentDigest =
+		canonicalChunk !== undefined && params.raw.parent !== undefined
+			? params.raw.parent
+			: params.parentDigest
+
 	const recordId = await computeCanonicalDigest({
 		source: params.sourceRecord.id,
 		key: params.raw.key,
-		chunkIndex: params.chunkIndex,
-		content: params.chunkDigest,
+		chunkIndex: effectiveChunkIndex,
 	})
 	const domain = params.raw.domain ?? params.sourceRecord.name
 	const category = params.signals.signals.density
@@ -1504,7 +2017,7 @@ export async function assembleChunkRecords(params: {
 	const origin = params.raw.origin ?? 'human'
 	const generator = params.raw.generator ?? 'foundry-pipeline'
 	const date = params.raw.source.date ?? params.nowIso.slice(0, 10)
-	const proof = params.raw.licence.proof ?? parseLakeLicenceProof(params.raw.licence.evidence)
+	const proof = parseLakeLicenceProof(params.raw.licence.proof)
 	const bucket = classifyTokenBucket(params.tokenCount)
 	const sample = computeSampleKey(domain, category, recordId)
 
@@ -1529,8 +2042,8 @@ export async function assembleChunkRecords(params: {
 			: { attribution: params.raw.licence.attribution }),
 		digest: params.sourceRecord.digest,
 		content: params.chunkDigest,
-		parent: params.parentDigest,
-		chunk: Object.freeze({ index: params.chunkIndex, count: params.chunkCount }),
+		parent: effectiveParentDigest,
+		chunk: Object.freeze({ index: effectiveChunkIndex, count: effectiveChunkCount }),
 		seal: params.sealedDigest,
 		characters: params.cleanedText.length,
 		tokens: params.tokenCount,
@@ -1580,10 +2093,10 @@ export async function assembleChunkRecords(params: {
 		signals: params.signals.signals,
 		digests: Object.freeze({
 			content: params.chunkDigest,
-			parent: params.parentDigest,
+			parent: effectiveParentDigest,
 			signature: params.signals.tableSignature,
 		}),
-		chunk: Object.freeze({ index: params.chunkIndex, count: params.chunkCount }),
+		chunk: Object.freeze({ index: effectiveChunkIndex, count: effectiveChunkCount }),
 		tokens: Object.freeze({
 			count: params.tokenCount,
 			mode: params.tokenMode,
@@ -1596,24 +2109,31 @@ export async function assembleChunkRecords(params: {
 	return { document, shardRow }
 }
 
-/** Verifies every declared file inside `manifest` matches its on-disk SHA-256 checksum. */
+/** Verifies every declared sovereign artifact matches containment and on-disk SHA-256 digests. */
 export function verifyReleaseManifestChecksums(
 	releaseDir: string,
 	manifest: LakeReleaseManifest,
+	options?: { readonly allowRevokedCatalog?: boolean },
 ): void {
-	const catalogPath = resolve(releaseDir, manifest.catalog.path)
+	const catalogPath = resolveContainedReleasePath(releaseDir, manifest.catalog.path)
 	if (!existsSync(catalogPath)) {
 		throw new FoundryError(`Missing release catalog at "${catalogPath}".`, { code: 'PUBLISH' })
 	}
 	const actualCatalogSha = computeFileDigestSync(catalogPath)
-	if (actualCatalogSha !== manifest.catalog.digest) {
+	if (actualCatalogSha !== manifest.catalog.digest && options?.allowRevokedCatalog !== true) {
 		throw new FoundryError(
 			`Catalog SHA-256 mismatch: expected ${manifest.catalog.digest}, got ${actualCatalogSha}.`,
 			{ code: 'DIGEST' },
 		)
 	}
 	for (const shard of manifest.shards) {
-		const shardPath = resolve(releaseDir, shard.path)
+		if (shard.zone !== 'sovereign') {
+			throw new FoundryError(
+				`Refused non-sovereign shard "${shard.id}" (${shard.zone}) in sovereign manifest.`,
+				{ code: 'PUBLISH' },
+			)
+		}
+		const shardPath = resolveContainedReleasePath(releaseDir, shard.path)
 		if (!existsSync(shardPath)) {
 			throw new FoundryError(`Missing shard file "${shardPath}".`, { code: 'PUBLISH' })
 		}
@@ -1628,7 +2148,7 @@ export function verifyReleaseManifestChecksums(
 	}
 }
 
-/** Builds a clean `CatalogQuarantine` entry timestamped with `date`. */
+/** Constructs an immutable quarantine event descriptor timestamped with `date`. */
 export function buildQuarantineRecord(
 	raw: LakeRawInput,
 	stage: string,
@@ -1648,30 +2168,8 @@ export function buildQuarantineRecord(
 	})
 }
 
-/** Resolves text licence classification safely using `classifyFoundryLicence`. */
-export function evaluateInputLicenceZone(raw: LakeRawInput): {
-	readonly zone: FoundryZone | 'quarantine'
-	readonly eligible: boolean
-	readonly reason?: string
-} {
-	return classifyFoundryLicence(raw.licence)
-}
-
-/** Resolves canonical physical zone directories and SQLite paths under `root` for `release`. */
-export function resolveZonePaths(
-	root: string,
-	release: string,
-): {
-	readonly sovereignDir: string
-	readonly sovereignShardsDir: string
-	readonly sovereignCatalogPath: string
-	readonly adapterDir: string
-	readonly adapterShardsDir: string
-	readonly adapterCatalogPath: string
-	readonly stressDir: string
-	readonly stressShardsDir: string
-	readonly stressCatalogPath: string
-} {
+/** Resolves physical zone directories and catalog file paths under `root` for `release`. */
+export function resolveZonePaths(root: string, release: string): ZoneWorkspacePaths {
 	const rootDir = resolve(root)
 	const sovereignDir = resolve(rootDir, 'zone2a-sovereign', release)
 	const adapterDir = resolve(rootDir, 'zone2b-adapter')
@@ -1689,14 +2187,14 @@ export function resolveZonePaths(
 	})
 }
 
-/** Resolves the immutable sovereign catalog file inside `releaseDir`. */
+/** Locates the sovereign SQLite catalog path inside a release directory. */
 export function resolveSovereignCatalogPath(releaseDir: string): string {
 	const nested = resolve(releaseDir, 'catalog', 'sovereign-lake.sqlite')
 	if (existsSync(nested)) return nested
 	return resolve(releaseDir, 'sovereign-lake.sqlite')
 }
 
-/** Builds a strict `LakeFeedRow` payload formatted for `@orkestrel/kiln`. */
+/** Builds a frozen training feed row carrying verified source provenance. */
 export function buildLakeFeedRow(row: LakeShardRow): LakeFeedRow {
 	return Object.freeze({
 		text: row.text,
@@ -1713,123 +2211,169 @@ export function buildLakeFeedRow(row: LakeShardRow): LakeFeedRow {
 	})
 }
 
-/** Scores one catalog sample key and record id deterministically against `seed`. */
+/** Scores a catalog sample key and record digest deterministically against `seed`. */
 export function scoreExportSample(seed: number, sample: number, record: string): string {
 	return createHash('sha256')
 		.update(`${String(seed)}:${String(sample)}:${record}`, 'utf8')
 		.digest('hex')
 }
 
-/** Computes a bounded async producer-consumer channel enabling streaming shard writes per zone. */
-export function createAsyncRowChannel<T>(): {
-	push(value: T): void
-	finish(): void
-	fail(error: unknown): void
-	iterate(): AsyncGenerator<T>
-} {
+/** Creates a bounded producer-consumer async channel applying backpressure at `highWater` items. */
+export function createAsyncRowChannel<T>(
+	highWater = DEFAULT_CHANNEL_HIGH_WATER,
+): AsyncRowChannel<T> {
 	const queue: T[] = []
-	const waiters: Array<{
+	const consumerWaiters: Array<{
 		readonly resolve: (step: IteratorResult<T>) => void
+		readonly reject: (reason: unknown) => void
+	}> = []
+	const drainWaiters: Array<{
+		readonly resolve: () => void
 		readonly reject: (reason: unknown) => void
 	}> = []
 	const state: { done: boolean; error: unknown } = { done: false, error: undefined }
 
 	return {
-		push(value: T): void {
-			if (state.done || state.error !== undefined) return
-			const waiter = waiters.shift()
-			if (waiter !== undefined) {
-				waiter.resolve({ value, done: false })
+		async push(value: T): Promise<void> {
+			if (state.error !== undefined) {
+				throw state.error
+			}
+			if (state.done) {
+				throw new FoundryError('Cannot push into closed streaming row channel.', {
+					code: 'ARCHIVE',
+				})
+			}
+			const consumer = consumerWaiters.shift()
+			if (consumer !== undefined) {
+				consumer.resolve({ value, done: false })
 				return
 			}
 			queue.push(value)
+			if (queue.length >= highWater) {
+				await new Promise<void>((resolveDrain, rejectDrain) => {
+					drainWaiters.push({ resolve: resolveDrain, reject: rejectDrain })
+				})
+			}
 		},
-		finish(): void {
+		close(): void {
 			state.done = true
-			while (waiters.length > 0) {
-				const waiter = waiters.shift()
+			while (consumerWaiters.length > 0) {
+				const waiter = consumerWaiters.shift()
 				waiter?.resolve({ value: undefined, done: true })
+			}
+			while (drainWaiters.length > 0) {
+				const waiter = drainWaiters.shift()
+				waiter?.resolve()
 			}
 		},
 		fail(error: unknown): void {
-			if (state.error !== undefined || state.done) return
+			if (state.error !== undefined) return
 			state.error = error
-			while (waiters.length > 0) {
-				const waiter = waiters.shift()
+			state.done = true
+			while (consumerWaiters.length > 0) {
+				const waiter = consumerWaiters.shift()
+				waiter?.reject(error)
+			}
+			while (drainWaiters.length > 0) {
+				const waiter = drainWaiters.shift()
 				waiter?.reject(error)
 			}
 		},
 		async *iterate(): AsyncGenerator<T> {
-			while (true) {
-				if (queue.length > 0) {
-					const nextItem = queue.shift()
-					if (nextItem !== undefined) yield nextItem
-					continue
+			try {
+				while (true) {
+					if (queue.length > 0) {
+						const nextItem = queue.shift()
+						while (queue.length < highWater && drainWaiters.length > 0) {
+							const waiter = drainWaiters.shift()
+							waiter?.resolve()
+						}
+						if (nextItem !== undefined) yield nextItem
+						continue
+					}
+					if (state.error !== undefined) {
+						throw state.error
+					}
+					if (state.done) {
+						return
+					}
+					const step = await new Promise<IteratorResult<T>>((resolveNext, rejectNext) => {
+						consumerWaiters.push({ resolve: resolveNext, reject: rejectNext })
+					})
+					if (step.done) return
+					yield step.value
 				}
-				if (state.error !== undefined) {
-					throw state.error
+			} finally {
+				if (!state.done && state.error === undefined) {
+					state.done = true
 				}
-				if (state.done) {
-					return
+				while (drainWaiters.length > 0) {
+					const waiter = drainWaiters.shift()
+					waiter?.resolve()
 				}
-				const step = await new Promise<IteratorResult<T>>((resolveNext, rejectNext) => {
-					waiters.push({ resolve: resolveNext, reject: rejectNext })
-				})
-				if (step.done) return
-				yield step.value
 			}
 		},
 	}
 }
 
-/** Appends a serialized JSON object line into an open file descriptor. */
+/** Appends one JSON line atomically into an open temporary spool descriptor. */
 export function writeJsonLineSync(fd: number, payload: unknown): void {
 	writeSync(fd, `${JSON.stringify(payload)}\n`, undefined, 'utf8')
 }
 
-/** Reads parsed JSON objects from `spoolPath` in fixed batches paired with matching slice locations. */
+/** Streams strict `\n`-delimited JSON objects from `spoolPath` in bounded batches. */
 export async function* iterateSpoolBatches(
 	spoolPath: string,
 	batchSize: number,
 ): AsyncGenerator<ReadonlyArray<Readonly<Record<string, unknown>>>> {
 	if (!existsSync(spoolPath)) return
 	const stream = createReadStream(spoolPath, { encoding: 'utf8' })
-	const lines = createInterface({ input: stream, crlfDelay: Infinity })
+	const parser = createNDJSONParser({ strict: true })
 	const buffer: Array<Readonly<Record<string, unknown>>> = []
 	try {
-		for await (const line of lines) {
-			const trimmed = line.trim()
-			if (trimmed.length === 0) continue
-			const parsed = parseJSON(trimmed)
-			if (isRecord(parsed)) {
+		for await (const rawChunk of stream) {
+			const textChunk = typeof rawChunk === 'string' ? rawChunk : String(rawChunk)
+			const records = parser.parse(textChunk)
+			for (const parsed of records) {
+				if (!isRecord(parsed)) {
+					throw new FoundryError(`Invalid non-object spool entry in "${spoolPath}".`, {
+						code: 'ARCHIVE',
+					})
+				}
 				buffer.push(parsed)
 				if (buffer.length >= batchSize) {
 					yield buffer.splice(0, buffer.length)
 				}
 			}
 		}
+		for (const trailing of parser.flush()) {
+			if (!isRecord(trailing)) {
+				throw new FoundryError(`Invalid trailing spool entry in "${spoolPath}".`, {
+					code: 'ARCHIVE',
+				})
+			}
+			buffer.push(trailing)
+			if (buffer.length >= batchSize) {
+				yield buffer.splice(0, buffer.length)
+			}
+		}
 		if (buffer.length > 0) {
 			yield buffer.splice(0, buffer.length)
 		}
+	} catch (error) {
+		if (error instanceof FoundryError) throw error
+		throw new FoundryError(
+			`Failed parsing pipeline spool "${spoolPath}": ${error instanceof Error ? error.message : String(error)}`,
+			{ code: 'ARCHIVE', cause: error },
+		)
 	} finally {
-		lines.close()
 		stream.destroy()
 	}
 }
 
-/** Opens an exclusive temporary file descriptor on disk and closes an empty spool cleanly. */
-export function openSpoolDescriptor(path: string): number {
-	return openSync(path, 'w')
-}
-
-/** Closes a file descriptor silently if open. */
-export function closeDescriptorSafe(fd: number): void {
-	closeSync(fd)
-}
-
-/** Reads and strictly validates `manifest.json` from a sovereign release directory. */
+/** Reads, parses, and validates containment for `manifest.json` inside `releaseDir`. */
 export function readReleaseManifestFile(releaseDir: string): LakeReleaseManifest {
-	const manifestPath = resolve(releaseDir, 'manifest.json')
+	const manifestPath = resolveContainedReleasePath(releaseDir, 'manifest.json')
 	if (!existsSync(manifestPath)) {
 		throw new FoundryError(`Missing manifest.json in "${releaseDir}".`, { code: 'PUBLISH' })
 	}
@@ -1839,40 +2383,68 @@ export function readReleaseManifestFile(releaseDir: string): LakeReleaseManifest
 			code: 'PUBLISH',
 		})
 	}
+	resolveContainedReleasePath(releaseDir, parsed.catalog.path)
+	resolveContainedReleasePath(releaseDir, parsed.sums)
+	resolveContainedReleasePath(releaseDir, parsed.attribution)
+	for (const shard of parsed.shards) {
+		if (shard.zone !== 'sovereign') {
+			throw new FoundryError(
+				`Manifest contains forbidden shard zone "${shard.zone}" on "${shard.id}".`,
+				{ code: 'PUBLISH' },
+			)
+		}
+		resolveContainedReleasePath(releaseDir, shard.path)
+	}
 	return parsed
 }
 
-/** Parses one temporary pipeline spool entry and attaches its finalized `ShardRowLocation`. */
+/** Parses one spooled document record strictly and attaches its finalized `ShardRowLocation`. */
 export function attachSpoolEntryLocation(
 	entry: Readonly<Record<string, unknown>>,
 	location: ShardRowLocation,
-): { readonly document: LakeDocument; readonly count?: LakeTokenCount } | undefined {
-	const docRaw = Reflect.get(entry, 'document')
-	if (!isRecord(docRaw)) return undefined
-	const characters = Number(Reflect.get(entry, 'characters') ?? 0)
-	const id = String(Reflect.get(docRaw, 'id') ?? '')
-	const source = String(Reflect.get(docRaw, 'source') ?? '')
-	const key = String(Reflect.get(docRaw, 'key') ?? '')
-	const cluster = String(Reflect.get(docRaw, 'cluster') ?? '')
-	const licence = String(Reflect.get(docRaw, 'licence') ?? '')
-	const evidence = String(Reflect.get(docRaw, 'evidence') ?? '')
-	const proof = parseLakeLicenceProof(Reflect.get(docRaw, 'proof'))
-	const attributionRaw = Reflect.get(docRaw, 'attribution')
-	const zoneRaw = Reflect.get(docRaw, 'zone')
-	const zone: FoundryZone = zoneRaw === 'sovereign' || zoneRaw === 'adapter' ? zoneRaw : 'stress'
-	const eligible = Boolean(Reflect.get(docRaw, 'eligible'))
-	const tierRaw = Reflect.get(docRaw, 'tier')
-	const tier: FoundryTier = tierRaw === 'verified' || tierRaw === 'synthetic' ? tierRaw : 'audited'
-	const sealObj = Reflect.get(docRaw, 'seal')
-	const taxObj = Reflect.get(docRaw, 'taxonomy')
-	const hyObj = Reflect.get(docRaw, 'hygiene')
-	const piiObj = Reflect.get(docRaw, 'pii')
-	const metObj = Reflect.get(docRaw, 'metrics')
-	const sigObj = Reflect.get(docRaw, 'signals')
-	const digObj = Reflect.get(docRaw, 'digests')
-	const chkObj = Reflect.get(docRaw, 'chunk')
-	const tokObj = Reflect.get(docRaw, 'tokens')
+): { readonly document: LakeDocument; readonly count?: LakeTokenCount } {
+	const docRaw = entry['document']
+	if (!isRecord(docRaw)) {
+		throw new FoundryError('Spool entry missing document object.', { code: 'ARCHIVE' })
+	}
+	const characters = entry['characters']
+	const id = docRaw['id']
+	const source = docRaw['source']
+	const key = docRaw['key']
+	const cluster = docRaw['cluster']
+	const licence = docRaw['licence']
+	const evidence = docRaw['evidence']
+	const attributionRaw = docRaw['attribution']
+	const eligibleRaw = docRaw['eligible']
+	const revokedRaw = docRaw['revoked']
+	const sampleRaw = docRaw['sample']
+	const sealObj = docRaw['seal']
+	const taxObj = docRaw['taxonomy']
+	const hyObj = docRaw['hygiene']
+	const piiObj = docRaw['pii']
+	const metObj = docRaw['metrics']
+	const sigObj = docRaw['signals']
+	const digObj = docRaw['digests']
+	const chkObj = docRaw['chunk']
+	const tokObj = docRaw['tokens']
+
 	if (
+		!isSafeInteger(characters) ||
+		characters <= 0 ||
+		!isFoundryDigestString(id) ||
+		!isFoundryDigestString(source) ||
+		!isString(key) ||
+		key.length === 0 ||
+		!isString(cluster) ||
+		cluster.length === 0 ||
+		!isString(licence) ||
+		licence.length === 0 ||
+		!isString(evidence) ||
+		evidence.trim().length === 0 ||
+		(attributionRaw !== undefined && !isString(attributionRaw)) ||
+		typeof eligibleRaw !== 'boolean' ||
+		typeof revokedRaw !== 'boolean' ||
+		!isSafeInteger(sampleRaw) ||
 		!isRecord(sealObj) ||
 		!isRecord(taxObj) ||
 		!isRecord(hyObj) ||
@@ -1883,14 +2455,102 @@ export function attachSpoolEntryLocation(
 		!isRecord(chkObj) ||
 		!isRecord(tokObj)
 	) {
-		return undefined
+		throw new FoundryError(`Invalid spooled document record "${String(docRaw['id'])}".`, {
+			code: 'ARCHIVE',
+		})
 	}
-	const coverageRaw = Reflect.get(metObj, 'coverage')
-	const hyStatusRaw = Reflect.get(hyObj, 'status')
-	const hyStatus: 'clean' | 'flagged' | 'quarantined' =
-		hyStatusRaw === 'clean' || hyStatusRaw === 'flagged' ? hyStatusRaw : 'quarantined'
-	const tokDigestRaw = Reflect.get(tokObj, 'tokenizer')
-	const tokCount = Number(Reflect.get(tokObj, 'count') ?? 0)
+	if (id !== location.record) {
+		throw new FoundryError(
+			`Spool record id "${id}" does not match shard location record "${location.record}".`,
+			{ code: 'ARCHIVE' },
+		)
+	}
+
+	const tokCount = tokObj['count']
+	const tokDigestRaw = tokObj['tokenizer']
+	const hyTotal = hyObj['total']
+	const hyScore = hyObj['score']
+	const piiReps = piiObj['replacements']
+	const chkIndex = chkObj['index']
+	const chkCount = chkObj['count']
+	const coverageRaw = metObj['coverage']
+	if (
+		!isSafeInteger(tokCount) ||
+		tokCount <= 0 ||
+		(tokDigestRaw !== undefined && !isString(tokDigestRaw)) ||
+		!isSafeInteger(hyTotal) ||
+		typeof hyScore !== 'number' ||
+		!Number.isFinite(hyScore) ||
+		!isSafeInteger(piiReps) ||
+		!isSafeInteger(chkIndex) ||
+		!isSafeInteger(chkCount)
+	) {
+		throw new FoundryError(`Invalid numeric telemetry in spool record "${id}".`, {
+			code: 'ARCHIVE',
+		})
+	}
+
+	const sealVerified = sealObj['verified']
+	const sealDigest = sealObj['digest']
+	const sealDate = sealObj['date']
+	const piiScrubbed = piiObj['scrubbed']
+	const contentSha = digObj['content']
+	const parentSha = digObj['parent']
+	const sigSha = digObj['signature']
+	if (
+		typeof sealVerified !== 'boolean' ||
+		!isFoundryDigestString(sealDigest) ||
+		!isString(sealDate) ||
+		typeof piiScrubbed !== 'boolean' ||
+		!isFoundryDigestString(contentSha) ||
+		!isFoundryDigestString(parentSha) ||
+		!isString(sigSha)
+	) {
+		throw new FoundryError(`Invalid seal or digest block in spool record "${id}".`, {
+			code: 'ARCHIVE',
+		})
+	}
+
+	const decls = metObj['declarations']
+	const tables = metObj['tables']
+	const grouped = metObj['grouped']
+	const unreadable = metObj['unreadable']
+	const foreign = metObj['foreign']
+	const sigNum = sigObj['numeric']
+	const sigThresh = sigObj['threshold']
+	const sigWorked = sigObj['worked']
+	if (
+		!isSafeInteger(decls) ||
+		!isSafeInteger(tables) ||
+		!isSafeInteger(grouped) ||
+		!isSafeInteger(unreadable) ||
+		!isSafeInteger(foreign) ||
+		typeof sigNum !== 'boolean' ||
+		typeof sigThresh !== 'boolean' ||
+		typeof sigWorked !== 'boolean'
+	) {
+		throw new FoundryError(`Invalid signal or metric fields in spool record "${id}".`, {
+			code: 'ARCHIVE',
+		})
+	}
+
+	const category = taxObj['category']
+	const domain = taxObj['domain']
+	const subdomain = taxObj['subdomain']
+	const language = taxObj['language']
+	const generator = taxObj['generator']
+	if (
+		!isString(category) ||
+		!isString(domain) ||
+		!isString(subdomain) ||
+		!isString(language) ||
+		!isString(generator)
+	) {
+		throw new FoundryError(`Invalid taxonomy fields in spool record "${id}".`, {
+			code: 'ARCHIVE',
+		})
+	}
+
 	const document: LakeDocument = Object.freeze({
 		id,
 		source,
@@ -1898,172 +2558,422 @@ export function attachSpoolEntryLocation(
 		cluster,
 		licence,
 		evidence,
-		proof,
-		...(typeof attributionRaw === 'string' ? { attribution: attributionRaw } : {}),
-		zone,
-		eligible,
-		tier,
-		revoked: Boolean(Reflect.get(docRaw, 'revoked')),
+		proof: parseLakeLicenceProof(docRaw['proof']),
+		...(attributionRaw === undefined ? {} : { attribution: attributionRaw }),
+		zone: parseFoundryZoneValue(docRaw['zone']),
+		eligible: eligibleRaw,
+		tier: parseFoundryTierValue(docRaw['tier']),
+		revoked: revokedRaw,
 		seal: Object.freeze({
-			verified: Boolean(Reflect.get(sealObj, 'verified')),
-			digest: String(Reflect.get(sealObj, 'digest') ?? ''),
-			date: String(Reflect.get(sealObj, 'date') ?? ''),
+			verified: sealVerified,
+			digest: sealDigest,
+			date: sealDate,
 		}),
 		taxonomy: Object.freeze({
-			category: String(Reflect.get(taxObj, 'category') ?? ''),
-			domain: String(Reflect.get(taxObj, 'domain') ?? ''),
-			subdomain: String(Reflect.get(taxObj, 'subdomain') ?? ''),
-			language: String(Reflect.get(taxObj, 'language') ?? 'en'),
-			modality: parseLakeModalityValue(Reflect.get(taxObj, 'modality')),
-			structure: parseLakeStructureValue(Reflect.get(taxObj, 'structure')),
-			format: parseLakeSourceFormatValue(Reflect.get(taxObj, 'format')),
-			origin: Reflect.get(taxObj, 'origin') === 'symbolic' ? 'symbolic' : 'human',
-			generator: String(Reflect.get(taxObj, 'generator') ?? ''),
+			category,
+			domain,
+			subdomain,
+			language,
+			modality: parseLakeModalityValue(taxObj['modality']),
+			structure: parseLakeStructureValue(taxObj['structure']),
+			format: parseLakeSourceFormatValue(taxObj['format']),
+			origin: parseFoundryOriginValue(taxObj['origin']),
+			generator,
 		}),
 		hygiene: Object.freeze({
-			status: hyStatus,
-			total: Number(Reflect.get(hyObj, 'total') ?? 0),
-			score: Number(Reflect.get(hyObj, 'score') ?? 0),
+			status: parseHygieneStatusValue(hyObj['status']),
+			total: hyTotal,
+			score: hyScore,
 		}),
 		pii: Object.freeze({
-			scrubbed: Boolean(Reflect.get(piiObj, 'scrubbed')),
-			replacements: Number(Reflect.get(piiObj, 'replacements') ?? 0),
+			scrubbed: piiScrubbed,
+			replacements: piiReps,
 		}),
 		metrics: Object.freeze({
-			declarations: Number(Reflect.get(metObj, 'declarations') ?? 0),
-			tables: Number(Reflect.get(metObj, 'tables') ?? 0),
-			grouped: Number(Reflect.get(metObj, 'grouped') ?? 0),
-			unreadable: Number(Reflect.get(metObj, 'unreadable') ?? 0),
-			foreign: Number(Reflect.get(metObj, 'foreign') ?? 0),
-			...(typeof coverageRaw === 'number' ? { coverage: coverageRaw } : {}),
+			declarations: decls,
+			tables,
+			grouped,
+			unreadable,
+			foreign,
+			...(typeof coverageRaw === 'number' && Number.isFinite(coverageRaw)
+				? { coverage: coverageRaw }
+				: {}),
 		}),
 		signals: Object.freeze({
-			numeric: Boolean(Reflect.get(sigObj, 'numeric')),
-			threshold: Boolean(Reflect.get(sigObj, 'threshold')),
-			worked: Boolean(Reflect.get(sigObj, 'worked')),
-			density: parseLakeDensityValue(Reflect.get(sigObj, 'density')),
+			numeric: sigNum,
+			threshold: sigThresh,
+			worked: sigWorked,
+			density: parseLakeDensityValue(sigObj['density']),
 		}),
 		digests: Object.freeze({
-			content: String(Reflect.get(digObj, 'content') ?? ''),
-			parent: String(Reflect.get(digObj, 'parent') ?? ''),
-			signature: String(Reflect.get(digObj, 'signature') ?? ''),
+			content: contentSha,
+			parent: parentSha,
+			signature: sigSha,
 		}),
 		location: Object.freeze({
 			shard: location.shard,
 			line: location.line,
 			offset: location.offset,
 			length: location.length,
-			characters: Math.max(1, characters),
+			characters,
 		}),
 		chunk: Object.freeze({
-			index: Number(Reflect.get(chkObj, 'index') ?? 0),
-			count: Number(Reflect.get(chkObj, 'count') ?? 1),
+			index: chkIndex,
+			count: chkCount,
 		}),
 		tokens: Object.freeze({
 			count: tokCount,
-			mode: Reflect.get(tokObj, 'mode') === 'exact' ? 'exact' : 'estimated',
-			...(typeof tokDigestRaw === 'string' ? { tokenizer: tokDigestRaw } : {}),
-			bucket: classifyTokenBucket(tokCount),
+			mode: parseTokenModeValue(tokObj['mode']),
+			...(tokDigestRaw === undefined ? {} : { tokenizer: tokDigestRaw }),
+			bucket: parseLakeBucketValue(tokObj['bucket']),
 		}),
-		sample: Number(Reflect.get(docRaw, 'sample') ?? 0),
+		sample: sampleRaw,
 	})
 
-	const countRaw = Reflect.get(entry, 'tokenCount')
+	const countRaw = entry['tokenCount']
 	const count =
-		isRecord(countRaw) && typeof Reflect.get(countRaw, 'tokenizer') === 'string'
+		isRecord(countRaw) &&
+		isString(countRaw['tokenizer']) &&
+		isSafeInteger(countRaw['tokens']) &&
+		isString(countRaw['date'])
 			? Object.freeze({
 					record: id,
-					tokenizer: String(Reflect.get(countRaw, 'tokenizer')),
-					tokens: Number(Reflect.get(countRaw, 'tokens') ?? tokCount),
-					date: String(Reflect.get(countRaw, 'date') ?? ''),
+					tokenizer: countRaw['tokenizer'],
+					tokens: countRaw['tokens'],
+					date: countRaw['date'],
 				})
 			: undefined
 	return count === undefined ? { document } : { document, count }
 }
 
-/** Checks and registers a normalized chunk against streaming exact and MinHash LSH deduplication state. */
-export function registerStreamingDeduplication(
-	state: {
-		readonly exact: Set<string>
-		readonly buckets: Map<string, number[]>
-		readonly signatures: Uint32Array[]
-	},
-	contentDigestHex: string,
-	text: string,
-): boolean {
-	const compactDigest = Buffer.from(contentDigestHex, 'hex').toString('base64')
-	if (state.exact.has(compactDigest)) {
-		return true
-	}
-	const sig = computeMinHashSignature(text)
-	const bandKeys: string[] = []
-	const candidateIds = new Set<number>()
-	const bandWidth = 4
-	for (let offset = 0; offset + bandWidth <= sig.length; offset += bandWidth) {
-		const key = `${String(offset)}:${String(sig[offset])},${String(sig[offset + 1])},${String(sig[offset + 2])},${String(sig[offset + 3])}`
-		bandKeys.push(key)
-		const existing = state.buckets.get(key)
-		if (existing !== undefined) {
-			for (const idx of existing) {
-				candidateIds.add(idx)
-			}
-		}
-	}
-	for (const candidateIdx of candidateIds) {
-		const prevSig = state.signatures[candidateIdx]
-		if (prevSig !== undefined && measureMinHashSimilarity(sig, prevSig) >= 0.85) {
-			return true
-		}
-	}
-	state.exact.add(compactDigest)
-	if (state.signatures.length < 200_000) {
-		const nextIdx = state.signatures.length
-		state.signatures.push(sig)
-		for (const key of bandKeys) {
-			const bucket = state.buckets.get(key)
-			if (bucket !== undefined) {
-				if (bucket.length < 32) bucket.push(nextIdx)
-			} else {
-				state.buckets.set(key, [nextIdx])
-			}
-		}
-	}
-	return false
-}
+/** Opens an out-of-core SQLite scratch index for unbounded exact, LSH near-duplicate, and record-ID tracking. */
+export function createStreamingDedupIndex(scratchDbPath: string): StreamingDedupIndex {
+	const db = createSQLiteDatabase({ path: scratchDbPath })
+	db.connect()
+	db.execute(`
+		PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = OFF;
+		PRAGMA temp_store = MEMORY;
+		CREATE TABLE IF NOT EXISTS seen_record_ids (
+			id TEXT PRIMARY KEY
+		) WITHOUT ROWID, STRICT;
+		CREATE TABLE IF NOT EXISTS exact_digests (
+			digest TEXT PRIMARY KEY
+		) WITHOUT ROWID, STRICT;
+		CREATE TABLE IF NOT EXISTS lsh_sigs (
+			row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sig BLOB NOT NULL
+		) STRICT;
+		CREATE TABLE IF NOT EXISTS lsh_bands (
+			band_key TEXT NOT NULL,
+			row_id INTEGER NOT NULL,
+			PRIMARY KEY (band_key, row_id)
+		) WITHOUT ROWID, STRICT;
+	`)
 
-/** Creates empty streaming exact + MinHash deduplication tracking state. */
-export function createStreamingDedupState(): {
-	readonly exact: Set<string>
-	readonly buckets: Map<string, number[]>
-	readonly signatures: Uint32Array[]
-} {
+	const stmtClaimId = db.prepare('INSERT OR IGNORE INTO seen_record_ids (id) VALUES (?)')
+	const stmtHasExact = db.prepare('SELECT 1 AS hit FROM exact_digests WHERE digest = ?')
+	const stmtInsertExact = db.prepare('INSERT OR IGNORE INTO exact_digests (digest) VALUES (?)')
+	const stmtInsertSig = db.prepare('INSERT INTO lsh_sigs (sig) VALUES (?)')
+	const stmtFindBand = db.prepare(
+		'SELECT row_id FROM lsh_bands WHERE band_key = ? ORDER BY row_id DESC LIMIT 32',
+	)
+	const stmtInsertBand = db.prepare(
+		'INSERT OR IGNORE INTO lsh_bands (band_key, row_id) VALUES (?, ?)',
+	)
+	const stmtReadSig = db.prepare('SELECT sig FROM lsh_sigs WHERE row_id = ?')
+	const counters = { exact: 0, lsh: 0 }
+
 	return {
-		exact: new Set<string>(),
-		buckets: new Map<string, number[]>(),
-		signatures: [],
+		get exactCount(): number {
+			return counters.exact
+		},
+		get lshCount(): number {
+			return counters.lsh
+		},
+		classify(
+			contentDigestHex: string,
+			text: string,
+		): {
+			readonly duplicate: boolean
+			readonly cause?: 'exact' | 'near'
+			readonly detail?: string
+		} {
+			const hit = stmtHasExact.get([contentDigestHex])
+			if (hit !== undefined) {
+				return { duplicate: true, cause: 'exact', detail: contentDigestHex }
+			}
+			const sig = computeMinHashSignature(text)
+			const bandKeys: string[] = []
+			const candidateIds = new Set<number>()
+			const cursor = { offset: 0 }
+			while (cursor.offset + DEFAULT_MINHASH_BAND_WIDTH <= sig.length) {
+				const bandKey = `${String(cursor.offset)}:${String(sig[cursor.offset])},${String(sig[cursor.offset + 1])},${String(sig[cursor.offset + 2])},${String(sig[cursor.offset + 3])}`
+				bandKeys.push(bandKey)
+				for (const row of stmtFindBand.all([bandKey])) {
+					const candidateId = readSQLiteNumber(row, 'row_id', -1)
+					if (candidateId > 0) candidateIds.add(candidateId)
+				}
+				cursor.offset += DEFAULT_MINHASH_BAND_WIDTH
+			}
+			for (const candidateId of candidateIds) {
+				const sigRow = stmtReadSig.get([candidateId])
+				const blob = sigRow?.['sig']
+				if (blob instanceof Uint8Array && blob.byteLength === sig.byteLength) {
+					const prevWords = new Uint32Array(
+						blob.buffer,
+						blob.byteOffset,
+						Math.floor(blob.byteLength / 4),
+					)
+					if (measureMinHashSimilarity(sig, prevWords) >= DEFAULT_MINHASH_THRESHOLD) {
+						return { duplicate: true, cause: 'near', detail: `row=${String(candidateId)}` }
+					}
+				}
+			}
+			stmtInsertExact.execute([contentDigestHex])
+			counters.exact += 1
+			const sigBytes = new Uint8Array(sig.buffer, sig.byteOffset, sig.byteLength)
+			const insertedRow = stmtInsertSig.execute([sigBytes])
+			const rowId = insertedRow.rowid
+			if (rowId > 0) {
+				counters.lsh += 1
+				for (const key of bandKeys) {
+					stmtInsertBand.execute([key, rowId])
+				}
+			}
+			return { duplicate: false }
+		},
+		claim(id: Digest): boolean {
+			const res = stmtClaimId.execute([id])
+			return Number(res.changes) > 0
+		},
+		close(): void {
+			db.close()
+		},
 	}
 }
 
-/** Streams existing shard rows from a release as fresh `LakeRawInput` entries while accumulating tallies. */
+/** Expands heterogeneous inputs lazily, streaming Parquet files row-by-row without buffering chunks. */
+export async function* iterateExpandedRawInputs(
+	inputs: AsyncIterable<LakeRawInput> | Iterable<LakeRawInput>,
+	parquet?: LakeParquetFunction,
+): AsyncGenerator<LakeRawInput> {
+	for await (const rawItem of inputs) {
+		if (
+			rawItem.format === 'parquet' &&
+			typeof rawItem.payload === 'string' &&
+			parquet !== undefined
+		) {
+			for await (const parquetRow of parquet(rawItem.payload)) {
+				yield parquetRow
+			}
+		} else {
+			yield rawItem
+		}
+	}
+}
+
+/** Opens an out-of-core SQLite scratch index tracking prior release records, proofs, and revocations. */
+export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratchIndex {
+	const db = createSQLiteDatabase({ path: scratchDbPath })
+	db.connect()
+	db.execute(`
+		PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = OFF;
+		PRAGMA temp_store = MEMORY;
+		CREATE TABLE IF NOT EXISTS prev_records (
+			id TEXT PRIMARY KEY,
+			source_id TEXT NOT NULL,
+			proof TEXT NOT NULL,
+			content_sha256 TEXT NOT NULL,
+			table_count INTEGER NOT NULL,
+			revoked INTEGER NOT NULL,
+			seen_new INTEGER NOT NULL DEFAULT 0
+		) WITHOUT ROWID, STRICT;
+	`)
+	const stmtInsert = db.prepare(
+		'INSERT OR IGNORE INTO prev_records (id, source_id, proof, content_sha256, table_count, revoked) VALUES (?, ?, ?, ?, ?, ?)',
+	)
+	const stmtLookup = db.prepare(
+		'SELECT source_id, proof, content_sha256, table_count, revoked FROM prev_records WHERE id = ?',
+	)
+	const stmtMark = db.prepare('UPDATE prev_records SET seen_new = 1 WHERE id = ?')
+	const stmtMissing = db.prepare('SELECT COUNT(*) AS missing FROM prev_records WHERE seen_new = 0')
+	return {
+		insertBatch(rows): void {
+			db.transact(() => {
+				for (const row of rows) {
+					stmtInsert.execute([
+						row.id,
+						row.source,
+						row.proof,
+						row.content,
+						row.tables,
+						row.revoked ? 1 : 0,
+					])
+				}
+			})
+		},
+		lookup(id: Digest) {
+			const row = stmtLookup.get([id])
+			if (row === undefined) return undefined
+			return Object.freeze({
+				source: readSQLiteString(row, 'source_id'),
+				proof: parseLakeLicenceProof(row['proof']),
+				content: readSQLiteString(row, 'content_sha256'),
+				tables: readSQLiteNumber(row, 'table_count'),
+				revoked: readSQLiteNumber(row, 'revoked') === 1,
+			})
+		},
+		markSeenNew(id: Digest): void {
+			stmtMark.execute([id])
+		},
+		countMissingPrev(): number {
+			return readSQLiteNumber(stmtMissing.get(), 'missing')
+		},
+		close(): void {
+			db.close()
+		},
+	}
+}
+
+/** Opens an out-of-core SQLite scratch sorter and budget selector for curriculum exports. */
+export function createExportScratchIndex(scratchDbPath: string): ExportScratchIndex {
+	const db = createSQLiteDatabase({ path: scratchDbPath })
+	db.connect()
+	db.execute(`
+		PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = OFF;
+		PRAGMA temp_store = MEMORY;
+		CREATE TABLE IF NOT EXISTS candidates (
+			rank TEXT NOT NULL,
+			id TEXT NOT NULL,
+			shard TEXT NOT NULL,
+			tokens INTEGER NOT NULL,
+			content_sha256 TEXT NOT NULL
+		) STRICT;
+		CREATE INDEX IF NOT EXISTS idx_candidates_rank ON candidates (rank, id);
+		CREATE TABLE IF NOT EXISTS selected_docs (
+			id TEXT PRIMARY KEY,
+			shard TEXT NOT NULL,
+			tokens INTEGER NOT NULL,
+			content_sha256 TEXT NOT NULL
+		) WITHOUT ROWID, STRICT;
+	`)
+	const stmtInsertCandidate = db.prepare(
+		'INSERT INTO candidates (rank, id, shard, tokens, content_sha256) VALUES (?, ?, ?, ?, ?)',
+	)
+	const stmtIterOrdered = db.prepare(
+		'SELECT id, shard, tokens, content_sha256 FROM candidates ORDER BY rank ASC, id ASC',
+	)
+	const stmtInsertSelected = db.prepare(
+		'INSERT OR IGNORE INTO selected_docs (id, shard, tokens, content_sha256) VALUES (?, ?, ?, ?)',
+	)
+	const stmtListShards = db.prepare('SELECT DISTINCT shard FROM selected_docs ORDER BY shard ASC')
+	const stmtLookupSelected = db.prepare('SELECT content_sha256 FROM selected_docs WHERE id = ?')
+	return {
+		insertCandidates(rows): void {
+			db.transact(() => {
+				for (const row of rows) {
+					stmtInsertCandidate.execute([row.rank, row.id, row.shard, row.tokens, row.content])
+				}
+			})
+		},
+		selectWithinBudget(budget: number): {
+			readonly selectedCount: number
+			readonly tokens: number
+		} {
+			const tally = { selectedCount: 0, tokens: 0 }
+			db.transact(() => {
+				for (const row of stmtIterOrdered.iterate()) {
+					if (tally.tokens >= budget && tally.selectedCount > 0) break
+					const id = readSQLiteString(row, 'id')
+					const shard = readSQLiteString(row, 'shard')
+					const tokens = readSQLiteNumber(row, 'tokens')
+					const content = readSQLiteString(row, 'content_sha256')
+					stmtInsertSelected.execute([id, shard, tokens, content])
+					tally.selectedCount += 1
+					tally.tokens += tokens
+				}
+			})
+			return Object.freeze(tally)
+		},
+		shards(): readonly string[] {
+			return stmtListShards.all().map((row) => readSQLiteString(row, 'shard'))
+		},
+		lookupSelected(id: Digest): { readonly content: Digest } | undefined {
+			const row = stmtLookupSelected.get([id])
+			if (row === undefined) return undefined
+			return Object.freeze({ content: readSQLiteString(row, 'content_sha256') })
+		},
+		close(): void {
+			db.close()
+		},
+	}
+}
+
+/** Opens an out-of-core SQLite set tracking shard records during Gate 4 release publishing. */
+export function createPublishSeenIndex(scratchDbPath: string): PublishSeenIndex {
+	const db = createSQLiteDatabase({ path: scratchDbPath })
+	db.connect()
+	db.execute(`
+		PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = OFF;
+		PRAGMA temp_store = MEMORY;
+		CREATE TABLE IF NOT EXISTS seen_records (
+			id TEXT PRIMARY KEY
+		) WITHOUT ROWID, STRICT;
+	`)
+	const stmtClaim = db.prepare('INSERT OR IGNORE INTO seen_records (id) VALUES (?)')
+	const tally = { seen: 0 }
+	return {
+		claim(id: Digest): boolean {
+			const res = stmtClaim.execute([id])
+			if (Number(res.changes) > 0) {
+				tally.seen += 1
+				return true
+			}
+			return false
+		},
+		get count(): number {
+			return tally.seen
+		},
+		close(): void {
+			db.close()
+		},
+	}
+}
+
+/** Streams surviving shard rows as canonical `LakeRawInput` objects while skipping revoked records. */
 export async function* iterateReleaseInputs(params: {
 	readonly shards: readonly LakeShard[]
 	readonly sourceDir: string
-	readonly shardReader: ShardStore
-	readonly sourceByName: ReadonlyMap<string, LakeSource>
+	readonly shardReader: ShardStoreInterface
+	readonly sourceById: ReadonlyMap<Digest, LakeSource>
+	readonly scratch: RecleanScratchIndex
 	readonly tallies: { scanned: number; tokensBefore: number }
 }): AsyncGenerator<LakeRawInput> {
 	for (const shard of params.shards) {
-		const shardFile = resolve(params.sourceDir, shard.path)
+		const shardFile = resolveContainedReleasePath(params.sourceDir, shard.path)
 		for await (const row of params.shardReader.read(shardFile)) {
 			params.tallies.scanned += 1
 			params.tallies.tokensBefore += row.tokens
-			const meta = params.sourceByName.get(row.source)
+			const prev = params.scratch.lookup(row.record)
+			if (prev === undefined) {
+				throw new FoundryError(`Source shard record "${row.record}" missing from source catalog.`, {
+					code: 'CATALOG',
+				})
+			}
+			if (prev.revoked) {
+				continue
+			}
+			const sourceMeta = params.sourceById.get(prev.source)
 			const rawInput: LakeRawInput = Object.freeze({
 				key: row.key,
 				source: Object.freeze({
 					name: row.source,
-					locator: meta?.locator ?? `foundry://reclean/${row.source}`,
-					publisher: meta?.publisher ?? row.source,
+					locator: sourceMeta?.locator ?? `foundry://reclean/${row.source}`,
+					publisher: sourceMeta?.publisher ?? row.source,
 					date: row.date,
 				}),
 				format: row.format,
@@ -2072,13 +2982,17 @@ export async function* iterateReleaseInputs(params: {
 				structure: row.structure,
 				origin: row.origin,
 				generator: row.generator,
+				canonical: true,
+				parent: row.parent,
+				chunk: row.chunk,
 				payload: row.text,
 				licence: Object.freeze({
 					identifier: row.licence,
 					evidence: row.evidence,
+					proof: prev.proof,
 					...(row.attribution === undefined ? {} : { attribution: row.attribution }),
-					...(meta?.compilation === undefined ? {} : { compilation: meta.compilation }),
-					verified: meta?.verified ?? true,
+					...(sourceMeta?.compilation === undefined ? {} : { compilation: sourceMeta.compilation }),
+					verified: sourceMeta?.verified ?? false,
 				}),
 			})
 			yield rawInput
@@ -2086,7 +3000,7 @@ export async function* iterateReleaseInputs(params: {
 	}
 }
 
-/** Builds a clean `LakeRecleanDiff` summary object from before/after tallies. */
+/** Builds a clean `LakeRecleanDiff` summary object from before/after counts. */
 export function buildLakeRecleanDiff(params: {
 	readonly scanned: number
 	readonly retained: number

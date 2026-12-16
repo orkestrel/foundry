@@ -1,9 +1,24 @@
-import type { LakeDocument, LakeShard, LakeShardRow, LakeSource } from '@src/core'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { deflateRawSync, gzipSync } from 'node:zlib'
+import type {
+	FoundryZone,
+	LakeDocument,
+	LakeLicenceProof,
+	LakeShard,
+	LakeShardRow,
+	LakeSource,
+} from '@src/core'
+import type { SQLiteValue } from '@orkestrel/sqlite'
+import type {
+	DriveClientInterface,
+	DriveRemoteEntry,
+	ExternalCommandFunction,
+	LakeRawInput,
+} from '@src/server'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest } from '@src/core'
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { crc32, deflateRawSync, gzipSync } from 'node:zlib'
 
 /** Creates an isolated temporary workspace root and returns its path plus cleanup handle. */
 export function createServerScratchDir(prefix = 'foundry-server-'): {
@@ -19,34 +34,77 @@ export function createServerScratchDir(prefix = 'foundry-server-'): {
 	}
 }
 
-/** Builds a valid sovereign `LakeSource` fixture for storage tests. */
+/** Collects every yielded value from an async iterable stream into a frozen array. */
+export async function collectAsyncItems<T>(iterable: AsyncIterable<T>): Promise<readonly T[]> {
+	const out: T[] = []
+	for await (const item of iterable) {
+		out.push(item)
+	}
+	return Object.freeze(out)
+}
+
+/** Queries SQLite `EXPLAIN QUERY PLAN` lines for index coverage verification. */
+export function explainSQLiteQueryPlan(
+	dbPath: string,
+	sql: string,
+	params: readonly SQLiteValue[] = [],
+): readonly string[] {
+	const db = createSQLiteDatabase({ path: dbPath, readonly: true })
+	db.connect()
+	try {
+		return db
+			.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+			.all(params)
+			.map((row) => String(row['detail'] ?? ''))
+	} finally {
+		db.close()
+	}
+}
+
+/** Builds a valid sovereign `LakeSource` fixture supplying attribution when required. */
 export async function buildLakeSourceFixture(
 	licence = 'MIT',
 	evidence = 'Repository root LICENSE file',
+	overrides?: {
+		readonly attribution?: string | undefined
+		readonly verified?: boolean
+		readonly digest?: string
+		readonly locator?: string
+		readonly name?: string
+	},
 ): Promise<LakeSource> {
-	const digest = 'a'.repeat(64)
+	const digest = overrides?.digest ?? 'a'.repeat(64)
+	const name = overrides?.name ?? `source-${licence}`
+	const locator = overrides?.locator ?? 'local://test'
 	const id = await computeCanonicalDigest({
-		name: `source-${licence}`,
-		locator: 'local://test',
+		name,
+		locator,
 		digest,
 	})
+	const needsAttribution =
+		licence !== 'CC0-1.0' && licence !== 'Unlicense' && licence !== 'LicenseRef-US-Gov-PD'
+	const hasAttrOverride = overrides !== undefined && 'attribution' in overrides
+	const attribution = hasAttrOverride
+		? overrides.attribution
+		: needsAttribution
+			? 'Orkestrel Corpus Contributors'
+			: undefined
 	return Object.freeze({
 		id,
-		name: `source-${licence}`,
-		locator: 'local://test',
+		name,
+		locator,
 		digest,
 		date: '2026-12-16',
 		publisher: 'Orkestrel',
 		licence,
 		evidence,
-		verified: true,
+		...(attribution === undefined ? {} : { attribution }),
+		verified: overrides?.verified ?? true,
 	})
 }
 
-/** Builds a valid sovereign `LakeShard` fixture for storage tests. */
-export function buildLakeShardFixture(
-	zone: 'sovereign' | 'adapter' | 'stress' = 'sovereign',
-): LakeShard {
+/** Builds a valid `LakeShard` fixture for isolated zone catalog tests. */
+export function buildLakeShardFixture(zone: FoundryZone = 'sovereign'): LakeShard {
 	return Object.freeze({
 		id: `${zone}-00000`,
 		release: 'v1',
@@ -60,33 +118,46 @@ export function buildLakeShardFixture(
 	})
 }
 
-/** Builds a valid `LakeDocument` fixture for isolated catalog tests. */
+/** Builds a valid `LakeDocument` fixture supplying non-empty attribution defaults cleanly. */
 export async function buildLakeDocumentFixture(
 	sourceId: string,
 	shardId: string,
 	overrides?: {
+		readonly key?: string
 		readonly licence?: string
-		readonly zone?: 'sovereign' | 'adapter' | 'stress'
+		readonly evidence?: string
+		readonly proof?: LakeLicenceProof
+		readonly attribution?: string
+		readonly zone?: FoundryZone
 		readonly eligible?: boolean
 		readonly hygieneTotal?: number
 		readonly hygieneStatus?: 'clean' | 'flagged' | 'quarantined'
 		readonly sealVerified?: boolean
 		readonly sealDigest?: string
+		readonly content?: string
+		readonly tokens?: number
+		readonly tables?: number
 	},
 ): Promise<LakeDocument> {
 	const zone = overrides?.zone ?? 'sovereign'
 	const licence = overrides?.licence ?? 'MIT'
+	const key = overrides?.key ?? 'row-1'
 	const eligible = overrides?.eligible ?? zone === 'sovereign'
-	const content = 'd'.repeat(64)
-	const id = await computeCanonicalDigest({ sourceId, key: 'row-1', licence, zone, eligible })
+	const content = overrides?.content ?? 'd'.repeat(64)
+	const needsAttribution =
+		licence !== 'CC0-1.0' && licence !== 'Unlicense' && licence !== 'LicenseRef-US-Gov-PD'
+	const attribution =
+		overrides?.attribution ?? (needsAttribution ? 'Orkestrel Corpus Contributors' : undefined)
+	const id = await computeCanonicalDigest({ sourceId, key, licence, zone, eligible })
 	return Object.freeze({
 		id,
 		source: sourceId,
-		key: 'row-1',
+		key,
 		cluster: id.slice(0, 16),
 		licence,
-		evidence: 'Repository LICENSE',
-		proof: 'repository_file',
+		evidence: overrides?.evidence ?? 'Repository LICENSE',
+		proof: overrides?.proof ?? 'repository_file',
+		...(attribution === undefined ? {} : { attribution }),
 		zone,
 		eligible,
 		tier: 'verified',
@@ -115,7 +186,7 @@ export async function buildLakeDocumentFixture(
 		pii: Object.freeze({ scrubbed: true, replacements: 0 }),
 		metrics: Object.freeze({
 			declarations: 2,
-			tables: 0,
+			tables: overrides?.tables ?? 0,
 			grouped: 0,
 			unreadable: 0,
 			foreign: 0,
@@ -139,13 +210,25 @@ export async function buildLakeDocumentFixture(
 			characters: 96,
 		}),
 		chunk: Object.freeze({ index: 0, count: 1 }),
-		tokens: Object.freeze({ count: 24, mode: 'estimated', bucket: 'xs' }),
+		tokens: Object.freeze({ count: overrides?.tokens ?? 24, mode: 'estimated', bucket: 'xs' }),
 		sample: 123456,
 	})
 }
 
 /** Builds a valid `LakeShardRow` fixture for streaming shard round-trip tests. */
-export function buildLakeShardRowFixture(recordId: string, text: string): LakeShardRow {
+export function buildLakeShardRowFixture(
+	recordId: string,
+	text: string,
+	overrides?: {
+		readonly licence?: string
+		readonly digest?: string
+		readonly content?: string
+		readonly seal?: string
+		readonly tokens?: number
+		readonly attribution?: string
+	},
+): LakeShardRow {
+	const licence = overrides?.licence ?? 'CC0-1.0'
 	return Object.freeze({
 		record: recordId,
 		text,
@@ -160,23 +243,88 @@ export function buildLakeShardRowFixture(recordId: string, text: string): LakeSh
 		origin: 'human',
 		generator: 'foundry',
 		date: '2026-12-16',
-		licence: 'CC0-1.0',
+		licence,
 		evidence: 'Public domain release',
-		digest: 'a'.repeat(64),
-		content: 'b'.repeat(64),
+		...(overrides?.attribution === undefined ? {} : { attribution: overrides.attribution }),
+		digest: overrides?.digest ?? 'a'.repeat(64),
+		content: overrides?.content ?? 'b'.repeat(64),
 		parent: 'b'.repeat(64),
 		chunk: Object.freeze({ index: 0, count: 1 }),
-		seal: 'e'.repeat(64),
+		seal: overrides?.seal ?? 'e'.repeat(64),
 		characters: text.length,
-		tokens: Math.max(1, Math.ceil(text.length / 4)),
+		tokens: overrides?.tokens ?? Math.max(1, Math.ceil(text.length / 4)),
 	})
 }
 
-/** Writes a minimal valid ZIP file from `[name, content]` pairs for archive tests. */
+/** Builds a clean sovereign `LakeRawInput` fixture with valid proof, verification, and attribution. */
+export function buildRawLakeInputFixture(overrides?: {
+	readonly key?: string
+	readonly sourceName?: string
+	readonly locator?: string
+	readonly payload?: string | Uint8Array
+	readonly format?: LakeRawInput['format']
+	readonly encoding?: LakeRawInput['encoding']
+	readonly canonical?: boolean
+	readonly identifier?: string
+	readonly evidence?: string
+	readonly proof?: LakeLicenceProof | undefined
+	readonly attribution?: string | undefined
+	readonly verified?: boolean
+}): LakeRawInput {
+	const identifier = overrides?.identifier ?? 'MIT'
+	const needsAttr =
+		identifier !== 'CC0-1.0' && identifier !== 'Unlicense' && identifier !== 'LicenseRef-US-Gov-PD'
+	const hasAttrOverride = overrides !== undefined && 'attribution' in overrides
+	const attribution = hasAttrOverride
+		? overrides.attribution
+		: needsAttr
+			? 'Orkestrel Corpus Contributors'
+			: undefined
+	const hasProofOverride = overrides !== undefined && 'proof' in overrides
+	const proof = hasProofOverride ? overrides.proof : 'repository_file'
+	return Object.freeze({
+		key: overrides?.key ?? 'doc-1',
+		source: Object.freeze({
+			name: overrides?.sourceName ?? 'unit-source',
+			locator: overrides?.locator ?? 'https://example.org/corpus',
+			publisher: 'Orkestrel',
+			date: '2026-12-16',
+		}),
+		...(overrides?.format === undefined ? {} : { format: overrides.format }),
+		...(overrides?.encoding === undefined ? {} : { encoding: overrides.encoding }),
+		...(overrides?.canonical === undefined ? {} : { canonical: overrides.canonical }),
+		domain: 'finance',
+		language: 'en',
+		origin: 'human',
+		generator: 'foundry-pipeline',
+		payload:
+			overrides?.payload ??
+			'Revenue rose 12 percent in quarter four under audited reporting rules.',
+		licence: Object.freeze({
+			identifier,
+			evidence: overrides?.evidence ?? 'Repository root LICENSE',
+			...(proof === undefined ? {} : { proof }),
+			...(attribution === undefined ? {} : { attribution }),
+			verified: overrides?.verified ?? true,
+		}),
+	})
+}
+
+/** Writes a standards-compliant ZIP archive with IEEE CRC-32 and optional ZIP64 extended headers. */
 export function writeSyntheticZip(
 	filePath: string,
 	entries: ReadonlyArray<readonly [string, string]>,
+	options?: {
+		readonly method?: 0 | 8
+		readonly corruptCrc?: boolean
+		readonly zip64?: boolean
+		readonly headerOverride?: {
+			readonly rawBytes?: number
+			readonly compressedBytes?: number
+		}
+	},
 ): void {
+	const method = options?.method ?? 8
 	const locals: Buffer[] = []
 	const centrals: Buffer[] = []
 	const offsetState = { offset: 0 }
@@ -184,26 +332,47 @@ export function writeSyntheticZip(
 	for (const [name, content] of entries) {
 		const nameBuf = Buffer.from(name, 'utf8')
 		const rawBuf = Buffer.from(content, 'utf8')
-		const compBuf = deflateRawSync(rawBuf)
+		const compBuf = method === 0 ? rawBuf : deflateRawSync(rawBuf)
+		const realCrc = crc32(rawBuf) >>> 0
+		const crcVal = options?.corruptCrc === true ? (realCrc ^ 0xdeadbeef) >>> 0 : realCrc
+		const declaredRaw = options?.headerOverride?.rawBytes ?? rawBuf.length
+		const declaredComp = options?.headerOverride?.compressedBytes ?? compBuf.length
+
 		const localHdr = Buffer.alloc(30 + nameBuf.length)
 		localHdr.writeUInt32LE(0x04034b50, 0)
-		localHdr.writeUInt16LE(20, 4)
-		localHdr.writeUInt16LE(8, 8)
-		localHdr.writeUInt32LE(compBuf.length, 18)
-		localHdr.writeUInt32LE(rawBuf.length, 22)
+		localHdr.writeUInt16LE(options?.zip64 === true ? 45 : 20, 4)
+		localHdr.writeUInt16LE(method, 8)
+		localHdr.writeUInt32LE(crcVal, 14)
+		localHdr.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : declaredComp, 18)
+		localHdr.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : declaredRaw, 22)
 		localHdr.writeUInt16LE(nameBuf.length, 26)
 		nameBuf.copy(localHdr, 30)
 
-		const central = Buffer.alloc(46 + nameBuf.length)
+		const zip64Extra = Buffer.alloc(28)
+		if (options?.zip64 === true) {
+			zip64Extra.writeUInt16LE(0x0001, 0)
+			zip64Extra.writeUInt16LE(24, 2)
+			zip64Extra.writeBigUInt64LE(BigInt(declaredRaw), 4)
+			zip64Extra.writeBigUInt64LE(BigInt(declaredComp), 12)
+			zip64Extra.writeBigUInt64LE(BigInt(offsetState.offset), 20)
+		}
+
+		const extraLen = options?.zip64 === true ? zip64Extra.length : 0
+		const central = Buffer.alloc(46 + nameBuf.length + extraLen)
 		central.writeUInt32LE(0x02014b50, 0)
-		central.writeUInt16LE(20, 4)
-		central.writeUInt16LE(20, 6)
-		central.writeUInt16LE(8, 10)
-		central.writeUInt32LE(compBuf.length, 20)
-		central.writeUInt32LE(rawBuf.length, 24)
+		central.writeUInt16LE(options?.zip64 === true ? 45 : 20, 4)
+		central.writeUInt16LE(options?.zip64 === true ? 45 : 20, 6)
+		central.writeUInt16LE(method, 10)
+		central.writeUInt32LE(crcVal, 16)
+		central.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : declaredComp, 20)
+		central.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : declaredRaw, 24)
 		central.writeUInt16LE(nameBuf.length, 28)
-		central.writeUInt32LE(offsetState.offset, 42)
+		central.writeUInt16LE(extraLen, 30)
+		central.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : offsetState.offset, 42)
 		nameBuf.copy(central, 46)
+		if (options?.zip64 === true) {
+			zip64Extra.copy(central, 46 + nameBuf.length)
+		}
 
 		locals.push(localHdr, compBuf)
 		centrals.push(central)
@@ -211,6 +380,33 @@ export function writeSyntheticZip(
 	}
 
 	const cdBuf = Buffer.concat(centrals)
+	if (options?.zip64 === true) {
+		const zip64EocdOffset = offsetState.offset + cdBuf.length
+		const zip64Eocd = Buffer.alloc(56)
+		zip64Eocd.writeUInt32LE(0x06064b50, 0)
+		zip64Eocd.writeBigUInt64LE(44n, 4)
+		zip64Eocd.writeUInt16LE(45, 12)
+		zip64Eocd.writeUInt16LE(45, 14)
+		zip64Eocd.writeBigUInt64LE(BigInt(entries.length), 24)
+		zip64Eocd.writeBigUInt64LE(BigInt(entries.length), 32)
+		zip64Eocd.writeBigUInt64LE(BigInt(cdBuf.length), 40)
+		zip64Eocd.writeBigUInt64LE(BigInt(offsetState.offset), 48)
+
+		const zip64Loc = Buffer.alloc(20)
+		zip64Loc.writeUInt32LE(0x07064b50, 0)
+		zip64Loc.writeBigUInt64LE(BigInt(zip64EocdOffset), 8)
+		zip64Loc.writeUInt32LE(1, 16)
+
+		const eocd = Buffer.alloc(22)
+		eocd.writeUInt32LE(0x06054b50, 0)
+		eocd.writeUInt16LE(0xffff, 8)
+		eocd.writeUInt16LE(0xffff, 10)
+		eocd.writeUInt32LE(0xffff_ffff, 12)
+		eocd.writeUInt32LE(0xffff_ffff, 16)
+		writeFileSync(filePath, Buffer.concat([...locals, cdBuf, zip64Eocd, zip64Loc, eocd]))
+		return
+	}
+
 	const eocd = Buffer.alloc(22)
 	eocd.writeUInt32LE(0x06054b50, 0)
 	eocd.writeUInt16LE(entries.length, 8)
@@ -220,25 +416,273 @@ export function writeSyntheticZip(
 	writeFileSync(filePath, Buffer.concat([...locals, cdBuf, eocd]))
 }
 
-/** Writes a minimal valid gzipped POSIX ustar archive from `[name, content]` pairs. */
+/** Writes a checksum-verified gzipped POSIX/USTAR tar archive with optional PAX or GNU longname support. */
 export function writeSyntheticTarGz(
 	filePath: string,
 	entries: ReadonlyArray<readonly [string, string]>,
+	options?: {
+		readonly mode?: 'ustar' | 'pax' | 'gnu-longname'
+		readonly corruptChecksum?: boolean
+	},
 ): void {
+	const mode = options?.mode ?? 'ustar'
 	const parts: Buffer[] = []
 	for (const [name, content] of entries) {
-		const header = Buffer.alloc(512, 0)
 		const payload = Buffer.from(content, 'utf8')
-		Buffer.from(name, 'utf8').copy(header, 0)
-		Buffer.from('0000644\0', 'utf8').copy(header, 100)
-		Buffer.from(`${payload.length.toString(8).padStart(11, '0')}\0`, 'utf8').copy(header, 124)
-		header[156] = '0'.charCodeAt(0)
-		parts.push(header)
+		if (mode === 'pax') {
+			const paxRecordCore = `path=${name}\n`
+			const approxLen = Buffer.byteLength(paxRecordCore, 'utf8') + 3
+			const digitsLen = String(approxLen).length
+			const fullLen = Buffer.byteLength(`${String(approxLen)} ${paxRecordCore}`, 'utf8')
+			const lineLen =
+				String(fullLen).length === digitsLen
+					? fullLen
+					: Buffer.byteLength(`${String(fullLen)} ${paxRecordCore}`, 'utf8')
+			const paxBuf = Buffer.from(`${String(lineLen)} ${paxRecordCore}`, 'utf8')
+			parts.push(buildTarFrame('./PaxHeaders/entry', paxBuf, 'x', false))
+			const paxPad = Math.ceil(paxBuf.length / 512) * 512
+			const paxPayloadBlock = Buffer.alloc(paxPad, 0)
+			paxBuf.copy(paxPayloadBlock, 0)
+			parts.push(paxPayloadBlock)
+		} else if (mode === 'gnu-longname') {
+			const longBuf = Buffer.from(`${name}\0`, 'utf8')
+			parts.push(buildTarFrame('././@LongLink', longBuf, 'L', false))
+			const longPad = Math.ceil(longBuf.length / 512) * 512
+			const longBlock = Buffer.alloc(longPad, 0)
+			longBuf.copy(longBlock, 0)
+			parts.push(longBlock)
+		}
+
+		const headerName = mode === 'ustar' ? name : 'short-fallback.txt'
+		parts.push(buildTarFrame(headerName, payload, '0', options?.corruptChecksum === true))
 		const padLen = Math.ceil(payload.length / 512) * 512
-		const block = Buffer.alloc(padLen, 0)
-		payload.copy(block, 0)
-		parts.push(block)
+		if (padLen > 0) {
+			const block = Buffer.alloc(padLen, 0)
+			payload.copy(block, 0)
+			parts.push(block)
+		}
 	}
 	parts.push(Buffer.alloc(1024, 0))
 	writeFileSync(filePath, gzipSync(Buffer.concat(parts)))
+}
+
+/** Builds one 512-byte POSIX/USTAR tar header block with computed or corrupted checksum. */
+export function buildTarFrame(
+	name: string,
+	payload: Buffer,
+	typeFlag: string,
+	corruptChecksum: boolean,
+): Buffer {
+	const header = Buffer.alloc(512, 0)
+	Buffer.from(name.slice(0, 100), 'utf8').copy(header, 0)
+	Buffer.from('0000644\0', 'utf8').copy(header, 100)
+	Buffer.from('0000000\0', 'utf8').copy(header, 108)
+	Buffer.from('0000000\0', 'utf8').copy(header, 116)
+	Buffer.from(`${payload.length.toString(8).padStart(11, '0')}\0`, 'utf8').copy(header, 124)
+	Buffer.from('00000000000\0', 'utf8').copy(header, 136)
+	header.fill(0x20, 148, 156)
+	header[156] = typeFlag.charCodeAt(0)
+	Buffer.from('ustar\0', 'utf8').copy(header, 257)
+	Buffer.from('00', 'utf8').copy(header, 263)
+
+	const sumState = { total: 0 }
+	const cursor = { index: 0 }
+	while (cursor.index < 512) {
+		sumState.total += header[cursor.index] ?? 0
+		cursor.index += 1
+	}
+	const checksum = corruptChecksum ? sumState.total ^ 0x55 : sumState.total
+	Buffer.from(`${checksum.toString(8).padStart(6, '0')}\0 `, 'utf8').copy(header, 148)
+	return header
+}
+
+/** Creates an isolated, mock-free in-memory `DriveClientInterface` recording uploads and folder states. */
+export function createFakeDriveClient(options?: {
+	readonly preseeded?: Readonly<Record<string, readonly DriveRemoteEntry[]>>
+}): DriveClientInterface & {
+	readonly folders: ReadonlyMap<string, string>
+	readonly uploads: ReadonlyArray<{
+		readonly folderId: string
+		readonly name: string
+		readonly localPath: string
+		readonly bytes: number
+	}>
+} {
+	const folderIds = new Map<string, string>()
+	const filesByFolder = new Map<string, DriveRemoteEntry[]>()
+	const uploadLog: Array<{
+		readonly folderId: string
+		readonly name: string
+		readonly localPath: string
+		readonly bytes: number
+	}> = []
+	const counter = { nextFolder: 1, nextFile: 1 }
+
+	if (options?.preseeded !== undefined) {
+		for (const [folderPath, entries] of Object.entries(options.preseeded)) {
+			const normalized = folderPath.replace(/^\/+|\/+$/gu, '')
+			const fId = `folder-${String(counter.nextFolder)}`
+			counter.nextFolder += 1
+			folderIds.set(normalized, fId)
+			filesByFolder.set(fId, [...entries])
+		}
+	}
+
+	return {
+		get folders(): ReadonlyMap<string, string> {
+			return folderIds
+		},
+		get uploads() {
+			return uploadLog
+		},
+		async mkdir(path: string): Promise<string> {
+			const normalized = path.replace(/^\/+|\/+$/gu, '')
+			const existing = folderIds.get(normalized)
+			if (existing !== undefined) return existing
+			const createdId = `folder-${String(counter.nextFolder)}`
+			counter.nextFolder += 1
+			folderIds.set(normalized, createdId)
+			filesByFolder.set(createdId, [])
+			return createdId
+		},
+		async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
+			const bytes = statSync(localPath).size
+			const fileId = `file-${String(counter.nextFile)}`
+			counter.nextFile += 1
+			const entry: DriveRemoteEntry = Object.freeze({ id: fileId, name, bytes })
+			const list = filesByFolder.get(folderId) ?? []
+			list.push(entry)
+			filesByFolder.set(folderId, list)
+			uploadLog.push(Object.freeze({ folderId, name, localPath, bytes }))
+			return entry
+		},
+		async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
+			return Object.freeze([...(filesByFolder.get(folderId) ?? [])])
+		},
+	}
+}
+
+/** Creates an isolated, mock-free external CLI runner tracking `gdrive` command invocations. */
+export function createFakeGdriveRunner(options?: { readonly malformedList?: boolean }): {
+	readonly runner: ExternalCommandFunction
+	readonly invocations: ReadonlyArray<{
+		readonly command: string
+		readonly args: readonly string[]
+	}>
+} {
+	const invocations: Array<{ readonly command: string; readonly args: readonly string[] }> = []
+	const foldersByParent = new Map<string, Array<{ readonly id: string; readonly name: string }>>()
+	const filesByFolder = new Map<
+		string,
+		Array<{ readonly id: string; readonly name: string; readonly size: number }>
+	>()
+	const idCounter = { folder: 1, file: 1 }
+
+	return {
+		invocations,
+		async runner(command, args) {
+			invocations.push(Object.freeze({ command, args }))
+			const area = args[0]
+			const op = args[1]
+
+			if (area === 'readonly' && op === 'ls') {
+				if (options?.malformedList === true) {
+					return { stdout: '{not valid json', stderr: '' }
+				}
+				const targetId = args[2] !== '--json' ? (args[2] ?? 'root') : 'root'
+				const subFolders = (foldersByParent.get(targetId) ?? []).map((f) => ({
+					id: f.id,
+					name: f.name,
+					mimeType: 'application/vnd.google-apps.folder',
+				}))
+				const subFiles = (filesByFolder.get(targetId) ?? []).map((f) => ({
+					id: f.id,
+					name: f.name,
+					size: String(f.size),
+				}))
+				return { stdout: JSON.stringify([...subFolders, ...subFiles]), stderr: '' }
+			}
+
+			if (area === 'mutate' && op === 'mkdir') {
+				const name = args[2] ?? 'folder'
+				const parentFlagIdx = args.indexOf('--parent')
+				const parentId = parentFlagIdx >= 0 ? (args[parentFlagIdx + 1] ?? 'root') : 'root'
+				const id = `dir-${String(idCounter.folder)}`
+				idCounter.folder += 1
+				const existing = foldersByParent.get(parentId) ?? []
+				existing.push({ id, name })
+				foldersByParent.set(parentId, existing)
+				return { stdout: JSON.stringify({ id }), stderr: '' }
+			}
+
+			if (area === 'mutate' && op === 'upload') {
+				if (args.includes('--name')) {
+					throw new Error('unknown flag: --name')
+				}
+				const localPath = args[2] ?? ''
+				const parentFlagIdx = args.indexOf('--parent')
+				const parentId = parentFlagIdx >= 0 ? (args[parentFlagIdx + 1] ?? 'root') : 'root'
+				const uploadedName = basename(localPath)
+				const size = readFileSync(localPath).length
+				const id = `file-${String(idCounter.file)}`
+				idCounter.file += 1
+				const list = filesByFolder.get(parentId) ?? []
+				list.push({ id, name: uploadedName, size })
+				filesByFolder.set(parentId, list)
+				return {
+					stdout: JSON.stringify({ id, name: uploadedName, size: String(size) }),
+					stderr: '',
+				}
+			}
+
+			if (area === 'mutate' && op === 'rename') {
+				const fileId = args[2] ?? ''
+				const nextName = args[3] ?? ''
+				for (const list of filesByFolder.values()) {
+					const idx = list.findIndex((item) => item.id === fileId)
+					if (idx >= 0) {
+						const existing = list[idx]
+						if (existing !== undefined) {
+							list[idx] = { ...existing, name: nextName }
+						}
+						return { stdout: JSON.stringify({ id: fileId, name: nextName }), stderr: '' }
+					}
+				}
+				throw new Error(`Unknown file id "${fileId}" in gdrive rename.`)
+			}
+
+			return { stdout: '[]', stderr: '' }
+		},
+	}
+}
+
+/** Verifies symlink containment when OS permissions permit symlink creation in scratch workspaces. */
+export function verifySymlinkContainmentIfSupported(
+	baseDir: string,
+	outsideTarget: string,
+	checkContained: (base: string, rel: string) => string,
+): boolean {
+	const linkPath = join(baseDir, 'escape-symlink.txt')
+	try {
+		symlinkSync(outsideTarget, linkPath)
+	} catch {
+		return false
+	}
+	try {
+		checkContained(baseDir, 'escape-symlink.txt')
+		return false
+	} catch {
+		return true
+	}
+}
+
+/** Executes a controlled SQL statement directly on a fixture SQLite database to simulate tampering or edge state. */
+export function executeRawSQLite(dbPath: string, sql: string): void {
+	const db = createSQLiteDatabase({ path: dbPath })
+	db.connect()
+	try {
+		db.execute(sql)
+	} finally {
+		db.close()
+	}
 }

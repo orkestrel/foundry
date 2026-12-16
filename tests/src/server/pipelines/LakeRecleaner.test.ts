@@ -1,0 +1,135 @@
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard } from '@src/server'
+import { buildRawLakeInputFixture, createServerScratchDir } from '../../../setupServer.js'
+
+const disposers: Array<() => void> = []
+
+describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
+	afterEach(() => {
+		while (disposers.length > 0) {
+			disposers.pop()?.()
+		}
+	})
+
+	it('recleans canonical HTML rows cleanly, skips revoked rows, increments version, and tracks diffs', async () => {
+		const tmp = createServerScratchDir('foundry-rec-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Audited sealed benchmark exclusion record exceeding eight words total.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'html-retained',
+					format: 'html',
+					payload: '<p>Revenue rose 15 percent in fiscal 2025 cleanly.</p>',
+				}),
+				buildRawLakeInputFixture({
+					key: 'prose-updated',
+					format: 'text',
+					payload: 'Contact controller@example.org for quarterly reserve notes.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'prose-revoked',
+					format: 'text',
+					payload: 'Third sovereign paragraph scheduled for tombstone revocation before v2.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+
+		const v1CatalogPath = join(
+			lakeRoot,
+			'zone2a-sovereign',
+			'v1',
+			'catalog',
+			'sovereign-lake.sqlite',
+		)
+		const v1Catalog = new CatalogStore({ zone: 'sovereign', path: v1CatalogPath })
+		v1Catalog.open()
+		const revokedTarget = [...v1Catalog.iterate({})].find((doc) => doc.key === 'prose-revoked')
+		expect(revokedTarget).toBeDefined()
+		v1Catalog.revoke({
+			record: revokedTarget?.id ?? '',
+			revocation: 'takedown',
+			evidence: 'DMCA notice 2026-12',
+			date: '2026-12-16',
+		})
+		v1Catalog.close()
+
+		const recleaner = new LakeRecleaner({ shards: { compress: false } })
+		const v2Result = await recleaner.reclean({
+			root: lakeRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+
+		expect(v2Result.manifest.version).toBe(2)
+		expect(v2Result.manifest.totals.rows).toBe(2)
+		expect(v2Result.diff.scanned).toBe(3)
+		expect(v2Result.diff.retained).toBe(2)
+
+		const v2Catalog = new CatalogStore({
+			zone: 'sovereign',
+			path: join(lakeRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => v2Catalog.close())
+		v2Catalog.open()
+		expect(v2Catalog.stats().revoked).toBe(0)
+		expect(v2Catalog.query({}).some((doc) => doc.key === 'prose-revoked')).toBe(false)
+
+		const stressCatalog = new CatalogStore({
+			zone: 'stress',
+			path: join(lakeRoot, 'zone1-parser-stress', 'parser-stress.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => stressCatalog.close())
+		stressCatalog.open()
+		expect(stressCatalog.quarantines(10).some((q) => q.stage === 'tombstone')).toBe(true)
+	})
+
+	it('refuses recleaning when source release checksums fail verification', async () => {
+		const tmp = createServerScratchDir('foundry-rec-bad-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const ingested = await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'row-1' })],
+			seal,
+			compress: false,
+		})
+		const shardRel = ingested.sovereign?.shards[0]?.path ?? 'shards/sovereign-v1-00000.jsonl'
+		writeFileSync(join(lakeRoot, 'zone2a-sovereign', 'v1', shardRel), '{"corrupt":true}\n', 'utf8')
+
+		const recleaner = new LakeRecleaner({ shards: { compress: false } })
+		await expect(
+			recleaner.reclean({ root: lakeRoot, source: 'v1', release: 'v2', seal }),
+		).rejects.toThrow(/SHA-256 mismatch/i)
+	})
+})

@@ -1,26 +1,65 @@
-import type { DriveClientInterface, SealGuardInterface } from './types.js'
-import { holds, isFunction, isObject, isSafeInteger } from '@orkestrel/contract'
+import type {
+	ArchiveReaderOptions,
+	DriveClientInterface,
+	ExternalCommandFunction,
+	LakeParquetFunction,
+	SealGuardInterface,
+	ShardStoreOptions,
+} from './types.js'
+import type { LakeLicenceProof } from '@src/core'
+import {
+	holds,
+	isBoolean,
+	isFiniteNumber,
+	isFunction,
+	isObject,
+	isRecord,
+	isSafeInteger,
+	isString,
+} from '@orkestrel/contract'
+import { isFoundryDigestString, isSafeRelativeManifestPath } from '@src/core'
 
-import { FOUNDRY_INTERPRET_LENGTH } from './constants.js'
+import { DEFAULT_CATALOG_BATCH_LIMIT, FOUNDRY_INTERPRET_LENGTH } from './constants.js'
 
 /** Checks whether an unknown value is a non-negative integer busy timeout. */
 export function isCatalogTimeout(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 0
 }
 
-/** Checks whether an unknown value is a valid normalized coverage ratio in `[0, 1]`. */
-export function isValidInterpretCoverage(value: unknown): value is number {
-	return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+/** Checks whether an unknown value is a valid bounded catalog batch size. */
+export function isCatalogBatchSize(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 1 && value <= DEFAULT_CATALOG_BATCH_LIMIT
 }
 
-/** Checks whether an unknown value is a valid bounded character threshold for `InterpretScorer`. */
+/** Checks whether an unknown value is a valid normalized coverage ratio in `[0, 1]`. */
+export function isValidInterpretCoverage(value: unknown): value is number {
+	return isFiniteNumber(value) && value >= 0 && value <= 1
+}
+
+/** Checks whether an unknown value is a valid bounded character threshold. */
 export function isValidInterpretLength(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 1 && value <= FOUNDRY_INTERPRET_LENGTH
 }
 
-/** Checks whether an unknown value is a valid safe release identifier without traversal tokens. */
+/** Checks whether an unknown value is a safe release identifier without traversal tokens. */
 export function isSafeReleaseName(value: unknown): value is string {
-	return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u.test(value)
+	return isString(value) && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u.test(value)
+}
+
+/** Checks whether an unknown value is a safe normalized relative path. */
+export function isSafeRelativePath(value: unknown): value is string {
+	return isSafeRelativeManifestPath(value)
+}
+
+/** Checks whether an unknown value is a traversal-free archive member path. */
+export function isSafeArchiveMember(value: unknown): value is string {
+	if (!isString(value) || value.length === 0 || value.includes('\0')) return false
+	if (value.startsWith('/') || value.startsWith('\\')) return false
+	if (/^[A-Za-z]:/u.test(value)) return false
+	return !value
+		.replaceAll('\\', '/')
+		.split('/')
+		.some((seg) => seg === '..')
 }
 
 /** Checks whether an unknown value is a valid word-window width (`3..64`). */
@@ -28,11 +67,95 @@ export function isSealWindowWidth(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 3 && value <= 64
 }
 
-/** Checks whether an unknown value implements `SealGuardInterface`. */
+/** Checks whether an unknown value is a positive integer archive limit threshold. */
+export function isArchiveLimitCount(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 1
+}
+
+/** Checks whether an unknown value is a valid archive compression-ratio limit (`>= 1`). */
+export function isArchiveRatioLimit(value: unknown): value is number {
+	return isFiniteNumber(value) && value >= 1
+}
+
+/** Checks whether an unknown value matches the bounded archive limits configuration shape. */
+export function isArchiveReaderLimits(
+	value: unknown,
+): value is NonNullable<ArchiveReaderOptions['limits']> {
+	if (!isRecord(value)) return false
+	const entries = value['entries']
+	const entry = value['entry']
+	const total = value['total']
+	const ratio = value['ratio']
+	return (
+		(entries === undefined || isArchiveLimitCount(entries)) &&
+		(entry === undefined || isArchiveLimitCount(entry)) &&
+		(total === undefined || isArchiveLimitCount(total)) &&
+		(ratio === undefined || isArchiveRatioLimit(ratio))
+	)
+}
+
+/** Checks whether an unknown value is a positive byte shard rotation ceiling. */
+export function isShardLimit(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 1
+}
+
+/** Checks whether an unknown value is a valid Zstandard compression level (`1..22`). */
+export function isZstdLevel(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 1 && value <= 22
+}
+
+/** Checks whether an unknown value satisfies the sharded reader/writer options contract. */
+export function isShardStoreOptions(value: unknown): value is ShardStoreOptions {
+	if (!isRecord(value)) return false
+	const limit = value['limit']
+	const compress = value['compress']
+	const level = value['level']
+	return (
+		(limit === undefined || isShardLimit(limit)) &&
+		(compress === undefined || isBoolean(compress)) &&
+		(level === undefined || isZstdLevel(level))
+	)
+}
+
+/** Checks whether an unknown value is a valid Google Drive CLI timeout in milliseconds. */
+export function isGdriveTimeout(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 1 && value <= 3_600_000
+}
+
+/** Checks whether an unknown value is a valid Google Drive subprocess output ceiling in bytes. */
+export function isGdriveBufferLimit(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 1024 && value <= 256 * 1024 * 1024
+}
+
+/** Checks whether an unknown value is an external command runner callback. */
+export function isExternalCommandFunction(value: unknown): value is ExternalCommandFunction {
+	return isFunction(value)
+}
+
+/** Checks whether an unknown value is a streaming Parquet ingestion adapter callback. */
+export function isLakeParquetFunction(value: unknown): value is LakeParquetFunction {
+	return isFunction(value)
+}
+
+/** Checks whether an unknown value is one of the enumerated licence proof basis literals. */
+export function isLakeLicenceProof(value: unknown): value is LakeLicenceProof {
+	return (
+		value === 'file_header' ||
+		value === 'repository_file' ||
+		value === 'row_metadata' ||
+		value === 'article_xml' ||
+		value === 'statute' ||
+		value === 'publisher_statement' ||
+		value === 'generated'
+	)
+}
+
+/** Checks whether an unknown value satisfies the exclusion guard interface contract. */
 export function isSealGuardInterface(value: unknown): value is SealGuardInterface {
 	return holds(
 		() =>
 			isObject(value) &&
+			isFoundryDigestString(Reflect.get(value, 'digest')) &&
 			isFunction(Reflect.get(value, 'build')) &&
 			isFunction(Reflect.get(value, 'snapshot')) &&
 			isFunction(Reflect.get(value, 'guard')) &&
@@ -42,7 +165,7 @@ export function isSealGuardInterface(value: unknown): value is SealGuardInterfac
 	)
 }
 
-/** Checks whether an unknown value implements `DriveClientInterface`. */
+/** Checks whether an unknown value satisfies the remote Drive transport interface contract. */
 export function isDriveClientInterface(value: unknown): value is DriveClientInterface {
 	return holds(
 		() =>

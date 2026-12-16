@@ -1,5 +1,18 @@
 import type { FoundryErrorCode, FoundryErrorOptions } from './types.js'
-import { holds, INTRINSICS, isError, isFunction, isObject } from '@orkestrel/contract'
+import {
+	holds,
+	INTRINSICS,
+	isError,
+	isFunction,
+	isObject,
+	isRecord,
+	isString,
+	literalOf,
+	optionFaultToError,
+	optionalOption,
+	requiredOption,
+	resolveOptionFields,
+} from '@orkestrel/contract'
 import { FOUNDRY_ERROR_BRAND, FOUNDRY_ERROR_CODES } from './constants.js'
 
 /**
@@ -25,10 +38,32 @@ export class FoundryError extends Error {
 	 * @param options - Condition code, optional context, and optional cause
 	 */
 	constructor(message: string, options: FoundryErrorOptions) {
-		super(message, INTRINSICS.own(options, 'cause') ? { cause: options.cause } : undefined)
+		if (!isString(message)) {
+			throw new FoundryError('FoundryError message must be a string.', { code: 'ARGUMENT' })
+		}
+		const resolved = resolveOptionFields(
+			options,
+			{
+				code: requiredOption(literalOf(FOUNDRY_ERROR_CODES)),
+				context: optionalOption(isRecord),
+				cause: optionalOption((_value: unknown): _value is unknown => true),
+			},
+			{
+				door: 'FoundryError',
+				refuse: (fault) =>
+					new FoundryError(
+						`FoundryError: ${fault.key || 'options'} — ${optionFaultToError(fault).message}`,
+						{
+							code: 'ARGUMENT',
+							context: { key: fault.key, reason: fault.reason },
+						},
+					),
+			},
+		)
+		super(message, INTRINSICS.own(resolved, 'cause') ? { cause: resolved.cause } : undefined)
 		INTRINSICS.define(this, FOUNDRY_ERROR_BRAND, { value: this })
-		this.code = options.code
-		this.context = options.context
+		this.code = resolved.code
+		this.context = resolved.context
 	}
 }
 

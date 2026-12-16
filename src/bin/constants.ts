@@ -24,18 +24,21 @@ export const FOUNDRY_EXIT_REFUSAL = 1
 /** Names the exit code returned when CLI flags or arguments are invalid. */
 export const FOUNDRY_EXIT_USAGE = 2
 
+/** Identifies branded `UsageError` instances for CLI argument/flag failures (exit `2`). */
+export const FOUNDRY_USAGE_ERROR_BRAND: unique symbol = Symbol.for('@orkestrel/foundry.UsageError')
+
 /** Declares all strict CLI option definitions accepted by `parseArgs`. */
 export const FOUNDRY_COMMAND_OPTIONS: ParseArgsOptionsConfig = Object.freeze({
 	root: Object.freeze({ type: 'string' }),
 	out: Object.freeze({ type: 'string' }),
 	release: Object.freeze({ type: 'string' }),
 	source: Object.freeze({ type: 'string' }),
-	inputs: Object.freeze({ type: 'string' }),
+	inputs: Object.freeze({ type: 'string', multiple: true }),
 	database: Object.freeze({ type: 'string' }),
 	key: Object.freeze({ type: 'string' }),
-	sealed: Object.freeze({ type: 'string' }),
-	ledger: Object.freeze({ type: 'string' }),
-	tickers: Object.freeze({ type: 'string' }),
+	sealed: Object.freeze({ type: 'string', multiple: true }),
+	ledger: Object.freeze({ type: 'string', multiple: true }),
+	tickers: Object.freeze({ type: 'string', multiple: true }),
 	zone: Object.freeze({ type: 'string' }),
 	domain: Object.freeze({ type: 'string' }),
 	category: Object.freeze({ type: 'string' }),
@@ -53,3 +56,77 @@ export const FOUNDRY_COMMAND_OPTIONS: ParseArgsOptionsConfig = Object.freeze({
 	json: Object.freeze({ type: 'boolean' }),
 	help: Object.freeze({ type: 'boolean', short: 'h' }),
 })
+
+/** Maps each `foundry` CLI subcommand verb to its permitted option names. */
+export const FOUNDRY_VERB_OPTIONS: Readonly<Record<FoundryCLIVerb, readonly string[]>> =
+	Object.freeze({
+		seal: Object.freeze(['database', 'key', 'sealed', 'ledger', 'tickers', 'json', 'help']),
+		ingest: Object.freeze([
+			'root',
+			'release',
+			'inputs',
+			'database',
+			'key',
+			'ledger',
+			'compress',
+			'json',
+			'help',
+		]),
+		reclean: Object.freeze([
+			'root',
+			'source',
+			'release',
+			'database',
+			'key',
+			'ledger',
+			'compress',
+			'json',
+			'help',
+		]),
+		audit: Object.freeze(['root', 'release', 'zone', 'database', 'key', 'ledger', 'json', 'help']),
+		export: Object.freeze([
+			'root',
+			'release',
+			'out',
+			'database',
+			'key',
+			'ledger',
+			'budget',
+			'seed',
+			'domain',
+			'category',
+			'language',
+			'modality',
+			'licence',
+			'bucket',
+			'density',
+			'json',
+			'help',
+		]),
+		publish: Object.freeze([
+			'root',
+			'release',
+			'database',
+			'key',
+			'ledger',
+			'prefix',
+			'dry',
+			'json',
+			'help',
+		]),
+		verify: Object.freeze(['root', 'verbose', 'json', 'help']),
+	})
+
+/** Lists concise usage lines printed on `foundry --help` and usage failures. */
+export const FOUNDRY_USAGE_LINES: readonly string[] = Object.freeze([
+	'Usage: foundry <verb> [options]',
+	'',
+	'Verbs:',
+	'  seal      Build local seal-exclusions.sqlite from sealed files, ledgers, and tickers',
+	'  ingest    Stream raw NDJSON/archives into isolated zone SQLite DBs and shards',
+	'  reclean   Upgrade an existing sovereign release into an immutable target release',
+	'  audit     Verify manifest checksums, catalog stats, and seal index parity',
+	'  export    Sample a deterministic seeded kiln JSONL slice from sovereign-lake.sqlite',
+	'  publish   Run the 4-gate zero-leak check and mirror a sovereign release to Drive',
+	'  verify    Execute adversarial self-checks over SQLite, seals, PII, and release gates',
+])

@@ -23,13 +23,14 @@ import {
 	isObject,
 	isRecord,
 	isSafeInteger,
+	isSet,
 	isString,
 	literalOf,
+	matchesCalendarDate,
 } from '@orkestrel/contract'
 import { isRowProvenance } from '@orkestrel/train'
 import {
 	FOUNDRY_CAUSES,
-	FOUNDRY_DATE_PATTERN,
 	FOUNDRY_DENSITY_CLASSES,
 	FOUNDRY_DIAGNOSTIC_BUCKETS,
 	FOUNDRY_DIGEST_PATTERN,
@@ -61,9 +62,9 @@ export function isFoundryDigestString(value: unknown): value is string {
 	return isString(value) && FOUNDRY_DIGEST_PATTERN.test(value)
 }
 
-/** Checks whether a value is a `YYYY-MM-DD` Foundry calendar date string. */
+/** Checks whether a value is a calendar-valid `YYYY-MM-DD` Foundry date string. */
 export function isFoundryDateString(value: unknown): value is string {
-	return isString(value) && FOUNDRY_DATE_PATTERN.test(value)
+	return isString(value) && matchesCalendarDate(value)
 }
 
 /** Checks whether a value is a non-empty string. */
@@ -71,31 +72,47 @@ export function isFoundryNonEmptyText(value: unknown): value is string {
 	return isString(value) && value.length > 0
 }
 
+/** Checks whether a value is a safe relative manifest path without traversal segments, leading slashes, backslashes, or drive letters. */
+export function isSafeRelativeManifestPath(value: unknown): value is string {
+	if (!isString(value) || value.length === 0 || value.includes('\0')) return false
+	if (value.startsWith('/') || value.includes('\\') || /[A-Za-z]:/u.test(value)) return false
+	return value
+		.split('/')
+		.every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+}
+
 /** Checks whether a value is a valid `FoundryReason` entry. */
 export function isFoundryReasonEntry(value: unknown): value is FoundryReason {
-	if (!isRecord(value) || !isFoundryCause(value['cause'])) {
-		return false
-	}
-	const scorer = value['scorer']
-	const metric = value['metric']
-	const val = value['value']
-	if (scorer !== undefined && (!isString(scorer) || scorer.length === 0)) return false
-	if (metric !== undefined && (!isString(metric) || metric.length === 0)) return false
-	return val === undefined || isFiniteNumber(val)
+	return holds(() => {
+		if (!isRecord(value) || !isFoundryCause(value['cause'])) {
+			return false
+		}
+		const scorer = value['scorer']
+		const metric = value['metric']
+		const val = value['value']
+		if (scorer !== undefined && (!isString(scorer) || scorer.length === 0)) return false
+		if (metric !== undefined && (!isString(metric) || metric.length === 0)) return false
+		return val === undefined || isFiniteNumber(val)
+	})
 }
 
 /** Checks whether a value implements the subset of `TokenizerInterface` needed by `TokenScorer`. */
 export function isFoundryTokenizer(value: unknown): value is TokenizerInterface {
-	return holds(
-		() =>
-			isObject(value) &&
-			isFiniteNumber(Reflect.get(value, 'span')) &&
-			isArray(Reflect.get(value, 'ends')) &&
-			isObject(Reflect.get(value, 'specials')) &&
+	return holds(() => {
+		if (!isObject(value)) return false
+		const span = Reflect.get(value, 'span')
+		const ends = Reflect.get(value, 'ends')
+		const specials = Reflect.get(value, 'specials')
+		return (
+			isFiniteNumber(span) &&
+			isArray(ends) &&
+			ends.every(isFiniteNumber) &&
+			isSet(specials) &&
 			isFunction(Reflect.get(value, 'encode')) &&
 			isFunction(Reflect.get(value, 'decode')) &&
-			isFunction(Reflect.get(value, 'bytes')),
-	)
+			isFunction(Reflect.get(value, 'bytes'))
+		)
+	})
 }
 
 /** Checks whether a value implements `FoundryScorerInterface`. */
@@ -187,7 +204,7 @@ export function isFoundryReceipt(value: unknown): value is FoundryReceipt {
 
 /** Checks whether a value conforms strictly to `LakeShard`. */
 export function isLakeShard(value: unknown): value is LakeShard {
-	return FOUNDRY_CONTRACTS.shard.is(value)
+	return holds(() => FOUNDRY_CONTRACTS.shard.is(value) && isSafeRelativeManifestPath(value.path))
 }
 
 /** Checks whether a value conforms strictly to `LakeSource`. */
@@ -197,7 +214,22 @@ export function isLakeSource(value: unknown): value is LakeSource {
 
 /** Checks whether a value conforms strictly to `LakeReleaseManifest`. */
 export function isLakeReleaseManifest(value: unknown): value is LakeReleaseManifest {
-	return FOUNDRY_CONTRACTS.release.is(value)
+	return holds(() => {
+		if (!FOUNDRY_CONTRACTS.release.is(value)) return false
+		if (
+			!isSafeRelativeManifestPath(value.catalog.path) ||
+			!isSafeRelativeManifestPath(value.sums) ||
+			!isSafeRelativeManifestPath(value.attribution)
+		) {
+			return false
+		}
+		for (const shard of value.shards) {
+			if (!isSafeRelativeManifestPath(shard.path) || shard.zone !== value.zone) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 /** Checks whether a value conforms strictly to `LakeFeedRow`. */
@@ -224,8 +256,8 @@ export function isFoundryAdmission(value: unknown): value is FoundryAdmission {
 		if (tier !== undefined && !isFoundryTier(tier)) return false
 		const reasons = value['reasons']
 		if (!isArray(reasons)) return false
-		for (let i = 0; i < reasons.length; i += 1) {
-			if (!isFoundryReasonEntry(reasons[i])) return false
+		for (const reason of reasons) {
+			if (!isFoundryReasonEntry(reason)) return false
 		}
 		return true
 	})
@@ -242,15 +274,33 @@ export function isFoundryManifest(value: unknown): value is FoundryManifest {
 		) {
 			return false
 		}
-		if (!isSafeInteger(value['seed']) || value['seed'] < 0) return false
+		const seed = value['seed']
+		if (!isSafeInteger(seed) || seed < 0) return false
 		const chunks = value['chunks']
 		const overlaps = value['overlaps']
 		if (!isArray(chunks) || !isArray(overlaps)) return false
-		for (let i = 0; i < chunks.length; i += 1) {
-			if (!isFoundryChunk(chunks[i])) return false
+		for (const chunk of chunks) {
+			if (!isFoundryChunk(chunk)) return false
 		}
-		for (let i = 0; i < overlaps.length; i += 1) {
-			if (!isRecord(overlaps[i])) return false
+		for (const overlap of overlaps) {
+			if (!isRecord(overlap)) return false
+			if (!isFoundryNonEmptyText(overlap['split'])) return false
+			const exact = overlap['exact']
+			if (!isSafeInteger(exact) || exact < 0) return false
+			const windows = overlap['windows']
+			if (!isRecord(windows)) return false
+			for (const [windowKey, matchCount] of Object.entries(windows)) {
+				const width = Number(windowKey)
+				if (
+					!isSafeInteger(width) ||
+					width < 1 ||
+					String(width) !== windowKey ||
+					!isSafeInteger(matchCount) ||
+					matchCount < 0
+				) {
+					return false
+				}
+			}
 		}
 		return true
 	})

@@ -1,0 +1,278 @@
+import { parseJSON } from '@orkestrel/contract'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+	FOUNDRY_EXIT_CLEAN,
+	FOUNDRY_EXIT_REFUSAL,
+	FOUNDRY_EXIT_USAGE,
+} from '../../../src/bin/constants.js'
+import { FoundryCLI } from '../../../src/bin/FoundryCLI.js'
+import { createMemoryDriveClient } from '../../../src/bin/helpers.js'
+import { createServerScratchDir, writeSyntheticZip } from '../../setupServer.js'
+
+describe('FoundryCLI', () => {
+	it('refuses invalid constructor options through resolveOptions', () => {
+		const invalid = parseJSON('{"output":42}')
+		expect(() => Reflect.construct(FoundryCLI, [invalid])).toThrow(/Invalid option/u)
+	})
+
+	it('writes usage text and returns clean exit code zero for help flags', async () => {
+		const out: string[] = []
+		const diag: string[] = []
+		const cli = new FoundryCLI({
+			output: (line) => out.push(line),
+			diagnostic: (line) => diag.push(line),
+		})
+
+		expect(await cli.execute(['--help'])).toBe(FOUNDRY_EXIT_CLEAN)
+		expect(diag).toStrictEqual([])
+		expect(out[0]).toBe('Usage: foundry <verb> [options]')
+
+		const jsonOut: string[] = []
+		const jsonCli = new FoundryCLI({
+			output: (line) => jsonOut.push(line),
+			diagnostic: (line) => diag.push(line),
+		})
+		expect(await jsonCli.execute(['seal', '-h', '--json'])).toBe(FOUNDRY_EXIT_CLEAN)
+		expect(parseJSON(jsonOut[0] ?? '')).toMatchObject({ verb: 'seal' })
+	})
+
+	it('returns usage exit code two when verbs, flags, or operands violate contract', async () => {
+		const out: string[] = []
+		const diag: string[] = []
+		const cli = new FoundryCLI({
+			output: (line) => out.push(line),
+			diagnostic: (line) => diag.push(line),
+		})
+
+		expect(await cli.execute([])).toBe(FOUNDRY_EXIT_USAGE)
+		expect(await cli.execute(['unknown'])).toBe(FOUNDRY_EXIT_USAGE)
+		expect(await cli.execute(['verify', '--bogus'])).toBe(FOUNDRY_EXIT_USAGE)
+		expect(await cli.execute(['seal', '--dry'])).toBe(FOUNDRY_EXIT_USAGE)
+		expect(await cli.execute(['export', '--root', 'r', '--release', 'v1'])).toBe(FOUNDRY_EXIT_USAGE)
+		expect(out).toStrictEqual([])
+		expect(diag).toHaveLength(5)
+	})
+
+	it('executes seal, ingest, audit, reclean, export, publish, and verify end to end', async () => {
+		const scratch = createServerScratchDir('foundry-cli-e2e-')
+		try {
+			const out: string[] = []
+			const diag: string[] = []
+			const drive = createMemoryDriveClient()
+			const cli = new FoundryCLI({
+				cwd: scratch.path,
+				drive,
+				output: (line) => out.push(line),
+				diagnostic: (line) => diag.push(line),
+			})
+
+			const sealedFile = join(scratch.path, 'sealed.jsonl')
+			writeFileSync(
+				sealedFile,
+				`${JSON.stringify({ text: 'secret benchmark alpha bravo charlie delta echo foxtrot golf hotel india' })}\n`,
+				'utf8',
+			)
+
+			const sealCode = await cli.execute([
+				'seal',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--sealed',
+				'sealed.jsonl',
+				'--tickers',
+				'NVDA,AAPL',
+				'--json',
+			])
+			expect(sealCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({ verb: 'seal', files: 1, entities: 2 })
+
+			const rowOne = {
+				key: 'cli-doc-1',
+				source: { name: 'cli-corpus', locator: 'local://doc-1', date: '2026-12-16' },
+				format: 'markdown',
+				domain: 'finance',
+				language: 'en',
+				payload:
+					'Operating margin improved by 145 basis points in Q4 across core enterprise accounts.',
+				licence: {
+					identifier: 'CC0-1.0',
+					evidence: 'Public domain dedication',
+					proof: 'repository_file',
+					verified: true,
+				},
+			}
+			const rowTwo = {
+				key: 'cli-doc-2',
+				source: { name: 'cli-corpus', locator: 'local://doc-2', date: '2026-12-16' },
+				format: 'markdown',
+				domain: 'finance',
+				language: 'en',
+				payload:
+					'Long-term debt remained zero while cash flow reached 310 million dollars in 2026.',
+				licence: {
+					identifier: 'MIT',
+					evidence: 'Repository root LICENSE',
+					attribution: 'Orkestrel',
+					proof: 'repository_file',
+					verified: true,
+				},
+			}
+
+			const inputDir = join(scratch.path, 'inputs')
+			mkdirSync(inputDir, { recursive: true })
+			writeFileSync(join(inputDir, 'a.ndjson'), `${JSON.stringify(rowOne)}\n`, 'utf8')
+			writeSyntheticZip(join(inputDir, 'b.zip'), [
+				['nested/b.jsonl', `${JSON.stringify(rowTwo)}\n`],
+			])
+
+			const ingestCode = await cli.execute([
+				'ingest',
+				'--root',
+				'lake',
+				'--release',
+				'v1',
+				'--inputs',
+				'inputs/a.ndjson',
+				'--inputs',
+				'inputs/b.zip',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--json',
+			])
+			expect(ingestCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({
+				verb: 'ingest',
+				release: 'v1',
+				counts: { sovereign: 2 },
+			})
+
+			const auditCode = await cli.execute([
+				'audit',
+				'--root',
+				'lake',
+				'--release',
+				'v1',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--json',
+			])
+			expect(auditCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({
+				verb: 'audit',
+				release: 'v1',
+				zone: 'sovereign',
+				rows: 2,
+				verified: { manifest: true, seal: true },
+			})
+
+			const recleanCode = await cli.execute([
+				'reclean',
+				'--root',
+				'lake',
+				'--source',
+				'v1',
+				'--release',
+				'v2',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--json',
+			])
+			expect(recleanCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({ verb: 'reclean', release: 'v2' })
+
+			const exportCode = await cli.execute([
+				'export',
+				'--root',
+				'lake',
+				'--release',
+				'v2',
+				'--out',
+				'feeds/kiln-v2.jsonl',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--budget',
+				'10000',
+				'--seed',
+				'99',
+				'--json',
+			])
+			expect(exportCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(existsSync(join(scratch.path, 'feeds', 'kiln-v2.jsonl'))).toBe(true)
+			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({
+				verb: 'export',
+				release: 'v2',
+				rows: 2,
+			})
+
+			const dryPublishCode = await cli.execute([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v2',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--dry',
+				'--json',
+			])
+			expect(dryPublishCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(drive.uploads).toHaveLength(0)
+
+			const publishCode = await cli.execute([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v2',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--json',
+			])
+			expect(publishCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(drive.uploads.at(-1)?.name).toBe('manifest.json')
+			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({
+				verb: 'publish',
+				release: 'v2',
+				dry: false,
+				matched: true,
+			})
+
+			const verifyCode = await cli.execute(['verify', '--root', 'lake', '--json'])
+			expect(verifyCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({ verb: 'verify', passed: true })
+			expect(diag).toStrictEqual([])
+
+			const missingPublishCode = await cli.execute([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v999',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+			])
+			expect(missingPublishCode).toBe(FOUNDRY_EXIT_REFUSAL)
+			expect(diag.length).toBeGreaterThanOrEqual(1)
+		} finally {
+			scratch.dispose()
+		}
+	})
+})

@@ -387,19 +387,6 @@ export interface FoundryTracebackInput {
 	}
 }
 
-/** Names one Foundry verification gate. */
-export type FoundryGateName = 'k1' | 'k2' | 'k3' | 'k4' | 'k6'
-
-/** Summarizes one deterministic off-GPU Foundry verification gate execution, confirming sealed-look ledger integrity. */
-export interface FoundryGateReport {
-	readonly gate: FoundryGateName
-	readonly generated: string
-	readonly unchanged: boolean
-	readonly passed: boolean
-	readonly checks: Readonly<Record<string, boolean>>
-	readonly metrics: Readonly<Record<string, unknown>>
-}
-
 /** Names one orthogonal diagnostic bucket pairing text hygiene with structural `interpret` coverage. */
 export type FoundryDiagnosticBucket = (typeof FOUNDRY_DIAGNOSTIC_BUCKETS)[number]
 

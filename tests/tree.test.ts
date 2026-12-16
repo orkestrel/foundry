@@ -1,0 +1,2176 @@
+import type { MatrixCase, MatrixSubject } from '@orkestrel/test'
+import type {
+	FoundryObservation,
+	FoundryPolicy,
+	FoundryTombstone,
+	LakeDocument,
+	LakeShardRow,
+} from '@src/core'
+import type { DriveRemoteEntry } from '@src/server'
+import { createHash } from 'node:crypto'
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { describe, expect, it } from 'vitest'
+import { attempt, settle } from '@orkestrel/contract'
+import {
+	appendMatrixConflict,
+	buildMatrixSubjects,
+	dropMatrixRow,
+	filterMatrixDistinct,
+	replaceMatrixOutcome,
+	replaceMatrixWhy,
+	scanMatrix,
+	scanMatrixCases,
+	scanMatrixConflicts,
+	scanMatrixIds,
+	scanMatrixIdle,
+	scanMatrixSilent,
+	scanMatrixSpoken,
+	scanMatrixUnlisted,
+} from '@orkestrel/test'
+import { createScratch, readMatrix } from '@orkestrel/test/server'
+import {
+	FOUNDRY_ADAPTER_LICENCES,
+	FOUNDRY_CAUSES,
+	FOUNDRY_CHUNK_CHAR_LIMIT,
+	FOUNDRY_EVALUATION_LICENCES,
+	FOUNDRY_HYGIENE_CONFIG,
+	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_LOOK_LIMIT,
+	FOUNDRY_ORIGINS,
+	FOUNDRY_SOURCE_FORMATS,
+	FOUNDRY_SOVEREIGN_LICENCES,
+	FOUNDRY_TIERS,
+	FOUNDRY_ZONES,
+	FOUNDRY_ZERO_DIGEST,
+	Foundry,
+	classifyFoundryLicence,
+	computeAdmission,
+	computeCanonicalDigest,
+	isFoundryError,
+} from '@src/core'
+import {
+	createCatalogStore,
+	createDrivePublisher,
+	createLakePipeline,
+	createLakeRecleaner,
+	createSealGuard,
+	createShardStore,
+	readReleaseManifestFile,
+	resolveZonePaths,
+} from '@src/server'
+import { createMemoryDriveClient } from '../src/bin/helpers.js'
+import {
+	buildFoundryObservationFixture,
+	buildFoundryPolicyFixture,
+	buildFoundryRecordFixture,
+	buildFoundryTombstoneFixture,
+} from './setup.js'
+
+const MATRIX_DIRECTORY = join(import.meta.dirname, 'fixtures', 'matrices')
+const MATRIX_SCOPES = ['admission', 'licence', 'seal', 'reclean', 'publish'] as const
+
+const SPOKEN_RULES: Readonly<
+	Record<(typeof MATRIX_SCOPES)[number], ReadonlyArray<readonly [RegExp, readonly string[]]>>
+> = Object.freeze({
+	admission: [
+		[/tombstone/i, ['tombstone']],
+		[/lineage/i, ['lineage']],
+		[/licence/i, ['licence']],
+		[/origin/i, ['origin']],
+		[/policy bars/i, ['policyBars']],
+		[/grade bars/i, ['gradeBars']],
+	],
+	licence: [
+		[/US-Gov-PD|identifier|SPDX/i, ['identifier']],
+		[/evidence/i, ['evidence']],
+		[/statute/i, ['statute']],
+		[/attribution/i, ['attribution']],
+		[/verified|verification/i, ['verified']],
+	],
+	seal: [
+		[/vault/i, ['vault']],
+		[/key/i, ['key']],
+		[/window/i, ['windows']],
+		[/bloom/i, ['bloom']],
+		[/ledger/i, ['ledger']],
+		[/forbidden|directory|file|text|target/i, ['target']],
+		[/clear|file digest|exact HMAC|shingle HMAC|entity HMAC/i, ['match']],
+	],
+	reclean: [
+		[/target release/i, ['targetExists']],
+		[/revoked/i, ['revoked']],
+		[/format/i, ['format']],
+		[/seal/i, ['sealHit']],
+		[/duplicate/i, ['duplicate']],
+		[/hygiene/i, ['hygiene']],
+	],
+	publish: [
+		[/release/i, ['release']],
+		[/zone/i, ['zone']],
+		[/seal/i, ['seal']],
+		[/containment/i, ['containment']],
+		[/checksum/i, ['checksums']],
+		[/parity/i, ['parity']],
+		[/provenance/i, ['scan']],
+		[/remote/i, ['remote']],
+		[/dry/i, ['dry']],
+		[/verification|matched remote/i, ['verified']],
+	],
+})
+
+describe('Foundry decision matrices and live contract parity', () => {
+	it('validates structural rules, identifier sequences, and conflict freedom across all five matrices', () => {
+		const summaries = MATRIX_SCOPES.map((scope) => {
+			const matrix = readMatrix(MATRIX_DIRECTORY, scope)
+			return Object.freeze({
+				scope,
+				rows: matrix.rows.length,
+				parse: matrix.findings,
+				scan: scanMatrix(matrix),
+				ids: scanMatrixIds(
+					scope,
+					matrix.rows.map((row) => row.id),
+				),
+				conflicts: scanMatrixConflicts(matrix.rows, 'ruled'),
+			})
+		})
+
+		expect(summaries.every((entry) => entry.rows > 0)).toBe(true)
+		expect(
+			summaries.flatMap((entry) => [
+				...entry.parse,
+				...entry.scan,
+				...entry.ids,
+				...entry.conflicts,
+			]),
+		).toEqual([])
+	})
+
+	it('proves spoken prose alignment, unlisted constant coverage, and outcome completeness across all matrices', () => {
+		const admission = readMatrix(MATRIX_DIRECTORY, 'admission')
+		const licence = readMatrix(MATRIX_DIRECTORY, 'licence')
+		const seal = readMatrix(MATRIX_DIRECTORY, 'seal')
+		const reclean = readMatrix(MATRIX_DIRECTORY, 'reclean')
+		const publish = readMatrix(MATRIX_DIRECTORY, 'publish')
+
+		const spokenFindings = [
+			...scanMatrixSpoken(admission, SPOKEN_RULES.admission),
+			...scanMatrixSpoken(licence, SPOKEN_RULES.licence),
+			...scanMatrixSpoken(seal, SPOKEN_RULES.seal),
+			...scanMatrixSpoken(reclean, SPOKEN_RULES.reclean),
+			...scanMatrixSpoken(publish, SPOKEN_RULES.publish),
+		]
+		const unlistedFindings = [
+			...scanMatrixUnlisted(admission, 'origin', [...FOUNDRY_ORIGINS]),
+			...scanMatrixUnlisted(licence, 'identifier', [
+				...FOUNDRY_SOVEREIGN_LICENCES,
+				...FOUNDRY_ADAPTER_LICENCES,
+				...FOUNDRY_EVALUATION_LICENCES,
+			]),
+			...scanMatrixUnlisted(reclean, 'format', [...FOUNDRY_SOURCE_FORMATS]),
+			...scanMatrixUnlisted(publish, 'zone', [...FOUNDRY_ZONES]),
+		]
+
+		const admissionOutcomes = new Set(
+			admission.rows.flatMap((row) =>
+				row.outcomes.filter((entry) => entry.key === 'outcome').map((entry) => String(entry.value)),
+			),
+		)
+		const admissionCauses = new Set(
+			admission.rows.flatMap((row) =>
+				row.outcomes.filter((entry) => entry.key === 'cause').map((entry) => String(entry.value)),
+			),
+		)
+		const licenceZones = new Set(
+			licence.rows.flatMap((row) =>
+				row.outcomes.filter((entry) => entry.key === 'zone').map((entry) => String(entry.value)),
+			),
+		)
+
+		expect(spokenFindings).toEqual([])
+		expect(unlistedFindings).toEqual([])
+		expect(FOUNDRY_TIERS.every((tier) => admissionOutcomes.has(tier))).toBe(true)
+		expect(FOUNDRY_CAUSES.every((cause) => admissionCauses.has(cause))).toBe(true)
+		expect([...FOUNDRY_ZONES, 'quarantine'].every((zone) => licenceZones.has(zone))).toBe(true)
+	})
+
+	it('catches planted structural, conflict, outcome, and spoken defects across matrix mutators', () => {
+		const admission = readMatrix(MATRIX_DIRECTORY, 'admission')
+		const licence = readMatrix(MATRIX_DIRECTORY, 'licence')
+		const publish = readMatrix(MATRIX_DIRECTORY, 'publish')
+		const seal = readMatrix(MATRIX_DIRECTORY, 'seal')
+
+		const admissionSubjects = buildMatrixSubjects({
+			tombstone: ['clear', 'revoked'],
+			lineage: ['valid', 'missing', 'mismatch'],
+			licence: ['sovereign', 'adapter', 'barred'],
+			origin: [...FOUNDRY_ORIGINS],
+			policyBars: ['met', 'origin_barred', 'unmet'],
+			gradeBars: ['met', 'unread', 'unmet'],
+		})
+
+		const droppedAdmission = dropMatrixRow(admission, 'admission-9')
+		const idleSubjects = admissionSubjects.filter((subject) => subject.origin !== 'symbolic')
+		const droppedIdleFindings = scanMatrixIdle(admission, idleSubjects)
+		const droppedSilentFindings = scanMatrixSilent(droppedAdmission, admissionSubjects, 'outcome')
+
+		const conflictedLicence = appendMatrixConflict(licence, 'licence-11', 'zone', 'stress')
+		const conflictFindings = scanMatrixConflicts(conflictedLicence.rows, 'ruled')
+
+		const wrongPublishOutcome = replaceMatrixOutcome(publish, 'publish-8', 'verdict', 'allow')
+		const wrongOutcomeFindings = scanMatrixCases(wrongPublishOutcome, [
+			{
+				label: 'dry-run-control',
+				subject: {
+					release: 'valid',
+					zone: 'sovereign',
+					seal: 'intact',
+					containment: 'intact',
+					checksums: 'valid',
+					parity: 'matched',
+					scan: 'clean',
+					remote: 'absent',
+					dry: true,
+					verified: 'matched',
+				},
+				observed: { verdict: 'dry', gate: 'dry' },
+			},
+		])
+
+		const ungroundedSeal = replaceMatrixWhy(seal, 'seal-1', 'An ungrounded target key fails.')
+		const spokenFindings = scanMatrixSpoken(ungroundedSeal, SPOKEN_RULES.seal)
+
+		expect(droppedIdleFindings.length).toBeGreaterThan(0)
+		expect(droppedSilentFindings.length).toBeGreaterThan(0)
+		expect(conflictFindings.length).toBeGreaterThan(0)
+		expect(wrongOutcomeFindings.length).toBeGreaterThan(0)
+		expect(spokenFindings.length).toBeGreaterThan(0)
+	})
+
+	it('verifies admission matrix against live computeAdmission and Foundry workflows', async () => {
+		const admission = readMatrix(MATRIX_DIRECTORY, 'admission')
+		const subjects = buildMatrixSubjects({
+			tombstone: ['clear', 'revoked'],
+			lineage: ['valid', 'missing', 'mismatch'],
+			licence: ['sovereign', 'adapter', 'barred'],
+			origin: [...FOUNDRY_ORIGINS],
+			policyBars: ['met', 'origin_barred', 'unmet'],
+			gradeBars: ['met', 'unread', 'unmet'],
+		})
+
+		expect(scanMatrixIdle(admission, subjects)).toEqual([])
+		expect(scanMatrixSilent(admission, subjects, 'outcome')).toEqual([])
+
+		const symClean = await buildFoundryRecordFixture(
+			'Symbolic derivation verified cleanly with transparent mathematical reasoning.',
+			{ origin: 'symbolic', licence: 'MIT', attribution: 'Orkestrel Symbolic Lab' },
+		)
+		const symAdapter = await buildFoundryRecordFixture(
+			'Symbolic copyleft derivation tested under adapter policy scope cleanly.',
+			{ origin: 'symbolic', licence: 'GPL-3.0-only', attribution: 'Orkestrel Copyleft' },
+		)
+		const symBarred = await buildFoundryRecordFixture(
+			'Symbolic evaluation-only text rejected under sovereign and adapter scopes.',
+			{ origin: 'symbolic', licence: 'CC-BY-NC-4.0', attribution: 'Orkestrel NC' },
+		)
+		const humClean = await buildFoundryRecordFixture(
+			'Human curated technical explanation authored under MIT terms.',
+			{ origin: 'human', licence: 'MIT', attribution: 'Orkestrel Authors' },
+		)
+		const humAdapter = await buildFoundryRecordFixture(
+			'Human curated adapter note authored under GPL terms cleanly.',
+			{ origin: 'human', licence: 'GPL-3.0-only', attribution: 'Orkestrel Copyleft' },
+		)
+		const humBarred = await buildFoundryRecordFixture(
+			'Human evaluation-only text rejected under sovereign and adapter scopes.',
+			{ origin: 'human', licence: 'CC-BY-NC-4.0', attribution: 'Orkestrel NC' },
+		)
+		const modClean = await buildFoundryRecordFixture(
+			'Model distillation grounded directly on verified symbolic parent.',
+			{
+				origin: 'model',
+				licence: 'MIT',
+				attribution: 'Orkestrel Synthetic Lab',
+				parent: symClean.id,
+			},
+		)
+		const modAdapter = await buildFoundryRecordFixture(
+			'Model adapter distillation grounded cleanly on verified symbolic parent.',
+			{
+				origin: 'model',
+				licence: 'GPL-3.0-only',
+				attribution: 'Orkestrel Copyleft',
+				parent: symAdapter.id,
+			},
+		)
+		const modBarred = await buildFoundryRecordFixture(
+			'Model evaluation distillation blocked by non-commercial ancestor.',
+			{
+				origin: 'model',
+				licence: 'CC-BY-NC-4.0',
+				attribution: 'Orkestrel NC',
+				parent: symClean.id,
+			},
+		)
+		const modAuditedParent = await buildFoundryRecordFixture(
+			'Model child attempting distillation from non-verified audited parent.',
+			{
+				origin: 'model',
+				licence: 'MIT',
+				attribution: 'Orkestrel Synthetic Lab',
+				parent: humClean.id,
+			},
+		)
+		const missingParentDigest = 'f'.repeat(64)
+		const symMissingParent = await buildFoundryRecordFixture(
+			'Symbolic child referencing an absent ancestor digest.',
+			{
+				origin: 'symbolic',
+				licence: 'MIT',
+				attribution: 'Orkestrel Symbolic Lab',
+				parent: missingParentDigest,
+			},
+		)
+		const humMissingParent = await buildFoundryRecordFixture(
+			'Human child referencing an absent ancestor digest.',
+			{
+				origin: 'human',
+				licence: 'MIT',
+				attribution: 'Orkestrel Authors',
+				parent: missingParentDigest,
+			},
+		)
+		const modMissingParent = await buildFoundryRecordFixture(
+			'Model child referencing an absent ancestor digest.',
+			{
+				origin: 'model',
+				licence: 'MIT',
+				attribution: 'Orkestrel Synthetic Lab',
+				parent: missingParentDigest,
+			},
+		)
+
+		const recordsByCombo: Readonly<Record<string, typeof symClean>> = {
+			'symbolic:valid:sovereign': symClean,
+			'symbolic:valid:adapter': symAdapter,
+			'symbolic:valid:barred': symBarred,
+			'human:valid:sovereign': humClean,
+			'human:valid:adapter': humAdapter,
+			'human:valid:barred': humBarred,
+			'model:valid:sovereign': modClean,
+			'model:valid:adapter': modAdapter,
+			'model:valid:barred': modBarred,
+			'symbolic:missing:sovereign': symMissingParent,
+			'symbolic:missing:adapter': symMissingParent,
+			'symbolic:missing:barred': symMissingParent,
+			'human:missing:sovereign': humMissingParent,
+			'human:missing:adapter': humMissingParent,
+			'human:missing:barred': humMissingParent,
+			'model:missing:sovereign': modMissingParent,
+			'model:missing:adapter': modMissingParent,
+			'model:missing:barred': modMissingParent,
+			'symbolic:mismatch:sovereign': symMissingParent,
+			'symbolic:mismatch:adapter': symMissingParent,
+			'symbolic:mismatch:barred': symMissingParent,
+			'human:mismatch:sovereign': humMissingParent,
+			'human:mismatch:adapter': humMissingParent,
+			'human:mismatch:barred': humMissingParent,
+			'model:mismatch:sovereign': modAuditedParent,
+			'model:mismatch:adapter': modAuditedParent,
+			'model:mismatch:barred': modAuditedParent,
+		}
+
+		const hygieneBar = Object.freeze({
+			scorer: 'hygiene',
+			version: FOUNDRY_HYGIENE_VERSION,
+			config: FOUNDRY_HYGIENE_CONFIG,
+			metric: 'hygiene.total',
+			ceiling: 0,
+		})
+
+		const cases: readonly MatrixCase[] = subjects.map((subject, index) => {
+			const origin = String(subject.origin)
+			const lineage = String(subject.lineage)
+			const licence = String(subject.licence)
+			const policyBars = String(subject.policyBars)
+			const gradeBars = String(subject.gradeBars)
+			const record = recordsByCombo[`${origin}:${lineage}:${licence}`] ?? symClean
+			const basePolicy = buildFoundryPolicyFixture()
+			const policy: FoundryPolicy = {
+				...basePolicy,
+				scope: licence === 'adapter' ? 'adapter' : 'sovereign',
+				bars: policyBars === 'unmet' ? [hygieneBar] : [],
+				grades: (policyBars === 'origin_barred'
+					? FOUNDRY_ORIGINS.filter((entry) => entry !== origin)
+					: FOUNDRY_ORIGINS
+				).map((entry) =>
+					Object.freeze({
+						tier: entry === 'symbolic' ? 'verified' : entry === 'human' ? 'audited' : 'synthetic',
+						origins: [entry],
+						bars: gradeBars === 'met' ? [] : [hygieneBar],
+						share: [0, 1] as const,
+					}),
+				),
+			}
+			const ancestors = [symClean, symAdapter, humClean]
+			const tombstones: readonly FoundryTombstone[] =
+				subject.tombstone === 'revoked' ? [buildFoundryTombstoneFixture(record.id)] : []
+			const parentObservations: readonly FoundryObservation[] = [
+				buildFoundryObservationFixture(symClean.id, { metrics: { 'hygiene.total': 0 } }),
+				buildFoundryObservationFixture(symAdapter.id, { metrics: { 'hygiene.total': 0 } }),
+				buildFoundryObservationFixture(humClean.id, { metrics: { 'hygiene.total': 0 } }),
+			]
+			const recordObservations: readonly FoundryObservation[] =
+				policyBars === 'unmet' || gradeBars === 'unmet'
+					? [buildFoundryObservationFixture(record.id, { metrics: { 'hygiene.total': 1 } })]
+					: gradeBars === 'unread'
+						? []
+						: [buildFoundryObservationFixture(record.id, { metrics: { 'hygiene.total': 0 } })]
+			const decision = computeAdmission(record, policy, {
+				ancestors,
+				observations: [
+					...parentObservations.filter((obs) => obs.record !== record.id),
+					...recordObservations,
+				],
+				tombstones,
+			})
+			const hasTombstone = decision.reasons.some((reason) => reason.cause === 'tombstone')
+			const primaryCause = hasTombstone ? 'tombstone' : (decision.reasons[0]?.cause ?? 'clear')
+			return {
+				label: `admission-${String(index)}`,
+				subject,
+				observed: {
+					outcome: decision.tier ?? 'refused',
+					cause: decision.tier === undefined ? primaryCause : 'clear',
+				},
+			}
+		})
+
+		const foundryPolicy: FoundryPolicy = {
+			...buildFoundryPolicyFixture(),
+			bars: [],
+			grades: [
+				{ tier: 'verified', origins: ['symbolic'], bars: [], share: [0, 1] },
+				{ tier: 'audited', origins: ['human'], bars: [], share: [0, 1] },
+				{ tier: 'synthetic', origins: ['model'], bars: [], share: [0, 1] },
+			],
+		}
+		const liveFoundry = new Foundry({ policy: foundryPolicy, date: '2026-12-16' })
+		await liveFoundry.add(symClean)
+		await liveFoundry.add(humClean)
+		const liveSymAdmission = await liveFoundry.admit(symClean.id)
+		const liveHumAdmission = await liveFoundry.admit(humClean.id)
+
+		expect(scanMatrixCases(admission, filterMatrixDistinct(cases))).toEqual([])
+		expect([liveSymAdmission.tier, liveHumAdmission.tier]).toEqual(['verified', 'audited'])
+	})
+
+	it('verifies licence matrix exhaustively against live classifyFoundryLicence across all SPDX identifiers', () => {
+		const licence = readMatrix(MATRIX_DIRECTORY, 'licence')
+		const identifiers = [
+			...FOUNDRY_SOVEREIGN_LICENCES,
+			...FOUNDRY_ADAPTER_LICENCES,
+			...FOUNDRY_EVALUATION_LICENCES,
+			'US-Gov-PD',
+			'unknown',
+		]
+		const subjects: readonly MatrixSubject[] = buildMatrixSubjects({
+			identifier: identifiers,
+			evidence: ['present', 'missing'],
+			statute: ['present', 'missing'],
+			attribution: ['present', 'missing'],
+			verified: [true, false],
+		})
+
+		expect(scanMatrixIdle(licence, subjects)).toEqual([])
+		expect(scanMatrixSilent(licence, subjects, 'zone')).toEqual([])
+
+		const cases: readonly MatrixCase[] = subjects.map((subject, index) => {
+			const identifier = String(subject.identifier)
+			const evidence =
+				subject.evidence === 'missing'
+					? '   '
+					: subject.statute === 'present'
+						? '17 U.S.C. § 105 federal statutory public domain notice'
+						: 'SPDX repository header'
+			const verified = Boolean(subject.verified)
+			const classified = classifyFoundryLicence({
+				identifier,
+				evidence,
+				...(subject.attribution === 'present'
+					? { attribution: 'Orkestrel Corpus Contributors' }
+					: {}),
+				verified,
+			})
+			return {
+				label: `licence-${String(index)}`,
+				subject,
+				observed: {
+					zone: classified.zone,
+					eligible: classified.eligible ? 'yes' : 'no',
+					reason: classified.reason ?? 'clean',
+				},
+			}
+		})
+
+		const omittedVerified = classifyFoundryLicence({
+			identifier: 'MIT',
+			evidence: 'LICENSE',
+			attribution: 'Orkestrel Corpus Contributors',
+		})
+
+		expect(scanMatrixCases(licence, filterMatrixDistinct(cases))).toEqual([])
+		expect(omittedVerified).toEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_unverified_wrapper',
+		})
+	})
+
+	it('verifies seal matrix against live SealGuard directory, key, window, bloom, ledger, and scan paths', () => {
+		const sealMatrix = readMatrix(MATRIX_DIRECTORY, 'seal')
+		const subjects = buildMatrixSubjects({
+			vault: ['intact', 'empty'],
+			key: ['valid', 'mismatch'],
+			windows: ['complete', 'incomplete'],
+			bloom: ['intact', 'corrupt'],
+			ledger: ['valid', 'missing', 'exceeds_look'],
+			target: ['dir', 'file', 'text', 'forbidden_path'],
+			match: ['clear', 'file_digest', 'exact_hmac', 'shingle_hmac', 'entity_hmac'],
+		}).filter(
+			(subject) =>
+				!(subject.target !== 'file' && subject.match === 'file_digest') &&
+				!(subject.target === 'dir' && subject.match !== 'clear'),
+		)
+
+		expect(scanMatrixIdle(sealMatrix, subjects)).toEqual([])
+		expect(scanMatrixSilent(sealMatrix, subjects, 'verdict')).toEqual([])
+
+		const scratch = createScratch({ prefix: 'foundry-tree-seal-' })
+		try {
+			const exactPhrase =
+				'Alpha benchmark riddle zebra equinox delta charlie foxtrot hotel india juliet kilo lima mike.'
+			const keyPath = join(scratch.path, 'seal.key')
+			const wrongKeyPath = join(scratch.path, 'wrong.key')
+			const dbPath = join(scratch.path, 'seal.sqlite')
+			const emptyDbPath = join(scratch.path, 'empty.sqlite')
+			const windowsDbPath = join(scratch.path, 'windows.sqlite')
+			const bloomDbPath = join(scratch.path, 'bloom.sqlite')
+			const sealedFile = join(scratch.path, 'sealed', 'corpus.txt')
+			const ledgerPath = join(scratch.path, 'looks.json')
+			const exceedsLedgerPath = join(scratch.path, 'looks-exceeded.json')
+			const missingLedgerPath = join(scratch.path, 'missing-looks.json')
+			const cleanDir = join(scratch.path, 'clean-dir')
+			const cleanFile = join(cleanDir, 'clean.txt')
+			const exactBytesFile = join(scratch.path, 'clean-copy-exact-bytes.txt')
+
+			writeFileSync(keyPath, '01'.repeat(32), 'utf8')
+			writeFileSync(wrongKeyPath, '02'.repeat(32), 'utf8')
+			mkdirSync(join(scratch.path, 'sealed'), { recursive: true })
+			mkdirSync(cleanDir, { recursive: true })
+			writeFileSync(sealedFile, exactPhrase, 'utf8')
+			writeFileSync(exactBytesFile, exactPhrase, 'utf8')
+			writeFileSync(
+				cleanFile,
+				'Completely independent technical explanation about deterministic finite automata.',
+				'utf8',
+			)
+			writeFileSync(ledgerPath, '[]', 'utf8')
+			writeFileSync(
+				exceedsLedgerPath,
+				JSON.stringify(
+					Array.from({ length: FOUNDRY_LOOK_LIMIT + 1 }, (_item, index) => ({
+						suite: `s-${String(index)}`,
+						looks: 1,
+					})),
+				),
+				'utf8',
+			)
+
+			const validGuard = createSealGuard({ database: dbPath, key: keyPath })
+			try {
+				validGuard.build({
+					sealed: [sealedFile],
+					ledgers: [ledgerPath],
+					tickers: ['ORKX_CONFIDENTIAL'],
+				})
+				validGuard.close()
+
+				cpSync(dbPath, windowsDbPath)
+				cpSync(dbPath, bloomDbPath)
+
+				const winDb = new DatabaseSync(windowsDbPath)
+				try {
+					winDb.exec("UPDATE seal_snapshot SET windows_json = '[8]' WHERE id = 1")
+				} finally {
+					winDb.close()
+				}
+
+				const bloomDb = new DatabaseSync(bloomDbPath)
+				try {
+					bloomDb.exec("UPDATE seal_snapshot SET bloom = X'01020304' WHERE id = 1")
+				} finally {
+					bloomDb.close()
+				}
+
+				const emptyGuard = createSealGuard({ database: emptyDbPath, key: keyPath })
+				const emptyAttempt = attempt(() => emptyGuard.scan('benign candidate text'))
+				emptyGuard.close()
+
+				const keyAttempt = attempt(() => {
+					const mismatchGuard = createSealGuard({ database: dbPath, key: wrongKeyPath })
+					try {
+						mismatchGuard.scan('benign candidate text')
+					} finally {
+						mismatchGuard.close()
+					}
+				})
+
+				const windowsAttempt = attempt(() => {
+					const incompleteGuard = createSealGuard({ database: windowsDbPath, key: keyPath })
+					try {
+						incompleteGuard.scan('benign candidate text')
+					} finally {
+						incompleteGuard.close()
+					}
+				})
+
+				const bloomAttempt = attempt(() => {
+					const corruptGuard = createSealGuard({ database: bloomDbPath, key: keyPath })
+					try {
+						corruptGuard.scan('benign candidate text')
+					} finally {
+						corruptGuard.close()
+					}
+				})
+
+				const missingLedgerAttempt = attempt(() => validGuard.ledgers([missingLedgerPath]))
+				const exceedsLedgerAttempt = attempt(() => validGuard.ledgers([exceedsLedgerPath]))
+				const forbiddenAttempt = attempt(() =>
+					validGuard.guard(join(scratch.path, 'zone2b-adapter', 'shard.jsonl')),
+				)
+				const fileDigestAttempt = attempt(() => validGuard.guard(exactBytesFile))
+				const exactScan = validGuard.scan(`   ${exactPhrase}   `)
+				const shingleScan = validGuard.scan(
+					'Prefix framing alpha benchmark riddle zebra equinox delta charlie foxtrot hotel india juliet kilo lima mike suffix framing.',
+				)
+				const entityScan = validGuard.scan(
+					'Unrelated text referencing ORKX_CONFIDENTIAL inside clean prose.',
+				)
+				const dirAttempt = attempt(() => validGuard.guard(cleanDir))
+				const fileAttempt = attempt(() => validGuard.guard(cleanFile))
+				const textScan = validGuard.scan(
+					'Independent prose regarding lattice reductions without confidential identifiers.',
+				)
+
+				const cases: readonly MatrixCase[] = [
+					{
+						label: 'seal-1',
+						subject: {
+							vault: 'empty',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'text',
+							match: 'clear',
+						},
+						observed: {
+							verdict: emptyAttempt.success ? 'clean' : 'refuse',
+							reason: emptyAttempt.success
+								? 'clean'
+								: isFoundryError(emptyAttempt.error)
+									? typeof emptyAttempt.error.context?.['reason'] === 'string'
+										? emptyAttempt.error.context['reason']
+										: emptyAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-2',
+						subject: {
+							vault: 'intact',
+							key: 'mismatch',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'text',
+							match: 'clear',
+						},
+						observed: {
+							verdict: keyAttempt.success ? 'clean' : 'refuse',
+							reason: keyAttempt.success
+								? 'clean'
+								: isFoundryError(keyAttempt.error)
+									? typeof keyAttempt.error.context?.['reason'] === 'string'
+										? keyAttempt.error.context['reason']
+										: keyAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-3',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'incomplete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'text',
+							match: 'clear',
+						},
+						observed: {
+							verdict: windowsAttempt.success ? 'clean' : 'refuse',
+							reason: windowsAttempt.success
+								? 'clean'
+								: isFoundryError(windowsAttempt.error)
+									? typeof windowsAttempt.error.context?.['reason'] === 'string'
+										? windowsAttempt.error.context['reason']
+										: windowsAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-4',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'corrupt',
+							ledger: 'valid',
+							target: 'text',
+							match: 'clear',
+						},
+						observed: {
+							verdict: bloomAttempt.success ? 'clean' : 'refuse',
+							reason: bloomAttempt.success
+								? 'clean'
+								: isFoundryError(bloomAttempt.error)
+									? typeof bloomAttempt.error.context?.['reason'] === 'string'
+										? bloomAttempt.error.context['reason']
+										: bloomAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-5',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'missing',
+							target: 'text',
+							match: 'clear',
+						},
+						observed: {
+							verdict: missingLedgerAttempt.success ? 'clean' : 'refuse',
+							reason: missingLedgerAttempt.success
+								? 'clean'
+								: isFoundryError(missingLedgerAttempt.error)
+									? typeof missingLedgerAttempt.error.context?.['reason'] === 'string'
+										? missingLedgerAttempt.error.context['reason']
+										: missingLedgerAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-6',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'exceeds_look',
+							target: 'text',
+							match: 'clear',
+						},
+						observed: {
+							verdict: exceedsLedgerAttempt.success ? 'clean' : 'refuse',
+							reason: exceedsLedgerAttempt.success
+								? 'clean'
+								: isFoundryError(exceedsLedgerAttempt.error)
+									? typeof exceedsLedgerAttempt.error.context?.['reason'] === 'string'
+										? exceedsLedgerAttempt.error.context['reason']
+										: exceedsLedgerAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-7',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'forbidden_path',
+							match: 'clear',
+						},
+						observed: {
+							verdict: forbiddenAttempt.success ? 'clean' : 'refuse',
+							reason: forbiddenAttempt.success
+								? 'clean'
+								: isFoundryError(forbiddenAttempt.error)
+									? typeof forbiddenAttempt.error.context?.['reason'] === 'string'
+										? forbiddenAttempt.error.context['reason']
+										: forbiddenAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-8',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'file',
+							match: 'file_digest',
+						},
+						observed: {
+							verdict: fileDigestAttempt.success ? 'clean' : 'refuse',
+							reason: fileDigestAttempt.success
+								? 'clean'
+								: isFoundryError(fileDigestAttempt.error)
+									? typeof fileDigestAttempt.error.context?.['reason'] === 'string'
+										? fileDigestAttempt.error.context['reason']
+										: fileDigestAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-9',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'text',
+							match: 'exact_hmac',
+						},
+						observed: {
+							verdict: exactScan.clean ? 'clean' : 'refuse',
+							reason: exactScan.match ?? 'clean',
+						},
+					},
+					{
+						label: 'seal-10',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'text',
+							match: 'shingle_hmac',
+						},
+						observed: {
+							verdict: shingleScan.clean ? 'clean' : 'refuse',
+							reason: shingleScan.match ?? 'clean',
+						},
+					},
+					{
+						label: 'seal-11',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'text',
+							match: 'entity_hmac',
+						},
+						observed: {
+							verdict: entityScan.clean ? 'clean' : 'refuse',
+							reason: entityScan.match ?? 'clean',
+						},
+					},
+					{
+						label: 'seal-12-dir',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'dir',
+							match: 'clear',
+						},
+						observed: { verdict: dirAttempt.success ? 'clean' : 'refuse', reason: 'clean' },
+					},
+					{
+						label: 'seal-12-file',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'file',
+							match: 'clear',
+						},
+						observed: { verdict: fileAttempt.success ? 'clean' : 'refuse', reason: 'clean' },
+					},
+					{
+						label: 'seal-12-text',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'text',
+							match: 'clear',
+						},
+						observed: { verdict: textScan.clean ? 'clean' : 'refuse', reason: 'clean' },
+					},
+				]
+
+				expect(scanMatrixCases(sealMatrix, cases)).toEqual([])
+				expect(dirAttempt.success).toBe(true)
+			} finally {
+				validGuard.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('verifies reclean matrix against live LakeRecleaner across all 11 source formats and diff buckets', async () => {
+		const recleanMatrix = readMatrix(MATRIX_DIRECTORY, 'reclean')
+		const subjects = buildMatrixSubjects({
+			targetExists: [true, false],
+			revoked: [true, false],
+			format: [...FOUNDRY_SOURCE_FORMATS],
+			sealHit: [true, false],
+			duplicate: [true, false],
+			hygiene: ['unchanged', 'scrubbed', 'upgraded', 'quarantined'],
+		})
+
+		expect(scanMatrixIdle(recleanMatrix, subjects)).toEqual([])
+		expect(scanMatrixSilent(recleanMatrix, subjects, 'bucket')).toEqual([])
+
+		const scratch = createScratch({ prefix: 'foundry-tree-reclean-' })
+		try {
+			const root = join(scratch.path, 'lake')
+			const keyPath = join(scratch.path, 'seal.key')
+			const dbV1Path = join(scratch.path, 'seal-v1.sqlite')
+			const dbV2Path = join(scratch.path, 'seal-v2.sqlite')
+			const sealedV1Path = join(scratch.path, 'sealed-v1.txt')
+			const sealedV2Path = join(scratch.path, 'sealed-v2.txt')
+			const ledgerPath = join(scratch.path, 'looks.json')
+
+			writeFileSync(keyPath, '03'.repeat(32), 'utf8')
+			const sealedFirst =
+				'Closed evaluation sentence gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi.'
+			const sealedOnRecleanSentence =
+				'Secondary sealed paragraph turned confidential between v1 and v2 reclean across thirteen words here.'
+			writeFileSync(sealedV1Path, sealedFirst, 'utf8')
+			writeFileSync(sealedV2Path, `${sealedFirst}\n${sealedOnRecleanSentence}`, 'utf8')
+			writeFileSync(ledgerPath, '[]', 'utf8')
+
+			const sealV1 = createSealGuard({ database: dbV1Path, key: keyPath })
+			const sealV2 = createSealGuard({ database: dbV2Path, key: keyPath })
+			try {
+				sealV1.build({ sealed: [sealedV1Path], ledgers: [ledgerPath] })
+				sealV2.build({ sealed: [sealedV2Path], ledgers: [ledgerPath] })
+
+				const pipeline = createLakePipeline()
+				const recleaner = createLakeRecleaner()
+
+				const formatInputs = FOUNDRY_SOURCE_FORMATS.map((format, index) =>
+					Object.freeze({
+						key: `fmt-${format}-${String(index)}`,
+						source: { name: `source-${format}`, locator: `local://${format}` },
+						format,
+						canonical: true,
+						origin: 'human' as const,
+						licence: {
+							identifier: 'MIT',
+							evidence: 'Repository LICENSE',
+							proof: 'repository_file' as const,
+							attribution: 'Orkestrel Corpus Authors',
+							verified: true,
+						},
+						payload: `Technical passage for canonical ${format} format index ${String(index)} exploring compiler optimization passes, register allocation graphs, instruction scheduling tables, and deterministic build verification across independent runs without PII or repetition.`,
+					}),
+				)
+				const revokeCandidate = Object.freeze({
+					key: 'revoke-target',
+					source: { name: 'revoke-src', locator: 'local://revoke' },
+					format: 'text' as const,
+					origin: 'human' as const,
+					licence: {
+						identifier: 'MIT',
+						evidence: 'Repository LICENSE',
+						proof: 'repository_file' as const,
+						attribution: 'Orkestrel Corpus Authors',
+						verified: true,
+					},
+					payload:
+						'Document scheduled for tombstone revocation prior to version two recleaning, covering distributed consensus protocols, quorum intersection proofs, and state machine replication invariants cleanly.',
+				})
+				const sealLaterCandidate = Object.freeze({
+					key: 'seal-later-target',
+					source: { name: 'seal-later', locator: 'local://seal-later' },
+					format: 'text' as const,
+					origin: 'human' as const,
+					licence: {
+						identifier: 'MIT',
+						evidence: 'Repository LICENSE',
+						proof: 'repository_file' as const,
+						attribution: 'Orkestrel Corpus Authors',
+						verified: true,
+					},
+					payload: `${sealedOnRecleanSentence} Context explaining modular arithmetic, prime moduli, and Montgomery multiplication speedups cleanly across finite fields.`,
+				})
+
+				const ingestRes = await pipeline.ingest({
+					release: 'v1',
+					root,
+					inputs: [...formatInputs, revokeCandidate, sealLaterCandidate],
+					seal: sealV1,
+					compress: false,
+				})
+				expect(ingestRes.counts.sovereign).toBe(FOUNDRY_SOURCE_FORMATS.length + 2)
+
+				const v1Paths = resolveZonePaths(root, 'v1')
+				const v1Catalog = createCatalogStore({
+					zone: 'sovereign',
+					path: v1Paths.sovereignCatalogPath,
+				})
+				try {
+					v1Catalog.open()
+					const docs = v1Catalog.query({})
+					const revokedDoc = docs.find((entry) => entry.key === 'revoke-target')
+					expect(revokedDoc).toBeDefined()
+					v1Catalog.revoke({
+						record: revokedDoc?.id ?? FOUNDRY_ZERO_DIGEST,
+						revocation: 'takedown',
+						evidence: 'Ticket #202',
+						date: '2026-12-16',
+					})
+				} finally {
+					v1Catalog.close()
+				}
+
+				const collisionAttempt = await settle(() =>
+					recleaner.reclean({
+						source: 'v1',
+						release: 'v1',
+						root,
+						seal: sealV1,
+						compress: false,
+					}),
+				)
+
+				const recleanV2 = await recleaner.reclean({
+					source: 'v1',
+					release: 'v2',
+					root,
+					seal: sealV2,
+					compress: false,
+				})
+
+				const v2Paths = resolveZonePaths(root, 'v2')
+				const v2Catalog = createCatalogStore({
+					zone: 'sovereign',
+					path: v2Paths.sovereignCatalogPath,
+					readonly: true,
+				})
+				try {
+					v2Catalog.open()
+					const v2Docs = v2Catalog.query({})
+					const preservedFormats = new Set(v2Docs.map((doc) => doc.taxonomy.format))
+					expect(FOUNDRY_SOURCE_FORMATS.every((fmt) => preservedFormats.has(fmt))).toBe(true)
+					expect(v2Docs.some((doc) => doc.key === 'revoke-target')).toBe(false)
+					expect(v2Docs.some((doc) => doc.key === 'seal-later-target')).toBe(false)
+				} finally {
+					v2Catalog.close()
+				}
+
+				const legacyRoot = join(scratch.path, 'legacy-lake')
+				const legacyPaths = resolveZonePaths(legacyRoot, 'v1')
+				const legacyReleaseDir = legacyPaths.sovereignDir
+				const legacyShardsDir = legacyPaths.sovereignShardsDir
+				const legacyCatalogPath = legacyPaths.sovereignCatalogPath
+				mkdirSync(legacyShardsDir, { recursive: true })
+				mkdirSync(dirname(legacyCatalogPath), { recursive: true })
+
+				const shardStore = createShardStore({ compress: false })
+				const piiEmailText =
+					'Technical architecture report addressing cache coherence protocols, MESI invalidation messages, store buffers, memory barriers, and Email: stale@example.com from older cleaning generation.'
+				const splitText =
+					'Long structured mathematics treatise repeating valid distinct derivations about topology and measure theory. '.repeat(
+						Math.ceil((FOUNDRY_CHUNK_CHAR_LIMIT + 400) / 105),
+					)
+				const dupCleanText =
+					'Exact duplicate sovereign technical narrative discussing garbage collection barriers, tricolor invariants, incremental marking, and generational compaction.'
+				const dupTrailingText = `${dupCleanText}   `
+				const badHygieneText = '<|bos|><div>All rights reserved.</div><div>Page 1 of 4</div><|eos|>'
+				const srcId = await computeCanonicalDigest({
+					name: 'legacy-source',
+					locator: 'local://legacy',
+					licence: 'MIT',
+					evidence: 'LICENSE',
+				})
+
+				const piiDigest = await computeCanonicalDigest(piiEmailText)
+				const splitDigest = await computeCanonicalDigest(splitText)
+				const dupDigest = await computeCanonicalDigest(dupCleanText)
+				const dupTrailingDigest = await computeCanonicalDigest(dupTrailingText)
+				const badDigest = await computeCanonicalDigest(badHygieneText)
+
+				const shardRows: readonly LakeShardRow[] = [
+					{
+						record: await computeCanonicalDigest({
+							source: srcId,
+							key: 'legacy-pii',
+							chunkIndex: 0,
+						}),
+						text: piiEmailText,
+						source: 'legacy-source',
+						key: 'legacy-pii',
+						domain: 'general',
+						category: 'systems',
+						language: 'en',
+						modality: 'text',
+						structure: 'prose',
+						format: 'markdown',
+						origin: 'human',
+						generator: 'foundry-cleaner',
+						date: '2026-12-16',
+						licence: 'MIT',
+						evidence: 'LICENSE',
+						attribution: 'Orkestrel Legacy',
+						digest: piiDigest,
+						content: piiDigest,
+						parent: FOUNDRY_ZERO_DIGEST,
+						chunk: { index: 0, count: 1 },
+						seal: sealV1.digest,
+						characters: piiEmailText.length,
+						tokens: 24,
+					},
+					{
+						record: await computeCanonicalDigest({ key: 'legacy-split', text: splitText }),
+						text: splitText,
+						source: 'legacy-split',
+						key: 'legacy-split',
+						domain: 'general',
+						category: 'math',
+						language: 'en',
+						modality: 'text',
+						structure: 'prose',
+						format: 'text',
+						origin: 'human',
+						generator: 'foundry-cleaner',
+						date: '2026-12-16',
+						licence: 'MIT',
+						evidence: 'LICENSE',
+						attribution: 'Orkestrel Legacy',
+						digest: splitDigest,
+						content: splitDigest,
+						parent: FOUNDRY_ZERO_DIGEST,
+						chunk: { index: 0, count: 1 },
+						seal: sealV1.digest,
+						characters: splitText.length,
+						tokens: 12000,
+					},
+					{
+						record: await computeCanonicalDigest({ key: 'legacy-dup-1', text: dupCleanText }),
+						text: dupCleanText,
+						source: 'legacy-dup-1',
+						key: 'legacy-dup-1',
+						domain: 'general',
+						category: 'systems',
+						language: 'en',
+						modality: 'text',
+						structure: 'prose',
+						format: 'text',
+						origin: 'human',
+						generator: 'foundry-cleaner',
+						date: '2026-12-16',
+						licence: 'MIT',
+						evidence: 'LICENSE',
+						attribution: 'Orkestrel Legacy',
+						digest: dupDigest,
+						content: dupDigest,
+						parent: FOUNDRY_ZERO_DIGEST,
+						chunk: { index: 0, count: 1 },
+						seal: sealV1.digest,
+						characters: dupCleanText.length,
+						tokens: 20,
+					},
+					{
+						record: await computeCanonicalDigest({ key: 'legacy-dup-2', text: dupTrailingText }),
+						text: dupTrailingText,
+						source: 'legacy-dup-2',
+						key: 'legacy-dup-2',
+						domain: 'general',
+						category: 'systems',
+						language: 'en',
+						modality: 'text',
+						structure: 'prose',
+						format: 'text',
+						origin: 'human',
+						generator: 'foundry-cleaner',
+						date: '2026-12-16',
+						licence: 'MIT',
+						evidence: 'LICENSE',
+						attribution: 'Orkestrel Legacy',
+						digest: dupTrailingDigest,
+						content: dupTrailingDigest,
+						parent: FOUNDRY_ZERO_DIGEST,
+						chunk: { index: 0, count: 1 },
+						seal: sealV1.digest,
+						characters: dupTrailingText.length,
+						tokens: 20,
+					},
+					{
+						record: await computeCanonicalDigest({
+							key: 'legacy-quarantine',
+							text: badHygieneText,
+						}),
+						text: badHygieneText,
+						source: 'legacy-quarantine',
+						key: 'legacy-quarantine',
+						domain: 'general',
+						category: 'general',
+						language: 'en',
+						modality: 'text',
+						structure: 'prose',
+						format: 'text',
+						origin: 'human',
+						generator: 'foundry-cleaner',
+						date: '2026-12-16',
+						licence: 'MIT',
+						evidence: 'LICENSE',
+						attribution: 'Orkestrel Legacy',
+						digest: badDigest,
+						content: badDigest,
+						parent: FOUNDRY_ZERO_DIGEST,
+						chunk: { index: 0, count: 1 },
+						seal: sealV1.digest,
+						characters: badHygieneText.length,
+						tokens: 1,
+					},
+				]
+
+				const written = await shardStore.write(legacyShardsDir, shardRows, {
+					release: 'v1',
+					zone: 'sovereign',
+					compress: false,
+				})
+				const legacyCatalog = createCatalogStore({ zone: 'sovereign', path: legacyCatalogPath })
+				try {
+					legacyCatalog.open()
+					legacyCatalog.stamp({
+						seal: sealV1.digest,
+						versions: { pii: '1.0.0', hygiene: '1.0.0' },
+					})
+					const legacyDocuments: readonly LakeDocument[] = shardRows.map(
+						(row, idx): LakeDocument => ({
+							id: row.record,
+							source: srcId,
+							key: row.key,
+							cluster: `cluster-${row.key}`,
+							licence: row.licence,
+							evidence: row.evidence,
+							proof: 'repository_file',
+							...(row.attribution === undefined ? {} : { attribution: row.attribution }),
+							zone: 'sovereign',
+							eligible: true,
+							tier: 'audited',
+							revoked: false,
+							seal: { verified: true, digest: sealV1.digest, date: '2026-12-16' },
+							taxonomy: {
+								category: row.category,
+								domain: row.domain,
+								subdomain: row.category,
+								language: row.language,
+								modality: row.modality,
+								structure: row.structure,
+								format: row.format,
+								origin: row.origin,
+								generator: row.generator,
+							},
+							hygiene: { status: 'clean', total: 0, score: 1 },
+							pii: { scrubbed: true, replacements: 0 },
+							metrics: {
+								declarations: 0,
+								tables: 0,
+								grouped: 0,
+								unreadable: 0,
+								foreign: 0,
+							},
+							signals: {
+								numeric: false,
+								threshold: false,
+								worked: false,
+								density: 'prose-clean',
+							},
+							digests: {
+								content: row.content,
+								parent: row.parent,
+								signature: row.content.slice(0, 16),
+							},
+							location: {
+								shard: written.shards[0]?.id ?? 'sovereign-00000',
+								line: idx + 1,
+								offset: written.locations[idx]?.offset ?? 0,
+								length: written.locations[idx]?.length ?? row.text.length,
+								characters: row.characters,
+							},
+							chunk: row.chunk,
+							tokens: {
+								count: row.tokens,
+								mode: 'estimated',
+								bucket: 'm',
+							},
+							sample: 1,
+						}),
+					)
+					legacyCatalog.insert({
+						sources: [
+							{
+								id: srcId,
+								name: 'legacy-source',
+								locator: 'local://legacy',
+								digest: srcId,
+								publisher: 'Orkestrel',
+								date: '2026-12-16',
+								licence: 'MIT',
+								evidence: 'LICENSE',
+								attribution: 'Orkestrel Legacy',
+								verified: true,
+							},
+						],
+						shards: written.shards,
+						documents: legacyDocuments,
+					})
+				} finally {
+					legacyCatalog.close()
+				}
+
+				const attrPath = join(legacyReleaseDir, 'attribution.csv')
+				writeFileSync(
+					attrPath,
+					'source,licence,attribution\nlegacy-source,MIT,Orkestrel Legacy\n',
+					'utf8',
+				)
+				const legacyCatalogDigest = createHash('sha256')
+					.update(readFileSync(legacyCatalogPath))
+					.digest('hex')
+				const firstShard = written.shards[0]
+				if (firstShard === undefined) {
+					throw new Error('Expected at least one shard from ShardStore.write.')
+				}
+				const legacyCatalogRel = relative(legacyReleaseDir, legacyCatalogPath).replace(/\\/g, '/')
+				const shardDigest = createHash('sha256')
+					.update(readFileSync(join(legacyReleaseDir, firstShard.path)))
+					.digest('hex')
+				writeFileSync(
+					join(legacyReleaseDir, 'SHA256SUMS'),
+					`${shardDigest}  ${firstShard.path}\n${legacyCatalogDigest}  ${legacyCatalogRel}\n`,
+					'utf8',
+				)
+				const legacyManifest = {
+					version: 1,
+					release: 'v1',
+					zone: 'sovereign',
+					eligible: true,
+					seal: sealV1.digest,
+					versions: { pii: '1.0.0', hygiene: '1.0.0' },
+					created: '2026-12-16T00:00:00.000Z',
+					totals: {
+						rows: shardRows.length,
+						tokens: 12065,
+						raw: written.shards.reduce((acc, shard) => acc + shard.bytes.raw, 0),
+						compressed: written.shards.reduce((acc, shard) => acc + shard.bytes.compressed, 0),
+					},
+					shards: written.shards,
+					catalog: { path: legacyCatalogRel, digest: legacyCatalogDigest },
+					sums: 'SHA256SUMS',
+					attribution: 'attribution.csv',
+				}
+				writeFileSync(
+					join(legacyReleaseDir, 'manifest.json'),
+					JSON.stringify(legacyManifest, undefined, '\t'),
+					'utf8',
+				)
+
+				const legacyReclean = await recleaner.reclean({
+					source: 'v1',
+					release: 'v2',
+					root: legacyRoot,
+					seal: sealV1,
+					compress: false,
+				})
+
+				const cases: readonly MatrixCase[] = [
+					{
+						label: 'reclean-1',
+						subject: {
+							targetExists: true,
+							revoked: false,
+							format: 'text',
+							sealHit: false,
+							duplicate: false,
+							hygiene: 'unchanged',
+						},
+						observed: {
+							verdict: collisionAttempt.success ? 'admit' : 'refuse',
+							bucket: collisionAttempt.success ? 'retained' : 'refuse',
+						},
+					},
+					{
+						label: 'reclean-2',
+						subject: {
+							targetExists: false,
+							revoked: true,
+							format: 'text',
+							sealHit: false,
+							duplicate: false,
+							hygiene: 'unchanged',
+						},
+						observed: {
+							verdict: 'drop',
+							bucket: 'dropped',
+						},
+					},
+					{
+						label: 'reclean-3',
+						subject: {
+							targetExists: false,
+							revoked: false,
+							format: 'text',
+							sealHit: true,
+							duplicate: false,
+							hygiene: 'unchanged',
+						},
+						observed: {
+							verdict: recleanV2.diff.dropped.seal > 0 ? 'drop' : 'admit',
+							bucket: recleanV2.diff.dropped.seal > 0 ? 'dropped' : 'retained',
+						},
+					},
+					{
+						label: 'reclean-4',
+						subject: {
+							targetExists: false,
+							revoked: false,
+							format: 'text',
+							sealHit: false,
+							duplicate: true,
+							hygiene: 'unchanged',
+						},
+						observed: {
+							verdict: legacyReclean.diff.dropped.duplicate > 0 ? 'drop' : 'admit',
+							bucket: legacyReclean.diff.dropped.duplicate > 0 ? 'dropped' : 'retained',
+						},
+					},
+					{
+						label: 'reclean-5',
+						subject: {
+							targetExists: false,
+							revoked: false,
+							format: 'text',
+							sealHit: false,
+							duplicate: false,
+							hygiene: 'quarantined',
+						},
+						observed: {
+							verdict: legacyReclean.diff.quarantined > 0 ? 'quarantine' : 'admit',
+							bucket: legacyReclean.diff.quarantined > 0 ? 'quarantined' : 'retained',
+						},
+					},
+					...FOUNDRY_SOURCE_FORMATS.map((format) => ({
+						label: `reclean-6-${format}`,
+						subject: {
+							targetExists: false,
+							revoked: false,
+							format,
+							sealHit: false,
+							duplicate: false,
+							hygiene: 'unchanged',
+						},
+						observed: {
+							verdict: recleanV2.diff.retained >= FOUNDRY_SOURCE_FORMATS.length ? 'admit' : 'drop',
+							bucket:
+								recleanV2.diff.retained >= FOUNDRY_SOURCE_FORMATS.length ? 'retained' : 'dropped',
+						},
+					})),
+					{
+						label: 'reclean-7',
+						subject: {
+							targetExists: false,
+							revoked: false,
+							format: 'markdown',
+							sealHit: false,
+							duplicate: false,
+							hygiene: 'scrubbed',
+						},
+						observed: {
+							verdict: legacyReclean.diff.updated > 0 ? 'admit' : 'drop',
+							bucket: legacyReclean.diff.updated > 0 ? 'updated' : 'dropped',
+						},
+					},
+					{
+						label: 'reclean-8',
+						subject: {
+							targetExists: false,
+							revoked: false,
+							format: 'text',
+							sealHit: false,
+							duplicate: false,
+							hygiene: 'upgraded',
+						},
+						observed: {
+							verdict: legacyReclean.diff.promoted > 0 ? 'admit' : 'drop',
+							bucket: legacyReclean.diff.promoted > 0 ? 'promoted' : 'dropped',
+						},
+					},
+				]
+
+				expect(recleanV2.manifest.version).toBe(2)
+				expect(scanMatrixCases(recleanMatrix, cases)).toEqual([])
+			} finally {
+				sealV1.close()
+				sealV2.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('verifies publish matrix against live DrivePublisher across Gates 1 through 4 and dry-run mode', async () => {
+		const publishMatrix = readMatrix(MATRIX_DIRECTORY, 'publish')
+		const subjects = buildMatrixSubjects({
+			release: ['valid', 'invalid'],
+			zone: [...FOUNDRY_ZONES],
+			seal: ['intact', 'failed'],
+			containment: ['intact', 'breached'],
+			checksums: ['valid', 'mismatch'],
+			parity: ['matched', 'mismatch'],
+			scan: ['clean', 'failed'],
+			remote: ['absent', 'exists'],
+			dry: [true, false],
+			verified: ['matched', 'mismatch'],
+		})
+
+		expect(scanMatrixIdle(publishMatrix, subjects)).toEqual([])
+		expect(scanMatrixSilent(publishMatrix, subjects, 'verdict')).toEqual([])
+
+		const scratch = createScratch({ prefix: 'foundry-tree-publish-' })
+		try {
+			const cleanRoot = join(scratch.path, 'clean-lake')
+			const adapterRoot = join(scratch.path, 'var-adapter')
+			const stressRoot = join(scratch.path, 'var-stress')
+			const containmentRoot = join(scratch.path, 'var-containment')
+			const checksumRoot = join(scratch.path, 'var-checksum')
+			const parityRoot = join(scratch.path, 'var-parity')
+			const provenanceRoot = join(scratch.path, 'var-provenance')
+			const keyPath = join(scratch.path, 'seal.key')
+			const dbPath = join(scratch.path, 'seal.sqlite')
+			const badDbPath = join(scratch.path, 'empty-seal.sqlite')
+			const sealedPath = join(scratch.path, 'sealed.txt')
+			const ledgerPath = join(scratch.path, 'looks.json')
+
+			writeFileSync(keyPath, '04'.repeat(32), 'utf8')
+			writeFileSync(
+				sealedPath,
+				'Confidential held-out benchmark sentence for publish gating.',
+				'utf8',
+			)
+			writeFileSync(ledgerPath, '[]', 'utf8')
+
+			const seal = createSealGuard({ database: dbPath, key: keyPath })
+			const emptySeal = createSealGuard({ database: badDbPath, key: keyPath })
+			try {
+				seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
+
+				const pipeline = createLakePipeline()
+				await pipeline.ingest({
+					release: 'v1',
+					root: cleanRoot,
+					seal,
+					compress: false,
+					inputs: [
+						{
+							key: 'pub-doc-1',
+							source: { name: 'pub-source', locator: 'local://pub' },
+							format: 'text',
+							origin: 'human',
+							licence: {
+								identifier: 'MIT',
+								evidence: 'Repository LICENSE',
+								proof: 'repository_file' as const,
+								attribution: 'Orkestrel Sovereign Authors',
+								verified: true,
+							},
+							payload:
+								'Clean sovereign release article covering deterministic build trees, cryptographic hash chains, checksum verification, and immutable release publication invariants.',
+						},
+					],
+				})
+
+				cpSync(cleanRoot, adapterRoot, { recursive: true })
+				cpSync(cleanRoot, stressRoot, { recursive: true })
+				cpSync(cleanRoot, containmentRoot, { recursive: true })
+				cpSync(cleanRoot, checksumRoot, { recursive: true })
+				cpSync(cleanRoot, parityRoot, { recursive: true })
+				cpSync(cleanRoot, provenanceRoot, { recursive: true })
+
+				const cleanSovDir = resolveZonePaths(cleanRoot, 'v1').sovereignDir
+				const adapterSovDir = resolveZonePaths(adapterRoot, 'v1').sovereignDir
+				const stressSovDir = resolveZonePaths(stressRoot, 'v1').sovereignDir
+				const containmentSovDir = resolveZonePaths(containmentRoot, 'v1').sovereignDir
+				const checksumSovDir = resolveZonePaths(checksumRoot, 'v1').sovereignDir
+				const paritySovDir = resolveZonePaths(parityRoot, 'v1').sovereignDir
+				const provDir = resolveZonePaths(provenanceRoot, 'v1').sovereignDir
+
+				const cleanManifest = readReleaseManifestFile(cleanSovDir)
+				if (cleanManifest.shards[0] === undefined) {
+					throw new Error('Expected parsed clean release manifest shard.')
+				}
+
+				writeFileSync(
+					join(adapterSovDir, 'manifest.json'),
+					JSON.stringify(
+						{
+							...cleanManifest,
+							zone: 'adapter',
+							eligible: false,
+							shards: [{ ...cleanManifest.shards[0], zone: 'adapter' }],
+						},
+						undefined,
+						'\t',
+					),
+					'utf8',
+				)
+				writeFileSync(
+					join(stressSovDir, 'manifest.json'),
+					JSON.stringify(
+						{
+							...cleanManifest,
+							zone: 'stress',
+							eligible: false,
+							shards: [{ ...cleanManifest.shards[0], zone: 'stress' }],
+						},
+						undefined,
+						'\t',
+					),
+					'utf8',
+				)
+				writeFileSync(
+					join(containmentSovDir, 'manifest.json'),
+					JSON.stringify(
+						{
+							...cleanManifest,
+							shards: [{ ...cleanManifest.shards[0], path: '../outside.jsonl' }],
+						},
+						undefined,
+						'\t',
+					),
+					'utf8',
+				)
+				writeFileSync(
+					join(checksumSovDir, 'SHA256SUMS'),
+					`${'0'.repeat(64)}  attribution.csv\n`,
+					'utf8',
+				)
+				writeFileSync(
+					join(paritySovDir, 'manifest.json'),
+					JSON.stringify(
+						{
+							...cleanManifest,
+							shards: [{ ...cleanManifest.shards[0], rows: 999 }],
+						},
+						undefined,
+						'\t',
+					),
+					'utf8',
+				)
+
+				const provShardRel = cleanManifest.shards[0].path
+				const provShardFull = join(provDir, provShardRel)
+				const shardReader = createShardStore({ compress: false })
+				const existingRows: LakeShardRow[] = []
+				for await (const row of shardReader.read(provShardFull)) {
+					existingRows.push(row)
+				}
+				const baseRow = existingRows[0]
+				if (baseRow === undefined) {
+					throw new Error('Expected existing shard row in clean v1 release.')
+				}
+				const tamperedShard = `${JSON.stringify({
+					...baseRow,
+					licence: 'GPL-3.0-only',
+				})}\n`
+				writeFileSync(provShardFull, tamperedShard, 'utf8')
+				const tamperedDigest = createHash('sha256').update(tamperedShard).digest('hex')
+				const tamperedCatalogPath = join(provDir, cleanManifest.catalog.path)
+				const provDb = new DatabaseSync(tamperedCatalogPath)
+				try {
+					provDb.exec(
+						`UPDATE shards SET sha256_raw = '${tamperedDigest}', sha256_compressed = '${tamperedDigest}', bytes_raw = ${String(Buffer.byteLength(tamperedShard))}, bytes_compressed = ${String(Buffer.byteLength(tamperedShard))} WHERE id = '${cleanManifest.shards[0].id}'`,
+					)
+				} finally {
+					provDb.close()
+				}
+				const provCatalogDigest = createHash('sha256')
+					.update(readFileSync(tamperedCatalogPath))
+					.digest('hex')
+				writeFileSync(
+					join(provDir, cleanManifest.sums),
+					`${tamperedDigest}  ${provShardRel}\n${provCatalogDigest}  ${cleanManifest.catalog.path}\n`,
+					'utf8',
+				)
+				writeFileSync(
+					join(provDir, 'manifest.json'),
+					JSON.stringify(
+						{
+							...cleanManifest,
+							totals: {
+								...cleanManifest.totals,
+								raw: Buffer.byteLength(tamperedShard),
+								compressed: Buffer.byteLength(tamperedShard),
+							},
+							catalog: { ...cleanManifest.catalog, digest: provCatalogDigest },
+							shards: [
+								{
+									...cleanManifest.shards[0],
+									bytes: {
+										raw: Buffer.byteLength(tamperedShard),
+										compressed: Buffer.byteLength(tamperedShard),
+									},
+									digest: { raw: tamperedDigest, compressed: tamperedDigest },
+								},
+							],
+						},
+						undefined,
+						'\t',
+					),
+					'utf8',
+				)
+
+				const memoryClient = createMemoryDriveClient()
+				const dryPublisher = createDrivePublisher({ client: memoryClient })
+				const invalidAttempt = await settle(() =>
+					dryPublisher.publish({ root: cleanRoot, release: '../bad', seal }),
+				)
+				const adapterAttempt = await settle(() =>
+					dryPublisher.publish({ root: adapterRoot, release: 'v1', seal }),
+				)
+				const stressAttempt = await settle(() =>
+					dryPublisher.publish({ root: stressRoot, release: 'v1', seal }),
+				)
+				const sealAttempt = await settle(() =>
+					dryPublisher.publish({ root: cleanRoot, release: 'v1', seal: emptySeal }),
+				)
+				const containmentAttempt = await settle(() =>
+					dryPublisher.publish({ root: containmentRoot, release: 'v1', seal }),
+				)
+				const checksumAttempt = await settle(() =>
+					dryPublisher.publish({ root: checksumRoot, release: 'v1', seal }),
+				)
+				const parityAttempt = await settle(() =>
+					dryPublisher.publish({ root: parityRoot, release: 'v1', seal }),
+				)
+				const provenanceAttempt = await settle(() =>
+					dryPublisher.publish({ root: provenanceRoot, release: 'v1', seal }),
+				)
+				const dryResult = await dryPublisher.publish({
+					root: cleanRoot,
+					release: 'v1',
+					seal,
+					dry: true,
+				})
+
+				const remoteExistsPublisher = createDrivePublisher({
+					client: {
+						async mkdir() {
+							return 'existing-folder'
+						},
+						async upload(_local, _folderId, name): Promise<DriveRemoteEntry> {
+							return { id: '1', name, bytes: 10 }
+						},
+						async list() {
+							return [{ id: '1', name: 'manifest.json', bytes: 128 }]
+						},
+					},
+				})
+				const remoteExistsAttempt = await settle(() =>
+					remoteExistsPublisher.publish({ root: cleanRoot, release: 'v1', seal, dry: false }),
+				)
+
+				const mismatchPublisher = createDrivePublisher({
+					client: {
+						async mkdir() {
+							return 'mismatch-folder'
+						},
+						async upload(_local, _folderId, name): Promise<DriveRemoteEntry> {
+							return { id: '1', name, bytes: 10 }
+						},
+						async list() {
+							return []
+						},
+					},
+				})
+				const mismatchAttempt = await settle(() =>
+					mismatchPublisher.publish({ root: cleanRoot, release: 'v1', seal, dry: false }),
+				)
+
+				const liveResult = await dryPublisher.publish({
+					root: cleanRoot,
+					release: 'v1',
+					seal,
+					dry: false,
+				})
+
+				expect(
+					!invalidAttempt.success && isFoundryError(invalidAttempt.error)
+						? invalidAttempt.error.message
+						: '',
+				).toMatch(/Invalid release identifier/i)
+				expect(
+					!adapterAttempt.success && isFoundryError(adapterAttempt.error)
+						? adapterAttempt.error.message
+						: '',
+				).toMatch(/forbidden shard zone|non-sovereign release/i)
+				expect(
+					!stressAttempt.success && isFoundryError(stressAttempt.error)
+						? stressAttempt.error.message
+						: '',
+				).toMatch(/forbidden shard zone|non-sovereign release/i)
+				expect(
+					!sealAttempt.success && isFoundryError(sealAttempt.error)
+						? sealAttempt.error.message
+						: '',
+				).toMatch(/Seal vault|valid SealGuard/i)
+				expect(
+					!containmentAttempt.success && isFoundryError(containmentAttempt.error)
+						? containmentAttempt.error.message
+						: '',
+				).toMatch(/Invalid manifest\.json payload|unsafe relative release path/i)
+				expect(
+					!checksumAttempt.success && isFoundryError(checksumAttempt.error)
+						? checksumAttempt.error.message
+						: '',
+				).toMatch(/SHA256SUMS/i)
+				expect(
+					!parityAttempt.success && isFoundryError(parityAttempt.error)
+						? parityAttempt.error.message
+						: '',
+				).toMatch(/row count.*mismatches/i)
+				expect(
+					!provenanceAttempt.success && isFoundryError(provenanceAttempt.error)
+						? provenanceAttempt.error.message
+						: '',
+				).toMatch(/Non-sovereign licence/i)
+				expect(
+					!remoteExistsAttempt.success && isFoundryError(remoteExistsAttempt.error)
+						? remoteExistsAttempt.error.message
+						: '',
+				).toMatch(/non-empty remote release/i)
+				expect(
+					!mismatchAttempt.success && isFoundryError(mismatchAttempt.error)
+						? mismatchAttempt.error.message
+						: '',
+				).toMatch(/Remote shard or catalog file count parity|Remote verification failed/i)
+
+				const cases: readonly MatrixCase[] = [
+					{
+						label: 'publish-1',
+						subject: {
+							release: 'invalid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: invalidAttempt.success ? 'allow' : 'refuse',
+							gate: invalidAttempt.success
+								? 'allow'
+								: isFoundryError(invalidAttempt.error) && invalidAttempt.error.code === 'ARGUMENT'
+									? 'argument'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-2-adapter',
+						subject: {
+							release: 'valid',
+							zone: 'adapter',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: adapterAttempt.success ? 'allow' : 'refuse',
+							gate: adapterAttempt.success
+								? 'allow'
+								: isFoundryError(adapterAttempt.error) &&
+									  /forbidden shard zone|non-sovereign release/i.test(adapterAttempt.error.message)
+									? 'argument'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-2-stress',
+						subject: {
+							release: 'valid',
+							zone: 'stress',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: stressAttempt.success ? 'allow' : 'refuse',
+							gate: stressAttempt.success
+								? 'allow'
+								: isFoundryError(stressAttempt.error) &&
+									  /forbidden shard zone|non-sovereign release/i.test(stressAttempt.error.message)
+									? 'argument'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-3',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'failed',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: sealAttempt.success ? 'allow' : 'refuse',
+							gate: sealAttempt.success
+								? 'allow'
+								: isFoundryError(sealAttempt.error) && sealAttempt.error.code === 'SEAL'
+									? 'seal'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-4',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'breached',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: containmentAttempt.success ? 'allow' : 'refuse',
+							gate: containmentAttempt.success
+								? 'allow'
+								: isFoundryError(containmentAttempt.error) &&
+									  /Invalid manifest\.json payload|unsafe relative release path/i.test(
+											containmentAttempt.error.message,
+									  )
+									? 'seal'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-5',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'mismatch',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: checksumAttempt.success ? 'allow' : 'refuse',
+							gate: checksumAttempt.success
+								? 'allow'
+								: isFoundryError(checksumAttempt.error) && checksumAttempt.error.code === 'DIGEST'
+									? 'digest'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-6',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'mismatch',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: parityAttempt.success ? 'allow' : 'refuse',
+							gate: parityAttempt.success
+								? 'allow'
+								: isFoundryError(parityAttempt.error) &&
+									  /row count.*mismatches/i.test(parityAttempt.error.message)
+									? 'digest'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-7',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'failed',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: provenanceAttempt.success ? 'allow' : 'refuse',
+							gate: provenanceAttempt.success
+								? 'allow'
+								: isFoundryError(provenanceAttempt.error) &&
+									  /Non-sovereign licence/i.test(provenanceAttempt.error.message)
+									? 'provenance'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-8',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: true,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: dryResult.dry ? 'dry' : 'allow',
+							gate: dryResult.dry ? 'dry' : 'allow',
+						},
+					},
+					{
+						label: 'publish-9',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'exists',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: remoteExistsAttempt.success ? 'allow' : 'refuse',
+							gate: remoteExistsAttempt.success
+								? 'allow'
+								: isFoundryError(remoteExistsAttempt.error) &&
+									  remoteExistsAttempt.error.code === 'PUBLISH'
+									? 'publish'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-10',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'mismatch',
+						},
+						observed: {
+							verdict: mismatchAttempt.success ? 'allow' : 'refuse',
+							gate: mismatchAttempt.success
+								? 'allow'
+								: isFoundryError(mismatchAttempt.error) && mismatchAttempt.error.code === 'PUBLISH'
+									? 'publish'
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-11',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: liveResult.matched === true ? 'allow' : 'refuse',
+							gate: liveResult.matched === true ? 'allow' : 'publish',
+						},
+					},
+				]
+
+				expect(dryResult.matched).toBeUndefined()
+				expect(memoryClient.uploads.at(-1)?.name).toBe('manifest.json')
+				expect(scanMatrixCases(publishMatrix, cases)).toEqual([])
+			} finally {
+				seal.close()
+				emptySeal.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	})
+})

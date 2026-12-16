@@ -23,8 +23,26 @@ export const FOUNDRY_INTERPRET_CONFIG =
 /** Holds the current SQLite catalog schema version. */
 export const DEFAULT_CATALOG_SCHEMA_VERSION = 1
 
+/** Holds the upper bound enforced on SQLite catalog batch sizes and query limits. */
+export const DEFAULT_CATALOG_BATCH_LIMIT = 1_000_000
+
+/** Holds the fixed 1 MiB chunk buffer size used when hashing files synchronously. */
+export const DEFAULT_DIGEST_CHUNK_BYTES = 1024 * 1024
+
+/** Holds the bounded high-water mark for streaming row channel backpressure. */
+export const DEFAULT_CHANNEL_HIGH_WATER = 64
+
 /** Holds the 1 MiB byte size (`8,388,608` bits) of the keyed sealed-shingle prefix bloom filter. */
 export const DEFAULT_SEAL_BLOOM_BYTES = 1024 * 1024
+
+/** Holds the persisted text normalizer schema version for seal vault integrity checks. */
+export const DEFAULT_SEAL_NORMALIZER_VERSION = 1
+
+/** Holds the HMAC domain label used to detect wrong seal vault keys immediately. */
+export const DEFAULT_SEAL_KEY_CHECK_LABEL = 'foundry-seal-key-check-v1'
+
+/** Holds the HMAC domain label used to derive Bloom prefilter hash seeds. */
+export const DEFAULT_SEAL_BLOOM_SEED_LABEL = 'foundry-seal-bloom-seed-v1'
 
 /** Holds the default uncompressed byte limit before rotating an archive stream read. */
 export const DEFAULT_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024
@@ -35,6 +53,27 @@ export const DEFAULT_ARCHIVE_RATIO_LIMIT = 200
 /** Holds the default archive entry limit per container extraction run. */
 export const DEFAULT_ARCHIVE_ENTRIES = 500_000
 
+/** Holds the fixed POSIX/USTAR tar header block size in bytes. */
+export const TAR_BLOCK_BYTES = 512
+
+/** Holds the ZIP End-of-Central-Directory signature bytes as little-endian integer. */
+export const ZIP_EOCD_SIGNATURE = 0x06054b50
+
+/** Holds the ZIP64 End-of-Central-Directory locator signature bytes. */
+export const ZIP64_EOCD_LOCATOR_SIGNATURE = 0x07064b50
+
+/** Holds the ZIP64 End-of-Central-Directory record signature bytes. */
+export const ZIP64_EOCD_SIGNATURE = 0x06064b50
+
+/** Holds the ZIP Central Directory file header signature bytes. */
+export const ZIP_CENTRAL_SIGNATURE = 0x02014b50
+
+/** Holds the ZIP Local File Header signature bytes. */
+export const ZIP_LOCAL_SIGNATURE = 0x04034b50
+
+/** Holds the ZIP64 extended information extra field identifier. */
+export const ZIP64_EXTRA_ID = 0x0001
+
 /** Holds the default zstd compression level (`6`) balancing ratio and speed. */
 export const DEFAULT_ZSTD_LEVEL = 6
 
@@ -43,6 +82,18 @@ export const DEFAULT_CATALOG_TIMEOUT = 5_000
 
 /** Holds the default SQLite transaction batch size during ingestion and re-cleaning. */
 export const DEFAULT_CATALOG_BATCH = 5_000
+
+/** Holds the default subprocess execution timeout in milliseconds for Google Drive CLI calls. */
+export const DEFAULT_GDRIVE_TIMEOUT = 120_000
+
+/** Holds the default buffered stdout/stderr limit in bytes for Google Drive CLI calls. */
+export const DEFAULT_GDRIVE_BUFFER_LIMIT = 16 * 1024 * 1024
+
+/** Holds the MinHash LSH band width (`4` consecutive 32-bit signature words per band). */
+export const DEFAULT_MINHASH_BAND_WIDTH = 4
+
+/** Holds the Jaccard similarity threshold required to mark a streaming document near-duplicate. */
+export const DEFAULT_MINHASH_THRESHOLD = 0.85
 
 /** Holds the default look ledger relative paths verified across every guard snapshot. */
 export const DEFAULT_SEAL_LEDGERS: readonly string[] = Object.freeze([
@@ -55,11 +106,11 @@ export const DEFAULT_SEAL_LEDGERS: readonly string[] = Object.freeze([
 export const DEFAULT_FORBIDDEN_EXPORT_PATTERNS: readonly RegExp[] = Object.freeze([
 	/(?:^|[\\/])looks\.json$/iu,
 	/(?:^|[\\/])seal(?:-exclusions\.sqlite|\.key|\.json)$/iu,
-	/(?:^|[\\/])sealed[-_.]/iu,
-	/(?:^|[\\/])holdout(?:[\\/]|$)/iu,
-	/(?:^|[\\/])adapter(?:-lake\.sqlite|[\\/]|$)/iu,
-	/(?:^|[\\/])parser-stress(?:\.sqlite|[\\/]|$)/iu,
-	/(?:^|[\\/])wave4-raw(?:[\\/]|$)/iu,
+	/(?:^|[\\/])sealed(?:[-_./\\]|$)/iu,
+	/(?:^|[\\/])holdout(?:[-_./\\]|$)/iu,
+	/(?:^|[\\/])(?:zone\d+[a-z]*-)?adapter(?:[-_.]|[\\/]|$)/iu,
+	/(?:^|[\\/])(?:zone\d+[a-z]*-)?parser-stress(?:[-_.]|[\\/]|$)/iu,
+	/(?:^|[\\/])wave4-raw(?:[-_./\\]|$)/iu,
 ])
 
 /** Holds the canonical Google Drive root prefix for immutable sovereign releases. */

@@ -7,6 +7,7 @@ import type {
 	DrivePublisherInterface,
 	DrivePublisherOptions,
 	FoundryInterpretScorerOptions,
+	GdriveClientOptions,
 	LakeExporterInterface,
 	LakeExporterOptions,
 	LakePipelineInterface,
@@ -73,8 +74,8 @@ export function createLakeExporter(options?: LakeExporterOptions): LakeExporterI
 }
 
 /** Creates an external `gdrive` CLI client implementing `DriveClientInterface`. */
-export function createGdriveClient(): DriveClientInterface {
-	return new GdriveClient()
+export function createGdriveClient(options?: GdriveClientOptions): DriveClientInterface {
+	return new GdriveClient(options)
 }
 
 /** Creates a 4-gate zero-leak Drive publisher for immutable sovereign releases. */

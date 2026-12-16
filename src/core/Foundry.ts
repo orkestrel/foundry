@@ -14,6 +14,7 @@ import type {
 import {
 	arrayOf,
 	defaultOption,
+	isString,
 	optionFaultToError,
 	requiredOption,
 	resolveOptions,
@@ -25,8 +26,7 @@ import {
 	buildChunk,
 	collectLineage,
 	computeAdmission,
-	computePolicyDigest,
-	computeRecordDigest,
+	computeCanonicalDigest,
 	freezeFoundryRecord,
 } from './helpers.js'
 import { HygieneScorer } from './HygieneScorer.js'
@@ -51,7 +51,7 @@ export class Foundry implements FoundryInterface {
 	readonly #observations = new Map<Digest, FoundryObservation[]>()
 	readonly #tombstones = new Map<Digest, FoundryTombstone[]>()
 	readonly #tokenCounts = new Map<Digest, number>()
-	readonly #policyDigestState: { value: Digest | undefined } = { value: undefined }
+	#policyDigest: Digest | undefined = undefined
 
 	/** Creates a stateful `Foundry` curation controller validating policy bars and options. */
 	constructor(options: FoundryOptions) {
@@ -65,10 +65,13 @@ export class Foundry implements FoundryInterface {
 			{
 				door: 'Foundry',
 				refuse: (fault) =>
-					new FoundryError(optionFaultToError(fault).message, {
-						code: 'ARGUMENT',
-						context: { key: fault.key, reason: fault.reason },
-					}),
+					new FoundryError(
+						`Foundry: ${fault.key || 'options'} — ${optionFaultToError(fault).message}`,
+						{
+							code: 'ARGUMENT',
+							context: { key: fault.key, reason: fault.reason },
+						},
+					),
 			},
 		)
 		assertFoundryInterpretBars(resolved.policy)
@@ -103,7 +106,7 @@ export class Foundry implements FoundryInterface {
 				context: { id, parent: record.parent },
 			})
 		}
-		const computed = await computeRecordDigest(input)
+		const computed = await computeCanonicalDigest(input)
 		if (computed !== id) {
 			throw new FoundryError(`FoundryRecord digest mismatch: expected ${computed}, got ${id}.`, {
 				code: 'DIGEST',
@@ -188,7 +191,13 @@ export class Foundry implements FoundryInterface {
 				metrics: res.metrics,
 				findings: res.findings,
 			})
-			this.observe(obs)
+			const recorded = this.observe(obs)
+			if (!recorded) {
+				throw new FoundryError(`Record ${id} was removed before observation could be stored.`, {
+					code: 'ARGUMENT',
+					context: { id, scorer: scorer.name },
+				})
+			}
 			emitted.push(obs)
 		}
 		return Object.freeze(emitted)
@@ -196,7 +205,7 @@ export class Foundry implements FoundryInterface {
 
 	/** Evaluates and returns deterministic admission for stored record `id`. */
 	async admit(id: Digest): Promise<FoundryAdmission> {
-		if (!FOUNDRY_DIGEST_PATTERN.test(id)) {
+		if (!isString(id) || !FOUNDRY_DIGEST_PATTERN.test(id)) {
 			throw new FoundryError('Record digest must be a lowercase 64-hex SHA-256 string.', {
 				code: 'ARGUMENT',
 				context: { id },
@@ -209,8 +218,8 @@ export class Foundry implements FoundryInterface {
 				context: { id },
 			})
 		}
-		if (this.#policyDigestState.value === undefined) {
-			this.#policyDigestState.value = await computePolicyDigest(this.policy)
+		if (this.#policyDigest === undefined) {
+			this.#policyDigest = await computeCanonicalDigest(this.policy)
 		}
 		const chain = collectLineage(id, (lookupId) => this.#records.get(lookupId))
 		const tombstones: FoundryTombstone[] = []
@@ -225,7 +234,7 @@ export class Foundry implements FoundryInterface {
 			target,
 			this.policy,
 			{ ancestors: chain, observations, tombstones },
-			this.#policyDigestState.value,
+			this.#policyDigest,
 		)
 	}
 
@@ -251,5 +260,6 @@ export class Foundry implements FoundryInterface {
 		this.#observations.clear()
 		this.#tombstones.clear()
 		this.#tokenCounts.clear()
+		this.#policyDigest = undefined
 	}
 }

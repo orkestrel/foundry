@@ -1,4 +1,4 @@
-import type { LakeDocument } from '@src/core'
+import type { Digest } from '@orkestrel/infer'
 import type {
 	LakeExporterInterface,
 	LakeExporterOptions,
@@ -12,20 +12,28 @@ import {
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { createHash } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, writeSync } from 'node:fs'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
+import { checkRowProvenance } from '@orkestrel/train'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { FoundryError } from '@src/core'
+import { FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
-import { DEFAULT_CATALOG_BATCH } from '../constants.js'
+import { DEFAULT_CATALOG_BATCH, DEFAULT_CATALOG_TIMEOUT } from '../constants.js'
 import {
+	buildExportProjectionSQL,
 	buildLakeFeedRow,
+	createExportScratchIndex,
+	readReleaseManifestFile,
+	readSQLiteNumber,
+	readSQLiteString,
+	resolveContainedReleasePath,
 	resolveSovereignCatalogPath,
 	resolveZonePaths,
 	scoreExportSample,
 } from '../helpers.js'
-import { isSafeReleaseName, isSealGuardInterface } from '../validators.js'
+import { isCatalogBatchSize, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
 
 /**
  * Materializes deterministic, seal-verified curriculum slices from `sovereign-lake.sqlite` into `kiln` JSONL feeds.
@@ -34,16 +42,12 @@ export class LakeExporter implements LakeExporterInterface {
 	readonly #batch: number
 	readonly #shards: ShardStore
 
-	/** Creates a deterministic `LakeExporter` configured with streaming read batch size. */
+	/** Creates a deterministic exporter configured with scratch SQLite streaming batch size. */
 	constructor(options?: LakeExporterOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
-				batch: defaultOption(
-					(value: unknown): value is number =>
-						isSafeInteger(value) && value >= 1 && value <= 50_000,
-					DEFAULT_CATALOG_BATCH,
-				),
+				batch: defaultOption(isCatalogBatchSize, DEFAULT_CATALOG_BATCH),
 			},
 			{
 				door: 'LakeExporter',
@@ -58,7 +62,7 @@ export class LakeExporter implements LakeExporterInterface {
 		this.#shards = new ShardStore()
 	}
 
-	/** Exports a deterministic seeded token-budgeted sovereign JSONL slice safe for `kiln`. */
+	/** Exports a deterministic seeded token-budgeted sovereign JSONL slice safe for training. */
 	async export(input: LakeExportInput): Promise<LakeExportResult> {
 		if (!isSafeReleaseName(input.release)) {
 			throw new FoundryError(`Invalid release identifier "${String(input.release)}".`, {
@@ -93,6 +97,7 @@ export class LakeExporter implements LakeExporterInterface {
 
 		const paths = resolveZonePaths(input.root, input.release)
 		input.seal.guard(paths.sovereignDir)
+		readReleaseManifestFile(paths.sovereignDir)
 		const catalogPath = resolveSovereignCatalogPath(paths.sovereignDir)
 		const catalog = new CatalogStore({
 			zone: 'sovereign',
@@ -100,13 +105,17 @@ export class LakeExporter implements LakeExporterInterface {
 			readonly: true,
 		})
 
-		const selected: LakeDocument[] = []
 		const shardRelativePathById = new Map<string, string>()
 		const seed = input.seed ?? 0
 
 		try {
 			catalog.open()
 			const stats = catalog.stats()
+			if (stats.zone !== 'sovereign') {
+				throw new FoundryError(`Refusing export from non-sovereign zone "${stats.zone}".`, {
+					code: 'CATALOG',
+				})
+			}
 			if (stats.seal !== sealDigest) {
 				throw new FoundryError(
 					`Sovereign catalog seal digest mismatch: expected ${sealDigest}, found ${stats.seal}. Re-clean release before exporting.`,
@@ -116,99 +125,155 @@ export class LakeExporter implements LakeExporterInterface {
 			for (const shard of catalog.shards()) {
 				shardRelativePathById.set(shard.id, shard.path)
 			}
-
-			const candidates: Array<{ readonly rank: string; readonly doc: LakeDocument }> = []
-			const filter = { ...(input.query ?? {}), revoked: false }
-			for (const doc of catalog.iterate(filter)) {
-				if (!doc.eligible || doc.zone !== 'sovereign' || doc.seal.digest !== sealDigest) {
-					continue
-				}
-				candidates.push({
-					rank: scoreExportSample(seed, doc.sample, doc.id),
-					doc,
-				})
-			}
-			candidates.sort((a, b) => a.rank.localeCompare(b.rank))
-
-			const tally = { tokens: 0 }
-			for (const item of candidates) {
-				if (tally.tokens >= input.budget && selected.length > 0) break
-				selected.push(item.doc)
-				tally.tokens += item.doc.tokens.count
-				if (selected.length >= this.#batch && tally.tokens >= input.budget) break
-			}
 		} finally {
 			catalog.close()
 		}
 
-		const byShard = new Map<string, Map<string, LakeDocument>>()
-		for (const doc of selected) {
-			const existing = byShard.get(doc.location.shard)
-			if (existing !== undefined) {
-				existing.set(doc.id, doc)
-			} else {
-				const bucket = new Map<string, LakeDocument>()
-				bucket.set(doc.id, doc)
-				byShard.set(doc.location.shard, bucket)
-			}
-		}
-
 		const outDir = dirname(outPath)
 		if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true })
-		const tmpOut = `${outPath}.tmp`
-		const fd = openSync(tmpOut, 'w')
+		const scratchDir = resolve(
+			outDir,
+			`.tmp-export-${String(Date.now())}-${randomUUID().slice(0, 8)}`,
+		)
+		mkdirSync(scratchDir, { recursive: true })
+		const scratch = createExportScratchIndex(resolve(scratchDir, 'export-scratch.sqlite'))
+		const tmpOut = `${outPath}.tmp-${randomUUID().slice(0, 8)}`
+		const exportFd = openSync(tmpOut, 'w')
 		const hasher = createHash('sha256')
 		const exportedStats = { rows: 0, tokens: 0, closed: false }
 
 		try {
-			const shardIds = [...byShard.keys()].sort()
-			for (const shardId of shardIds) {
-				const wanted = byShard.get(shardId)
+			const rawDb = createSQLiteDatabase({
+				path: catalogPath,
+				readonly: true,
+				timeout: DEFAULT_CATALOG_TIMEOUT,
+			})
+			try {
+				rawDb.connect()
+				const appId = readSQLiteNumber(
+					rawDb.prepare('PRAGMA application_id').get(),
+					'application_id',
+				)
+				if (appId !== FOUNDRY_APPLICATION_IDS.sovereign) {
+					throw new FoundryError(`Export catalog application_id ${appId} mismatch.`, {
+						code: 'CATALOG',
+					})
+				}
+				const built = buildExportProjectionSQL(input.query ?? {})
+				const batchRows: Array<{
+					readonly rank: string
+					readonly id: Digest
+					readonly shard: string
+					readonly tokens: number
+					readonly content: Digest
+				}> = []
+				for (const row of rawDb.prepare(built.sql).iterate(built.params)) {
+					const id = readSQLiteString(row, 'id')
+					const shard = readSQLiteString(row, 'shard')
+					const sample = readSQLiteNumber(row, 'sample_key')
+					const tokens = readSQLiteNumber(row, 'token_count')
+					const content = readSQLiteString(row, 'content_sha256')
+					batchRows.push({
+						rank: scoreExportSample(seed, sample, id),
+						id,
+						shard,
+						tokens,
+						content,
+					})
+					if (batchRows.length >= this.#batch) {
+						scratch.insertCandidates(batchRows.splice(0, batchRows.length))
+					}
+				}
+				if (batchRows.length > 0) {
+					scratch.insertCandidates(batchRows.splice(0, batchRows.length))
+				}
+			} finally {
+				rawDb.close()
+			}
+
+			const selection = scratch.selectWithinBudget(input.budget)
+			for (const shardId of scratch.shards()) {
 				const relPath = shardRelativePathById.get(shardId)
-				if (wanted === undefined || relPath === undefined) {
+				if (relPath === undefined) {
 					throw new FoundryError(`Missing shard locator for "${shardId}".`, { code: 'ARCHIVE' })
 				}
-				const shardFile = resolve(paths.sovereignDir, relPath)
+				const shardFile = resolveContainedReleasePath(paths.sovereignDir, relPath)
 				input.seal.guard(shardFile)
 				for await (const row of this.#shards.read(shardFile)) {
-					if (!wanted.has(row.record)) continue
-					const check = input.seal.scan(row.text)
-					if (!check.clean) {
+					const selected = scratch.lookupSelected(row.record)
+					if (selected === undefined) continue
+					if (row.seal !== sealDigest) {
 						throw new FoundryError(
-							`Sealed exclusion detected while exporting record "${row.record}".`,
-							{ code: 'SEAL', context: { match: check.match } },
+							`Shard row "${row.record}" seal digest mismatch during export.`,
+							{ code: 'SEAL' },
 						)
 					}
+					const actualContent = createHash('sha256').update(row.text, 'utf8').digest('hex')
+					if (row.content !== selected.content || actualContent !== selected.content) {
+						throw new FoundryError(
+							`Content digest verification failed while exporting record "${row.record}".`,
+							{ code: 'DIGEST' },
+						)
+					}
+					for (const candidateText of [
+						row.text,
+						row.source,
+						row.key,
+						row.generator,
+						row.domain,
+						row.evidence,
+					]) {
+						const check = input.seal.scan(candidateText)
+						if (!check.clean) {
+							throw new FoundryError(
+								`Sealed exclusion detected while exporting record "${row.record}".`,
+								{ code: 'SEAL', context: { match: check.match } },
+							)
+						}
+					}
 					const feedRow = buildLakeFeedRow(row)
+					checkRowProvenance(feedRow.provenance)
 					const line = `${JSON.stringify(feedRow)}\n`
-					writeSync(fd, line, undefined, 'utf8')
+					writeSync(exportFd, line, undefined, 'utf8')
 					hasher.update(line, 'utf8')
 					exportedStats.rows += 1
 					exportedStats.tokens += row.tokens
 				}
 			}
-			closeSync(fd)
+
+			if (exportedStats.rows !== selection.selectedCount) {
+				throw new FoundryError(
+					`Export row parity failed: selected ${String(selection.selectedCount)}, wrote ${String(exportedStats.rows)}.`,
+					{ code: 'ARCHIVE' },
+				)
+			}
+
+			closeSync(exportFd)
 			exportedStats.closed = true
 			renameSync(tmpOut, outPath)
+			input.seal.ledgers(input.ledgers, beforeLedgers)
+			return Object.freeze({
+				out: outPath,
+				release: input.release,
+				rows: exportedStats.rows,
+				tokens: exportedStats.tokens,
+				digest: hasher.digest('hex'),
+				seal: sealDigest,
+			})
 		} catch (error) {
 			if (!exportedStats.closed) {
-				try {
-					closeSync(fd)
-				} catch {
-					// Ignore close cleanup failure
-				}
+				closeSync(exportFd)
+				exportedStats.closed = true
 			}
+			rmSync(tmpOut, { force: true })
 			throw error
+		} finally {
+			if (!exportedStats.closed) {
+				closeSync(exportFd)
+				exportedStats.closed = true
+			}
+			scratch.close()
+			rmSync(scratchDir, { recursive: true, force: true })
 		}
-
-		input.seal.ledgers(input.ledgers, beforeLedgers)
-		return Object.freeze({
-			out: outPath,
-			release: input.release,
-			rows: exportedStats.rows,
-			tokens: exportedStats.tokens,
-			digest: hasher.digest('hex'),
-			seal: sealDigest,
-		})
 	}
 }

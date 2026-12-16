@@ -6,8 +6,15 @@ import type {
 	ShardWriteOptions,
 	ShardWriteResult,
 } from '../types.js'
-import { isSafeInteger, parseJSON } from '@orkestrel/contract'
+import {
+	defaultOption,
+	isBoolean,
+	isRecord,
+	optionFaultToError,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { UTF8_ENCODER } from '@orkestrel/infer'
+import { createNDJSONParser } from '@orkestrel/ndjson'
 import { createHash } from 'node:crypto'
 import {
 	closeSync,
@@ -22,36 +29,46 @@ import {
 	writeSync,
 } from 'node:fs'
 import { resolve } from 'node:path'
-import { createInterface } from 'node:readline'
-import { Transform } from 'node:stream'
+import { PassThrough, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { constants as zlibConstants, createZstdCompress, createZstdDecompress } from 'node:zlib'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
-import { parseShardRowObject } from '../helpers.js'
+import { parseShardRowObject } from '../parsers.js'
+import { isShardLimit, isZstdLevel } from '../validators.js'
 
 /**
- * Writes rotated deterministic `.jsonl` / `.jsonl.zst` shards using streaming `node:zlib` `zstd`.
+ * Writes and streams rotated `.jsonl` and `.jsonl.zst` shards using strict `\n` NDJSON framing.
  */
 export class ShardStore implements ShardStoreInterface {
 	readonly #limit: number
 	readonly #compress: boolean
 	readonly #level: number
 
-	/** Creates a `ShardStore` configured with default rotation limit and `zstd` compression settings. */
+	/** Creates a sharded storage adapter with validated rotation ceiling and compression defaults. */
 	constructor(options?: ShardStoreOptions) {
-		this.#limit =
-			options?.limit !== undefined && isSafeInteger(options.limit) && options.limit >= 1024
-				? options.limit
-				: FOUNDRY_SHARD_RAW_BYTES
-		this.#compress = options?.compress ?? true
-		this.#level =
-			options?.level !== undefined && isSafeInteger(options.level)
-				? Math.max(1, Math.min(22, options.level))
-				: DEFAULT_ZSTD_LEVEL
+		const resolved = resolveOptions(
+			options ?? {},
+			{
+				limit: defaultOption(isShardLimit, FOUNDRY_SHARD_RAW_BYTES),
+				compress: defaultOption(isBoolean, true),
+				level: defaultOption(isZstdLevel, DEFAULT_ZSTD_LEVEL),
+			},
+			{
+				door: 'ShardStore',
+				refuse: (fault) =>
+					new FoundryError(optionFaultToError(fault).message, {
+						code: 'ARCHIVE',
+						context: { key: fault.key, reason: fault.reason },
+					}),
+			},
+		)
+		this.#limit = resolved.limit
+		this.#compress = resolved.compress
+		this.#level = resolved.level
 	}
 
-	/** Streams shard rows into deterministic size-bounded files returning shards and row byte offsets. */
+	/** Streams shard rows into rotated files returning finalized descriptors and byte offsets. */
 	async write(
 		directory: string,
 		rows: AsyncIterable<LakeShardRow> | Iterable<LakeShardRow>,
@@ -63,6 +80,16 @@ export class ShardStore implements ShardStoreInterface {
 		const limit = options.limit ?? this.#limit
 		const compress = options.compress ?? this.#compress
 		const level = options.level ?? this.#level
+		if (!isShardLimit(limit)) {
+			throw new FoundryError('Shard write limit must be a positive safe integer.', {
+				code: 'ARCHIVE',
+			})
+		}
+		if (!isZstdLevel(level)) {
+			throw new FoundryError('Shard Zstandard compression level must be in [1, 22].', {
+				code: 'ARCHIVE',
+			})
+		}
 
 		const shards: LakeShard[] = []
 		const locations: ShardRowLocation[] = []
@@ -76,6 +103,7 @@ export class ShardStore implements ShardStoreInterface {
 						readonly fd: number
 						readonly rawHash: ReturnType<typeof createHash>
 						readonly tally: { rows: number; bytesRaw: number }
+						closed: boolean
 				  }
 				| undefined
 			nextIndex: number
@@ -84,73 +112,134 @@ export class ShardStore implements ShardStoreInterface {
 			nextIndex: 0,
 		}
 
-		for await (const row of rows) {
-			const encodedLine = `${JSON.stringify(row)}\n`
-			const lineBytes = UTF8_ENCODER.encode(encodedLine)
-			if (
-				active.handle !== undefined &&
-				active.handle.tally.rows > 0 &&
-				active.handle.tally.bytesRaw + lineBytes.length > limit
-			) {
-				shards.push(await this.#finalize(active.handle, targetDir, options, compress, level))
+		try {
+			for await (const row of rows) {
+				const encodedLine = `${JSON.stringify(row)}\n`
+				const lineBytes = UTF8_ENCODER.encode(encodedLine)
+				if (
+					active.handle !== undefined &&
+					active.handle.tally.rows > 0 &&
+					active.handle.tally.bytesRaw + lineBytes.length > limit
+				) {
+					const closing = active.handle
+					active.handle = undefined
+					shards.push(await this.#finalize(closing, targetDir, options, compress, level))
+				}
+				if (active.handle === undefined) {
+					active.handle = this.#openNext(targetDir, prefix, active.nextIndex)
+					active.nextIndex += 1
+				}
+				const handle = active.handle
+				const offset = handle.tally.bytesRaw
+				const line = handle.tally.rows + 1
+				writeSync(handle.fd, lineBytes)
+				handle.rawHash.update(lineBytes)
+				handle.tally.rows += 1
+				handle.tally.bytesRaw += lineBytes.length
+				locations.push(
+					Object.freeze({
+						record: row.record,
+						shard: handle.id,
+						line,
+						offset,
+						length: lineBytes.length,
+					}),
+				)
+			}
+
+			if (active.handle !== undefined && active.handle.tally.rows > 0) {
+				const closing = active.handle
 				active.handle = undefined
+				shards.push(await this.#finalize(closing, targetDir, options, compress, level))
+			} else if (active.handle !== undefined) {
+				const trailing = active.handle
+				active.handle = undefined
+				if (!trailing.closed) {
+					trailing.closed = true
+					closeSync(trailing.fd)
+				}
+				rmSync(trailing.rawTempPath, { force: true })
 			}
-			if (active.handle === undefined) {
-				active.handle = this.#openNext(targetDir, prefix, active.nextIndex)
-				active.nextIndex += 1
+
+			return Object.freeze({
+				shards: Object.freeze(shards),
+				locations: Object.freeze(locations),
+			})
+		} finally {
+			if (active.handle !== undefined) {
+				if (!active.handle.closed) {
+					active.handle.closed = true
+					closeSync(active.handle.fd)
+				}
+				rmSync(active.handle.rawTempPath, { force: true })
 			}
-			const handle = active.handle
-			const offset = handle.tally.bytesRaw
-			const line = handle.tally.rows + 1
-			writeSync(handle.fd, lineBytes)
-			handle.rawHash.update(lineBytes)
-			handle.tally.rows += 1
-			handle.tally.bytesRaw += lineBytes.length
-			locations.push(
-				Object.freeze({
-					record: row.record,
-					shard: handle.id,
-					line,
-					offset,
-					length: lineBytes.length,
-				}),
-			)
 		}
-
-		if (active.handle !== undefined && active.handle.tally.rows > 0) {
-			shards.push(await this.#finalize(active.handle, targetDir, options, compress, level))
-		} else if (active.handle !== undefined) {
-			closeSync(active.handle.fd)
-			rmSync(active.handle.rawTempPath, { force: true })
-		}
-
-		return Object.freeze({
-			shards: Object.freeze(shards),
-			locations: Object.freeze(locations),
-		})
 	}
 
-	/** Lazily iterates `LakeShardRow` entries from an uncompressed `.jsonl` or `.jsonl.zst` shard. */
+	/** Lazily iterates strictly `\n`-delimited `LakeShardRow` entries from `.jsonl` or `.jsonl.zst`. */
 	async *read(shardPath: string): AsyncGenerator<LakeShardRow> {
 		const full = resolve(shardPath)
+		const isCompressed = full.toLowerCase().endsWith('.zst')
 		const rawStream = createReadStream(full)
-		const input = full.toLowerCase().endsWith('.zst')
-			? rawStream.pipe(createZstdDecompress())
-			: rawStream
-		const lines = createInterface({ input, crlfDelay: Infinity })
+		const decompress = isCompressed ? createZstdDecompress() : undefined
+		const pass = isCompressed ? new PassThrough() : undefined
+		const streamState = { aborted: false }
+		const pipePromise =
+			decompress !== undefined && pass !== undefined
+				? pipeline(rawStream, decompress, pass).catch((error: unknown) => {
+						if (!streamState.aborted) {
+							throw error
+						}
+					})
+				: Promise.resolve()
+
+		const source = pass ?? rawStream
+		const decoder = new TextDecoder('utf-8', { fatal: true })
+		const parser = createNDJSONParser({ strict: true })
+
 		try {
-			for await (const line of lines) {
-				const trimmed = line.trim()
-				if (trimmed.length === 0) continue
-				const parsed = parseJSON(trimmed)
-				if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+			for await (const chunk of source) {
+				const bytes =
+					chunk instanceof Uint8Array
+						? chunk
+						: UTF8_ENCODER.encode(typeof chunk === 'string' ? chunk : String(chunk))
+				const text = decoder.decode(bytes, { stream: true })
+				for (const entry of parser.parse(text)) {
+					if (!isRecord(entry)) {
+						throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
+					}
+					yield parseShardRowObject(entry, full)
+				}
+			}
+			const tailText = decoder.decode()
+			for (const entry of parser.parse(tailText)) {
+				if (!isRecord(entry)) {
 					throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
 				}
-				yield parseShardRowObject(parsed, full)
+				yield parseShardRowObject(entry, full)
 			}
+			for (const entry of parser.flush()) {
+				if (!isRecord(entry)) {
+					throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
+						code: 'ARCHIVE',
+					})
+				}
+				yield parseShardRowObject(entry, full)
+			}
+			await pipePromise
+		} catch (error) {
+			streamState.aborted = true
+			if (error instanceof FoundryError) throw error
+			throw new FoundryError(
+				`Failed streaming shard "${full}": ${error instanceof Error ? error.message : String(error)}`,
+				{ code: 'ARCHIVE', cause: error },
+			)
 		} finally {
-			lines.close()
+			streamState.aborted = true
 			rawStream.destroy()
+			decompress?.destroy()
+			pass?.destroy()
+			await pipePromise
 		}
 	}
 
@@ -166,6 +255,7 @@ export class ShardStore implements ShardStoreInterface {
 		readonly fd: number
 		readonly rawHash: ReturnType<typeof createHash>
 		readonly tally: { rows: number; bytesRaw: number }
+		closed: boolean
 	} {
 		const padded = String(index).padStart(5, '0')
 		const id = `${prefix}-${padded}`
@@ -180,6 +270,7 @@ export class ShardStore implements ShardStoreInterface {
 			fd,
 			rawHash: createHash('sha256'),
 			tally: { rows: 0, bytesRaw: 0 },
+			closed: false,
 		}
 	}
 
@@ -192,13 +283,17 @@ export class ShardStore implements ShardStoreInterface {
 			readonly fd: number
 			readonly rawHash: ReturnType<typeof createHash>
 			readonly tally: { rows: number; bytesRaw: number }
+			closed: boolean
 		},
 		directory: string,
 		options: ShardWriteOptions,
 		compress: boolean,
 		level: number,
 	): Promise<LakeShard> {
-		closeSync(handle.fd)
+		if (!handle.closed) {
+			handle.closed = true
+			closeSync(handle.fd)
+		}
 		const rawDigest = handle.rawHash.digest('hex')
 		const created = new Date().toISOString()
 
@@ -228,27 +323,33 @@ export class ShardStore implements ShardStoreInterface {
 				callback(null, chunk)
 			},
 		})
-		await pipeline(
-			createReadStream(handle.rawTempPath),
-			createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: level } }),
-			hasher,
-			createWriteStream(tmpZstPath),
-		)
-		const compressedDigest = compressedHash.digest('hex')
-		const compressedBytes = statSync(tmpZstPath).size
-		renameSync(tmpZstPath, zstPath)
-		rmSync(handle.rawTempPath, { force: true })
+		try {
+			await pipeline(
+				createReadStream(handle.rawTempPath),
+				createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: level } }),
+				hasher,
+				createWriteStream(tmpZstPath),
+			)
+			const compressedDigest = compressedHash.digest('hex')
+			const compressedBytes = statSync(tmpZstPath).size
+			renameSync(tmpZstPath, zstPath)
+			rmSync(handle.rawTempPath, { force: true })
 
-		return Object.freeze({
-			id: handle.id,
-			release: options.release,
-			zone: options.zone,
-			path: `shards/${zstName}`,
-			compression: 'zstd',
-			rows: handle.tally.rows,
-			bytes: Object.freeze({ raw: handle.tally.bytesRaw, compressed: compressedBytes }),
-			digest: Object.freeze({ raw: rawDigest, compressed: compressedDigest }),
-			created,
-		})
+			return Object.freeze({
+				id: handle.id,
+				release: options.release,
+				zone: options.zone,
+				path: `shards/${zstName}`,
+				compression: 'zstd',
+				rows: handle.tally.rows,
+				bytes: Object.freeze({ raw: handle.tally.bytesRaw, compressed: compressedBytes }),
+				digest: Object.freeze({ raw: rawDigest, compressed: compressedDigest }),
+				created,
+			})
+		} catch (error) {
+			rmSync(tmpZstPath, { force: true })
+			rmSync(handle.rawTempPath, { force: true })
+			throw error
+		}
 	}
 }

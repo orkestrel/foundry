@@ -25,6 +25,7 @@ import {
 	foundryEvaluationShape,
 	foundryFindingShape,
 	foundryGradeShape,
+	foundryManifestPathShape,
 	foundryNonEmptyTextShape,
 	foundrySourceShape,
 	foundryTraceShape,
@@ -148,11 +149,11 @@ export const FOUNDRY_RELEASE_MANIFEST_CONTRACT = createContract(
 		}),
 		shards: arrayShape(lakeShardShape),
 		catalog: objectShape({
-			path: foundryNonEmptyTextShape,
+			path: foundryManifestPathShape,
 			digest: foundryDigestShape,
 		}),
-		sums: foundryNonEmptyTextShape,
-		attribution: foundryNonEmptyTextShape,
+		sums: foundryManifestPathShape,
+		attribution: foundryManifestPathShape,
 	}),
 )
 

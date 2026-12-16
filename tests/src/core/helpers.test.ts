@@ -1,0 +1,450 @@
+import { describe, expect, it } from 'vitest'
+import {
+	allowedLicencesForScope,
+	assertFoundryInterpretBars,
+	assertFoundryNoOverlap,
+	assertFoundryScopeLicence,
+	buildChunk,
+	buildFoundryManifest,
+	buildReceipt,
+	checkCleanLowShare,
+	checkFoundryRowLicence,
+	checkFoundrySemanticDrift,
+	chunkFoundryText,
+	classifyDiagnosticBucket,
+	classifyFoundryLicence,
+	classifyTokenBucket,
+	collectLineage,
+	computeAdmission,
+	computeCanonicalDigest,
+	computeFoundryTraces,
+	computeHygieneMetrics,
+	computeSampleKey,
+	countDiagnosticBuckets,
+	deduplicateFoundryRecords,
+	describeFinding,
+	evaluateFoundryBars,
+	filterAdmitted,
+	formatFoundryRecordText,
+	FOUNDRY_HYGIENE_CONFIG,
+	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_ZERO_DIGEST,
+	freezeFoundryRecord,
+	inferLicenceScope,
+	matchesFoundryScope,
+	measureMinHashSimilarity,
+	normalizeCanonicalText,
+	recordToProvenance,
+	recordToRow,
+	renderAttribution,
+	renderRecordId,
+	resolveFoundryScorerOptions,
+	scanFoundryOverlap,
+	scanFoundryRecordHygiene,
+	scanHygiene,
+	scrubFoundryPII,
+	selectEligibleGrades,
+	shuffleDeterministic,
+	stripLatexPreamble,
+} from '@src/core'
+import {
+	buildFoundryChunkFixture,
+	buildFoundryObservationFixture,
+	buildFoundryPolicyFixture,
+	buildFoundryRecordFixture,
+	buildFoundryTombstoneFixture,
+} from '../../setup.js'
+
+describe('foundry core helpers', () => {
+	it('computes deterministic canonical digests regardless of key order', async () => {
+		const left = await computeCanonicalDigest({ b: 2, a: 1 })
+		const right = await computeCanonicalDigest({ a: 1, b: 2 })
+		expect(left).toBe(right)
+		expect(left).toHaveLength(64)
+		await expect(computeCanonicalDigest(undefined)).rejects.toThrow(
+			'Payload could not be canonically serialized.',
+		)
+	})
+
+	it('classifies and counts diagnostic buckets and verifies clean_low share', () => {
+		expect(classifyDiagnosticBucket(true, true)).toBe('clean_high')
+		expect(classifyDiagnosticBucket(true, false)).toBe('clean_low')
+		expect(classifyDiagnosticBucket(false, true)).toBe('dirty_high')
+		expect(classifyDiagnosticBucket(false, false)).toBe('dirty_low')
+		expect(
+			countDiagnosticBuckets([
+				{ clean: true, high: true },
+				{ clean: true, high: false },
+				{ clean: false, high: true },
+				{ clean: false, high: false },
+			]),
+		).toStrictEqual({ clean_high: 1, clean_low: 1, dirty_high: 1, dirty_low: 1 })
+		expect(checkCleanLowShare(10, 100, 9, 100)).toBe(true)
+		expect(checkCleanLowShare(10, 100, 8, 100)).toBe(false)
+	})
+
+	it('enforces scorer option defaults and rejects non-default version without config', () => {
+		expect(
+			resolveFoundryScorerOptions(undefined, FOUNDRY_HYGIENE_VERSION, FOUNDRY_HYGIENE_CONFIG),
+		).toStrictEqual({ version: FOUNDRY_HYGIENE_VERSION, config: FOUNDRY_HYGIENE_CONFIG })
+		expect(() =>
+			resolveFoundryScorerOptions(
+				{ version: '2.0.0' },
+				FOUNDRY_HYGIENE_VERSION,
+				FOUNDRY_HYGIENE_CONFIG,
+			),
+		).toThrow('Non-default scorer version requires an explicit config digest.')
+	})
+
+	it('scrubs multi-line PEM private keys and secrets before splitting lines while keeping numeric tables intact', () => {
+		const pemKey = [
+			'Header line',
+			'-----BEGIN PRIVATE KEY-----',
+			'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7',
+			'-----END PRIVATE KEY-----',
+			'Contact alice@example.com from 192.168.1.10 or tel: 415-555-0199 with SSN 123-45-6789.',
+			'| row_id | version | ipv4_col | metric |',
+			'| 1001 | v1.2.3.4 | 10.20.30.40 | 555-0192 |',
+		].join('\n')
+		const scrubbed = scrubFoundryPII(pemKey)
+		expect(scrubbed.secrets).toBe(1)
+		expect(scrubbed.emails).toBe(1)
+		expect(scrubbed.ips).toBe(1)
+		expect(scrubbed.phones).toBe(1)
+		expect(scrubbed.ssns).toBe(1)
+		expect(scrubbed.replacements).toBe(5)
+		expect(scrubbed.text).toContain('[SECRET]')
+		expect(scrubbed.text).not.toContain('BEGIN PRIVATE KEY')
+		expect(scrubbed.text).toContain('10.20.30.40')
+		expect(scrubbed.text).toContain('v1.2.3.4')
+	})
+
+	it('exempts code indentation and generics when scanHygiene format is code', () => {
+		const codeSample = [
+			'export function collectValues<T>(items: Array<T>): Map<string, T> {',
+			'    const out = new Map<string, T>()',
+			'\treturn out',
+			'}',
+			'const node = <div className="panel">ok</div>',
+		].join('\n')
+		expect(scanHygiene(codeSample).length).toBeGreaterThan(0)
+		expect(scanHygiene(codeSample, { format: 'code' })).toStrictEqual([])
+
+		const dirtyCode = '    const broken = "\uFFFD"\r\n'
+		const dirtyFindings = scanHygiene(dirtyCode, { format: 'code' })
+		expect(dirtyFindings.map((finding) => finding.code)).toStrictEqual(['mojibake', 'spacing'])
+		expect(() => Reflect.apply(scanHygiene, undefined, ['ok', { format: 'invalid' }])).toThrow(
+			'Hygiene scan options format must be a valid LakeSourceFormat.',
+		)
+	})
+
+	it('enforces verified and attribution invariants in classifyFoundryLicence', () => {
+		expect(
+			classifyFoundryLicence({
+				identifier: 'MIT',
+				evidence: 'LICENSE',
+				attribution: 'Contributors',
+				verified: true,
+			}),
+		).toStrictEqual({ zone: 'sovereign', eligible: true })
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'MIT',
+				evidence: 'LICENSE',
+				verified: true,
+			}),
+		).toStrictEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_missing_attribution',
+		})
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'Apache-2.0',
+				evidence: 'LICENSE',
+				attribution: '   ',
+				verified: true,
+			}),
+		).toStrictEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_missing_attribution',
+		})
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'MIT',
+				evidence: 'LICENSE',
+				attribution: 'Contributors',
+			}),
+		).toStrictEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_unverified_wrapper',
+		})
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'CC0-1.0',
+				evidence: 'Public domain',
+				verified: false,
+			}),
+		).toStrictEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_unverified_wrapper',
+		})
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'CC0-1.0',
+				evidence: 'Public domain',
+				verified: true,
+			}),
+		).toStrictEqual({ zone: 'sovereign', eligible: true })
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'LicenseRef-US-Gov-PD',
+				evidence: '17 U.S.C. § 105 federal report',
+				verified: true,
+			}),
+		).toStrictEqual({ zone: 'sovereign', eligible: true })
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'LicenseRef-US-Gov-PD',
+				evidence: 'Public report',
+				verified: true,
+			}),
+		).toStrictEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_invalid_us_gov_pd',
+		})
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'GPL-3.0-only',
+				evidence: 'COPYING',
+			}).reason,
+		).toBe('licence_missing_attribution')
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'GPL-3.0-only',
+				evidence: 'COPYING',
+				attribution: 'GNU Contributors',
+			}),
+		).toStrictEqual({ zone: 'adapter', eligible: false })
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'CC-BY-NC-4.0',
+				evidence: 'NC',
+			}).zone,
+		).toBe('stress')
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'Proprietary-Custom',
+				evidence: 'Contract',
+			}).reason,
+		).toBe('licence_unknown')
+	})
+
+	it('never splits UTF-16 surrogate pairs during hard chunkFoundryText slicing', async () => {
+		const astralBoundary = `${'a'.repeat(127)}😀${'b'.repeat(40)}`
+		const chunks = await chunkFoundryText(astralBoundary, 128)
+		expect(chunks).toHaveLength(2)
+		expect(chunks[0]?.text).toBe('a'.repeat(127))
+		expect(chunks[1]?.text).toBe(`😀${'b'.repeat(40)}`)
+		expect(chunks[0]?.text.endsWith('\uD83D')).toBe(false)
+		expect(chunks[1]?.text.startsWith('\uDE00')).toBe(false)
+		await expect(chunkFoundryText('short', 64)).rejects.toThrow(
+			'Chunk character limit must be an integer >= 128.',
+		)
+	})
+
+	it('draws buildChunk replay candidates before excluding spent records', async () => {
+		const policy = buildFoundryPolicyFixture()
+		const spentId = '1'.repeat(64)
+		const freshId = '2'.repeat(64)
+		const chunk = await buildChunk(
+			[
+				{ record: spentId, tier: 'verified', tokens: 20, group: 'g1' },
+				{ record: freshId, tier: 'verified', tokens: 80, group: 'g2' },
+			],
+			policy,
+			{
+				budget: 100,
+				seed: 7,
+				spent: [spentId],
+				replay: { records: [spentId], share: 0.25 },
+			},
+		)
+		expect(chunk.replay).toStrictEqual([spentId])
+		expect(chunk.records).toStrictEqual([spentId, freshId])
+		expect(chunk.tokens.verified).toBe(100)
+		expect(chunk.groups).toBe(2)
+	})
+
+	it('evaluates lineage, admission, bars, scope, and record projections deterministically', async () => {
+		const policy = buildFoundryPolicyFixture()
+		assertFoundryInterpretBars(policy)
+		expect(inferLicenceScope('MIT')).toBe('sovereign')
+		expect(inferLicenceScope('GPL-3.0-only')).toBe('adapter')
+		expect(inferLicenceScope('CC-BY-NC-4.0')).toBe('evaluation')
+		expect(inferLicenceScope('UNKNOWN')).toBeUndefined()
+		expect(matchesFoundryScope('sovereign', 'adapter')).toBe(true)
+		expect(matchesFoundryScope('adapter', 'sovereign')).toBe(false)
+		expect(allowedLicencesForScope('adapter')).toContain('GPL-3.0-only')
+		expect(allowedLicencesForScope('evaluation')).toContain('CC-BY-NC-4.0')
+		expect(selectEligibleGrades(policy, 'human')).toHaveLength(1)
+
+		const root = await buildFoundryRecordFixture('Root record text.', { group: 'grp-1' })
+		const child = await buildFoundryRecordFixture('Child record text.', {
+			parent: root.id,
+			origin: 'model',
+		})
+		const frozen = freezeFoundryRecord(root)
+		expect(Object.isFrozen(frozen.source.licence)).toBe(true)
+		expect(formatFoundryRecordText(root)).toBe('Root record text.')
+		expect(renderRecordId(root.id)).toHaveLength(16)
+		expect(recordToProvenance(root).licence).toBe('MIT')
+		expect(recordToRow(root).group).toBe('grp-1')
+		expect(renderAttribution([root])).toContain('Orkestrel Corpus Contributors')
+
+		const map = new Map([
+			[root.id, root],
+			[child.id, child],
+		])
+		expect(collectLineage(child.id, (id) => map.get(id))).toHaveLength(2)
+
+		const obsRoot = buildFoundryObservationFixture(root.id)
+		const obsChild = buildFoundryObservationFixture(child.id)
+		expect(evaluateFoundryBars(policy.bars, [obsRoot], root.id)).toStrictEqual([])
+
+		const rootAdmission = computeAdmission(root, policy, {
+			ancestors: [root],
+			observations: [obsRoot],
+			tombstones: [],
+		})
+		const childAdmission = computeAdmission(child, policy, {
+			ancestors: [root, child],
+			observations: [obsRoot, obsChild],
+			tombstones: [],
+		})
+		const revokedAdmission = computeAdmission(child, policy, {
+			ancestors: [root, child],
+			observations: [obsRoot, obsChild],
+			tombstones: [buildFoundryTombstoneFixture(root.id)],
+		})
+		expect(rootAdmission.tier).toBe('verified')
+		expect(childAdmission.tier).toBe('synthetic')
+		expect(revokedAdmission.tier).toBeUndefined()
+		expect(
+			filterAdmitted(
+				[root, child],
+				new Map([
+					[root.id, rootAdmission],
+					[child.id, revokedAdmission],
+				]),
+			),
+		).toStrictEqual([root])
+
+		assertFoundryScopeLicence(root, 'sovereign')
+		expect(() => checkFoundryRowLicence(recordToProvenance(root), ['CC0-1.0'])).toThrow(
+			/is not permitted in target admission scope/i,
+		)
+	})
+
+	it('computes overlap, deduplication, semantic drift, traces, manifests, receipts, and text utilities', async () => {
+		const recA = await buildFoundryRecordFixture(
+			'Quarterly covenant ratio stayed above three percent across all regions.',
+		)
+		const recB = await buildFoundryRecordFixture(
+			'Quarterly covenant ratio stayed above three percent across all regions!',
+		)
+		const recC = await buildFoundryRecordFixture(
+			'Harbor dredging ledger records twelve thousand cubic meters.',
+		)
+
+		const dedup = deduplicateFoundryRecords([recA, recB, recC])
+		expect(dedup.kept).toHaveLength(2)
+		expect(dedup.dropped[0]?.match).toBe(recA.id)
+		expect(measureMinHashSimilarity(Uint32Array.of(1, 2), Uint32Array.of(1, 3))).toBe(0.5)
+
+		const overlap = scanFoundryOverlap(
+			[recA],
+			{ sealed: ['Quarterly covenant ratio stayed above three percent across all regions today'] },
+			{ windows: [6] },
+		)
+		expect(overlap.clean).toBe(false)
+		expect(() =>
+			assertFoundryNoOverlap(
+				[recA],
+				{
+					sealed: ['Quarterly covenant ratio stayed above three percent across all regions today'],
+				},
+				{ windows: [6] },
+			),
+		).toThrow(/overlap gate refused/i)
+
+		const drift = checkFoundrySemanticDrift(
+			'Rate is 100 USD',
+			'Rate equals 100 USD',
+			(text) => (text.match(/\d+/gu) ?? []).map(Number),
+			{ required: ['usd'], forbidden: ['eur'] },
+		)
+		expect(drift.clean).toBe(true)
+
+		const chunk = await buildFoundryChunkFixture([recA.id])
+		const manifest = await buildFoundryManifest({
+			policy: 'a'.repeat(64),
+			tokenizer: 'b'.repeat(64),
+			seed: 1,
+			chunks: [chunk],
+			overlaps: [],
+		})
+		expect(manifest.digest).toHaveLength(64)
+
+		const receipt = await buildReceipt({
+			manifests: [manifest.digest],
+			base: FOUNDRY_ZERO_DIGEST,
+			checkpoint: FOUNDRY_ZERO_DIGEST,
+			config: FOUNDRY_ZERO_DIGEST,
+			seed: 1,
+			dev: { suite: FOUNDRY_ZERO_DIGEST, rows: 10, score: 0.8, unsafe: 0 },
+			keep: { suite: FOUNDRY_ZERO_DIGEST, rows: 10, score: 0.8, unsafe: 0 },
+			looks: 2,
+			traces: [],
+		})
+		expect(receipt.digest).toHaveLength(64)
+
+		const traces = computeFoundryTraces({
+			events: [
+				{ step: 1, loss: 0.5, count: 10, group: chunk.digest },
+				{ step: 2, loss: 1.5, count: 10 },
+			],
+			chunks: [chunk],
+			score: { before: 0.5, after: 0.7 },
+		})
+		expect(traces[0]?.chunk).toBe(chunk.digest)
+		expect(traces[0]?.alignment).toBeGreaterThan(0)
+
+		expect(shuffleDeterministic([1, 2, 3, 4], 9)).toStrictEqual(
+			shuffleDeterministic([1, 2, 3, 4], 9),
+		)
+		expect(scanFoundryRecordHygiene(recA)).toStrictEqual([])
+		expect(computeHygieneMetrics(recA)['hygiene.total']).toBe(0)
+		expect(describeFinding({ code: 'empty', span: [0, 3] })).toBe('empty@[0,3)')
+		expect(
+			normalizeCanonicalText(stripLatexPreamble('<tex-math>x^2</tex-math>\r\nClean text.  ')),
+		).toBe('Clean text.')
+		expect(classifyTokenBucket(40000)).toBe('xl')
+		expect(computeSampleKey('d', 'c', recA.id)).toBe(computeSampleKey('d', 'c', recA.id))
+	})
+})

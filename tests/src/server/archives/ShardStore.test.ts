@@ -1,0 +1,67 @@
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { ShardStore } from '@src/server'
+import {
+	buildLakeShardRowFixture,
+	collectAsyncItems,
+	createServerScratchDir,
+} from '../../../setupServer.js'
+
+const disposers: Array<() => void> = []
+
+describe('ShardStore rotated NDJSON and Zstandard storage', () => {
+	afterEach(() => {
+		while (disposers.length > 0) {
+			disposers.pop()?.()
+		}
+	})
+
+	it('validates constructor options cleanly via resolveOptions', () => {
+		expect(() => new ShardStore({ limit: 0 })).toThrow(/limit/i)
+		expect(() => new ShardStore({ level: 0 })).toThrow(/level/i)
+		expect(() => new ShardStore({ level: 23 })).toThrow(/level/i)
+	})
+
+	it('rotates compressed shards and preserves U+2028 and U+2029 inside shard rows intact', async () => {
+		const tmp = createServerScratchDir('foundry-shard-')
+		disposers.push(() => tmp.dispose())
+
+		const store = new ShardStore({ limit: 1024, compress: true })
+		const separatorText = `Paragraph\u2028line-sep\u2029end ${'Alpha content '.repeat(40)}`
+		const rows = [
+			buildLakeShardRowFixture('1'.repeat(64), separatorText),
+			buildLakeShardRowFixture('2'.repeat(64), 'Beta content '.repeat(40)),
+			buildLakeShardRowFixture('3'.repeat(64), 'Gamma content '.repeat(40)),
+		]
+		const written = await store.write(join(tmp.path, 'shards'), rows, {
+			release: 'v1',
+			zone: 'sovereign',
+			prefix: 'sovereign',
+		})
+		expect(written.shards.length).toBeGreaterThanOrEqual(2)
+		expect(written.locations).toHaveLength(3)
+
+		const roundTrip = []
+		for (const shard of written.shards) {
+			const fileOnly = shard.path.replace(/^shards\//u, '')
+			roundTrip.push(...(await collectAsyncItems(store.read(join(tmp.path, 'shards', fileOnly)))))
+		}
+		expect(roundTrip.map((r) => r.record)).toStrictEqual([
+			'1'.repeat(64),
+			'2'.repeat(64),
+			'3'.repeat(64),
+		])
+		expect(roundTrip[0]?.text).toBe(separatorText)
+	})
+
+	it('refuses malformed shard JSONL lines instead of silently skipping', async () => {
+		const tmp = createServerScratchDir('foundry-shard-bad-')
+		disposers.push(() => tmp.dispose())
+
+		const badPath = join(tmp.path, 'corrupt.jsonl')
+		writeFileSync(badPath, '{not valid json\n', 'utf8')
+		const store = new ShardStore({ compress: false })
+		await expect(collectAsyncItems(store.read(badPath))).rejects.toThrow(/Failed streaming shard/i)
+	})
+})

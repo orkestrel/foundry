@@ -1,0 +1,226 @@
+import { describe, expect, it } from 'vitest'
+import {
+	isFoundryAdmission,
+	isFoundryCause,
+	isFoundryChunk,
+	isFoundryDateString,
+	isFoundryDiagnosticBucket,
+	isFoundryDigestString,
+	isFoundryErrorCode,
+	isFoundryFormat,
+	isFoundryHygiene,
+	isFoundryManifest,
+	isFoundryNonEmptyText,
+	isFoundryObservation,
+	isFoundryOperation,
+	isFoundryOrigin,
+	isFoundryPolicy,
+	isFoundryReasonEntry,
+	isFoundryReceipt,
+	isFoundryRecord,
+	isFoundryRevocation,
+	isFoundryScope,
+	isFoundryScorer,
+	isFoundryTier,
+	isFoundryTokenizer,
+	isFoundryTombstone,
+	isFoundryTrack,
+	isFoundryZone,
+	isLakeDensityClass,
+	isLakeFeedRow,
+	isLakeModality,
+	isLakeReleaseManifest,
+	isLakeShard,
+	isLakeSource,
+	isLakeSourceFormat,
+	isLakeStructure,
+	isLakeTokenBucket,
+	isSafeRelativeManifestPath,
+} from '@src/core'
+import {
+	buildFoundryChunkFixture,
+	buildFoundryFeedRowCoreFixture,
+	buildFoundryManifestFixture,
+	buildFoundryObservationFixture,
+	buildFoundryPolicyFixture,
+	buildFoundryReceiptFixture,
+	buildFoundryRecordFixture,
+	buildFoundryReleaseManifestFixture,
+	buildFoundryScorerStub,
+	buildFoundryShardCoreFixture,
+	buildFoundrySourceCoreFixture,
+	buildFoundryThrowingProxy,
+	buildFoundryTokenizer,
+	buildFoundryTombstoneFixture,
+} from '../../setup.js'
+
+describe('foundry core validators', () => {
+	it('validates enum literal guards across core vocabularies', () => {
+		expect(isFoundryErrorCode('DIGEST')).toBe(true)
+		expect(isFoundryErrorCode('UNKNOWN')).toBe(false)
+		expect(isFoundryCause('licence')).toBe(true)
+		expect(isFoundryTrack('language')).toBe(true)
+		expect(isFoundryScope('sovereign')).toBe(true)
+		expect(isFoundryZone('adapter')).toBe(true)
+		expect(isFoundryOrigin('human')).toBe(true)
+		expect(isFoundryOperation('clean')).toBe(true)
+		expect(isFoundryFormat('prose')).toBe(true)
+		expect(isFoundryTier('verified')).toBe(true)
+		expect(isFoundryHygiene('mojibake')).toBe(true)
+		expect(isFoundryDiagnosticBucket('clean_low')).toBe(true)
+		expect(isFoundryRevocation('takedown')).toBe(true)
+		expect(isLakeModality('code')).toBe(true)
+		expect(isLakeStructure('table')).toBe(true)
+		expect(isLakeSourceFormat('parquet')).toBe(true)
+		expect(isLakeDensityClass('prose-clean')).toBe(true)
+		expect(isLakeTokenBucket('xl')).toBe(true)
+	})
+
+	it('validates digests, calendar dates, and non-empty text strings', () => {
+		expect(isFoundryDigestString('0'.repeat(64))).toBe(true)
+		expect(isFoundryDigestString('0'.repeat(63))).toBe(false)
+		expect(isFoundryDateString('2026-12-16')).toBe(true)
+		expect(isFoundryDateString('2024-02-29')).toBe(true)
+		expect(isFoundryDateString('2026-02-31')).toBe(false)
+		expect(isFoundryDateString('2025-02-29')).toBe(false)
+		expect(isFoundryNonEmptyText('ok')).toBe(true)
+		expect(isFoundryNonEmptyText('')).toBe(false)
+	})
+
+	it('validates safe relative manifest paths and rejects unsafe variants', () => {
+		expect(isSafeRelativeManifestPath('shards/part-000.jsonl.zst')).toBe(true)
+		expect(isSafeRelativeManifestPath('catalog/sovereign-lake.sqlite')).toBe(true)
+		expect(isSafeRelativeManifestPath('SHA256SUMS')).toBe(true)
+		expect(isSafeRelativeManifestPath('..')).toBe(false)
+		expect(isSafeRelativeManifestPath('../secret.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath('shards/../secret.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath('./shards/part.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath('/abs/path')).toBe(false)
+		expect(isSafeRelativeManifestPath('shards\\part.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath('C:shards/part.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath('c:/shards/part.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath('shards//part.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath('shards/')).toBe(false)
+		expect(isSafeRelativeManifestPath('shards\0part')).toBe(false)
+		expect(isSafeRelativeManifestPath('')).toBe(false)
+		expect(isSafeRelativeManifestPath(123)).toBe(false)
+	})
+
+	it('validates reason entries safely against throwing proxies', () => {
+		expect(
+			isFoundryReasonEntry({ cause: 'bar', scorer: 'hygiene', metric: 'total', value: 1 }),
+		).toBe(true)
+		expect(isFoundryReasonEntry({ cause: 'licence', scorer: '' })).toBe(false)
+		expect(isFoundryReasonEntry({ cause: 'licence', value: Number.NaN })).toBe(false)
+		expect(isFoundryReasonEntry(buildFoundryThrowingProxy())).toBe(false)
+	})
+
+	it('validates tokenizer and scorer interface contracts', () => {
+		const tokenizer = buildFoundryTokenizer()
+		expect(isFoundryTokenizer(tokenizer)).toBe(true)
+		expect(isFoundryTokenizer({ ...tokenizer, specials: {} })).toBe(false)
+		expect(isFoundryTokenizer({ ...tokenizer, bytes: undefined })).toBe(false)
+		expect(isFoundryTokenizer({ ...tokenizer, ends: ['bad'] })).toBe(false)
+		expect(isFoundryTokenizer(buildFoundryThrowingProxy())).toBe(false)
+
+		const scorer = buildFoundryScorerStub('s', '1.0.0', 'a'.repeat(64), () => ({
+			metrics: {},
+			findings: [],
+		}))
+		expect(isFoundryScorer(scorer)).toBe(true)
+		expect(isFoundryScorer({ ...scorer, config: 'short' })).toBe(false)
+		expect(isFoundryScorer(buildFoundryThrowingProxy())).toBe(false)
+	})
+
+	it('enforces CorpusOverlap fields inside isFoundryManifest', async () => {
+		const valid = await buildFoundryManifestFixture()
+		expect(isFoundryManifest(valid)).toBe(true)
+		expect(isFoundryManifest({ ...valid, overlaps: [{}] })).toBe(false)
+		expect(
+			isFoundryManifest({
+				...valid,
+				overlaps: [{ split: '', exact: 0, windows: { 8: 0 } }],
+			}),
+		).toBe(false)
+		expect(
+			isFoundryManifest({
+				...valid,
+				overlaps: [{ split: 'seen', exact: -1, windows: { 8: 0 } }],
+			}),
+		).toBe(false)
+		expect(
+			isFoundryManifest({
+				...valid,
+				overlaps: [{ split: 'seen', exact: 0, windows: { bad: 0 } }],
+			}),
+		).toBe(false)
+		expect(
+			isFoundryManifest({
+				...valid,
+				overlaps: [{ split: 'seen', exact: 0, windows: { 8: -1 } }],
+			}),
+		).toBe(false)
+		expect(isFoundryManifest(buildFoundryThrowingProxy())).toBe(false)
+	})
+
+	it('enforces shard zone parity and safe paths in release manifests and shards', () => {
+		const validShard = buildFoundryShardCoreFixture({ zone: 'sovereign' })
+		expect(isLakeShard(validShard)).toBe(true)
+		expect(isLakeShard(buildFoundryShardCoreFixture({ path: '../escape.jsonl.zst' }))).toBe(false)
+
+		const validManifest = buildFoundryReleaseManifestFixture()
+		expect(isLakeReleaseManifest(validManifest)).toBe(true)
+		expect(
+			isLakeReleaseManifest(buildFoundryReleaseManifestFixture({ catalogPath: '../evil.sqlite' })),
+		).toBe(false)
+		expect(isLakeReleaseManifest(buildFoundryReleaseManifestFixture({ sums: '/SHA256SUMS' }))).toBe(
+			false,
+		)
+		expect(
+			isLakeReleaseManifest(buildFoundryReleaseManifestFixture({ attribution: 'C:\\attr.csv' })),
+		).toBe(false)
+		expect(
+			isLakeReleaseManifest(
+				buildFoundryReleaseManifestFixture({
+					zone: 'sovereign',
+					shards: [buildFoundryShardCoreFixture({ zone: 'adapter' })],
+				}),
+			),
+		).toBe(false)
+	})
+
+	it('validates entity guards for record, observation, tombstone, policy, chunk, receipt, source, feed row, and admission', async () => {
+		const rec = await buildFoundryRecordFixture('Valid record.')
+		const obs = buildFoundryObservationFixture(rec.id)
+		const tomb = buildFoundryTombstoneFixture(rec.id)
+		const policy = buildFoundryPolicyFixture()
+		const chunk = await buildFoundryChunkFixture([rec.id])
+		const receipt = await buildFoundryReceiptFixture()
+		const source = buildFoundrySourceCoreFixture()
+		const feedRow = buildFoundryFeedRowCoreFixture()
+
+		expect(isFoundryRecord(rec)).toBe(true)
+		expect(isFoundryObservation(obs)).toBe(true)
+		expect(isFoundryTombstone(tomb)).toBe(true)
+		expect(isFoundryPolicy(policy)).toBe(true)
+		expect(isFoundryChunk(chunk)).toBe(true)
+		expect(isFoundryReceipt(receipt)).toBe(true)
+		expect(isLakeSource(source)).toBe(true)
+		expect(isLakeFeedRow(feedRow)).toBe(true)
+		expect(
+			isFoundryAdmission({
+				record: rec.id,
+				policy: 'a'.repeat(64),
+				tier: 'verified',
+				reasons: [],
+			}),
+		).toBe(true)
+		expect(
+			isFoundryAdmission({
+				record: rec.id,
+				policy: 'a'.repeat(64),
+				reasons: [buildFoundryThrowingProxy()],
+			}),
+		).toBe(false)
+	})
+})

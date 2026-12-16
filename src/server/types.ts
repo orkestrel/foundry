@@ -281,6 +281,12 @@ export interface LakeRawInput {
 	readonly structure?: LakeStructure
 	readonly origin?: 'human' | 'symbolic'
 	readonly generator?: string
+	readonly canonical?: boolean
+	readonly parent?: Digest
+	readonly chunk?: {
+		readonly index: number
+		readonly count: number
+	}
 	readonly payload: string | Uint8Array
 	readonly licence: {
 		readonly identifier: string
@@ -401,6 +407,20 @@ export interface DriveRemoteEntry {
 	readonly bytes: number
 }
 
+/** Abstracts subprocess execution for CLI-backed Drive transports. */
+export type ExternalCommandFunction = (
+	command: string,
+	args: readonly string[],
+	options?: { readonly timeout?: number; readonly limit?: number },
+) => Promise<{ readonly stdout: string; readonly stderr: string }>
+
+/** Configures `GdriveClient` subprocess timeout, buffer `limit`, and optional runner seam. */
+export interface GdriveClientOptions {
+	readonly timeout?: number
+	readonly limit?: number
+	readonly runner?: ExternalCommandFunction
+}
+
 /** Abstracts Google Drive folder creation, file upload, and verification without mocking globals. */
 export interface DriveClientInterface {
 	mkdir(path: string): Promise<string>
@@ -431,10 +451,142 @@ export interface DrivePublishResult {
 	readonly files: number
 	readonly bytes: number
 	readonly seal: Digest
-	readonly matched: boolean
+	readonly matched?: boolean
 }
 
 /** Enforces the 4-gate zero-leak chokepoint before uploading immutable sovereign releases to Drive. */
 export interface DrivePublisherInterface {
 	publish(input: DrivePublishInput): Promise<DrivePublishResult>
+}
+
+/** Represents a parsed POSIX, GNU, or PAX tar entry header block. */
+export interface TarEntryHeader {
+	readonly name: string
+	readonly size: number
+	readonly typeFlag: string
+	readonly linkName: string
+}
+
+/** Represents one streamed tar archive entry paired with regular-file payload bytes when present. */
+export interface TarArchiveItem {
+	readonly entry: ArchiveEntry
+	readonly bytes?: Uint8Array
+}
+
+/** Represents one decoded ZIP or ZIP64 central directory entry location and checksum. */
+export interface ZipCentralEntry {
+	readonly path: string
+	readonly method: number
+	readonly crc32: number
+	readonly compressed: number
+	readonly raw: number
+	readonly offset: number
+}
+
+/** Coordinates bounded producer-consumer row streaming with error propagation. */
+export interface AsyncRowChannel<T> {
+	push(value: T): Promise<void>
+	close(): void
+	fail(error: unknown): void
+	iterate(): AsyncGenerator<T>
+}
+
+/** Resolves all directory and SQLite catalog paths under one release root. */
+export interface ZoneWorkspacePaths {
+	readonly sovereignDir: string
+	readonly sovereignShardsDir: string
+	readonly sovereignCatalogPath: string
+	readonly adapterDir: string
+	readonly adapterShardsDir: string
+	readonly adapterCatalogPath: string
+	readonly stressDir: string
+	readonly stressShardsDir: string
+	readonly stressCatalogPath: string
+}
+
+/** Holds verified in-memory HMAC sets and keyed Bloom index loaded from `seal-exclusions.sqlite`. */
+export interface SealVaultIndex {
+	readonly digest: Digest
+	readonly created: string
+	readonly filesCount: number
+	readonly recordsCount: number
+	readonly shinglesCount: number
+	readonly entitiesCount: number
+	readonly ledgers: Readonly<Record<string, string | undefined>>
+	readonly windows: readonly number[]
+	readonly bloomBytes: number
+	readonly normalizerVersion: number
+	readonly keyCheckHmac: string
+	readonly fileDigests: ReadonlyMap<string, string>
+	readonly recordHmacs: ReadonlySet<string>
+	readonly shingleHmacs: ReadonlySet<string>
+	readonly entityHmacs: ReadonlySet<string>
+	readonly bloom: Uint8Array
+	readonly bloomSeeds: readonly [number, number, number, number]
+}
+
+/** Classifies exact and near duplicates using an out-of-core SQLite scratch index. */
+export interface StreamingDedupIndex {
+	readonly exactCount: number
+	readonly lshCount: number
+	classify(
+		contentDigestHex: string,
+		text: string,
+	): {
+		readonly duplicate: boolean
+		readonly cause?: 'exact' | 'near'
+		readonly detail?: string
+	}
+	claim(id: Digest): boolean
+	close(): void
+}
+
+/** Provides an out-of-core SQLite scratch index tracking prior release lineage, diffs, and revocations. */
+export interface RecleanScratchIndex {
+	insertBatch(
+		rows: ReadonlyArray<{
+			readonly id: Digest
+			readonly source: Digest
+			readonly proof: LakeLicenceProof
+			readonly content: Digest
+			readonly tables: number
+			readonly revoked: boolean
+		}>,
+	): void
+	lookup(id: Digest):
+		| {
+				readonly source: Digest
+				readonly proof: LakeLicenceProof
+				readonly content: Digest
+				readonly tables: number
+				readonly revoked: boolean
+		  }
+		| undefined
+	markSeenNew(id: Digest): void
+	countMissingPrev(): number
+	close(): void
+}
+
+/** Provides an out-of-core SQLite scratch sorter and selector for curriculum export projection. */
+export interface ExportScratchIndex {
+	insertCandidates(
+		rows: ReadonlyArray<{
+			readonly rank: string
+			readonly id: Digest
+			readonly shard: string
+			readonly tokens: number
+			readonly content: Digest
+		}>,
+	): void
+	selectWithinBudget(budget: number): { readonly selectedCount: number; readonly tokens: number }
+	shards(): readonly string[]
+	lookupSelected(id: Digest): { readonly content: Digest } | undefined
+	close(): void
+}
+
+/** Provides an out-of-core SQLite deduplication tracker reconciling shard records against catalog totals. */
+export interface PublishSeenIndex {
+	claim(id: Digest): boolean
+	readonly count: number
+	close(): void
 }

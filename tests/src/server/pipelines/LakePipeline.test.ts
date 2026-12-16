@@ -1,0 +1,189 @@
+import { existsSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { CatalogStore, LakePipeline, SealGuard } from '@src/server'
+import { buildRawLakeInputFixture, createServerScratchDir } from '../../../setupServer.js'
+
+const disposers: Array<() => void> = []
+
+describe('LakePipeline streaming multi-zone ingestion', () => {
+	afterEach(() => {
+		while (disposers.length > 0) {
+			disposers.pop()?.()
+		}
+	})
+
+	it('accepts parquet option cleanly via resolveOptions and streams parquet records lazily', async () => {
+		const tmp = createServerScratchDir('foundry-pipe-pq-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Proprietary sealed test question exceeding eight normalized words here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const pipeline = new LakePipeline({
+			batch: 100,
+			shards: { compress: false },
+			async *parquet(parquetPath) {
+				yield buildRawLakeInputFixture({
+					key: `pq-${parquetPath}`,
+					payload: 'Audited operating margin reached 18 percent in fiscal 2025.',
+				})
+			},
+		})
+
+		const res = await pipeline.ingest({
+			release: 'v1-pq',
+			root: join(tmp.path, 'lake'),
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'pq-file',
+					format: 'parquet',
+					payload: 'data.parquet',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+
+		expect(res.counts.sovereign).toBe(1)
+		expect(res.sovereign?.totals.rows).toBe(1)
+	})
+
+	it('routes zones cleanly, preserves code syntax, skips URL locator guard, and detects pre-scrub seals', async () => {
+		const tmp = createServerScratchDir('foundry-pipe-zones-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Alpha beta gamma delta test@example.com epsilon zeta eta theta secret window.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const res = await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'code-1',
+					locator: 'https://example.org/adapter/docs',
+					format: 'code',
+					payload: 'export function sum(a: number, b: number): number {\n\treturn a + b\n}\n',
+				}),
+				buildRawLakeInputFixture({
+					key: 'prose-1',
+					locator: 'https://example.org/sovereign/doc1',
+					payload: 'Quarterly net cash flow rose twenty percent to $45 million cleanly.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'prose-2',
+					locator: 'https://example.org/sovereign/doc2',
+					payload: 'Annual debt maturity remained fixed at $12 million in fiscal 2026.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'gpl-adapter',
+					identifier: 'GPL-3.0-only',
+					evidence: 'COPYING',
+					payload: 'Copyleft adapter training text with clean prose sentences.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'eval-stress',
+					identifier: 'CC-BY-NC-4.0',
+					evidence: 'LICENSE-NC',
+					payload: 'Non-commercial evaluation record quarantined out of sovereign.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'missing-proof',
+					payload: 'Should fail without explicit proof basis.',
+					proof: undefined,
+				}),
+				buildRawLakeInputFixture({
+					key: 'bad-prescrub-seal',
+					payload: 'Alpha beta gamma delta test@example.com epsilon zeta eta theta secret window.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'bad-local-locator',
+					locator: join(tmp.path, 'holdout', 'secret.txt'),
+					payload: 'Local holdout path should be rejected by seal locator guard.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'unverified-wrapper',
+					verified: false,
+					payload: 'Unverified licence wrapper should be quarantined cleanly.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+
+		expect(res.counts.sovereign).toBe(3)
+		expect(res.counts.adapter).toBe(1)
+		expect(res.counts.stress).toBe(1)
+		expect(res.counts.seal).toBe(2)
+		expect(res.counts.quarantined).toBe(4)
+
+		const sovCatalog = new CatalogStore({
+			zone: 'sovereign',
+			path: join(lakeRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => sovCatalog.close())
+		sovCatalog.open()
+		expect(sovCatalog.sources()[0]?.digest).toHaveLength(64)
+
+		await expect(
+			pipeline.ingest({
+				release: 'v1',
+				root: lakeRoot,
+				inputs: [buildRawLakeInputFixture({ key: 'dup-release' })],
+				seal,
+			}),
+		).rejects.toThrow(/already exists/i)
+		expect(existsSync(join(lakeRoot, 'zone2a-sovereign', 'v1', 'manifest.json'))).toBe(true)
+	})
+
+	it('quarantines missing proof explicitly without falling back to evidence parsing', async () => {
+		const tmp = createServerScratchDir('foundry-pipe-proof-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed corpus text phrase exceeding minimum window threshold.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const base = buildRawLakeInputFixture({ key: 'raw-no-proof' })
+		const withoutProof = Object.freeze({
+			...base,
+			licence: Object.freeze({
+				identifier: 'MIT',
+				evidence: 'Repository LICENSE',
+				attribution: 'Orkestrel Corpus Contributors',
+				verified: true,
+			}),
+		})
+
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const res = await pipeline.ingest({
+			release: 'v1-empty',
+			root: join(tmp.path, 'lake'),
+			inputs: [withoutProof],
+			seal,
+			compress: false,
+		})
+
+		expect(res.sovereign).toBeUndefined()
+		expect(res.counts.sovereign).toBe(0)
+		expect(res.counts.quarantined).toBe(1)
+	})
+})

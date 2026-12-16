@@ -1,0 +1,18 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"lib": ["ESNext", "WebWorker"],
+		"types": ["node"],
+		"noEmit": false,
+		"declaration": true,
+		"emitDeclarationOnly": true,
+		"rootDir": "../../src",
+		"outDir": "../../dist/src"
+	},
+	"include": [
+		"../../src/server/**/*.cts",
+		"../../src/server/**/*.mts",
+		"../../src/server/**/*.ts",
+		"../../src/server/**/*.tsx"
+	]
+}

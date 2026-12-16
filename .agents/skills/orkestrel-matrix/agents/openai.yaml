@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Prove Domain Matrices'
+  short_description: 'Extract implicit state machines and prove domain decision matrices'
+  default_prompt: 'Use $orkestrel-matrix to scan for implicit state machines, make states and transitions explicit under tests/fixtures/matrices/, and verify every state-event cell programmatically through @orkestrel/test.'

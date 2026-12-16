@@ -1,0 +1,49 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+tmp
+dist
+dist-ssr
+*.local
+
+# Per-operator Claude permissions; the vendored settings.json is fleet-uniform
+.claude/settings.local.json
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Environment variables (keep secret)
+.env
+.env.*
+!.env.example
+
+# Vitest attachments, failure screenshots included
+.vitest/
+
+# Playwright
+test-results/
+playwright-report/
+
+# Packed dependency tarballs (they live under tmp/ and are never committed)
+*.tgz
+
+# Model files
+*.gguf
+
+# Agent worktrees (created by an isolated subagent dispatch, never committed)
+.claude/worktrees/

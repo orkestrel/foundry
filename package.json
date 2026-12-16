@@ -1,0 +1,119 @@
+{
+	"name": "@orkestrel/foundry",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Sovereign corpus curation, isolated multi-zone SQLite lake, and zero-leak release publisher for @orkestrel/train and @orkestrel/kiln.",
+	"keywords": [],
+	"homepage": "https://github.com/orkestrel/foundry#readme",
+	"bugs": "https://github.com/orkestrel/foundry/issues",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/orkestrel/foundry.git"
+	},
+	"bin": {
+		"foundry": "dist/bin/main.js"
+	},
+	"files": [
+		"dist/src",
+		"dist/bin",
+		"README.md"
+	],
+	"type": "module",
+	"sideEffects": [
+		"./src/bin/main.ts",
+		"./dist/bin/main.js"
+	],
+	"main": "./dist/src/core/index.cjs",
+	"module": "./dist/src/core/index.js",
+	"exports": {
+		".": {
+			"import": {
+				"types": "./dist/src/core/index.d.ts",
+				"default": "./dist/src/core/index.js"
+			},
+			"require": {
+				"types": "./dist/src/core/index.d.cts",
+				"default": "./dist/src/core/index.cjs"
+			}
+		},
+		"./server": {
+			"import": {
+				"types": "./dist/src/server/index.d.ts",
+				"default": "./dist/src/server/index.js"
+			},
+			"require": {
+				"types": "./dist/src/server/index.d.cts",
+				"default": "./dist/src/server/index.cjs"
+			}
+		},
+		"./package.json": "./package.json"
+	},
+	"scripts": {
+		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+		"copy": "node -e \"const fs=require('node:fs'),p=require('node:path'),a=process.argv[1],b=process.argv[2];fs.mkdirSync(p.dirname(b),{recursive:true});fs.cpSync(a,b,{force:true});console.log('Copied: '+a+' to '+b)\"",
+		"format": "oxfmt --config .oxfmtrc.json --write .",
+		"format:check": "oxfmt --config .oxfmtrc.json --check .",
+		"lint": "oxlint --config .oxlintrc.json --fix .",
+		"lint:check": "oxlint --config .oxlintrc.json --deny-warnings .",
+		"check": "tsc --noEmit --project tsconfig.json && npm run check:src",
+		"check:src": "npm run check:src:core && npm run check:src:server && npm run check:src:bin",
+		"check:src:core": "tsc --noEmit -p configs/src/tsconfig.core.json",
+		"check:src:server": "tsc --noEmit -p configs/src/tsconfig.server.json",
+		"check:src:bin": "tsc --noEmit -p configs/src/tsconfig.bin.json",
+		"test": "npm run test:src && npm run test:policy && npm run test:config",
+		"test:src": "vitest run --config vite.config.ts --no-cache --project src:core --project src:server --project src:bin",
+		"test:src:core": "vitest run --config vite.config.ts --no-cache --project src:core",
+		"test:src:server": "vitest run --config vite.config.ts --no-cache --project src:server",
+		"test:src:bin": "vitest run --config vite.config.ts --no-cache --project src:bin",
+		"test:policy": "vitest run --config vite.config.ts --no-cache --project policy",
+		"test:config": "vitest run --config vite.config.ts --no-cache --project config",
+		"test:probe": "vitest run --config vite.config.ts --no-cache --reporter=verbose --project probe",
+		"test:bench": "vitest bench --config vite.config.ts --no-cache --project \"probe (bench)\" --mode benchmark",
+		"test:distribution": "vitest run --config vite.config.ts --no-cache --project distribution",
+		"build": "npm run clean && npm run build:src",
+		"build:src": "npm run build:src:core && npm run build:src:server && npm run build:src:bin",
+		"build:src:core": "vite build --config configs/src/vite.core.config.ts && npm run copy dist/src/core/index.d.ts dist/src/core/index.d.cts",
+		"build:src:server": "vite build --config configs/src/vite.server.config.ts && npm run copy dist/src/server/index.d.ts dist/src/server/index.d.cts",
+		"build:src:bin": "vite build --config configs/src/vite.bin.config.ts",
+		"prepack": "npm run build",
+		"prepublishOnly": "npm run format:check && npm run lint:check && npm run check && npm run build && npm test && npm run test:distribution -- --mode release"
+	},
+	"dependencies": {
+		"@orkestrel/contract": "^0.0.31",
+		"@orkestrel/csv": "^0.0.23",
+		"@orkestrel/html": "^0.0.28",
+		"@orkestrel/infer": "^0.0.19",
+		"@orkestrel/intake": "^0.0.3",
+		"@orkestrel/interpret": "^0.0.50",
+		"@orkestrel/markdown": "^0.0.38",
+		"@orkestrel/msg": "^0.0.29",
+		"@orkestrel/ndjson": "^0.0.26",
+		"@orkestrel/pdf": "^0.0.13",
+		"@orkestrel/sqlite": "^0.0.25",
+		"@orkestrel/train": "^0.0.10"
+	},
+	"devDependencies": {
+		"@microsoft/api-extractor": "^7.61.0",
+		"@orkestrel/guide": "^0.0.41",
+		"@orkestrel/probe": "^0.0.38",
+		"@orkestrel/scaffold": "^0.0.167",
+		"@orkestrel/test": "^0.0.61",
+		"@types/node": "^24.19.5",
+		"oxfmt": "^0.82.0",
+		"oxlint": "1.96.0",
+		"typescript": "^7.0.2",
+		"vite": "^8.4.2",
+		"vitest": "^5.1.2"
+	},
+	"devEngines": {
+		"packageManager": {
+			"name": "npm",
+			"version": ">=11.6.0",
+			"onFail": "error"
+		}
+	},
+	"engines": {
+		"node": ">=22.18.0"
+	}
+}

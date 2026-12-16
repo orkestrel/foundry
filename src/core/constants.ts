@@ -240,6 +240,31 @@ export const FOUNDRY_TOKEN_VERSION = '1.0.0'
 export const FOUNDRY_TOKEN_CONFIG =
 	'2c162ad05a33e316411d141a9e337168b0ea668bafd9c0d519c8088e358c5990'
 
+/** Matches email addresses during context-safe PII scrubbing. */
+export const FOUNDRY_EMAIL_PII_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu
+
+/** Matches United States SSN triplets during context-safe PII scrubbing. */
+export const FOUNDRY_SSN_PII_PATTERN = /\b\d{3}-\d{2}-\d{4}\b/gu
+
+/** Matches contact-labeled phone numbers inside both prose and tabular text. */
+export const FOUNDRY_LABELED_PHONE_PII_PATTERN =
+	/\b(?:tel|telephone|phone|fax|mobile|cell|call)\s*[:#-]?\s*(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}\b/giu
+
+/** Matches standalone North American prose phone numbers outside tables. */
+export const FOUNDRY_PROSE_PHONE_PII_PATTERN =
+	/(?:\+?1[-.\s]\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}|\(\d{3}\)\s?\d{3}[-.\s]\d{4})\b/gu
+
+/** Matches dotted IPv4 addresses outside tables and semantic version tokens. */
+export const FOUNDRY_PROSE_IP_PII_PATTERN =
+	/\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/gu
+
+/** Matches common developer API tokens and private-key headers during PII scrubbing. */
+export const FOUNDRY_SECRET_PII_PATTERN =
+	/\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/gu
+
+/** Matches leading `v` prefixes preceding semantic version numbers. */
+export const FOUNDRY_VERSION_PREFIX_PATTERN = /(?:^|[\s([{"'])v$/iu
+
 /** Lists regular-expression hygiene rules evaluated by `scanHygiene`. */
 export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freeze([
 	Object.freeze({ code: 'mojibake', pattern: /\uFFFD|Ã[\u0080-\u00BF]/gu }),

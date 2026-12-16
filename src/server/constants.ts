@@ -20,6 +20,12 @@ export const FOUNDRY_INTERPRET_VERSION = '1.0.0'
 export const FOUNDRY_INTERPRET_CONFIG =
 	'aab9273ef216a7790d7c6e11330e9f48c58b7a959bd23d8afb5fbb0e60a43ce7'
 
+/** Holds the current SQLite catalog schema version. */
+export const DEFAULT_CATALOG_SCHEMA_VERSION = 1
+
+/** Holds the 1 MiB byte size (`8,388,608` bits) of the keyed sealed-shingle prefix bloom filter. */
+export const DEFAULT_SEAL_BLOOM_BYTES = 1024 * 1024
+
 /** Holds the default uncompressed byte limit before rotating an archive stream read. */
 export const DEFAULT_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024
 
@@ -58,3 +64,11 @@ export const DEFAULT_FORBIDDEN_EXPORT_PATTERNS: readonly RegExp[] = Object.freez
 
 /** Holds the canonical Google Drive root prefix for immutable sovereign releases. */
 export const DEFAULT_DRIVE_RELEASE_PREFIX = 'foundry/v1/sovereign'
+
+/** Holds the PDF binary magic prefix `%PDF-`. */
+export const PDF_MAGIC_PREFIX: readonly number[] = Object.freeze([0x25, 0x50, 0x44, 0x46, 0x2d])
+
+/** Holds the OLE2/CFB binary magic prefix used by legacy Outlook `.msg` containers. */
+export const CFB_MAGIC_PREFIX: readonly number[] = Object.freeze([
+	0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1,
+])

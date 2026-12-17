@@ -216,16 +216,18 @@ export class SealGuard implements SealGuardInterface {
 			this.close()
 			return
 		}
-		const keyDigestOutcome = attempt(() => {
-			const keyBuf = readFileSync(this.#keyPath)
-			try {
-				return createHash('sha256').update(keyBuf).digest('hex')
-			} finally {
-				keyBuf.fill(0)
+		if (Math.abs(Date.now() - keyStatOutcome.value.mtimeMs) < 2_000) {
+			const keyDigestOutcome = attempt(() => {
+				const keyBuf = readFileSync(this.#keyPath)
+				try {
+					return createHash('sha256').update(keyBuf).digest('hex')
+				} finally {
+					keyBuf.fill(0)
+				}
+			})
+			if (!keyDigestOutcome.success || keyDigestOutcome.value !== this.#vaultState.keyDigest) {
+				this.close()
 			}
-		})
-		if (!keyDigestOutcome.success || keyDigestOutcome.value !== this.#vaultState.keyDigest) {
-			this.close()
 		}
 	}
 
@@ -371,7 +373,13 @@ export class SealGuard implements SealGuardInterface {
 						words.length < minWindow &&
 						words.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS
 					) {
-						setSealBloomBit(bloom, bloomSeeds, words[0] ?? '', words[1] ?? '')
+						setSealBloomBit(
+							bloom,
+							bloomSeeds,
+							`__e4__:${words[0] ?? ''}\0${words[1] ?? ''}`,
+							`${words[2] ?? ''}\0${words[3] ?? ''}`,
+						)
+						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'entity4')
 						entityHMACSet.add(computeKeyedHMAC(keyBytes, `entity:${words.join(' ')}`))
 					} else if (words.length > DEFAULT_SEAL_MAX_ENTITY_WORDS && words.length < minWindow) {
 						for (
@@ -379,7 +387,13 @@ export class SealGuard implements SealGuardInterface {
 							offset <= words.length - DEFAULT_SEAL_MAX_ENTITY_WORDS;
 							offset += 1
 						) {
-							setSealBloomBit(bloom, bloomSeeds, words[offset] ?? '', words[offset + 1] ?? '')
+							setSealBloomBit(
+								bloom,
+								bloomSeeds,
+								`__e4__:${words[offset] ?? ''}\0${words[offset + 1] ?? ''}`,
+								`${words[offset + 2] ?? ''}\0${words[offset + 3] ?? ''}`,
+							)
+							setSealBloomBit(bloom, bloomSeeds, '__mode__', 'entity4')
 							entityHMACSet.add(
 								computeKeyedHMAC(
 									keyBytes,
@@ -388,7 +402,7 @@ export class SealGuard implements SealGuardInterface {
 							)
 						}
 					} else if (isIsolatedShortFile && words.length >= 2 && words.length < 4) {
-						setSealBloomBit(bloom, bloomSeeds, words[0] ?? '', words[1] ?? '')
+						setSealBloomBit(bloom, bloomSeeds, `__ent2__:${words[0] ?? ''}`, words[1] ?? '')
 						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'multi_ticker')
 						entityHMACSet.add(computeKeyedHMAC(keyBytes, `entity:${words.join(' ')}`))
 					} else if (isIsolatedShortFile && words.length === 1 && (words[0]?.length ?? 0) >= 3) {
@@ -402,7 +416,20 @@ export class SealGuard implements SealGuardInterface {
 						for (let offset = 0; offset <= words.length - width; offset += 1) {
 							const first = words[offset] ?? ''
 							const second = words[offset + 1] ?? ''
-							setSealBloomBit(bloom, bloomSeeds, first, second)
+							if (width >= 4) {
+								setSealBloomBit(
+									bloom,
+									bloomSeeds,
+									`__s4__:${first}\0${second}`,
+									`${words[offset + 2] ?? ''}\0${words[offset + 3] ?? ''}`,
+								)
+							} else if (width >= 2) {
+								setSealBloomBit(bloom, bloomSeeds, `__s2__:${first}`, second)
+								setSealBloomBit(bloom, bloomSeeds, '__mode__', 'short_window')
+							} else {
+								setSealBloomBit(bloom, bloomSeeds, '__s1__', first)
+								setSealBloomBit(bloom, bloomSeeds, '__mode__', 'short_window')
+							}
 							targetSet.add(
 								computeKeyedHMAC(keyBytes, words.slice(offset, offset + width).join(' ')),
 							)
@@ -426,7 +453,12 @@ export class SealGuard implements SealGuardInterface {
 				}
 				const entityWords = normalizedEntity.split(' ')
 				if (entityWords.length >= 2) {
-					setSealBloomBit(bloom, bloomSeeds, entityWords[0] ?? '', entityWords[1] ?? '')
+					setSealBloomBit(
+						bloom,
+						bloomSeeds,
+						`__ent2__:${entityWords[0] ?? ''}`,
+						entityWords[1] ?? '',
+					)
 					setSealBloomBit(bloom, bloomSeeds, '__mode__', 'multi_ticker')
 				} else {
 					setSealBloomBit(bloom, bloomSeeds, '__ent__', normalizedEntity)
@@ -444,7 +476,12 @@ export class SealGuard implements SealGuardInterface {
 						expandedWords.length >= 2 &&
 						expandedWords.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS
 					) {
-						setSealBloomBit(bloom, bloomSeeds, expandedWords[0] ?? '', expandedWords[1] ?? '')
+						setSealBloomBit(
+							bloom,
+							bloomSeeds,
+							`__ent2__:${expandedWords[0] ?? ''}`,
+							expandedWords[1] ?? '',
+						)
 						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'multi_ticker')
 						entityHMACSet.add(computeKeyedHMAC(keyBytes, `entity:${expanded}`))
 					}
@@ -625,13 +662,21 @@ export class SealGuard implements SealGuardInterface {
 				})
 			}
 
-			const scanFloor = cache.entities.size > 0 ? Math.min(2, cache.minimum) : cache.minimum
-			for (let offset = 0; offset <= words.length - scanFloor; offset += 1) {
-				const first = words[offset] ?? ''
-				const second = words[offset + 1] ?? ''
-				if (matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, first, second)) {
+			const hasEntity4 =
+				cache.entities.size > 0 &&
+				matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, '__mode__', 'entity4')
+			const hasShortWindow = matchesSealBloomBit(
+				cache.bloom.bytes,
+				cache.bloom.seeds,
+				'__mode__',
+				'short_window',
+			)
+			for (let offset = 0; offset <= words.length - 4; offset += 1) {
+				const p1 = `${words[offset] ?? ''}\0${words[offset + 1] ?? ''}`
+				const p2 = `${words[offset + 2] ?? ''}\0${words[offset + 3] ?? ''}`
+				if (matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, `__s4__:${p1}`, p2)) {
 					for (const width of this.#windows) {
-						if (offset + width > words.length) continue
+						if (width < 4 || offset + width > words.length) continue
 						const widthSet = cache.shingles.get(width)
 						if (widthSet === undefined || widthSet.size === 0) continue
 						const windowHMAC = computeKeyedHMAC(
@@ -646,25 +691,63 @@ export class SealGuard implements SealGuardInterface {
 							})
 						}
 					}
-					if (cache.entities.size > 0) {
-						const shortMax = Math.min(
-							cache.minimum - 1,
-							DEFAULT_SEAL_MAX_ENTITY_WORDS,
-							words.length - offset,
+				}
+				if (
+					hasEntity4 &&
+					matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, `__e4__:${p1}`, p2)
+				) {
+					const shortMax = Math.min(
+						cache.minimum - 1,
+						DEFAULT_SEAL_MAX_ENTITY_WORDS,
+						words.length - offset,
+					)
+					for (const width of this.#entityWidths) {
+						if (width > shortMax) break
+						const phraseHMAC = computeKeyedHMAC(
+							cache.key,
+							`entity:${words.slice(offset, offset + width).join(' ')}`,
 						)
-						for (const width of this.#entityWidths) {
-							if (width > shortMax) break
-							const phraseHMAC = computeKeyedHMAC(
-								cache.key,
-								`entity:${words.slice(offset, offset + width).join(' ')}`,
-							)
-							if (cache.entities.has(phraseHMAC)) {
-								return Object.freeze({
-									clean: false,
-									match: 'entity_hmac',
-									detail: 'sealed entity match',
-								})
-							}
+						if (cache.entities.has(phraseHMAC)) {
+							return Object.freeze({
+								clean: false,
+								match: 'entity_hmac',
+								detail: 'sealed entity match',
+							})
+						}
+					}
+				}
+			}
+			if (hasShortWindow) {
+				for (const width of this.#windows) {
+					if (width >= 4 || words.length < width) continue
+					const widthSet = cache.shingles.get(width)
+					if (widthSet === undefined || widthSet.size === 0) continue
+					for (let offset = 0; offset <= words.length - width; offset += 1) {
+						const hit =
+							width === 1
+								? matchesSealBloomBit(
+										cache.bloom.bytes,
+										cache.bloom.seeds,
+										'__s1__',
+										words[offset] ?? '',
+									)
+								: matchesSealBloomBit(
+										cache.bloom.bytes,
+										cache.bloom.seeds,
+										`__s2__:${words[offset] ?? ''}`,
+										words[offset + 1] ?? '',
+									)
+						if (!hit) continue
+						const windowHMAC = computeKeyedHMAC(
+							cache.key,
+							words.slice(offset, offset + width).join(' '),
+						)
+						if (widthSet.has(windowHMAC)) {
+							return Object.freeze({
+								clean: false,
+								match: 'shingle_hmac',
+								detail: `${String(width)}-word window match`,
+							})
 						}
 					}
 				}
@@ -1149,7 +1232,7 @@ export class SealGuard implements SealGuardInterface {
 			words,
 			single: (candidate) => this.#matchesSingleEntity(candidate, cache),
 			pair: (first, second) =>
-				matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, first, second),
+				matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, `__ent2__:${first}`, second),
 			phrase: (phrase) => cache.entities.has(computeKeyedHMAC(cache.key, `entity:${phrase}`)),
 		})
 		return matched

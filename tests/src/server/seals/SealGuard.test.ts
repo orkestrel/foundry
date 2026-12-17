@@ -1023,5 +1023,48 @@ describe('SealGuard exclusion vault and leak screening', () => {
 			)
 			expect(() => warmGuard.guard(invalidPath)).toThrow(/non-empty|control characters|Invalid/i)
 		}
+
+		// Namespaced 4-word Bloom prefixing detects 8-word shingles, 4-7 word entities, multi-tickers, and short windows: [3]
+		const shortWinFile = join(tmp.path, 'short-window-sealed.json')
+		writeFileSync(
+			shortWinFile,
+			JSON.stringify([
+				{ text: 'alpha beta gamma delta epsilon zeta eta theta iota' },
+				{ text: 'short four word phrase' },
+			]),
+			'utf8',
+		)
+		const shortWinGuard = new SealGuard({
+			database: join(tmp.path, 'short-win.sqlite'),
+			key: join(tmp.path, 'short-win.key'),
+			windows: [3, 8],
+		})
+		disposers.push(() => shortWinGuard.close())
+		shortWinGuard.build({
+			sealed: [shortWinFile],
+			tickers: ['Booking Holdings'],
+			ledgers: [],
+		})
+		expect(
+			shortWinGuard.scan('prefix alpha beta gamma delta epsilon zeta eta theta suffix').match,
+		).toBe('shingle_hmac')
+		expect(shortWinGuard.scan('unrelated alpha beta gamma tail').match).toBe('shingle_hmac')
+		expect(shortWinGuard.scan('Mentions Booking Holdings revenue').match).toBe('entity_hmac')
+		expect(shortWinGuard.scan('completely disjoint fiscal prose without matches').clean).toBe(true)
+
+		const defaultWinGuard = new SealGuard({
+			database: join(tmp.path, 'default-win.sqlite'),
+			key: join(tmp.path, 'default-win.key'),
+		})
+		disposers.push(() => defaultWinGuard.close())
+		defaultWinGuard.build({
+			sealed: [shortWinFile],
+			tickers: ['Booking Holdings'],
+			ledgers: [],
+		})
+		expect(defaultWinGuard.scan('prefix short four word phrase suffix').match).toBe('entity_hmac')
+		expect(defaultWinGuard.scan('completely disjoint fiscal prose without matches').clean).toBe(
+			true,
+		)
 	})
 })

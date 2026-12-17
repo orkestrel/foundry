@@ -2154,7 +2154,7 @@ export function evaluateChunkSignals(
 			? scanNumbers(chunkText, { signed: true })
 			: []
 	const declarations: readonly DocumentDeclaration[] =
-		!isCode && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
+		!isCode && numbers.length > 0 && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
 			? scanDeclarations(chunkText, { signed: true, interrupted: true })
 			: []
 	const declSpans = new Set(declarations.map((d) => `${d.reading.start}:${d.reading.end}`))

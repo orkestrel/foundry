@@ -206,38 +206,6 @@ export class Foundry implements FoundryInterface {
 		return Object.freeze(emitted)
 	}
 
-	#freezePolicyBar(bar: FoundryPolicy['bars'][number]): FoundryPolicy['bars'][number] {
-		return Object.freeze({
-			scorer: bar.scorer,
-			version: bar.version,
-			config: bar.config,
-			metric: bar.metric,
-			...(bar.floor === undefined ? {} : { floor: bar.floor }),
-			...(bar.ceiling === undefined ? {} : { ceiling: bar.ceiling }),
-		})
-	}
-
-	#freezePolicy(policy: FoundryPolicy): FoundryPolicy {
-		const grades = Object.freeze(
-			policy.grades.map((grade) =>
-				Object.freeze({
-					tier: grade.tier,
-					origins: Object.freeze([...grade.origins]),
-					bars: Object.freeze(grade.bars.map((bar) => this.#freezePolicyBar(bar))),
-					share: Object.freeze([grade.share[0], grade.share[1]] as const),
-				}),
-			),
-		)
-		return Object.freeze({
-			name: policy.name,
-			version: policy.version,
-			track: policy.track,
-			scope: policy.scope,
-			bars: Object.freeze(policy.bars.map((bar) => this.#freezePolicyBar(bar))),
-			grades,
-		})
-	}
-
 	/** Evaluates and returns deterministic admission for stored record `id`. */
 	async admit(id: Digest): Promise<FoundryAdmission> {
 		if (!isString(id) || !FOUNDRY_DIGEST_PATTERN.test(id)) {
@@ -290,5 +258,37 @@ export class Foundry implements FoundryInterface {
 		this.#tombstones.clear()
 		this.#tokenCounts.clear()
 		this.#policyDigest = undefined
+	}
+
+	#freezePolicyBar(bar: FoundryPolicy['bars'][number]): FoundryPolicy['bars'][number] {
+		return Object.freeze({
+			scorer: bar.scorer,
+			version: bar.version,
+			config: bar.config,
+			metric: bar.metric,
+			...(bar.floor === undefined ? {} : { floor: bar.floor }),
+			...(bar.ceiling === undefined ? {} : { ceiling: bar.ceiling }),
+		})
+	}
+
+	#freezePolicy(policy: FoundryPolicy): FoundryPolicy {
+		const grades = Object.freeze(
+			policy.grades.map((grade) =>
+				Object.freeze({
+					tier: grade.tier,
+					origins: Object.freeze([...grade.origins]),
+					bars: Object.freeze(grade.bars.map((bar) => this.#freezePolicyBar(bar))),
+					share: Object.freeze([grade.share[0], grade.share[1]] as const),
+				}),
+			),
+		)
+		return Object.freeze({
+			name: policy.name,
+			version: policy.version,
+			track: policy.track,
+			scope: policy.scope,
+			bars: Object.freeze(policy.bars.map((bar) => this.#freezePolicyBar(bar))),
+			grades,
+		})
 	}
 }

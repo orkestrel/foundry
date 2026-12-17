@@ -9,6 +9,7 @@ import {
 	defaultOption,
 	isArray,
 	isRecord,
+	isSafeInteger,
 	isString,
 	optionFaultToError,
 	parseJSON,
@@ -179,11 +180,16 @@ export class GDriveClient implements DriveClientInterface {
 				limit: this.#limit,
 			})
 		}
-		const rawBytes = Number(parsed['bytes'] ?? parsed['size'] ?? fileSize)
+		const rawBytesCandidate = parsed['bytes'] ?? parsed['size']
+		const parsedBytes = isSafeInteger(rawBytesCandidate)
+			? rawBytesCandidate
+			: isString(rawBytesCandidate) && /^\d+$/u.test(rawBytesCandidate)
+				? Number(rawBytesCandidate)
+				: fileSize
 		return Object.freeze({
 			id: fileId,
 			name,
-			bytes: Number.isSafeInteger(rawBytes) && rawBytes >= 0 ? rawBytes : fileSize,
+			bytes: Number.isSafeInteger(parsedBytes) && parsedBytes >= 0 ? parsedBytes : fileSize,
 		})
 	}
 

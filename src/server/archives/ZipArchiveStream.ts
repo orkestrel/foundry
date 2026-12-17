@@ -308,7 +308,11 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 		try {
 			for await (const rawChunk of pass) {
 				const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
-				for (let offset = 0; offset < buf.length; offset += chunkSize) {
+				const offsets = Array.from(
+					{ length: Math.ceil(buf.length / chunkSize) },
+					(_, idx) => idx * chunkSize,
+				)
+				for (const offset of offsets) {
 					const end = Math.min(buf.length, offset + chunkSize)
 					const slice = buf.subarray(offset, end)
 					this.#entryBytes += slice.length

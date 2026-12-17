@@ -19,12 +19,16 @@ import {
 import {
 	InterpretScorer,
 	createCatalogStore,
+	createDrivePublisher,
+	createLakeExporter,
 	createLakePipeline,
+	createLakeRecleaner,
 	createSealGuard,
 	readReleaseManifestFile,
 	resolveZonePaths,
 } from '@src/server'
 import { FoundryCLI } from '../src/bin/FoundryCLI.js'
+import { LocalDriveClient } from '../src/bin/LocalDriveClient.js'
 import {
 	FOUNDRY_EXIT_CLEAN,
 	FOUNDRY_EXIT_REFUSAL,
@@ -922,11 +926,79 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				expect(heapDeltaLarge).toBeLessThan(maxStreamingPeakDeltaBytes)
 				expect(heapDeltaLarge).toBeLessThan(totalStreamedBytes)
 				expect(retainedFloorSecondHalf).toBeLessThan(maxRetainedFloorDeltaBytes)
+
+				const largeRoot = join(scratch.path, 'lake-large')
+				const recleaner = createLakeRecleaner({
+					batch: 50,
+					shards: { limit: 4 * 1024 * 1024, compress: true },
+				})
+				const recleanHeapStart = process.memoryUsage().heapUsed
+				const recleanRes = await recleaner.reclean({
+					root: largeRoot,
+					source: 'v1-large',
+					release: 'v2-large',
+					seal,
+					compress: true,
+				})
+				const recleanHeapEnd = process.memoryUsage().heapUsed
+				expect(recleanRes.diff.retained).toBe(3600)
+				expect(Math.max(0, recleanHeapEnd - recleanHeapStart)).toBeLessThan(
+					maxStreamingPeakDeltaBytes,
+				)
+				expect(Math.max(0, recleanHeapEnd - recleanHeapStart)).toBeLessThan(totalStreamedBytes)
+
+				const exporter = createLakeExporter({
+					batch: 50,
+				})
+				const exportOutPath = join(scratch.path, 'v2-large-export.jsonl')
+				const exportHeapStart = process.memoryUsage().heapUsed
+				const exportRes = await exporter.export({
+					root: largeRoot,
+					release: 'v2-large',
+					out: exportOutPath,
+					seal,
+					budget: 50_000,
+					seed: 19,
+				})
+				const exportHeapEnd = process.memoryUsage().heapUsed
+				expect(exportRes.rows).toBeGreaterThan(0)
+				expect(Math.max(0, exportHeapEnd - exportHeapStart)).toBeLessThan(
+					maxStreamingPeakDeltaBytes,
+				)
+				expect(Math.max(0, exportHeapEnd - exportHeapStart)).toBeLessThan(totalStreamedBytes)
+
+				const localDriveRoot = join(scratch.path, 'drive-remote')
+				mkdirSync(localDriveRoot, { recursive: true })
+				const localDrive = new LocalDriveClient(localDriveRoot)
+				const publishSamples = [process.memoryUsage().heapUsed]
+				const publisher = createDrivePublisher({
+					client: {
+						mkdir: (pathArg) => localDrive.mkdir(pathArg),
+						list: (folderId) => localDrive.list(folderId),
+						read: (fileId, bytes) => localDrive.read(fileId, bytes),
+						digest: (fileId, bytes) => localDrive.digest(fileId, bytes),
+						async upload(localPath, folderId, name) {
+							publishSamples.push(process.memoryUsage().heapUsed)
+							return localDrive.upload(localPath, folderId, name)
+						},
+					},
+				})
+				const publishRes = await publisher.publish({
+					root: largeRoot,
+					release: 'v2-large',
+					seal,
+				})
+				publishSamples.push(process.memoryUsage().heapUsed)
+				const publishHeapDelta = Math.max(0, Math.max(...publishSamples) - (publishSamples[0] ?? 0))
+				expect(publishRes.matched).toBe(true)
+				expect(publishRes.files).toBe(recleanRes.manifest.shards.length + 4)
+				expect(publishHeapDelta).toBeLessThan(maxStreamingPeakDeltaBytes)
+				expect(publishHeapDelta).toBeLessThan(totalStreamedBytes)
 			} finally {
 				seal.close()
 			}
 		} finally {
 			scratch.destroy()
 		}
-	}, 120_000)
+	}, 240_000)
 })

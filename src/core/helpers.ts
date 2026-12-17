@@ -335,15 +335,11 @@ export function selectEligibleGrades(
 	policy: FoundryPolicy,
 	origin: FoundryRecord['origin'],
 ): readonly FoundryGrade[] {
-	const matches: FoundryGrade[] = []
-	for (const tier of FOUNDRY_TIERS) {
-		for (const grade of policy.grades) {
-			if (grade.tier === tier && grade.origins.includes(origin)) {
-				matches.push(grade)
-			}
-		}
-	}
-	return Object.freeze(matches)
+	return Object.freeze(
+		FOUNDRY_TIERS.flatMap((tier) =>
+			policy.grades.filter((grade) => grade.tier === tier && grade.origins.includes(origin)),
+		),
+	)
 }
 
 /** Infers the Foundry admission licence scope from an explicit SPDX identifier. */
@@ -492,14 +488,13 @@ export function computeAdmission(
 		throw lineageOutcome.error
 	}
 	const lineageChain = lineageOutcome.success ? lineageOutcome.value : [record]
-	const reasons: FoundryReason[] = lineageOutcome.success
-		? []
-		: [Object.freeze({ cause: 'lineage' })]
-
 	const lineageIds = new Set(lineageChain.map((entry) => entry.id))
-	if (evidence.tombstones.some((tomb) => lineageIds.has(tomb.record))) {
-		reasons.push(Object.freeze({ cause: 'tombstone' }))
-	}
+	const reasons: FoundryReason[] = [
+		...(evidence.tombstones.some((tomb) => lineageIds.has(tomb.record))
+			? [Object.freeze<FoundryReason>({ cause: 'tombstone' })]
+			: []),
+		...(lineageOutcome.success ? [] : [Object.freeze<FoundryReason>({ cause: 'lineage' })]),
+	]
 
 	if (record.origin === 'model' && !reasons.some((r) => r.cause === 'lineage')) {
 		const parentRecord = record.parent !== undefined ? byId.get(record.parent) : undefined
@@ -578,13 +573,7 @@ export function filterAdmitted(
 	records: readonly FoundryRecord[],
 	admissions: ReadonlyMap<Digest, FoundryAdmission>,
 ): readonly FoundryRecord[] {
-	const admitted: FoundryRecord[] = []
-	for (const rec of records) {
-		if (admissions.get(rec.id)?.tier !== undefined) {
-			admitted.push(rec)
-		}
-	}
-	return Object.freeze(admitted)
+	return Object.freeze(records.filter((rec) => admissions.get(rec.id)?.tier !== undefined))
 }
 
 /** Assembles one deterministic, quota-checked, seed-shuffled training chunk up to `options.budget` tokens. */
@@ -1007,13 +996,7 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		FOUNDRY_PROSE_IP_PII_PATTERN.flags,
 	)
 
-	let emails = 0
-	let ssns = 0
-	let phones = 0
-	let ips = 0
-	const scrubbedLines: string[] = []
-	for (let idx = 0; idx < lines.length; idx += 1) {
-		const line = lines[idx] ?? ''
+	const processedLines = lines.map((line) => {
 		const lineEmails = line.match(emailRegex)?.length ?? 0
 		const afterEmail = lineEmails === 0 ? line : line.replace(emailRegex, '[EMAIL]')
 		const lineSsns = afterEmail.match(ssnRegex)?.length ?? 0
@@ -1030,11 +1013,13 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 					)
 		const isTableLine = afterLabeledPhone.trimStart().startsWith('|')
 		if (!allowUnlabeled || isTableLine) {
-			emails += lineEmails
-			ssns += lineSsns
-			phones += lineLabeledPhones
-			scrubbedLines.push(afterLabeledPhone)
-			continue
+			return {
+				text: afterLabeledPhone,
+				emails: lineEmails,
+				ssns: lineSsns,
+				phones: lineLabeledPhones,
+				ips: 0,
+			}
 		}
 		const proseMatches = (afterLabeledPhone.match(prosePhoneRegex) ?? []).filter((match) =>
 			hasValidPhoneDigitCount(match, false),
@@ -1059,16 +1044,22 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 						const before = whole.slice(Math.max(0, offset - 2), offset)
 						return FOUNDRY_VERSION_PREFIX_PATTERN.test(before) ? match : '[IP]'
 					})
-		emails += lineEmails
-		ssns += lineSsns
-		phones += lineLabeledPhones + lineProsePhones
-		ips += lineIps
-		scrubbedLines.push(finalLine)
-	}
+		return {
+			text: finalLine,
+			emails: lineEmails,
+			ssns: lineSsns,
+			phones: lineLabeledPhones + lineProsePhones,
+			ips: lineIps,
+		}
+	})
 
+	const emails = processedLines.reduce((acc, entry) => acc + entry.emails, 0)
+	const ssns = processedLines.reduce((acc, entry) => acc + entry.ssns, 0)
+	const phones = processedLines.reduce((acc, entry) => acc + entry.phones, 0)
+	const ips = processedLines.reduce((acc, entry) => acc + entry.ips, 0)
 	const replacements = emails + ssns + phones + ips + secrets
 	return Object.freeze({
-		text: scrubbedLines.join('\n'),
+		text: processedLines.map((entry) => entry.text).join('\n'),
 		replacements,
 		emails,
 		ssns,
@@ -1441,23 +1432,20 @@ export function checkFoundrySemanticDrift(
 
 /** Aggregates per-row loss events by chunk digest into causal traceback rankings. */
 export function computeFoundryTraces(input: FoundryTracebackInput): readonly FoundryTrace[] {
-	const eventsByGroup = new Map<Digest, Array<FoundryTracebackInput['events'][number]>>()
-	let overallLossSum = 0
-	let overallTokenSum = 0
-	for (let idx = 0; idx < input.events.length; idx += 1) {
-		const event = input.events[idx]
-		if (event === undefined) continue
-		overallLossSum += event.loss * event.count
-		overallTokenSum += event.count
-		if (event.group === undefined || !FOUNDRY_DIGEST_PATTERN.test(event.group)) continue
-		const bucket = eventsByGroup.get(event.group)
-		if (bucket !== undefined) {
-			bucket.push(event)
-		} else {
-			eventsByGroup.set(event.group, [event])
-		}
-	}
-	const overallMean = overallTokenSum > 0 ? overallLossSum / overallTokenSum : 0
+	const totals = input.events.reduce(
+		(acc, event) => ({
+			loss: acc.loss + event.loss * event.count,
+			tokens: acc.tokens + event.count,
+		}),
+		{ loss: 0, tokens: 0 },
+	)
+	const eventsByGroup = Map.groupBy(
+		input.events.filter(
+			(event) => event.group !== undefined && FOUNDRY_DIGEST_PATTERN.test(event.group),
+		),
+		(event) => event.group ?? '',
+	)
+	const overallMean = totals.tokens > 0 ? totals.loss / totals.tokens : 0
 	const netGain = input.score.after - input.score.before
 	return Object.freeze(
 		input.chunks.map((chunk) => {

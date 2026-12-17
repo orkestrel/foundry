@@ -78,6 +78,7 @@ import {
 	existsSync,
 	fstatSync,
 	fsyncSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -168,19 +169,15 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			: ['CC0-1.0', 'Unlicense', 'LicenseRef-US-Gov-PD'],
 	)
 	const statuteClause = `(${[
-		"lower(evidence) GLOB '*17 u.s.c. 105'",
-		"lower(evidence) GLOB '*17 u.s.c. 105[^0-9]*'",
-		"lower(evidence) GLOB '*17 u.s.c. § 105'",
-		"lower(evidence) GLOB '*17 u.s.c. § 105[^0-9]*'",
-		"lower(evidence) GLOB '*17 u.s.c. §105'",
-		"lower(evidence) GLOB '*17 u.s.c. §105[^0-9]*'",
-		"lower(evidence) GLOB '*17 u.s.c. s. 105'",
-		"lower(evidence) GLOB '*17 u.s.c. s. 105[^0-9]*'",
-		"lower(evidence) GLOB '*17 u.s.c. s.105'",
-		"lower(evidence) GLOB '*17 u.s.c. s.105[^0-9]*'",
-		"lower(evidence) GLOB '*17 u.s.c.105'",
-		"lower(evidence) GLOB '*17 u.s.c.105[^0-9]*'",
-	].join(' OR ')})`
+		'17 u.s.c. 105',
+		'17 u.s.c. § 105',
+		'17 u.s.c. §105',
+		'17 u.s.c. s. 105',
+		'17 u.s.c. s.105',
+		'17 u.s.c.105',
+	]
+		.map((form) => `(' ' || lower(evidence) || ' ') GLOB '*[^a-z0-9]${form}[^0-9]*'`)
+		.join(' OR ')})`
 	const attributionClause = `licence IN (${waivedAttributionList}) OR (attribution IS NOT NULL AND length(trim(attribution)) > 0)`
 
 	const sourceLicenceCheck =
@@ -731,12 +728,12 @@ export function buildExportProjectionSQL(filter: CatalogQuery): {
 }
 
 /** Computes a keyed HMAC-SHA256 hex digest over UTF-8 text using the local workstation seal key. */
-export function computeKeyedHmac(key: Uint8Array, value: string): string {
+export function computeKeyedHMAC(key: Uint8Array, value: string): string {
 	return createHmac('sha256', key).update(value, 'utf8').digest('hex')
 }
 
 /** Computes a keyed HMAC-SHA256 hex digest over raw binary bytes using the local workstation seal key. */
-export function computeKeyedBufferHmac(key: Uint8Array, data: Uint8Array): string {
+export function computeKeyedBufferHMAC(key: Uint8Array, data: Uint8Array): string {
 	return createHmac('sha256', key).update(data).digest('hex')
 }
 
@@ -1011,7 +1008,8 @@ export function matchesSealEntityText(
 					continue
 				}
 				const limit = Math.min(upperWidth, sequence.length - i)
-				for (let width = 2; width <= limit; width += 1) {
+				const widths = Array.from({ length: Math.max(0, limit - 1) }, (_, idx) => idx + 2)
+				for (const width of widths) {
 					if (options.phrase(sequence.slice(i, i + width).join(' '))) return true
 				}
 			}
@@ -1428,17 +1426,9 @@ export function readZipCentralDirectory(
 		throw new FoundryError('Truncated ZIP central directory read.', { code: 'ARCHIVE' })
 	}
 
-	const out: ZipCentralEntry[] = []
-	let seen = 0
-	for (
-		let offset = 0;
-		seen < entryCount;
-		offset +=
-			46 +
-			cd.readUInt16LE(offset + 28) +
-			cd.readUInt16LE(offset + 30) +
-			cd.readUInt16LE(offset + 32)
-	) {
+	const records: Array<{ readonly nextOffset: number; readonly entry?: ZipCentralEntry }> = []
+	while (records.length < entryCount) {
+		const offset = records.at(-1)?.nextOffset ?? 0
 		if (offset + 46 > cd.length || cd.readUInt32LE(offset) !== ZIP_CENTRAL_SIGNATURE) {
 			throw new FoundryError('Malformed ZIP central directory header.', { code: 'ARCHIVE' })
 		}
@@ -1459,7 +1449,6 @@ export function readZipCentralDirectory(
 		}
 		const memberPath = cd.toString('utf8', offset + 46, offset + 46 + nameLen)
 		const extraBuf = cd.subarray(offset + 46 + nameLen, offset + 46 + nameLen + extraLen)
-		seen += 1
 
 		if (!isSafeArchiveMember(memberPath)) {
 			throw new FoundryError(`Refused unsafe archive path "${memberPath}".`, {
@@ -1468,20 +1457,26 @@ export function readZipCentralDirectory(
 			})
 		}
 		const sizes = readZip64ExtraField(extraBuf, raw32, compressed32, offset32)
-		if (memberPath.endsWith('/')) continue
-		out.push(
-			Object.freeze({
-				path: memberPath,
-				flags,
-				method,
-				crc32: entryCrc,
-				compressed: sizes.compressed,
-				raw: sizes.raw,
-				offset: sizes.offset,
-			}),
-		)
+		records.push({
+			nextOffset,
+			...(memberPath.endsWith('/')
+				? {}
+				: {
+						entry: Object.freeze({
+							path: memberPath,
+							flags,
+							method,
+							crc32: entryCrc,
+							compressed: sizes.compressed,
+							raw: sizes.raw,
+							offset: sizes.offset,
+						}),
+					}),
+		})
 	}
-	return Object.freeze(out)
+	return Object.freeze(
+		records.flatMap((record) => (record.entry === undefined ? [] : [record.entry])),
+	)
 }
 
 /** Checks whether a binary byte buffer starts with an exact magic byte sequence. */
@@ -1616,7 +1611,7 @@ export function decodeWindows1252Text(bytes: Uint8Array): string | undefined {
 }
 
 /** Detects RFC 5322 email header markers near the beginning of raw payload bytes. */
-export function matchesEmlBytes(bytes: Uint8Array): boolean {
+export function matchesEMLBytes(bytes: Uint8Array): boolean {
 	const head = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 4096)))
 	return (
 		/(?:^|\r?\n)(?:From|Subject|MIME-Version|Content-Type):/iu.test(head) &&
@@ -1630,7 +1625,7 @@ export function buildFoundryIntake(): IntakeInterface {
 		binaries: [
 			{ name: 'pdf', match: (bytes) => matchesBinaryPrefix(bytes, PDF_MAGIC_PREFIX) },
 			{ name: 'msg', match: (bytes) => matchesBinaryPrefix(bytes, CFB_MAGIC_PREFIX) },
-			{ name: 'eml', match: matchesEmlBytes },
+			{ name: 'eml', match: matchesEMLBytes },
 		],
 		formats: [
 			{
@@ -1753,7 +1748,7 @@ export async function extractRawInputContent(
 		(fmt === undefined &&
 			(matchesBinaryPrefix(raw.payload, PDF_MAGIC_PREFIX) ||
 				matchesBinaryPrefix(raw.payload, CFB_MAGIC_PREFIX) ||
-				matchesEmlBytes(raw.payload)))
+				matchesEMLBytes(raw.payload)))
 			? raw.payload
 			: raw.encoding === 'windows-1252'
 				? decodeWindows1252Text(raw.payload)
@@ -2231,27 +2226,19 @@ export function writeReleaseArtifacts(
 			'compilation',
 		],
 	})
-	const csvBatch: Array<Readonly<Record<string, string>>> = []
 	try {
 		for (const src of sources) {
-			csvBatch.push({
-				source: src.name,
-				locator: src.locator,
-				publisher: src.publisher,
-				licence: src.licence,
-				evidence: src.evidence,
-				attribution: src.attribution ?? '',
-				compilation: src.compilation ?? '',
-			})
-			if (csvBatch.length >= 500) {
-				const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
-				if (chunk.length > 0) {
-					writeAllSync(attrFd, chunk)
-				}
-			}
-		}
-		if (csvBatch.length > 0) {
-			const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
+			const chunk = writer.write([
+				{
+					source: src.name,
+					locator: src.locator,
+					publisher: src.publisher,
+					licence: src.licence,
+					evidence: src.evidence,
+					attribution: src.attribution ?? '',
+					compilation: src.compilation ?? '',
+				},
+			])
 			if (chunk.length > 0) {
 				writeAllSync(attrFd, chunk)
 			}
@@ -2264,15 +2251,15 @@ export function writeReleaseArtifacts(
 	}
 
 	const attrDigest = computeFileDigestSync(attrPath)
-	const sumLines: string[] = []
-	for (const shard of manifest.shards) {
-		resolveContainedReleasePath(releaseDir, shard.path)
-		const digest = shard.digest.compressed ?? shard.digest.raw
-		sumLines.push(`${digest}  ${shard.path}`)
-	}
+	const sumLines = [
+		...manifest.shards.map((shard) => {
+			resolveContainedReleasePath(releaseDir, shard.path)
+			return `${shard.digest.compressed ?? shard.digest.raw}  ${shard.path}`
+		}),
+		`${manifest.catalog.digest}  ${manifest.catalog.path}`,
+		`${attrDigest}  ${manifest.attribution}`,
+	]
 	resolveContainedReleasePath(releaseDir, manifest.catalog.path)
-	sumLines.push(`${manifest.catalog.digest}  ${manifest.catalog.path}`)
-	sumLines.push(`${attrDigest}  ${manifest.attribution}`)
 
 	const sumsPath = resolveContainedReleasePath(releaseDir, manifest.sums)
 	writeFileSync(sumsPath, `${sumLines.join('\n')}\n`, 'utf8')
@@ -2282,7 +2269,7 @@ export function writeReleaseArtifacts(
 }
 
 /** Trims incomplete leading or trailing multi-byte UTF-8 sequences at byte window boundaries. */
-export function trimValidUtf8Window(
+export function trimValidUTF8Window(
 	buf: Buffer,
 	length: number,
 	trimStart: boolean,
@@ -2319,18 +2306,23 @@ export function streamSealScanFile(filePath: string, seal: SealGuardInterface): 
 	try {
 		const totalBytes = fstatSync(fd).size
 		if (totalBytes === 0) return
-		for (let pos = 0; pos < totalBytes; pos += stride) {
-			const bytesRead = readSync(fd, buf, 0, Math.min(windowBytes, totalBytes - pos), pos)
-			if (bytesRead === 0) break
-			const aligned = trimValidUtf8Window(buf, bytesRead, pos > 0, pos + bytesRead < totalBytes)
-			if (aligned.length === 0) continue
-			const windowText = aligned.toString('utf8')
-			const scan = seal.scan(windowText)
-			if (!scan.clean) {
-				throw new FoundryError(`Sealed exclusion matched inside file "${filePath}".`, {
-					code: 'SEAL',
-					context: { gate: 'provenance', match: scan.match },
-				})
+		const frameCount = Math.ceil(totalBytes / (2048 * stride))
+		for (const frameIdx of Array.from({ length: frameCount }).keys()) {
+			const basePos = frameIdx * 2048 * stride
+			const batchCount = Math.min(2048, Math.ceil((totalBytes - basePos) / stride))
+			for (const slot of Array.from({ length: batchCount }).keys()) {
+				const pos = basePos + slot * stride
+				const bytesRead = readSync(fd, buf, 0, Math.min(windowBytes, totalBytes - pos), pos)
+				if (bytesRead === 0) return
+				const aligned = trimValidUTF8Window(buf, bytesRead, pos > 0, pos + bytesRead < totalBytes)
+				if (aligned.length === 0) continue
+				const scan = seal.scan(aligned.toString('utf8'))
+				if (!scan.clean) {
+					throw new FoundryError(`Sealed exclusion matched inside file "${filePath}".`, {
+						code: 'SEAL',
+						context: { gate: 'provenance', match: scan.match },
+					})
+				}
 			}
 		}
 	} finally {
@@ -2373,7 +2365,7 @@ export async function assembleChunkRecords(params: {
 	const effectiveChunkCount =
 		canonicalChunk !== undefined ? canonicalChunk.count : params.chunkCount
 	const effectiveParentDigest =
-		canonicalChunk !== undefined && params.raw.parent !== undefined
+		params.piiReplacements === 0 && canonicalChunk !== undefined && params.raw.parent !== undefined
 			? params.raw.parent
 			: params.parentDigest
 
@@ -2708,45 +2700,50 @@ export function splitTextWithinTokenLimit(
 		})
 	}
 	if (text.length === 0) return Object.freeze([])
-	const pieces: string[] = []
-	let offset = 0
-	for (let iter = 0; iter <= text.length; iter += 1) {
-		if (offset >= text.length) break
+	const steps: Array<{ readonly piece: string; readonly nextOffset: number }> = []
+	while ((steps.at(-1)?.nextOffset ?? 0) < text.length) {
+		const offset = steps.at(-1)?.nextOffset ?? 0
 		const remainingSlice = text.slice(offset)
 		if (measureExportTokens(remainingSlice, tokenizer) <= maxTokens) {
-			const trimmed = remainingSlice.trimEnd()
-			if (trimmed.length > 0) pieces.push(trimmed)
+			steps.push({ piece: remainingSlice.trimEnd(), nextOffset: text.length })
 			break
 		}
 		const stepLimit = Math.ceil(Math.log2(Math.max(2, text.length - offset))) + 4
-		let best = offset
-		let low = offset + 1
-		let high = text.length
-		for (let step = 0; step < stepLimit; step += 1) {
-			if (low > high) break
-			const midRaw = Math.floor((low + high) / 2)
-			const prev = text.charCodeAt(midRaw - 1)
-			const next = text.charCodeAt(midRaw)
-			const isSurrogate =
-				midRaw > offset + 1 && prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
-			const mid = isSurrogate ? midRaw - 1 : midRaw
-			if (mid < low) {
-				const forward = Math.min(text.length, midRaw + 1)
-				if (measureExportTokens(text.slice(offset, forward), tokenizer) <= maxTokens) {
-					best = forward
-					low = forward + 1
-				} else {
-					break
+		const searchState = Array.from({ length: stepLimit }).reduce<{
+			readonly low: number
+			readonly high: number
+			readonly best: number
+			readonly done: boolean
+		}>(
+			(state) => {
+				if (state.done || state.low > state.high) {
+					return state.done ? state : { ...state, done: true }
 				}
-				continue
-			}
-			if (measureExportTokens(text.slice(offset, mid), tokenizer) <= maxTokens) {
-				best = mid
-				low = mid + 1
-			} else {
-				high = mid - 1
-			}
-		}
+				const midRaw = Math.floor((state.low + state.high) / 2)
+				const prev = text.charCodeAt(midRaw - 1)
+				const next = text.charCodeAt(midRaw)
+				const isSurrogate =
+					midRaw > offset + 1 &&
+					prev >= 0xd800 &&
+					prev <= 0xdbff &&
+					next >= 0xdc00 &&
+					next <= 0xdfff
+				const mid = isSurrogate ? midRaw - 1 : midRaw
+				if (mid < state.low) {
+					const forward = Math.min(text.length, midRaw + 1)
+					if (measureExportTokens(text.slice(offset, forward), tokenizer) <= maxTokens) {
+						return { low: forward + 1, high: state.high, best: forward, done: false }
+					}
+					return { ...state, done: true }
+				}
+				if (measureExportTokens(text.slice(offset, mid), tokenizer) <= maxTokens) {
+					return { low: mid + 1, high: state.high, best: mid, done: false }
+				}
+				return { low: state.low, high: mid - 1, best: state.best, done: false }
+			},
+			{ low: offset + 1, high: text.length, best: offset, done: false },
+		)
+		const best = searchState.best
 		if (best <= offset) {
 			throw new FoundryError('Single code point exceeds export context token limit.', {
 				code: 'PUBLISH',
@@ -2770,13 +2767,12 @@ export function splitTextWithinTokenLimit(
 		const fitsCandidate =
 			candidatePiece.length > 0 && measureExportTokens(candidatePiece, tokenizer) <= maxTokens
 		const fallbackPiece = text.slice(offset, best).trimEnd()
-		const pieceText = fitsCandidate ? candidatePiece : fallbackPiece
-		if (pieceText.length > 0) {
-			pieces.push(pieceText)
-		}
-		offset = fitsCandidate ? splitEnd : best
+		steps.push({
+			piece: fitsCandidate ? candidatePiece : fallbackPiece,
+			nextOffset: fitsCandidate ? splitEnd : best,
+		})
 	}
-	return Object.freeze(pieces)
+	return Object.freeze(steps.flatMap((step) => (step.piece.length > 0 ? [step.piece] : [])))
 }
 
 /**
@@ -2825,7 +2821,7 @@ export function scoreExportSample(seed: number, sample: number, record: string):
 }
 
 /** Appends one JSON line atomically into an open temporary spool descriptor. */
-export function writeJsonLineSync(fd: number, payload: unknown): void {
+export function writeJSONLineSync(fd: number, payload: unknown): void {
 	writeAllSync(fd, `${JSON.stringify(payload)}\n`)
 }
 
@@ -2835,21 +2831,21 @@ export async function* iterateSpoolBatches(
 	batchSize: number,
 ): AsyncGenerator<ReadonlyArray<Readonly<Record<string, unknown>>>> {
 	if (!existsSync(spoolPath)) return
+	const limit = Math.max(1, Math.floor(batchSize))
 	const stream = createReadStream(spoolPath, { encoding: 'utf8' })
 	const parser = createNDJSONParser({ strict: true })
 	const buffer: Array<Readonly<Record<string, unknown>>> = []
 	try {
 		for await (const rawChunk of stream) {
 			const textChunk = typeof rawChunk === 'string' ? rawChunk : String(rawChunk)
-			const records = parser.parse(textChunk)
-			for (const parsed of records) {
+			for (const parsed of parser.parse(textChunk)) {
 				if (!isRecord(parsed)) {
 					throw new FoundryError(`Invalid non-object spool entry in "${spoolPath}".`, {
 						code: 'ARCHIVE',
 					})
 				}
 				buffer.push(parsed)
-				if (buffer.length >= batchSize) {
+				if (buffer.length >= limit) {
 					yield buffer.splice(0, buffer.length)
 				}
 			}
@@ -2861,7 +2857,7 @@ export async function* iterateSpoolBatches(
 				})
 			}
 			buffer.push(trailing)
-			if (buffer.length >= batchSize) {
+			if (buffer.length >= limit) {
 				yield buffer.splice(0, buffer.length)
 			}
 		}
@@ -3356,8 +3352,8 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		pid: process.pid,
 		started: new Date().toISOString(),
 	})
-	const stalePath = `${lockPath}.stale-${token.slice(0, 8)}`
-	for (let pass = 0; pass < 2; pass += 1) {
+
+	for (const pass of ['initial', 'reclaimed'] as const) {
 		const openOutcome = attempt(() => {
 			const fd = openSync(lockPath, 'wx')
 			try {
@@ -3376,55 +3372,169 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 				}
 			}
 		}
-		if (pass === 0 && existsSync(lockPath)) {
-			const existingRaw = attempt(() => readFileSync(lockPath, 'utf8'))
-			const parsedExisting = existingRaw.success
-				? attempt(() => parseJSON(existingRaw.value))
-				: undefined
-			const existingPid =
-				parsedExisting?.success === true &&
-				isRecord(parsedExisting.value) &&
-				isSafeInteger(parsedExisting.value['pid']) &&
-				parsedExisting.value['pid'] > 0
-					? parsedExisting.value['pid']
+		if (pass === 'reclaimed') {
+			throw new FoundryError(
+				`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+				{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+			)
+		}
+
+		// Pre-check lock staleness before creating a mutually exclusive .reclaim guard
+		if (existsSync(lockPath)) {
+			const preRaw = attempt(() => readFileSync(lockPath, 'utf8'))
+			const preParsed = preRaw.success ? attempt(() => parseJSON(preRaw.value)) : undefined
+			const prePid =
+				preParsed?.success === true &&
+				isRecord(preParsed.value) &&
+				isSafeInteger(preParsed.value['pid']) &&
+				preParsed.value['pid'] > 0
+					? preParsed.value['pid']
 					: undefined
-			if (existingPid !== undefined) {
-				const ping = attempt(() => process.kill(existingPid, 0))
-				const errCode =
+			if (prePid !== undefined) {
+				const ping = attempt(() => process.kill(prePid, 0))
+				const pingCode =
 					!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
-				if (!ping.success && errCode === 'ESRCH') {
-					const renamed = attempt(() => {
-						renameSync(lockPath, stalePath)
-					})
-					if (renamed.success) {
-						const verified = attempt(() => parseJSON(readFileSync(stalePath, 'utf8')))
-						if (
-							verified.success &&
-							isRecord(verified.value) &&
-							verified.value['pid'] === existingPid
-						) {
-							rmSync(stalePath, { force: true })
-							continue
-						}
-					}
+				if (ping.success || pingCode !== 'ESRCH') {
+					throw new FoundryError(
+						`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+						{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+					)
 				}
 			} else {
-				const statOutcome = attempt(() => statSync(lockPath))
-				if (statOutcome.success && Date.now() - statOutcome.value.mtimeMs > 5000) {
-					const renamed = attempt(() => {
-						renameSync(lockPath, stalePath)
-					})
-					if (renamed.success) {
-						rmSync(stalePath, { force: true })
-						continue
-					}
+				const preStat = preRaw.success ? attempt(() => statSync(lockPath)) : undefined
+				if (!preStat?.success || Date.now() - preStat.value.mtimeMs <= 5000) {
+					throw new FoundryError(
+						`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+						{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+					)
 				}
 			}
 		}
-		throw new FoundryError(
-			`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
-			{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
-		)
+
+		const reclaimPath = `${lockPath}.reclaim`
+		const reclaimPayload = JSON.stringify({ pid: process.pid, token })
+		const guardAcquire = attempt(() => {
+			const fd = openSync(reclaimPath, 'wx')
+			try {
+				writeAllSync(fd, reclaimPayload)
+				fsyncSync(fd)
+			} finally {
+				closeSync(fd)
+			}
+		})
+		if (!guardAcquire.success) {
+			const recRaw = existsSync(reclaimPath)
+				? attempt(() => readFileSync(reclaimPath, 'utf8'))
+				: undefined
+			const recParsed = recRaw?.success ? attempt(() => parseJSON(recRaw.value)) : undefined
+			const recPid =
+				recParsed?.success === true &&
+				isRecord(recParsed.value) &&
+				isSafeInteger(recParsed.value['pid']) &&
+				recParsed.value['pid'] > 0
+					? recParsed.value['pid']
+					: undefined
+			if (recPid !== undefined) {
+				const ping = attempt(() => process.kill(recPid, 0))
+				const pingCode =
+					!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
+				if (ping.success || pingCode !== 'ESRCH') {
+					throw new FoundryError(
+						`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+						{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+					)
+				}
+			} else {
+				const recStat = recRaw?.success ? attempt(() => statSync(reclaimPath)) : undefined
+				if (!recStat?.success || Date.now() - recStat.value.mtimeMs <= 5000) {
+					throw new FoundryError(
+						`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+						{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+					)
+				}
+			}
+			attempt(() => {
+				rmSync(reclaimPath, { force: true })
+			})
+			const retryAcquire = attempt(() => {
+				const fd = openSync(reclaimPath, 'wx')
+				try {
+					writeAllSync(fd, reclaimPayload)
+					fsyncSync(fd)
+				} finally {
+					closeSync(fd)
+				}
+			})
+			if (!retryAcquire.success) {
+				throw new FoundryError(
+					`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+					{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+				)
+			}
+		}
+
+		try {
+			if (!existsSync(lockPath)) continue
+			const stalePath = `${lockPath}.stale-${token.slice(0, 8)}`
+			const renamed = attempt(() => {
+				renameSync(lockPath, stalePath)
+			})
+			if (!renamed.success) {
+				const renameCode = isObject(renamed.error) ? Reflect.get(renamed.error, 'code') : undefined
+				if (renameCode === 'ENOENT') continue
+				throw new FoundryError(
+					`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+					{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+				)
+			}
+			const movedRaw = attempt(() => readFileSync(stalePath, 'utf8'))
+			const movedParsed = movedRaw.success ? attempt(() => parseJSON(movedRaw.value)) : undefined
+			const movedPid =
+				movedParsed?.success === true &&
+				isRecord(movedParsed.value) &&
+				isSafeInteger(movedParsed.value['pid']) &&
+				movedParsed.value['pid'] > 0
+					? movedParsed.value['pid']
+					: undefined
+			const movedPing =
+				movedPid === undefined ? undefined : attempt(() => process.kill(movedPid, 0))
+			const movedStat =
+				movedPid === undefined && movedRaw.success ? attempt(() => statSync(stalePath)) : undefined
+			const staleConfirmed =
+				movedPing !== undefined
+					? !movedPing.success &&
+						isObject(movedPing.error) &&
+						Reflect.get(movedPing.error, 'code') === 'ESRCH'
+					: movedStat?.success === true && Date.now() - movedStat.value.mtimeMs > 5000
+			if (staleConfirmed) {
+				rmSync(stalePath, { force: true })
+				continue
+			}
+			const linked = attempt(() => {
+				linkSync(stalePath, lockPath)
+			})
+			if (!linked.success) {
+				const linkCode = isObject(linked.error) ? Reflect.get(linked.error, 'code') : undefined
+				if (linkCode !== 'EEXIST' && !existsSync(lockPath)) {
+					const restored = attempt(() => {
+						renameSync(stalePath, lockPath)
+					})
+					if (restored.success) {
+						throw new FoundryError(
+							`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+							{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+						)
+					}
+				}
+			}
+			rmSync(stalePath, { force: true })
+			throw new FoundryError(
+				`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+				{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+			)
+		} finally {
+			rmSync(reclaimPath, { force: true })
+		}
 	}
 	throw new FoundryError(
 		`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,

@@ -1,5 +1,6 @@
 import { createScratch } from '@orkestrel/test/server'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FoundryError, isFoundryError } from '@src/core'
@@ -621,5 +622,102 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			}),
 		).rejects.toThrow(/attribution\.csv does not match catalog sources table/i)
 		writeFileSync(attrFilePath, origAttrCsv, 'utf8')
+	})
+
+	it('refuses stale cleaner versions, unscrubbed shard PII, swap journals, and active write locks', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pub-r10-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedFile = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedFile, 'Strictly sealed benchmark passage for R10 publisher gates.', 'utf8')
+		const seal = new SealGuard({
+			database: join(tmp.path, 'seal.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+		})
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedFile], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake-r10')
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			compress: false,
+			seal,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'pub-r10-1',
+					payload: 'Audited sovereign engineering note passing all hygiene rules cleanly.',
+				}),
+			],
+		})
+		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
+		const shardFilePath = join(releaseDir, 'shards', 'sovereign-v1-00000.jsonl')
+		const manifestPath = join(releaseDir, 'manifest.json')
+
+		// Interrupted swap journal and active live write lock refuse at Gate 2
+		const journalPath = join(lakeRoot, '.foundry-swap-journal.json')
+		writeFileSync(journalPath, '{"staging":"x"}', 'utf8')
+		const journalErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(journalErr) && journalErr.context?.['gate']).toBe('digest')
+		rmSync(journalPath, { force: true })
+
+		const lockPath = join(lakeRoot, '.foundry-write.lock')
+		writeFileSync(
+			lockPath,
+			JSON.stringify({ owner: 'writer', token: 't', pid: process.pid }),
+			'utf8',
+		)
+		const lockErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(lockErr) && lockErr.context?.['gate']).toBe('digest')
+		rmSync(lockPath, { force: true })
+
+		// Stale manifest cleaner versions refuse at Gate 2 (gate: 'provenance')
+		const origManifestRaw = readFileSync(manifestPath, 'utf8')
+		const origManifestObj = JSON.parse(origManifestRaw)
+		writeFileSync(
+			manifestPath,
+			JSON.stringify({ ...origManifestObj, versions: { pii: '1.0.0', hygiene: '1.0.0' } }),
+			'utf8',
+		)
+		const staleManErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(staleManErr) && staleManErr.context?.['gate']).toBe('provenance')
+		writeFileSync(manifestPath, origManifestRaw, 'utf8')
+
+		// Stale catalog_meta cleaner versions refuse at Gate 2 (gate: 'provenance')
+		executeRawSQLite(catalogDbPath, "UPDATE catalog_meta SET pii_version = '1.0.0' WHERE id = 1;")
+		resignReleaseFixtures(releaseDir)
+		const staleMetaErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(staleMetaErr) && staleMetaErr.context?.['gate']).toBe('provenance')
+		executeRawSQLite(catalogDbPath, "UPDATE catalog_meta SET pii_version = '1.2.0' WHERE id = 1;")
+
+		// Unscrubbed PII in shard row text refuses at Gate 3 (gate: 'provenance')
+		const origShardText = readFileSync(shardFilePath, 'utf8')
+		const rowObj = JSON.parse(origShardText.trim())
+		const piiText = 'Leak alice@example.com passed older cleaner rules.'
+		const piiHash = createHash('sha256').update(piiText, 'utf8').digest('hex')
+		writeFileSync(
+			shardFilePath,
+			`${JSON.stringify({ ...rowObj, text: piiText, content: piiHash, characters: piiText.length })}\n`,
+			'utf8',
+		)
+		executeRawSQLite(
+			catalogDbPath,
+			`UPDATE records SET content_sha256 = '${piiHash}' WHERE id = '${String(rowObj.record)}';`,
+		)
+		resignReleaseFixtures(releaseDir)
+		const rowPiiErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(rowPiiErr) && rowPiiErr.context?.['gate']).toBe('provenance')
+		expect(existsSync(manifestPath)).toBe(true)
 	})
 })

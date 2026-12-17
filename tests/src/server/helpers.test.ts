@@ -3,8 +3,10 @@ import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import {
 	closeSync,
+	existsSync,
 	mkdirSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -857,5 +859,26 @@ describe('server helper utilities', () => {
 		)
 		const reclaimed = acquireLakeWriteLock(pidLockRoot, 'recoverer')
 		reclaimed()
+
+		// Live-PID or fresh malformed lock stays intact on disk when caller refuses; no leftover .reclaim/.stale files
+		const preserveRoot = join(tmp.path, 'preserve-lock-root')
+		mkdirSync(preserveRoot, { recursive: true })
+		const preserveLockPath = join(preserveRoot, '.foundry-write.lock')
+		const livePayload = JSON.stringify({ owner: 'holder', token: 'tok-keep', pid: process.pid })
+		writeFileSync(preserveLockPath, livePayload, 'utf8')
+		expect(() => acquireLakeWriteLock(preserveRoot, 'contender')).toThrow(
+			/Concurrent Foundry write lock/i,
+		)
+		expect(readFileSync(preserveLockPath, 'utf8')).toBe(livePayload)
+		expect(readdirSync(preserveRoot)).toStrictEqual(['.foundry-write.lock'])
+
+		const freshMalformed = '{not-json'
+		writeFileSync(preserveLockPath, freshMalformed, 'utf8')
+		expect(() => acquireLakeWriteLock(preserveRoot, 'contender-2')).toThrow(
+			/Concurrent Foundry write lock/i,
+		)
+		expect(existsSync(preserveLockPath)).toBe(true)
+		expect(readFileSync(preserveLockPath, 'utf8')).toBe(freshMalformed)
+		expect(readdirSync(preserveRoot)).toStrictEqual(['.foundry-write.lock'])
 	})
 })

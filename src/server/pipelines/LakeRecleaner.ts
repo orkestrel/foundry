@@ -1,7 +1,5 @@
-import type { Digest } from '@orkestrel/infer'
-import type { LakeLicenceProof, LakeReleaseManifest } from '@src/core'
+import type { LakeReleaseManifest } from '@src/core'
 import type {
-	CatalogQuarantine,
 	LakeIngestResult,
 	LakeRecleanerInterface,
 	LakeRecleanerOptions,
@@ -346,52 +344,38 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					)
 				}
 			}
-			const batchBuffer: Array<{
-				readonly id: Digest
-				readonly source: Digest
-				readonly proof: LakeLicenceProof
-				readonly subdomain: string
-				readonly content: Digest
-				readonly tables: number
-				readonly revoked: boolean
-			}> = []
-			const revocationBuffer: CatalogQuarantine[] = []
-			for (const record of sourceCatalog.iterate({ revoked: true })) {
-				batchBuffer.push({
-					id: record.id,
-					source: record.source,
-					proof: record.proof,
-					subdomain: record.taxonomy.subdomain,
-					content: record.digests.content,
-					tables: record.metrics.tables,
-					revoked: record.revoked,
-				})
-				if (record.revoked) {
-					const srcName = sourceCatalog.source(record.source)?.name ?? record.source
-					revocationBuffer.push(
-						Object.freeze({
-							key: record.key,
-							source: srcName,
-							format: record.taxonomy.format,
-							stage: 'tombstone',
-							reason: 'carried_revocation',
-							detail: record.id,
-							date: nowIso,
+			const revokedIter = sourceCatalog.iterate({ revoked: true })
+			while (true) {
+				const records = this.#takeNextRecleanBatch(revokedIter, this.#batch)
+				if (records.length === 0) break
+				scratch.add(
+					records.map((record) => ({
+						id: record.id,
+						source: record.source,
+						proof: record.proof,
+						subdomain: record.taxonomy.subdomain,
+						content: record.digests.content,
+						tables: record.metrics.tables,
+						revoked: record.revoked,
+					})),
+				)
+				const revokedRecords = records.filter((record) => record.revoked)
+				if (revokedRecords.length > 0) {
+					scratch.quarantine(
+						revokedRecords.map((record) => {
+							const srcName = sourceCatalog.source(record.source)?.name ?? record.source
+							return Object.freeze({
+								key: record.key,
+								source: srcName,
+								format: record.taxonomy.format,
+								stage: 'tombstone',
+								reason: 'carried_revocation',
+								detail: record.id,
+								date: nowIso,
+							})
 						}),
 					)
 				}
-				if (batchBuffer.length >= this.#batch) {
-					scratch.add(batchBuffer.splice(0, batchBuffer.length))
-				}
-				if (revocationBuffer.length >= this.#batch) {
-					scratch.quarantine(revocationBuffer.splice(0, revocationBuffer.length))
-				}
-			}
-			if (batchBuffer.length > 0) {
-				scratch.add(batchBuffer.splice(0, batchBuffer.length))
-			}
-			if (revocationBuffer.length > 0) {
-				scratch.quarantine(revocationBuffer.splice(0, revocationBuffer.length))
 			}
 
 			return await this.#pipeline.ingest({
@@ -413,5 +397,15 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		} finally {
 			sourceCatalog.close()
 		}
+	}
+
+	#takeNextRecleanBatch<T>(iterator: Iterator<T>, limit: number): readonly T[] {
+		const batch: T[] = []
+		while (batch.length < limit) {
+			const step = iterator.next()
+			if (step.done) break
+			batch.push(step.value)
+		}
+		return batch
 	}
 }

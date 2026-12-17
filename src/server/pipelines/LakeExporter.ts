@@ -7,10 +7,14 @@ import type {
 	LakeExportResult,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
+	isObject,
+	isRecord,
 	isSafeInteger,
 	isString,
 	optionFaultToError,
+	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
@@ -21,9 +25,11 @@ import {
 	existsSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
 	realpathSync,
 	renameSync,
 	rmSync,
+	statSync,
 } from 'node:fs'
 import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 import { classifyFoundryLicence, FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
@@ -128,6 +134,7 @@ export class LakeExporter implements LakeExporterInterface {
 		}
 
 		const paths = resolveZonePaths(input.root, input.release)
+		this.#assertLakeStable(input.root)
 		const outPath = this.#guardExportOutputPath(input.root, paths.sovereign.directory, input.out)
 		input.seal.guard(outPath)
 		const beforeLedgers = input.seal.ledgers(input.ledgers)
@@ -258,35 +265,23 @@ export class LakeExporter implements LakeExporterInterface {
 						...(input.context === undefined ? {} : { context: input.context }),
 					})
 				} else {
-					const batchRows: Array<{
-						readonly rank: string
-						readonly id: Digest
-						readonly shard: string
-						readonly tokens: number
-						readonly content: Digest
-						readonly licence: string
-					}> = []
-					for (const row of rawDb.prepare(built.sql).iterate(built.params)) {
-						const id = readSQLiteString(row, 'id')
-						const shard = readSQLiteString(row, 'shard')
-						const sample = readSQLiteNumber(row, 'sample_key')
-						const tokens = readSQLiteNumber(row, 'token_count')
-						const content = readSQLiteString(row, 'content_sha256')
-						const licence = readSQLiteString(row, 'licence')
-						batchRows.push({
-							rank: scoreExportSample(seed, sample, id),
-							id,
-							shard,
-							tokens,
-							content,
-							licence,
-						})
-						if (batchRows.length >= this.#batch) {
-							scratch.add(batchRows.splice(0, batchRows.length))
-						}
-					}
-					if (batchRows.length > 0) {
-						scratch.add(batchRows.splice(0, batchRows.length))
+					const rowIter = rawDb.prepare(built.sql).iterate(built.params)
+					while (true) {
+						const rows = this.#takeNextExportBatch(rowIter, this.#batch)
+						if (rows.length === 0) break
+						scratch.add(
+							rows.map((row) => {
+								const id = readSQLiteString(row, 'id')
+								return {
+									rank: scoreExportSample(seed, readSQLiteNumber(row, 'sample_key'), id),
+									id,
+									shard: readSQLiteString(row, 'shard'),
+									tokens: readSQLiteNumber(row, 'token_count'),
+									content: readSQLiteString(row, 'content_sha256'),
+									licence: readSQLiteString(row, 'licence'),
+								}
+							}),
+						)
 					}
 				}
 			} finally {
@@ -413,6 +408,7 @@ export class LakeExporter implements LakeExporterInterface {
 				closeSync(exportFd)
 			}
 
+			this.#assertLakeStable(input.root)
 			const finalWritten = scratch.written
 			renameSync(tmpOut, outPath)
 			return Object.freeze({
@@ -469,33 +465,20 @@ export class LakeExporter implements LakeExporterInterface {
 			)
 			const stmtHas = tokenDb.prepare('SELECT 1 AS hit FROM raw_candidates WHERE id = ?')
 			const stmtUpdate = tokenDb.prepare('UPDATE raw_candidates SET exact_tokens = ? WHERE id = ?')
-			const insertBatch: Array<{
-				readonly id: Digest
-				readonly rank: string
-				readonly shard: string
-				readonly content: Digest
-				readonly licence: string
-			}> = []
-			for (const row of params.rawDb.prepare(params.sql).iterate(params.params)) {
-				const id = readSQLiteString(row, 'id')
-				insertBatch.push({
-					id,
-					rank: scoreExportSample(params.seed, readSQLiteNumber(row, 'sample_key'), id),
-					shard: readSQLiteString(row, 'shard'),
-					content: readSQLiteString(row, 'content_sha256'),
-					licence: readSQLiteString(row, 'licence'),
+			const rowIter = params.rawDb.prepare(params.sql).iterate(params.params)
+			while (true) {
+				const rows = this.#takeNextExportBatch(rowIter, this.#batch)
+				if (rows.length === 0) break
+				const items = rows.map((row) => {
+					const id = readSQLiteString(row, 'id')
+					return {
+						id,
+						rank: scoreExportSample(params.seed, readSQLiteNumber(row, 'sample_key'), id),
+						shard: readSQLiteString(row, 'shard'),
+						content: readSQLiteString(row, 'content_sha256'),
+						licence: readSQLiteString(row, 'licence'),
+					}
 				})
-				if (insertBatch.length >= this.#batch) {
-					const items = insertBatch.splice(0, insertBatch.length)
-					tokenDb.transact(() => {
-						for (const item of items) {
-							stmtInsert.execute([item.id, item.rank, item.shard, item.content, item.licence])
-						}
-					})
-				}
-			}
-			if (insertBatch.length > 0) {
-				const items = insertBatch.splice(0, insertBatch.length)
 				tokenDb.transact(() => {
 					for (const item of items) {
 						stmtInsert.execute([item.id, item.rank, item.shard, item.content, item.licence])
@@ -514,34 +497,30 @@ export class LakeExporter implements LakeExporterInterface {
 				}
 				const shardFile = resolveContainedReleasePath(params.releaseDir, relPath)
 				params.seal.guard(shardFile)
-				const updates: Array<{ readonly id: Digest; readonly tokens: number }> = []
-				for await (const row of this.#shards.read(shardFile)) {
-					if (stmtHas.get([row.record]) === undefined) continue
-					const feedRows =
-						params.context === undefined
-							? [buildLakeFeedRow(row)]
-							: await splitLakeFeedRow(row, params.context, params.tokenizer)
-					const exactTokens = feedRows.reduce(
-						(sum, piece) => sum + Math.max(1, measureExportTokens(piece.text, params.tokenizer)),
-						0,
-					)
-					updates.push({ id: row.record, tokens: exactTokens })
-					if (updates.length >= this.#batch) {
-						const items = updates.splice(0, updates.length)
+				const shardIter = this.#shards.read(shardFile)
+				while (true) {
+					const shardRows = await this.#takeNextAsyncExportBatch(shardIter, this.#batch)
+					if (shardRows.length === 0) break
+					const updateItems: Array<{ readonly id: Digest; readonly tokens: number }> = []
+					for (const row of shardRows) {
+						if (stmtHas.get([row.record]) === undefined) continue
+						const feedRows =
+							params.context === undefined
+								? [buildLakeFeedRow(row)]
+								: await splitLakeFeedRow(row, params.context, params.tokenizer)
+						const exactTokens = feedRows.reduce(
+							(sum, piece) => sum + Math.max(1, measureExportTokens(piece.text, params.tokenizer)),
+							0,
+						)
+						updateItems.push({ id: row.record, tokens: exactTokens })
+					}
+					if (updateItems.length > 0) {
 						tokenDb.transact(() => {
-							for (const item of items) {
+							for (const item of updateItems) {
 								stmtUpdate.execute([item.tokens, item.id])
 							}
 						})
 					}
-				}
-				if (updates.length > 0) {
-					const items = updates.splice(0, updates.length)
-					tokenDb.transact(() => {
-						for (const item of items) {
-							stmtUpdate.execute([item.tokens, item.id])
-						}
-					})
 				}
 			}
 
@@ -555,33 +534,24 @@ export class LakeExporter implements LakeExporterInterface {
 				)
 			}
 
-			const forwardBatch: Array<{
-				readonly rank: string
-				readonly id: Digest
-				readonly shard: string
-				readonly tokens: number
-				readonly content: Digest
-				readonly licence: string
-			}> = []
-			for (const row of tokenDb
+			const forwardIter = tokenDb
 				.prepare(
 					'SELECT rank, id, shard, exact_tokens, content_sha256, licence FROM raw_candidates',
 				)
-				.iterate()) {
-				forwardBatch.push({
-					rank: readSQLiteString(row, 'rank'),
-					id: readSQLiteString(row, 'id'),
-					shard: readSQLiteString(row, 'shard'),
-					tokens: readSQLiteNumber(row, 'exact_tokens'),
-					content: readSQLiteString(row, 'content_sha256'),
-					licence: readSQLiteString(row, 'licence'),
-				})
-				if (forwardBatch.length >= this.#batch) {
-					params.scratch.add(forwardBatch.splice(0, forwardBatch.length))
-				}
-			}
-			if (forwardBatch.length > 0) {
-				params.scratch.add(forwardBatch.splice(0, forwardBatch.length))
+				.iterate()
+			while (true) {
+				const rows = this.#takeNextExportBatch(forwardIter, this.#batch)
+				if (rows.length === 0) break
+				params.scratch.add(
+					rows.map((row) => ({
+						rank: readSQLiteString(row, 'rank'),
+						id: readSQLiteString(row, 'id'),
+						shard: readSQLiteString(row, 'shard'),
+						tokens: readSQLiteNumber(row, 'exact_tokens'),
+						content: readSQLiteString(row, 'content_sha256'),
+						licence: readSQLiteString(row, 'licence'),
+					})),
+				)
 			}
 		} finally {
 			tokenDb.close()
@@ -647,5 +617,70 @@ export class LakeExporter implements LakeExporterInterface {
 			relative(terminalAncestor, chain.terminal),
 			relative(ancestor, outPath),
 		)
+	}
+
+	#assertLakeStable(root: string): void {
+		const rootDir = resolve(root)
+		if (existsSync(resolve(rootDir, '.foundry-swap-journal.json'))) {
+			throw new FoundryError(
+				`Interrupted lake zone swap journal present under "${rootDir}"; recover before exporting.`,
+				{ code: 'CATALOG' },
+			)
+		}
+		const lockPath = resolve(rootDir, '.foundry-write.lock')
+		if (!existsSync(lockPath)) return
+		const rawOutcome = attempt(() => readFileSync(lockPath, 'utf8'))
+		const parsedOutcome = rawOutcome.success
+			? attempt(() => parseJSON(rawOutcome.value))
+			: undefined
+		const existingPid =
+			parsedOutcome?.success === true &&
+			isRecord(parsedOutcome.value) &&
+			isSafeInteger(parsedOutcome.value['pid']) &&
+			parsedOutcome.value['pid'] > 0
+				? parsedOutcome.value['pid']
+				: undefined
+		if (existingPid !== undefined) {
+			const ping = attempt(() => process.kill(existingPid, 0))
+			const errCode =
+				!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
+			if (ping.success || errCode !== 'ESRCH') {
+				throw new FoundryError(
+					`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before exporting.`,
+					{ code: 'CATALOG' },
+				)
+			}
+			return
+		}
+		const statOutcome = attempt(() => statSync(lockPath))
+		if (!statOutcome.success || Date.now() - statOutcome.value.mtimeMs <= 5000) {
+			throw new FoundryError(
+				`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before exporting.`,
+				{ code: 'CATALOG' },
+			)
+		}
+	}
+
+	#takeNextExportBatch<T>(iterator: Iterator<T>, limit: number): readonly T[] {
+		const batch: T[] = []
+		while (batch.length < limit) {
+			const step = iterator.next()
+			if (step.done) break
+			batch.push(step.value)
+		}
+		return batch
+	}
+
+	async #takeNextAsyncExportBatch<T>(
+		iterator: AsyncIterator<T>,
+		limit: number,
+	): Promise<readonly T[]> {
+		const batch: T[] = []
+		while (batch.length < limit) {
+			const step = await iterator.next()
+			if (step.done) break
+			batch.push(step.value)
+		}
+		return batch
 	}
 }

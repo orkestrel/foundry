@@ -80,7 +80,7 @@ import {
 	recoverLakeZoneSwapJournal,
 	requireCatalogField,
 	resolveZonePaths,
-	writeJsonLineSync,
+	writeJSONLineSync,
 	writeReleaseArtifacts,
 } from '../helpers.js'
 import { parseLakeSourceFormatValue } from '../parsers.js'
@@ -285,7 +285,7 @@ export class LakePipeline implements LakePipelineInterface {
 						...writeOptsBase,
 						zone: 'sovereign',
 						prefix: `sovereign-${input.release}`,
-						locate: (loc) => writeJsonLineSync(sovLocFd, loc),
+						locate: (loc) => writeJSONLineSync(sovLocFd, loc),
 					})
 					.catch((error: unknown) => {
 						sovChannel.fail(error)
@@ -296,7 +296,7 @@ export class LakePipeline implements LakePipelineInterface {
 						...writeOptsBase,
 						zone: 'adapter',
 						prefix: `adapter-${input.release}`,
-						locate: (loc) => writeJsonLineSync(adpLocFd, loc),
+						locate: (loc) => writeJSONLineSync(adpLocFd, loc),
 					})
 					.catch((error: unknown) => {
 						adpChannel.fail(error)
@@ -307,7 +307,7 @@ export class LakePipeline implements LakePipelineInterface {
 						...writeOptsBase,
 						zone: 'stress',
 						prefix: `stress-${input.release}`,
-						locate: (loc) => writeJsonLineSync(strLocFd, loc),
+						locate: (loc) => writeJSONLineSync(strLocFd, loc),
 					})
 					.catch((error: unknown) => {
 						strChannel.fail(error)
@@ -571,15 +571,16 @@ export class LakePipeline implements LakePipelineInterface {
 						continue
 					}
 
+					const isTabular = extracted.format === 'csv' || extracted.format === 'tsv'
+					const piiResult = scrubFoundryPII(initialNormalized, {
+						...(isTabular ? { modality: 'tabular' } : {}),
+					})
 					const normalizedEvidence = normalizeUSGovEvidence(
 						raw.licence.identifier.trim(),
 						raw.licence.evidence,
 					)
 					const { scrubbed: scrubbedRaw, replacements: metaPiiReplacements } =
-						this.#scrubRawMetadata(raw, normalizedEvidence)
-					if (metaPiiReplacements > 0) {
-						this.#bumpMetric(metricsDb, 'pii', metaPiiReplacements)
-					}
+						this.#scrubRawMetadata(raw, normalizedEvidence, piiResult.text)
 
 					if (
 						scrubbedRaw.source.date !== undefined &&
@@ -600,10 +601,15 @@ export class LakePipeline implements LakePipelineInterface {
 						continue
 					}
 
+					const totalPiiReplacements = metaPiiReplacements + piiResult.replacements
+					if (totalPiiReplacements > 0) {
+						this.#bumpMetric(metricsDb, 'pii', totalPiiReplacements)
+					}
+
 					const sourceDigest = await computeCanonicalDigest({
 						locator: scrubbedRaw.source.locator,
 						key: scrubbedRaw.key,
-						text: extracted.text,
+						text: piiResult.text,
 					})
 					const sourceId = await computeCanonicalDigest({
 						name: scrubbedRaw.source.name,
@@ -629,14 +635,6 @@ export class LakePipeline implements LakePipelineInterface {
 							: { compilation: scrubbedRaw.licence.compilation }),
 						verified: scrubbedRaw.licence.verified === true,
 					})
-
-					const isTabular = extracted.format === 'csv' || extracted.format === 'tsv'
-					const piiResult = scrubFoundryPII(initialNormalized, {
-						...(isTabular ? { modality: 'tabular' } : {}),
-					})
-					if (piiResult.replacements > 0) {
-						this.#bumpMetric(metricsDb, 'pii', piiResult.replacements)
-					}
 
 					const chunks = await chunkFoundryText(piiResult.text)
 					if (chunks.length === 0) {
@@ -808,16 +806,16 @@ export class LakePipeline implements LakePipelineInterface {
 
 						if (targetZone === 'sovereign') {
 							await sovChannel.push(assembled.shardRow)
-							writeJsonLineSync(sovSpoolFd, spoolPayload)
+							writeJSONLineSync(sovSpoolFd, spoolPayload)
 							this.#bumpMetric(metricsDb, 'sovereign', 1)
 							this.#bumpMetric(metricsDb, 'sovereignTokens', tokenCount)
 						} else if (targetZone === 'adapter') {
 							await adpChannel.push(assembled.shardRow)
-							writeJsonLineSync(adpSpoolFd, spoolPayload)
+							writeJSONLineSync(adpSpoolFd, spoolPayload)
 							this.#bumpMetric(metricsDb, 'adapter', 1)
 						} else {
 							await strChannel.push(assembled.shardRow)
-							writeJsonLineSync(strSpoolFd, spoolPayload)
+							writeJSONLineSync(strSpoolFd, spoolPayload)
 							this.#bumpMetric(metricsDb, 'stress', 1)
 						}
 					}
@@ -1094,36 +1092,37 @@ export class LakePipeline implements LakePipelineInterface {
 	}
 
 	#flushStagedQuarantines(db: SQLiteDatabaseInterface, stressCatalog: CatalogStore): void {
-		const buffer: CatalogQuarantine[] = []
-		const rows = db
+		const iter = db
 			.prepare(
 				'SELECT item_key, source, format, stage, reason, detail, date FROM staged_quarantines ORDER BY seq ASC',
 			)
 			.iterate()
-		for (const row of rows) {
-			const rawFormat = row['format']
-			const rawDetail = row['detail']
-			const format =
-				typeof rawFormat === 'string' && rawFormat.length > 0
-					? requireCatalogField(parseLakeSourceFormatValue(rawFormat), 'source format', rawFormat)
-					: undefined
-			buffer.push(
-				Object.freeze({
-					key: readSQLiteString(row, 'item_key'),
-					source: readSQLiteString(row, 'source'),
-					...(format === undefined ? {} : { format }),
-					stage: readSQLiteString(row, 'stage'),
-					reason: readSQLiteString(row, 'reason'),
-					...(typeof rawDetail === 'string' ? { detail: rawDetail } : {}),
-					date: readSQLiteString(row, 'date'),
+		while (true) {
+			const rows = this.#takeNextBatchItems(iter, this.#batch)
+			if (rows.length === 0) break
+			stressCatalog.quarantine(
+				rows.map((row) => {
+					const rawFormat = row['format']
+					const rawDetail = row['detail']
+					const format =
+						typeof rawFormat === 'string' && rawFormat.length > 0
+							? requireCatalogField(
+									parseLakeSourceFormatValue(rawFormat),
+									'source format',
+									rawFormat,
+								)
+							: undefined
+					return Object.freeze({
+						key: readSQLiteString(row, 'item_key'),
+						source: readSQLiteString(row, 'source'),
+						...(format === undefined ? {} : { format }),
+						stage: readSQLiteString(row, 'stage'),
+						reason: readSQLiteString(row, 'reason'),
+						...(typeof rawDetail === 'string' ? { detail: rawDetail } : {}),
+						date: readSQLiteString(row, 'date'),
+					})
 				}),
 			)
-			if (buffer.length >= this.#batch) {
-				stressCatalog.quarantine(buffer.splice(0, buffer.length))
-			}
-		}
-		if (buffer.length > 0) {
-			stressCatalog.quarantine(buffer.splice(0, buffer.length))
 		}
 	}
 
@@ -1162,20 +1161,12 @@ export class LakePipeline implements LakePipelineInterface {
 			shards,
 			documents: [],
 		})
-		const sourceBatch: LakeSource[] = []
-		for (const src of sources.iterate()) {
-			sourceBatch.push(src)
-			if (sourceBatch.length >= this.#batch) {
-				catalog.insert({
-					sources: sourceBatch.splice(0, sourceBatch.length),
-					shards: [],
-					documents: [],
-				})
-			}
-		}
-		if (sourceBatch.length > 0) {
+		const sourceIter = sources.iterate()
+		while (true) {
+			const chunk = this.#takeNextBatchItems(sourceIter, this.#batch)
+			if (chunk.length === 0) break
 			catalog.insert({
-				sources: sourceBatch.splice(0, sourceBatch.length),
+				sources: chunk,
 				shards: [],
 				documents: [],
 			})
@@ -1289,11 +1280,12 @@ export class LakePipeline implements LakePipelineInterface {
 	#scrubRawMetadata(
 		raw: LakeRawInput,
 		normalizedEvidence: string,
+		scrubbedBodyText: string,
 	): { readonly scrubbed: LakeRawInput; readonly replacements: number } {
 		const keyPii = scrubFoundryPII(raw.key, { modality: 'tabular' })
 		const disambiguatedKey =
 			keyPii.replacements > 0
-				? `${keyPii.text}#${createHash('sha256').update(raw.key, 'utf8').digest('hex').slice(0, 12)}`
+				? `${keyPii.text}#${createHash('sha256').update(scrubbedBodyText, 'utf8').digest('hex').slice(0, 12)}`
 				: keyPii.text
 		const namePii = scrubFoundryPII(raw.source.name)
 		const locatorPii = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
@@ -1320,27 +1312,29 @@ export class LakePipeline implements LakePipelineInterface {
 			(subdomainPii?.replacements ?? 0) +
 			(languagePii?.replacements ?? 0) +
 			(generatorPii?.replacements ?? 0)
-		const scrubbed: LakeRawInput = Object.freeze({
-			...raw,
-			key: disambiguatedKey,
-			source: Object.freeze({
-				...raw.source,
-				name: namePii.text,
-				locator: locatorPii.text,
-				...(publisherPii === undefined ? {} : { publisher: publisherPii.text }),
+		return Object.freeze({
+			scrubbed: Object.freeze({
+				...raw,
+				key: disambiguatedKey,
+				source: Object.freeze({
+					...raw.source,
+					name: namePii.text,
+					locator: locatorPii.text,
+					...(publisherPii === undefined ? {} : { publisher: publisherPii.text }),
+				}),
+				licence: Object.freeze({
+					...raw.licence,
+					evidence: evidencePii.text,
+					...(attributionPii === undefined ? {} : { attribution: attributionPii.text }),
+					...(compilationPii === undefined ? {} : { compilation: compilationPii.text }),
+				}),
+				...(domainPii === undefined ? {} : { domain: domainPii.text }),
+				...(subdomainPii === undefined ? {} : { subdomain: subdomainPii.text }),
+				...(languagePii === undefined ? {} : { language: languagePii.text }),
+				...(generatorPii === undefined ? {} : { generator: generatorPii.text }),
 			}),
-			licence: Object.freeze({
-				...raw.licence,
-				evidence: evidencePii.text,
-				...(attributionPii === undefined ? {} : { attribution: attributionPii.text }),
-				...(compilationPii === undefined ? {} : { compilation: compilationPii.text }),
-			}),
-			...(domainPii === undefined ? {} : { domain: domainPii.text }),
-			...(subdomainPii === undefined ? {} : { subdomain: subdomainPii.text }),
-			...(languagePii === undefined ? {} : { language: languagePii.text }),
-			...(generatorPii === undefined ? {} : { generator: generatorPii.text }),
+			replacements,
 		})
-		return { scrubbed, replacements }
 	}
 
 	#findMetadataSealMatch(seal: SealGuardInterface, raw: LakeRawInput): SealCheckResult | undefined {
@@ -1363,5 +1357,15 @@ export class LakePipeline implements LakePipelineInterface {
 			}
 		}
 		return undefined
+	}
+
+	#takeNextBatchItems<T>(iterator: Iterator<T>, limit: number): readonly T[] {
+		const batch: T[] = []
+		while (batch.length < limit) {
+			const step = iterator.next()
+			if (step.done) break
+			batch.push(step.value)
+		}
+		return batch
 	}
 }

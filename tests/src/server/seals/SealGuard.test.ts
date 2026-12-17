@@ -570,5 +570,40 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(trGuard.scan('Shipping update discussing izmir port operations.').clean).toBe(false)
 		expect(trGuard.scan('Report on istanbul capital corp bond issuance.').clean).toBe(false)
 		expect(trGuard.scan('This mentions Project Phoenix in prose.').clean).toBe(false)
+
+		// Multi-record short suites and <3-char isolated files refuse fail-closed
+		for (const badContent of [
+			'{"a":"FOOBAR"}\n{"a":"BAZQUX"}\n',
+			'{"text":"Acme Holdings"}\n{"text":"Zeta Energy"}\n',
+			'ab',
+		]) {
+			const badFile = join(tmp.path, `bad-${String(badContent.length)}.jsonl`)
+			writeFileSync(badFile, badContent, 'utf8')
+			const strictGuard = new SealGuard({
+				database: join(tmp.path, `bad-seal-${String(badContent.length)}.sqlite`),
+				key: join(tmp.path, 'seal.key'),
+				windows: [8],
+			})
+			disposers.push(() => strictGuard.close())
+			expect(() => strictGuard.build({ sealed: [badFile], ledgers: [] })).toThrow(
+				/zero extractable shingles or phrases/i,
+			)
+		}
+
+		// Words exceeding entity limit (12) yet shorter than wide minWindow (16) still index phrase protection
+		const wideGapFile = join(tmp.path, 'wide-gap.txt')
+		const thirteenWords = 'Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu'
+		writeFileSync(wideGapFile, thirteenWords, 'utf8')
+		const wideGuard = new SealGuard({
+			database: join(tmp.path, 'wide-seal.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+			windows: [16],
+		})
+		disposers.push(() => wideGuard.close())
+		const wideSnap = wideGuard.build({ sealed: [wideGapFile], ledgers: [] })
+		expect(wideSnap.entities).toBeGreaterThanOrEqual(2)
+		expect(wideGuard.scan(`Prose excerpt containing ${thirteenWords} verbatim.`).match).toBe(
+			'entity_hmac',
+		)
 	})
 })

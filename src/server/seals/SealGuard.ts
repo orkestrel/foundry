@@ -50,8 +50,8 @@ import {
 	buildEmptySealBloom,
 	collectSealedFileGroups,
 	computeFileDigestSync,
-	computeKeyedBufferHmac,
-	computeKeyedHmac,
+	computeKeyedBufferHMAC,
+	computeKeyedHMAC,
 	deriveSealBloomSeeds,
 	extractSealEntityCandidates,
 	findNearestExistingAncestor,
@@ -84,6 +84,9 @@ export class SealGuard implements SealGuardInterface {
 	readonly #keyPath: string
 	readonly #patterns: readonly RegExp[]
 	readonly #windows: readonly number[]
+	readonly #entityWidths: readonly number[] = Object.freeze(
+		Array.from({ length: DEFAULT_SEAL_MAX_ENTITY_WORDS - 1 }, (_, idx) => idx + 2),
+	)
 	#db: SQLiteDatabaseInterface | undefined = undefined
 	#key: Uint8Array | undefined = undefined
 	#digest: Digest = FOUNDRY_ZERO_DIGEST
@@ -220,44 +223,55 @@ export class SealGuard implements SealGuardInterface {
 							.filter((words) => words.length > 0),
 					)
 					.filter((group) => group.length > 0)
+				const isIsolatedShortFile = rawWords.length < minWindow && groupWordLists.length === 1
 				const allRecordsProtected =
 					groupWordLists.length > 0 &&
 					groupWordLists.every((group) =>
 						group.some(
 							(words) =>
-								words.length >= minWindow ||
-								(words.length >= 4 && words.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS),
+								words.length >= 4 ||
+								(isIsolatedShortFile &&
+									(words.length >= 2 || (words.length === 1 && (words[0]?.length ?? 0) >= 3))),
 						),
 					)
-				if (groupWordLists.length === 0 || (rawWords.length >= minWindow && !allRecordsProtected)) {
+				if (!allRecordsProtected) {
 					throw new FoundryError(
 						`Sealed file "${filePath}" produced zero extractable shingles or phrases despite having ${String(rawWords.length)} words.`,
 						{ code: 'SEAL', context: { path: filePath } },
 					)
 				}
-				const isIsolatedShortFile = rawWords.length < minWindow && groupWordLists.length === 1
 				const wordLists = groupWordLists.flat()
 				for (const words of wordLists) {
-					recordHmacSet.add(computeKeyedHmac(keyBytes, words.join(' ')))
+					recordHmacSet.add(computeKeyedHMAC(keyBytes, words.join(' ')))
 					if (
 						words.length >= 4 &&
 						words.length < minWindow &&
 						words.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS
 					) {
 						setSealBloomBit(bloom, bloomSeeds, words[0] ?? '', words[1] ?? '')
-						entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${words.join(' ')}`))
-					} else if (
-						isIsolatedShortFile &&
-						words.length >= 2 &&
-						words.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS
-					) {
+						entityHmacSet.add(computeKeyedHMAC(keyBytes, `entity:${words.join(' ')}`))
+					} else if (words.length > DEFAULT_SEAL_MAX_ENTITY_WORDS && words.length < minWindow) {
+						for (
+							let offset = 0;
+							offset <= words.length - DEFAULT_SEAL_MAX_ENTITY_WORDS;
+							offset += 1
+						) {
+							setSealBloomBit(bloom, bloomSeeds, words[offset] ?? '', words[offset + 1] ?? '')
+							entityHmacSet.add(
+								computeKeyedHMAC(
+									keyBytes,
+									`entity:${words.slice(offset, offset + DEFAULT_SEAL_MAX_ENTITY_WORDS).join(' ')}`,
+								),
+							)
+						}
+					} else if (isIsolatedShortFile && words.length >= 2 && words.length < 4) {
 						setSealBloomBit(bloom, bloomSeeds, words[0] ?? '', words[1] ?? '')
 						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'multi_ticker')
-						entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${words.join(' ')}`))
+						entityHmacSet.add(computeKeyedHMAC(keyBytes, `entity:${words.join(' ')}`))
 					} else if (isIsolatedShortFile && words.length === 1 && (words[0]?.length ?? 0) >= 3) {
 						setSealBloomBit(bloom, bloomSeeds, '__ent__', words[0] ?? '')
 						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'single_entity')
-						entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${words[0] ?? ''}`))
+						entityHmacSet.add(computeKeyedHMAC(keyBytes, `entity:${words[0] ?? ''}`))
 					}
 					for (const width of this.#windows) {
 						const targetSet = shingleHmacs.get(width)
@@ -267,7 +281,7 @@ export class SealGuard implements SealGuardInterface {
 							const second = words[offset + 1] ?? ''
 							setSealBloomBit(bloom, bloomSeeds, first, second)
 							targetSet.add(
-								computeKeyedHmac(keyBytes, words.slice(offset, offset + width).join(' ')),
+								computeKeyedHMAC(keyBytes, words.slice(offset, offset + width).join(' ')),
 							)
 						}
 					}
@@ -295,7 +309,7 @@ export class SealGuard implements SealGuardInterface {
 					setSealBloomBit(bloom, bloomSeeds, '__ent__', normalizedEntity)
 					setSealBloomBit(bloom, bloomSeeds, '__mode__', 'single_entity')
 				}
-				entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${normalizedEntity}`))
+				entityHmacSet.add(computeKeyedHMAC(keyBytes, `entity:${normalizedEntity}`))
 				if (/[/._-]/u.test(normalizedEntity)) {
 					const expanded = normalizedEntity
 						.replace(/[/._-]+/gu, ' ')
@@ -309,13 +323,13 @@ export class SealGuard implements SealGuardInterface {
 					) {
 						setSealBloomBit(bloom, bloomSeeds, expandedWords[0] ?? '', expandedWords[1] ?? '')
 						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'multi_ticker')
-						entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${expanded}`))
+						entityHmacSet.add(computeKeyedHMAC(keyBytes, `entity:${expanded}`))
 					}
 				}
 			}
 
-			const keyCheckHmac = computeKeyedHmac(keyBytes, DEFAULT_SEAL_KEY_CHECK_LABEL)
-			const bloomHmac = computeKeyedBufferHmac(keyBytes, bloom)
+			const keyCheckHmac = computeKeyedHMAC(keyBytes, DEFAULT_SEAL_KEY_CHECK_LABEL)
+			const bloomHmac = computeKeyedBufferHMAC(keyBytes, bloom)
 			const sortedFileDigests = [...new Set(fileDigestPairs)].sort()
 			const sortedRecordHmacs = [...recordHmacSet].sort()
 			const sortedEntityHmacs = [...entityHmacSet].sort()
@@ -486,7 +500,7 @@ export class SealGuard implements SealGuardInterface {
 		const normalizedCandidate = foldSealTypography(candidate)
 		const words = extractNormalizedWords(normalizedCandidate)
 		if (words.length > 0) {
-			const exactHmac = computeKeyedHmac(cache.key, words.join(' '))
+			const exactHmac = computeKeyedHMAC(cache.key, words.join(' '))
 			if (cache.records.has(exactHmac)) {
 				return Object.freeze({
 					clean: false,
@@ -504,7 +518,7 @@ export class SealGuard implements SealGuardInterface {
 						if (offset + width > words.length) continue
 						const widthSet = cache.shingles.get(width)
 						if (widthSet === undefined || widthSet.size === 0) continue
-						const wHmac = computeKeyedHmac(cache.key, words.slice(offset, offset + width).join(' '))
+						const wHmac = computeKeyedHMAC(cache.key, words.slice(offset, offset + width).join(' '))
 						if (widthSet.has(wHmac)) {
 							return Object.freeze({
 								clean: false,
@@ -519,8 +533,9 @@ export class SealGuard implements SealGuardInterface {
 							DEFAULT_SEAL_MAX_ENTITY_WORDS,
 							words.length - offset,
 						)
-						for (let width = 2; width <= shortMax; width += 1) {
-							const phraseHmac = computeKeyedHmac(
+						for (const width of this.#entityWidths) {
+							if (width > shortMax) break
+							const phraseHmac = computeKeyedHMAC(
 								cache.key,
 								`entity:${words.slice(offset, offset + width).join(' ')}`,
 							)
@@ -710,7 +725,7 @@ export class SealGuard implements SealGuardInterface {
 					{ code: 'SEAL' },
 				)
 			}
-			const expectedKeyCheck = computeKeyedHmac(key, DEFAULT_SEAL_KEY_CHECK_LABEL)
+			const expectedKeyCheck = computeKeyedHMAC(key, DEFAULT_SEAL_KEY_CHECK_LABEL)
 			const storedKeyCheck = readSQLiteString(snapRow, 'key_check_hmac')
 			if (storedKeyCheck !== expectedKeyCheck) {
 				throw new FoundryError('Seal vault key verification failed: key does not match snapshot.', {
@@ -747,7 +762,7 @@ export class SealGuard implements SealGuardInterface {
 				})
 			}
 			const storedBloomHmac = readSQLiteString(snapRow, 'bloom_hmac')
-			const actualBloomHmac = computeKeyedBufferHmac(key, bloomRaw)
+			const actualBloomHmac = computeKeyedBufferHMAC(key, bloomRaw)
 			if (storedBloomHmac !== actualBloomHmac) {
 				throw new FoundryError(
 					'Seal vault prefix Bloom filter HMAC verification failed; vault may be tampered or damaged.',
@@ -932,7 +947,7 @@ export class SealGuard implements SealGuardInterface {
 		if (!matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, '__ent__', token)) {
 			return false
 		}
-		return cache.entities.has(computeKeyedHmac(cache.key, `entity:${token}`))
+		return cache.entities.has(computeKeyedHMAC(cache.key, `entity:${token}`))
 	}
 
 	#scanEntities(
@@ -950,7 +965,7 @@ export class SealGuard implements SealGuardInterface {
 			single: (candidate) => this.#matchesSingleEntity(candidate, cache),
 			pair: (first, second) =>
 				matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, first, second),
-			phrase: (phrase) => cache.entities.has(computeKeyedHmac(cache.key, `entity:${phrase}`)),
+			phrase: (phrase) => cache.entities.has(computeKeyedHMAC(cache.key, `entity:${phrase}`)),
 		})
 		return matched
 			? Object.freeze({

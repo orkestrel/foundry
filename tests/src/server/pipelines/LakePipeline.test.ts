@@ -1,8 +1,10 @@
 import { createScratch } from '@orkestrel/test/server'
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CatalogStore, LakePipeline, SealGuard } from '@src/server'
+import { computeCanonicalDigest } from '@src/core'
+import { CatalogStore, LakePipeline, SealGuard, ShardStore } from '@src/server'
 import { buildRawLakeInputFixture, generateLedgerDriftStream } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -455,9 +457,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			}),
 		).rejects.toThrow(/mutated during run|drifted/i)
 		expect(existsSync(join(driftRoot, 'zone2a-sovereign', 'v1'))).toBe(false)
-		expect(existsSync(join(driftRoot, 'zone2b-adapter', 'catalog', 'adapter-lake.sqlite'))).toBe(
-			false,
-		)
+		expect(existsSync(join(driftRoot, 'zone2b-adapter', 'adapter-lake.sqlite'))).toBe(false)
 		expect(existsSync(join(driftRoot, 'zone1-parser-stress', 'parser-stress.sqlite'))).toBe(false)
 
 		writeFileSync(ledgerPath, '[]', 'utf8')
@@ -780,5 +780,96 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			],
 		})
 		expect(recoveredIngest.counts.sovereign).toBe(1)
+
+		// Published disambiguated keys and digests never hash raw unscrubbed keys or raw PII body
+		const zeroLeakRoot = join(tmp.path, 'zero-pii-digest-lake')
+		const rawSsnKey = 'patient-123-45-6789'
+		const rawSsnBody = 'Medical intake note for patient 123-45-6789 awaiting review.'
+		const scrubbedBody = 'Medical intake note for patient [SSN] awaiting review.'
+		const zeroLeakRes = await pipeline.ingest({
+			release: 'v1-zero-hash',
+			root: zeroLeakRoot,
+			compress: false,
+			seal,
+			inputs: [
+				{
+					key: rawSsnKey,
+					source: {
+						name: 'clinic-notes',
+						locator: 'https://example.org/clinic/case-1',
+						publisher: 'Clinic Archive',
+						date: '2026-12-16',
+					},
+					format: 'text',
+					origin: 'human',
+					licence: {
+						identifier: 'MIT',
+						evidence: 'MIT Licence',
+						attribution: 'Clinic Archive Contributors',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: rawSsnBody,
+				},
+			],
+		})
+		expect(zeroLeakRes.counts.sovereign).toBe(1)
+		const zeroCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(
+				zeroLeakRoot,
+				'zone2a-sovereign',
+				'v1-zero-hash',
+				'catalog',
+				'sovereign-lake.sqlite',
+			),
+			readonly: true,
+		})
+		zeroCat.open()
+		const zeroDoc = zeroCat.query({})[0]
+		const zeroSource = zeroDoc === undefined ? undefined : zeroCat.source(zeroDoc.source)
+		const rawKeyHashPrefix = createHash('sha256')
+			.update(rawSsnKey, 'utf8')
+			.digest('hex')
+			.slice(0, 12)
+		const scrubbedBodyHashPrefix = createHash('sha256')
+			.update(scrubbedBody, 'utf8')
+			.digest('hex')
+			.slice(0, 12)
+		expect(zeroDoc?.key).toBe(`patient-[SSN]#${scrubbedBodyHashPrefix}`)
+		expect(zeroDoc?.key).not.toContain(rawKeyHashPrefix)
+		const rawSourceDigest = await computeCanonicalDigest({
+			locator: 'https://example.org/clinic/case-1',
+			key: zeroDoc?.key ?? '',
+			text: rawSsnBody,
+		})
+		const scrubbedSourceDigest = await computeCanonicalDigest({
+			locator: 'https://example.org/clinic/case-1',
+			key: zeroDoc?.key ?? '',
+			text: scrubbedBody,
+		})
+		const scrubbedChunkDigest = createHash('sha256').update(scrubbedBody, 'utf8').digest('hex')
+		const expectedZeroSourceDigest = createHash('sha256')
+			.update(`\0${zeroDoc?.key ?? ''}\0${scrubbedChunkDigest}\n`, 'utf8')
+			.digest('hex')
+		expect(zeroDoc?.digests.parent).toBe(scrubbedSourceDigest)
+		expect(zeroDoc?.digests.parent).not.toBe(rawSourceDigest)
+		expect(zeroSource?.digest).toBe(expectedZeroSourceDigest)
+		expect(zeroSource?.digest).not.toBe(rawSourceDigest)
+		zeroCat.close()
+		const zeroShardPath = join(
+			zeroLeakRoot,
+			'zone2a-sovereign',
+			'v1-zero-hash',
+			zeroLeakRes.sovereign?.shards[0]?.path ?? '',
+		)
+		const readBackRows: string[] = []
+		for await (const row of new ShardStore().read(zeroShardPath)) {
+			readBackRows.push(row.digest)
+			expect(row.parent).toBe(scrubbedSourceDigest)
+			expect(row.digest).toBe(scrubbedSourceDigest)
+			expect(row.digest).not.toBe(rawSourceDigest)
+		}
+		expect(readBackRows).toHaveLength(1)
 	})
 })

@@ -1,8 +1,7 @@
-import type { FoundryErrorCode } from '@src/core'
 import type { Digest } from '@orkestrel/infer'
-import type { LakeReleaseManifest } from '@src/core'
+import type { SQLiteDatabaseInterface } from '@orkestrel/sqlite'
+import type { FoundryErrorCode, LakeReleaseManifest } from '@src/core'
 import type {
-	CatalogStoreInterface,
 	DriveClientInterface,
 	DrivePublisherInterface,
 	DrivePublisherOptions,
@@ -14,7 +13,9 @@ import {
 	attempt,
 	isArray,
 	isBoolean,
+	isObject,
 	isRecord,
+	isSafeInteger,
 	isString,
 	lazyOption,
 	optionFaultToError,
@@ -31,6 +32,8 @@ import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
 import {
 	FOUNDRY_APPLICATION_IDS,
+	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_PII_VERSION,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
 	isFoundryError,
@@ -48,6 +51,7 @@ import {
 	readSQLiteNumber,
 	resolveContainedReleasePath,
 	resolveZonePaths,
+	rowToLakeSource,
 	streamSealScanFile,
 	verifyReleaseManifestChecksums,
 	verifyReleaseSumsLedger,
@@ -142,6 +146,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		})
 
 		// Gate 2: Manifest, sovereign zone, licence allowlist, SHA256SUMS, and catalog consistency
+		this.#assertLakeStable(input.root)
 		const manifestOutcome = attempt(() => this.#readManifestAtomic(releaseDir, input.seal))
 		if (!manifestOutcome.success) {
 			if (isFoundryError(manifestOutcome.error)) {
@@ -183,6 +188,15 @@ export class DrivePublisher implements DrivePublisherInterface {
 			throw new FoundryError(
 				`Stale seal digest on release "${input.release}": expected ${sealDigest}, found ${manifest.seal}.`,
 				{ code: 'SEAL', context: { gate: 'seal' } },
+			)
+		}
+		if (
+			manifest.versions.pii !== FOUNDRY_PII_VERSION ||
+			manifest.versions.hygiene !== FOUNDRY_HYGIENE_VERSION
+		) {
+			throw new FoundryError(
+				`Stale cleaner versions on release "${input.release}" (manifest pii=${manifest.versions.pii}, hygiene=${manifest.versions.hygiene}; expected pii=${FOUNDRY_PII_VERSION}, hygiene=${FOUNDRY_HYGIENE_VERSION}). Re-clean release before publishing.`,
+				{ code: 'PUBLISH', context: { gate: 'provenance' } },
 			)
 		}
 		if (manifest.shards.length === 0 || manifest.totals.rows <= 0) {
@@ -250,6 +264,17 @@ export class DrivePublisher implements DrivePublisherInterface {
 					{ code: 'SEAL', context: { gate: 'seal' } },
 				)
 			}
+			const catalogMeta = this.#executeGate('digest', 'CATALOG', () => catalog.meta())
+			if (
+				catalogMeta === undefined ||
+				catalogMeta.versions.pii !== FOUNDRY_PII_VERSION ||
+				catalogMeta.versions.hygiene !== FOUNDRY_HYGIENE_VERSION
+			) {
+				throw new FoundryError(
+					`Stale catalog cleaner versions on release "${input.release}" (expected pii=${FOUNDRY_PII_VERSION}, hygiene=${FOUNDRY_HYGIENE_VERSION}). Re-clean release before publishing.`,
+					{ code: 'PUBLISH', context: { gate: 'provenance' } },
+				)
+			}
 			if (stats.revoked !== 0) {
 				throw new FoundryError(
 					`Refusing release containing ${String(stats.revoked)} revoked records.`,
@@ -306,41 +331,41 @@ export class DrivePublisher implements DrivePublisherInterface {
 						)
 					}
 				})
+
+				// Gate 3: Full metadata scan, provenance check, and 1:1 shard-to-catalog seal verification
+				const manifestScan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(manifestText))
+				if (!manifestScan.clean) {
+					throw new FoundryError(
+						`Sealed exclusion matched in release artifact "${basename(manifestFile)}".`,
+						{ code: 'SEAL', context: { gate: 'provenance', match: manifestScan.match } },
+					)
+				}
+				if (!existsSync(sumsFile)) {
+					throw new FoundryError(`Missing release metadata artifact "${sumsFile}".`, {
+						code: 'PUBLISH',
+						context: { gate: 'digest' },
+					})
+				}
+				this.#executeGate('seal', 'SEAL', () => {
+					input.seal.guard(sumsFile)
+				})
+				const sumsScan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(localSumsContent))
+				if (!sumsScan.clean) {
+					throw new FoundryError(
+						`Sealed exclusion matched in release artifact "${basename(sumsFile)}".`,
+						{ code: 'SEAL', context: { gate: 'provenance', match: sumsScan.match } },
+					)
+				}
+				this.#executeGate('seal', 'SEAL', () => {
+					input.seal.guard(attributionFile)
+				})
+				this.#executeGate('provenance', 'SEAL', () => {
+					streamSealScanFile(attributionFile, input.seal)
+				})
+				this.#verifyCatalogSourcesAndAttribution(rawCheckDb, input.seal, actualAttrDigest)
 			} finally {
 				rawCheckDb.close()
 			}
-
-			// Gate 3: Full metadata scan, provenance check, and 1:1 shard-to-catalog seal verification
-			const manifestScan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(manifestText))
-			if (!manifestScan.clean) {
-				throw new FoundryError(
-					`Sealed exclusion matched in release artifact "${basename(manifestFile)}".`,
-					{ code: 'SEAL', context: { gate: 'provenance', match: manifestScan.match } },
-				)
-			}
-			if (!existsSync(sumsFile)) {
-				throw new FoundryError(`Missing release metadata artifact "${sumsFile}".`, {
-					code: 'PUBLISH',
-					context: { gate: 'digest' },
-				})
-			}
-			this.#executeGate('seal', 'SEAL', () => {
-				input.seal.guard(sumsFile)
-			})
-			const sumsScan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(localSumsContent))
-			if (!sumsScan.clean) {
-				throw new FoundryError(
-					`Sealed exclusion matched in release artifact "${basename(sumsFile)}".`,
-					{ code: 'SEAL', context: { gate: 'provenance', match: sumsScan.match } },
-				)
-			}
-			this.#executeGate('seal', 'SEAL', () => {
-				input.seal.guard(attributionFile)
-			})
-			this.#executeGate('provenance', 'SEAL', () => {
-				streamSealScanFile(attributionFile, input.seal)
-			})
-			this.#verifyCatalogSourcesAndAttribution(catalog, input.seal, actualAttrDigest)
 
 			for (const shard of manifest.shards) {
 				if (shard.zone !== 'sovereign') {
@@ -433,6 +458,26 @@ export class DrivePublisher implements DrivePublisherInterface {
 									{ code: 'SEAL', context: { gate: 'provenance', match: scan.match } },
 								)
 							}
+						}
+						const isTabularRow = row.format === 'csv' || row.format === 'tsv'
+						if (
+							scrubFoundryPII(row.text, isTabularRow ? { modality: 'tabular' } : undefined)
+								.replacements > 0 ||
+							scrubFoundryPII(row.source).replacements > 0 ||
+							scrubFoundryPII(row.key, { modality: 'tabular' }).replacements > 0 ||
+							scrubFoundryPII(row.generator).replacements > 0 ||
+							scrubFoundryPII(row.domain).replacements > 0 ||
+							scrubFoundryPII(row.language).replacements > 0 ||
+							scrubFoundryPII(row.evidence, { modality: 'tabular' }).replacements > 0 ||
+							(row.attribution !== undefined &&
+								scrubFoundryPII(row.attribution).replacements > 0) ||
+							(catalogRecord.taxonomy.subdomain.length > 0 &&
+								scrubFoundryPII(catalogRecord.taxonomy.subdomain).replacements > 0)
+						) {
+							throw new FoundryError(
+								`Unscrubbed PII detected in shard "${shard.path}" record "${row.record}".`,
+								{ code: 'SEAL', context: { gate: 'provenance' } },
+							)
 						}
 					}
 				})
@@ -745,6 +790,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 
 		this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+		this.#assertLakeStable(input.root)
 		this.#assertLocalArtifactDigest(manifestFile, expectedManifestDigest, 'manifest.json')
 
 		await this.#executeAsyncGate('publish', 'PUBLISH', () =>
@@ -859,8 +905,50 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 	}
 
+	#assertLakeStable(root: string): void {
+		const rootDir = resolve(root)
+		if (existsSync(resolve(rootDir, '.foundry-swap-journal.json'))) {
+			throw new FoundryError(
+				`Interrupted lake zone swap journal present under "${rootDir}"; recover before publishing.`,
+				{ code: 'CATALOG', context: { gate: 'digest' } },
+			)
+		}
+		const lockPath = resolve(rootDir, '.foundry-write.lock')
+		if (!existsSync(lockPath)) return
+		const rawOutcome = attempt(() => readFileSync(lockPath, 'utf8'))
+		const parsedOutcome = rawOutcome.success
+			? attempt(() => parseJSON(rawOutcome.value))
+			: undefined
+		const existingPid =
+			parsedOutcome?.success === true &&
+			isRecord(parsedOutcome.value) &&
+			isSafeInteger(parsedOutcome.value['pid']) &&
+			parsedOutcome.value['pid'] > 0
+				? parsedOutcome.value['pid']
+				: undefined
+		if (existingPid !== undefined) {
+			const ping = attempt(() => process.kill(existingPid, 0))
+			const errCode =
+				!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
+			if (ping.success || errCode !== 'ESRCH') {
+				throw new FoundryError(
+					`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before publishing.`,
+					{ code: 'CATALOG', context: { gate: 'digest' } },
+				)
+			}
+			return
+		}
+		const statOutcome = attempt(() => statSync(lockPath))
+		if (!statOutcome.success || Date.now() - statOutcome.value.mtimeMs <= 5000) {
+			throw new FoundryError(
+				`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before publishing.`,
+				{ code: 'CATALOG', context: { gate: 'digest' } },
+			)
+		}
+	}
+
 	#verifyCatalogSourcesAndAttribution(
-		catalog: CatalogStoreInterface,
+		rawCheckDb: SQLiteDatabaseInterface,
 		seal: SealGuardInterface,
 		actualAttrDigest: Digest,
 	): void {
@@ -876,9 +964,14 @@ export class DrivePublisher implements DrivePublisherInterface {
 			],
 		})
 		const attrHash = createHash('sha256')
-		const csvBatch: Array<Readonly<Record<string, string>>> = []
-		const sources = catalog.sources()
-		for (const src of sources) {
+		const hasSources =
+			this.#executeGate('digest', 'CATALOG', () =>
+				rawCheckDb.prepare('SELECT 1 AS present FROM sources LIMIT 1').get(),
+			) !== undefined
+		for (const rawRow of rawCheckDb
+			.prepare('SELECT * FROM sources ORDER BY name ASC, id ASC')
+			.iterate()) {
+			const src = rowToLakeSource(rawRow)
 			for (const val of [
 				src.name,
 				src.locator,
@@ -908,25 +1001,20 @@ export class DrivePublisher implements DrivePublisherInterface {
 					context: { gate: 'provenance' },
 				})
 			}
-			csvBatch.push({
-				source: src.name,
-				locator: src.locator,
-				publisher: src.publisher,
-				licence: src.licence,
-				evidence: src.evidence,
-				attribution: src.attribution ?? '',
-				compilation: src.compilation ?? '',
-			})
-			if (csvBatch.length >= 500) {
-				const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
-				if (chunk.length > 0) attrHash.update(chunk, 'utf8')
-			}
-		}
-		if (csvBatch.length > 0) {
-			const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
+			const chunk = writer.write([
+				{
+					source: src.name,
+					locator: src.locator,
+					publisher: src.publisher,
+					licence: src.licence,
+					evidence: src.evidence,
+					attribution: src.attribution ?? '',
+					compilation: src.compilation ?? '',
+				},
+			])
 			if (chunk.length > 0) attrHash.update(chunk, 'utf8')
 		}
-		if (sources.length === 0) {
+		if (!hasSources) {
 			attrHash.update(
 				'source,locator,publisher,licence,evidence,attribution,compilation\r\n',
 				'utf8',

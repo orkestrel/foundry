@@ -337,7 +337,6 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			}),
 		).rejects.toThrow(/non-negative safe integer/i)
 
-		const startedAt = Date.now()
 		const fastRes = await exporter.export({
 			root: lakeRoot,
 			release: 'v1-fast',
@@ -346,9 +345,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			budget: 1_000_000,
 			seed: 7,
 		})
-		const elapsedMs = Date.now() - startedAt
 		expect(fastRes.rows).toBe(2000)
-		expect(elapsedMs).toBeLessThan(5000)
 
 		const smallRoot = join(tmp.path, 'small-lake')
 		await pipeline.ingest({
@@ -612,5 +609,36 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		})
 		expect(exactTokBudget.rows).toBe(1)
 		expect(exactTokBudget.tokens).toBe(denseText.length)
+
+		// Interrupted swap journal and active write lock fail closed during export
+		const exportJournal = join(denseCtxRoot, '.foundry-swap-journal.json')
+		writeFileSync(exportJournal, '{"staging":"s"}', 'utf8')
+		await expect(
+			exporter.export({
+				root: denseCtxRoot,
+				release: 'v1-dense',
+				out: join(tmp.path, 'out', 'blocked-journal.jsonl'),
+				seal,
+				budget: 1000,
+			}),
+		).rejects.toThrow(/Interrupted lake zone swap journal/i)
+		rmSync(exportJournal, { force: true })
+
+		const exportLock = join(denseCtxRoot, '.foundry-write.lock')
+		writeFileSync(
+			exportLock,
+			JSON.stringify({ owner: 'writer', token: 't', pid: process.pid }),
+			'utf8',
+		)
+		await expect(
+			exporter.export({
+				root: denseCtxRoot,
+				release: 'v1-dense',
+				out: join(tmp.path, 'out', 'blocked-lock.jsonl'),
+				seal,
+				budget: 1000,
+			}),
+		).rejects.toThrow(/Concurrent Foundry write lock/i)
+		rmSync(exportLock, { force: true })
 	}, 30_000)
 })

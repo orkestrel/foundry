@@ -376,6 +376,108 @@ describe('Foundry decision matrices and live contract parity', () => {
 			...humCyclicBase,
 			parent: humCyclicBase.id,
 		})
+		const symMissingAdapter = await buildFoundryRecordFixture(
+			'Symbolic adapter child missing parent.',
+			{
+				origin: 'symbolic',
+				licence: 'GPL-3.0-only',
+				attribution: 'Orkestrel Copyleft',
+				parent: missingParentDigest,
+			},
+		)
+		const symMissingBarred = await buildFoundryRecordFixture(
+			'Symbolic barred child missing parent.',
+			{
+				origin: 'symbolic',
+				licence: 'CC-BY-NC-4.0',
+				attribution: 'Orkestrel NC',
+				parent: missingParentDigest,
+			},
+		)
+		const humMissingAdapter = await buildFoundryRecordFixture(
+			'Human adapter child missing parent.',
+			{
+				origin: 'human',
+				licence: 'GPL-3.0-only',
+				attribution: 'Orkestrel Copyleft',
+				parent: missingParentDigest,
+			},
+		)
+		const humMissingBarred = await buildFoundryRecordFixture('Human barred child missing parent.', {
+			origin: 'human',
+			licence: 'CC-BY-NC-4.0',
+			attribution: 'Orkestrel NC',
+			parent: missingParentDigest,
+		})
+		const modMissingAdapter = await buildFoundryRecordFixture(
+			'Model adapter child missing parent.',
+			{
+				origin: 'model',
+				licence: 'GPL-3.0-only',
+				attribution: 'Orkestrel Copyleft',
+				parent: missingParentDigest,
+			},
+		)
+		const modMissingBarred = await buildFoundryRecordFixture('Model barred child missing parent.', {
+			origin: 'model',
+			licence: 'CC-BY-NC-4.0',
+			attribution: 'Orkestrel NC',
+			parent: missingParentDigest,
+		})
+		const symCyclicAdapterBase = await buildFoundryRecordFixture('Symbolic adapter cyclic.', {
+			origin: 'symbolic',
+			licence: 'GPL-3.0-only',
+			attribution: 'Orkestrel Copyleft',
+		})
+		const symCyclicAdapter = Object.freeze({
+			...symCyclicAdapterBase,
+			parent: symCyclicAdapterBase.id,
+		})
+		const symCyclicBarredBase = await buildFoundryRecordFixture('Symbolic barred cyclic.', {
+			origin: 'symbolic',
+			licence: 'CC-BY-NC-4.0',
+			attribution: 'Orkestrel NC',
+		})
+		const symCyclicBarred = Object.freeze({
+			...symCyclicBarredBase,
+			parent: symCyclicBarredBase.id,
+		})
+		const humCyclicAdapterBase = await buildFoundryRecordFixture('Human adapter cyclic.', {
+			origin: 'human',
+			licence: 'GPL-3.0-only',
+			attribution: 'Orkestrel Copyleft',
+		})
+		const humCyclicAdapter = Object.freeze({
+			...humCyclicAdapterBase,
+			parent: humCyclicAdapterBase.id,
+		})
+		const humCyclicBarredBase = await buildFoundryRecordFixture('Human barred cyclic.', {
+			origin: 'human',
+			licence: 'CC-BY-NC-4.0',
+			attribution: 'Orkestrel NC',
+		})
+		const humCyclicBarred = Object.freeze({
+			...humCyclicBarredBase,
+			parent: humCyclicBarredBase.id,
+		})
+		const modAuditedAdapter = await buildFoundryRecordFixture(
+			'Model adapter child with audited parent.',
+			{
+				origin: 'model',
+				licence: 'GPL-3.0-only',
+				attribution: 'Orkestrel Copyleft',
+				parent: humAdapter.id,
+			},
+		)
+		const modAuditedBarred = await buildFoundryRecordFixture(
+			'Model barred child with audited parent.',
+			{
+				origin: 'model',
+				licence: 'CC-BY-NC-4.0',
+				attribution: 'Orkestrel NC',
+				parent: humBarred.id,
+			},
+		)
 
 		const recordsByCombo: Readonly<Record<string, typeof symClean>> = {
 			'symbolic:valid:sovereign': symClean,
@@ -388,23 +490,23 @@ describe('Foundry decision matrices and live contract parity', () => {
 			'model:valid:adapter': modAdapter,
 			'model:valid:barred': modBarred,
 			'symbolic:missing:sovereign': symMissingParent,
-			'symbolic:missing:adapter': symMissingParent,
-			'symbolic:missing:barred': symMissingParent,
+			'symbolic:missing:adapter': symMissingAdapter,
+			'symbolic:missing:barred': symMissingBarred,
 			'human:missing:sovereign': humMissingParent,
-			'human:missing:adapter': humMissingParent,
-			'human:missing:barred': humMissingParent,
+			'human:missing:adapter': humMissingAdapter,
+			'human:missing:barred': humMissingBarred,
 			'model:missing:sovereign': modMissingParent,
-			'model:missing:adapter': modMissingParent,
-			'model:missing:barred': modMissingParent,
+			'model:missing:adapter': modMissingAdapter,
+			'model:missing:barred': modMissingBarred,
 			'symbolic:mismatch:sovereign': symCyclicLineage,
-			'symbolic:mismatch:adapter': symCyclicLineage,
-			'symbolic:mismatch:barred': symCyclicLineage,
+			'symbolic:mismatch:adapter': symCyclicAdapter,
+			'symbolic:mismatch:barred': symCyclicBarred,
 			'human:mismatch:sovereign': humCyclicLineage,
-			'human:mismatch:adapter': humCyclicLineage,
-			'human:mismatch:barred': humCyclicLineage,
+			'human:mismatch:adapter': humCyclicAdapter,
+			'human:mismatch:barred': humCyclicBarred,
 			'model:mismatch:sovereign': modAuditedParent,
-			'model:mismatch:adapter': modAuditedParent,
-			'model:mismatch:barred': modAuditedParent,
+			'model:mismatch:adapter': modAuditedAdapter,
+			'model:mismatch:barred': modAuditedBarred,
 		}
 
 		const hygieneBar = Object.freeze({
@@ -439,13 +541,15 @@ describe('Foundry decision matrices and live contract parity', () => {
 					}),
 				),
 			}
-			const ancestors = [symClean, symAdapter, humClean]
+			const ancestors = [symClean, symAdapter, humClean, humAdapter, humBarred]
 			const tombstones: readonly FoundryTombstone[] =
 				subject.tombstone === 'revoked' ? [buildFoundryTombstoneFixture(record.id)] : []
 			const parentObservations: readonly FoundryObservation[] = [
 				buildFoundryObservationFixture(symClean.id, { metrics: { 'hygiene.total': 0 } }),
 				buildFoundryObservationFixture(symAdapter.id, { metrics: { 'hygiene.total': 0 } }),
 				buildFoundryObservationFixture(humClean.id, { metrics: { 'hygiene.total': 0 } }),
+				buildFoundryObservationFixture(humAdapter.id, { metrics: { 'hygiene.total': 0 } }),
+				buildFoundryObservationFixture(humBarred.id, { metrics: { 'hygiene.total': 0 } }),
 			]
 			const recordObservations: readonly FoundryObservation[] =
 				policyBars === 'unmet' || gradeBars === 'unmet'
@@ -461,8 +565,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 				],
 				tombstones,
 			})
-			const hasTombstone = decision.reasons.some((reason) => reason.cause === 'tombstone')
-			const primaryCause = hasTombstone ? 'tombstone' : (decision.reasons[0]?.cause ?? 'clear')
+			const primaryCause = decision.reasons[0]?.cause ?? 'clear'
 			return {
 				label: `admission-${String(index)}`,
 				subject,
@@ -1610,6 +1713,10 @@ describe('Foundry decision matrices and live contract parity', () => {
 					legacyV2Catalog.close()
 				}
 
+				expect(recleanV2.diff.retained).toBe(FOUNDRY_SOURCE_FORMATS.length)
+				expect(legacyReclean.diff.updated).toBe(FOUNDRY_SOURCE_FORMATS.length)
+				expect(legacyReclean.diff.promoted).toBeGreaterThanOrEqual(FOUNDRY_SOURCE_FORMATS.length)
+
 				const cases: readonly MatrixCase[] = [
 					{
 						label: 'reclean-1',
@@ -1695,6 +1802,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					...FOUNDRY_SOURCE_FORMATS.map((format, index): MatrixCase => {
 						const retainedDoc = v2DocsByKey.get(`fmt-${format}-${String(index)}`)
 						const isRetained =
+							recleanV2.diff.retained === FOUNDRY_SOURCE_FORMATS.length &&
 							retainedDoc !== undefined &&
 							retainedDoc.taxonomy.format === format &&
 							retainedDoc.pii.replacements === 0
@@ -1716,12 +1824,14 @@ describe('Foundry decision matrices and live contract parity', () => {
 					}),
 					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => {
 						const updatedDocs = legacyDocsByKey.get(`legacy-pii-${format}`) ?? []
-						const isUpdated = updatedDocs.some(
-							(doc) =>
-								doc.taxonomy.format === format &&
-								doc.pii.replacements > 0 &&
-								sourceShardIds.has(doc.id),
-						)
+						const isUpdated =
+							legacyReclean.diff.updated === FOUNDRY_SOURCE_FORMATS.length &&
+							updatedDocs.some(
+								(doc) =>
+									doc.taxonomy.format === format &&
+									doc.pii.replacements > 0 &&
+									sourceShardIds.has(doc.id),
+							)
 						return {
 							label: `reclean-7-${format}`,
 							subject: {
@@ -1741,6 +1851,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => {
 						const promotedDocs = legacyDocsByKey.get(`legacy-split-${format}`) ?? []
 						const isPromoted =
+							legacyReclean.diff.promoted >= promotedDocs.length &&
 							promotedDocs.length >= 1 &&
 							promotedDocs.every(
 								(doc) => doc.taxonomy.format === format && !sourceShardIds.has(doc.id),

@@ -399,5 +399,59 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(recleanWithStress.release).toBe('v2')
 		const stressShardsDir = join(stressRoot, 'zone1-parser-stress', 'shards')
 		expect(readdirSync(stressShardsDir).some((name) => name.startsWith('stress-v2-'))).toBe(true)
+
+		// Recleaning rows with unscrubbed body PII replaces stale pre-scrub parent_sha256 digests and counts diff.updated
+		const piiRecleanRoot = join(tmp.path, 'pii-reclean-lake')
+		await pipeline.ingest({
+			release: 'v1',
+			root: piiRecleanRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'pii-upgrade-1',
+					payload: 'Clean sovereign baseline document awaiting legacy unscrubbed injection.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+		const piiV1Dir = join(piiRecleanRoot, 'zone2a-sovereign', 'v1')
+		const piiV1Shard = join(piiV1Dir, 'shards', 'sovereign-v1-00000.jsonl')
+		const piiRowOrig = JSON.parse(readFileSync(piiV1Shard, 'utf8').trim())
+		const rawLegacyText = 'Customer record referencing 123-45-6789 before cleaner v1.2.0.'
+		const rawLegacyContent = createHash('sha256').update(rawLegacyText, 'utf8').digest('hex')
+		const rawLegacyParent = createHash('sha256')
+			.update('legacy-pre-scrub-parent', 'utf8')
+			.digest('hex')
+		const legacyRow = {
+			...piiRowOrig,
+			text: rawLegacyText,
+			content: rawLegacyContent,
+			parent: rawLegacyParent,
+			characters: rawLegacyText.length,
+		}
+		writeFileSync(piiV1Shard, `${JSON.stringify(legacyRow)}\n`, 'utf8')
+		executeRawSQLite(
+			join(piiV1Dir, 'catalog', 'sovereign-lake.sqlite'),
+			`UPDATE records SET content_sha256 = '${rawLegacyContent}', parent_sha256 = '${rawLegacyParent}' WHERE id = '${String(piiRowOrig.record)}';`,
+		)
+		resignReleaseFixtures(piiV1Dir)
+		const piiRecleaned = await recleaner.reclean({
+			root: piiRecleanRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+		expect(piiRecleaned.diff.updated).toBe(1)
+		const piiV2Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(piiRecleanRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		piiV2Cat.open()
+		const upgradedDocs = piiV2Cat.query({})
+		expect(upgradedDocs).toHaveLength(1)
+		expect(upgradedDocs[0]?.digests.parent).not.toBe(rawLegacyParent)
+		piiV2Cat.close()
 	})
 })

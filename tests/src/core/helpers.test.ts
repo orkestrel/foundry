@@ -642,5 +642,32 @@ describe('foundry core helpers', () => {
 		expect(orphanOut.text).toContain('Clean lead prose.')
 		expect(orphanOut.text).not.toContain('MIIBOwIBAAJBAK6R8j2P9w==')
 		expect(orphanOut.text).not.toContain('-----END PRIVATE KEY-----')
+
+		const tokenLine = [
+			'github_pat_11ABCDEFG0123456789abcdef',
+			'gho_ABCDEFGHIJKLMNOPQRSTUVWXYZ01',
+			'ghs_ABCDEFGHIJKLMNOPQRSTUVWXYZ01',
+			'glpat-abcdefghijklmnopqrstuvwx',
+			'xoxb-1234567890-abcdef123456',
+			'xoxp-1234567890-abcdef123456',
+			'sk_live_51NabcdefABCDEF123456',
+		].join(' ')
+		const tokenScrubbed = scrubFoundryPII(tokenLine)
+		expect(tokenScrubbed.secrets).toBe(7)
+		expect(tokenScrubbed.text).toBe(
+			'[SECRET] [SECRET] [SECRET] [SECRET] [SECRET] [SECRET] [SECRET]',
+		)
+
+		const missingParent = await buildFoundryRecordFixture(
+			'Synthetic child missing ancestor with tombstone override check.',
+			{ origin: 'human', licence: 'MIT', attribution: 'Orkestrel', parent: 'e'.repeat(64) },
+		)
+		const tombAndLineage = computeAdmission(missingParent, buildFoundryPolicyFixture(), {
+			ancestors: [],
+			observations: [buildFoundryObservationFixture(missingParent.id)],
+			tombstones: [buildFoundryTombstoneFixture(missingParent.id)],
+		})
+		expect(tombAndLineage.tier).toBeUndefined()
+		expect(tombAndLineage.reasons[0]?.cause).toBe('tombstone')
 	})
 })

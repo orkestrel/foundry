@@ -1,5 +1,9 @@
 import type { Digest } from '@orkestrel/infer'
-import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
+import type {
+	SQLiteDatabaseInterface,
+	SQLiteRow,
+	SQLiteStatementInterface,
+} from '@orkestrel/sqlite'
 import type { LakeLicenceProof } from '@src/core'
 import type {
 	CatalogQuarantine,
@@ -246,16 +250,18 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 	/** Streams stored carried revocation events in bounded batches. */
 	*quarantines(batchSize: number): IterableIterator<readonly CatalogQuarantine[]> {
 		const size = Math.max(1, Math.floor(batchSize))
-		const buffer: CatalogQuarantine[] = []
-		for (const row of this.#stmtIterQuarantine.iterate()) {
-			const rawFormat = row['format']
-			const rawDetail = row['detail']
-			const format =
-				typeof rawFormat === 'string' && rawFormat.length > 0
-					? requireCatalogField(parseLakeSourceFormatValue(rawFormat), 'source format', rawFormat)
-					: undefined
-			buffer.push(
-				Object.freeze({
+		const iter = this.#stmtIterQuarantine.iterate()[Symbol.iterator]()
+		while (true) {
+			const rows = this.#takeNextQuarantineRows(iter, size)
+			if (rows.length === 0) break
+			yield rows.map((row) => {
+				const rawFormat = row['format']
+				const rawDetail = row['detail']
+				const format =
+					typeof rawFormat === 'string' && rawFormat.length > 0
+						? requireCatalogField(parseLakeSourceFormatValue(rawFormat), 'source format', rawFormat)
+						: undefined
+				return Object.freeze({
 					key: readSQLiteString(row, 'record_key'),
 					source: readSQLiteString(row, 'source_name'),
 					...(format === undefined ? {} : { format }),
@@ -263,19 +269,23 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 					reason: readSQLiteString(row, 'reason'),
 					...(typeof rawDetail === 'string' ? { detail: rawDetail } : {}),
 					date: readSQLiteString(row, 'occurred_at'),
-				}),
-			)
-			if (buffer.length >= size) {
-				yield buffer.splice(0, buffer.length)
-			}
-		}
-		if (buffer.length > 0) {
-			yield buffer.splice(0, buffer.length)
+				})
+			})
 		}
 	}
 
 	/** Releases the temporary reclean scratch SQLite database. */
 	close(): void {
 		this.#db.close()
+	}
+
+	#takeNextQuarantineRows(iterator: Iterator<SQLiteRow>, limit: number): readonly SQLiteRow[] {
+		const batch: SQLiteRow[] = []
+		while (batch.length < limit) {
+			const step = iterator.next()
+			if (step.done) break
+			batch.push(step.value)
+		}
+		return batch
 	}
 }

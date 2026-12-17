@@ -162,5 +162,16 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 		await expect(noSizeClient.upload(subDir, 'fld-ok', 'folder.txt')).rejects.toThrow(
 			/missing or non-file/i,
 		)
+
+		const emptyBytesClient = new GDriveClient({
+			async runner() {
+				return {
+					stdout: JSON.stringify({ id: 'fil-empty-bytes', name: 'small.txt', bytes: '', size: '' }),
+					stderr: '',
+				}
+			},
+		})
+		const emptyBytesUpload = await emptyBytesClient.upload(payloadFile, 'fld-ok', 'small.txt')
+		expect(emptyBytesUpload.bytes).toBe(5)
 	})
 })

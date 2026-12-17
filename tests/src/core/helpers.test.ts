@@ -491,6 +491,20 @@ describe('foundry core helpers', () => {
 		expect(
 			normalizeCanonicalText(stripLatexPreamble('<tex-math>x^2</tex-math>\r\nClean text.  ')),
 		).toBe('Clean text.')
+		expect(
+			normalizeCanonicalText(
+				stripLatexPreamble(
+					'\\documentclass\\[12pt\\]{minimal} \\\\usepackage{amsmath} \\\\usepackage{wasysym} \\\\begin{document}x + y\\\\end{document}',
+				),
+			),
+		).toBe('x + y')
+		expect(
+			normalizeCanonicalText(
+				stripLatexPreamble(
+					'\\documentclass\\[12pt\\]{minimal} \\\\usepackage{amsmath} \\\\usepackage{amssymb} Body after truncated preamble.',
+				),
+			),
+		).toBe('Body after truncated preamble.')
 		expect(classifyTokenBucket(40000)).toBe('xl')
 		expect(computeSampleKey('d', 'c', recA.id)).toBe(computeSampleKey('d', 'c', recA.id))
 
@@ -602,6 +616,16 @@ describe('foundry core helpers', () => {
 		expect(intlOut.text).not.toContain('42 68 55 00')
 		expect(intlOut.text).not.toContain('9374 4000')
 		expect(intlOut.text).not.toContain('5555-0199')
+
+		const versionOut = scrubFoundryPII(
+			'Run STATISTICA version 10.0.1.2, G*Power, Version 3.1.9.7, Jalview (v 2.11.1.4), and software, version 2.4.1.0 from Server 192.168.1.42.',
+		)
+		expect(versionOut.ips).toBe(1)
+		expect(versionOut.text).toContain('STATISTICA version 10.0.1.2')
+		expect(versionOut.text).toContain('G*Power, Version 3.1.9.7')
+		expect(versionOut.text).toContain('Jalview (v 2.11.1.4)')
+		expect(versionOut.text).toContain('software, version 2.4.1.0')
+		expect(versionOut.text).toContain('Server [IP]')
 
 		expect(
 			classifyFoundryLicence({

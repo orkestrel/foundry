@@ -1044,13 +1044,20 @@ export function describeFinding(finding: FoundryFinding): string {
 	return `${finding.code}@[${finding.span[0]},${finding.span[1]})`
 }
 
-/** Removes raw LaTeX `<tex-math>` and `\documentclass` preambles before clean scoring. */
+/** Removes raw or Markdown-escaped LaTeX `<tex-math>` and `\documentclass` preambles before clean scoring. */
 export function stripLatexPreamble(text: string): string {
 	return text
 		.replace(/<tex-math\b[^>]*>[\s\S]*?<\/tex-math>/giu, ' ')
-		.replace(/\\documentclass(?:\[[^\]]*\])?\{[^}]*\}[\s\S]*?\\begin\{document\}/gu, ' ')
-		.replace(/\\begin\{document\}/gu, ' ')
-		.replace(/\\end\{document\}/gu, ' ')
+		.replace(
+			/\\{1,2}documentclass(?:\\?\[[^\]]*\\?\])?\\?\{[^}]*\\?\}[\s\S]*?\\{1,2}begin\\?\{document\\?\}/gu,
+			' ',
+		)
+		.replace(
+			/\\{1,2}documentclass(?:\\?\[[^\]]*\\?\])?\\?\{[^}]*\\?\}(?:\s*\\{1,2}(?:usepackage|setlength|DeclareMathOperator|newcommand|renewcommand)(?:\\?\[[^\]]*\\?\])?(?:\\?\{[^}]*\\?\}){1,2})+/gu,
+			' ',
+		)
+		.replace(/\\{1,2}begin\\?\{document\\?\}/gu, ' ')
+		.replace(/\\{1,2}end\\?\{document\\?\}/gu, ' ')
 }
 
 /** Normalizes line endings and leading/trailing whitespace deterministically. */
@@ -1194,14 +1201,14 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		const ipMatches = [...afterProsePhone.matchAll(ipRegex)]
 		const lineIps = ipMatches.filter((match) => {
 			const offset = match.index ?? 0
-			const before = afterProsePhone.slice(Math.max(0, offset - 2), offset)
+			const before = afterProsePhone.slice(Math.max(0, offset - 16), offset)
 			return !FOUNDRY_VERSION_PREFIX_PATTERN.test(before)
 		}).length
 		const finalLine =
 			lineIps === 0
 				? afterProsePhone
 				: afterProsePhone.replace(ipRegex, (match, offset: number, whole: string) => {
-						const before = whole.slice(Math.max(0, offset - 2), offset)
+						const before = whole.slice(Math.max(0, offset - 16), offset)
 						return FOUNDRY_VERSION_PREFIX_PATTERN.test(before) ? match : '[IP]'
 					})
 		return {

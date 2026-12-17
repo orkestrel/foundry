@@ -248,8 +248,9 @@ export const FOUNDRY_PROSE_IP_PII_PATTERN =
 export const FOUNDRY_SECRET_PII_PATTERN =
 	/\b(?:sk-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|gh[oprsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:[\s\S]*?-----END (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|(?:\r?\n[A-Za-z0-9-]+:[^\r\n]*)*(?:\r?\n\r?\n[A-Za-z0-9+/=]{8,}(?=\r?\n|$)(?:\r?\n(?!\r?\n)[^\r\n]+)*|[^\r\n]*(?:\r?\n(?!\r?\n)[^\r\n]+)*))|-----BEGIN PGP PRIVATE KEY BLOCK-----(?:[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----|(?:\r?\n[A-Za-z0-9-]+:[^\r\n]*)*(?:\r?\n\r?\n[A-Za-z0-9+/=]{8,}(?=\r?\n|$)(?:\r?\n(?!\r?\n)[^\r\n]+)*|[^\r\n]*(?:\r?\n(?!\r?\n)[^\r\n]+)*))|(?<![^\r\n])[A-Za-z0-9+/=]{8,}(?:\r?\n[A-Za-z0-9+/=]+)*\r?\n-----END (?:(?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|-----END (?:(?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/gu
 
-/** Matches leading `v` prefixes preceding semantic version numbers. */
-export const FOUNDRY_VERSION_PREFIX_PATTERN = /(?:^|[\s([{"'])v$/iu
+/** Matches leading version labels preceding semantic version numbers. */
+export const FOUNDRY_VERSION_PREFIX_PATTERN =
+	/(?:^|[\s([{"',:-])(?:v\.?|ver\.?|version|release|rev\.?|build)\s*$/iu
 
 /** Matches CRLF/lone-CR line endings and excessive blank lines inside code-formatted hygiene scans. */
 export const FOUNDRY_CODE_SPACING_PATTERN = /\r\n|\r|\n{3,}/gu

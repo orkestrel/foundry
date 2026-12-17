@@ -837,6 +837,11 @@ describe('foundry core helpers', () => {
 				'| Metric | 2023 | 2024 |\n|---|---|---|\n| Cash | 100 | 100 |\n| Debt | 5 | 6 |',
 			).map((f) => f.code),
 		).not.toContain('table')
+		expect(
+			scanHygiene('Metric | 2023 | 2024\n---|---|---\nCash | 100 | 100\nDebt | 5 | 6').map(
+				(f) => f.code,
+			),
+		).not.toContain('table')
 		expect(scanHygiene('| Cash | 100 | 100 |\n| Debt | 5 | 6 |').map((f) => f.code)).not.toContain(
 			'table',
 		)

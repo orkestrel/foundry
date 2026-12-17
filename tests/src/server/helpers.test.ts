@@ -1341,9 +1341,25 @@ describe('server helper utilities', () => {
 		).not.toContain('header')
 		expect(
 			auditFoundryNumericSample({
+				source: '| USD\\|Q1 | USD\\|Q1 |\n| --- | --- |\n| 10 | 20 |',
+				question: 'Difference between columns?',
+				operation: 'minus',
+				operands: [20, 10],
+			}).defects,
+		).toContain('header')
+		expect(
+			auditFoundryNumericSample({
+				source: '| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| USD\\|Cash | 100 | 200 |',
+				question: 'Increase from 2019 to 2020?',
+				operation: 'minus',
+				operands: [200, 100],
+			}),
+		).toMatchObject({ clean: true, defects: [] })
+		expect(
+			auditFoundryNumericSample({
 				source:
-					'| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Cash | 100 | 100 |\n| Revenue | 100 | 200 |',
-				question: 'Revenue increase from 2019 to 2020?',
+					'| Metric | 2018 | 2019 | 2020 |\n| --- | --- | --- | --- |\n| Cash | 100 | 200 | 100 |',
+				question: 'Cash decrease from 2019 to 2020?',
 				operation: 'minus',
 				operands: [200, 100],
 			}).defects,

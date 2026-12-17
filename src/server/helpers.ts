@@ -853,11 +853,27 @@ export function matchesSealBloomBit(
 	secondWord: string,
 ): boolean {
 	const seeds = keyOrSeeds instanceof Uint8Array ? deriveSealBloomSeeds(keyOrSeeds) : keyOrSeeds
-	const [h1, h2] = hashSealBloomPair(seeds, firstWord, secondWord, bloom.length * 8)
-	return (
-		((bloom[h1 >>> 3] ?? 0) & (1 << (h1 & 7))) !== 0 &&
-		((bloom[h2 >>> 3] ?? 0) & (1 << (h2 & 7))) !== 0
-	)
+	let midH1 = seeds[0] ^ 0x9e3779b9
+	let midH2 = seeds[1] ^ 0x85ebca6b
+	const s2 = seeds[2]
+	for (let idx = 0; idx < firstWord.length; idx += 1) {
+		const code = firstWord.charCodeAt(idx)
+		midH1 = Math.imul(midH1 ^ code, 0x01000193) >>> 0
+		midH2 = Math.imul(midH2 ^ (code + s2), 0x85ebca6b) >>> 0
+	}
+	let rawH1 = Math.imul(midH1 ^ 0xff, 0x01000193) >>> 0
+	let rawH2 = Math.imul(midH2 ^ 0x55, 0xc2b2ae35) >>> 0
+	const s3 = seeds[3]
+	for (let idx = 0; idx < secondWord.length; idx += 1) {
+		const code = secondWord.charCodeAt(idx)
+		rawH1 = Math.imul(rawH1 ^ (code + s3), 0x01000193) >>> 0
+		rawH2 = Math.imul(rawH2 ^ code, 0x27d4eb2f) >>> 0
+	}
+	const bitCount = bloom.length * 8
+	const h1 = ((rawH1 ^ (rawH1 >>> 16)) >>> 0) % bitCount
+	if (((bloom[h1 >>> 3] ?? 0) & (1 << (h1 & 7))) === 0) return false
+	const h2 = ((rawH2 ^ (rawH2 >>> 15)) >>> 0) % bitCount
+	return ((bloom[h2 >>> 3] ?? 0) & (1 << (h2 & 7))) !== 0
 }
 
 /** Folds apostrophes, dashes, Unicode compatibility forms, and zero-width marks before seal hashing. */
@@ -991,56 +1007,94 @@ export function matchesSealEntityText(
 	if (options.phrases && options.phrase !== undefined) {
 		const upperWidth = Math.max(2, options.limit ?? DEFAULT_SEAL_MAX_ENTITY_WORDS)
 		const normalizedWords = options.words ?? extractNormalizedWords(normalizedText)
-		const punctTokenPairs = collectMultiTokens
-			? [...lowerText.matchAll(tokenPattern)].flatMap((match) => {
-					const rawToken = match[0]
-					const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
-					if (token.length === 0) return []
-					const baseToken = !token.includes("'")
-						? token
-						: token.endsWith("'s") && token.length > 2
-							? token.slice(0, -2)
-							: token.endsWith("'") && token.length > 1
-								? token.slice(0, -1)
-								: token
-					return [{ token, baseToken }]
-				})
-			: []
-		const tokenWords = punctTokenPairs.map((pair) => pair.token)
-		const baseTokenWords = punctTokenPairs.map((pair) => pair.baseToken)
-		const punctSplitBaseWords = hasSplitPunct
-			? baseTokenWords.flatMap((baseToken) =>
-					baseToken.split(/[/._-]+/u).flatMap((seg) => {
-						if (seg.length === 0) return []
+		for (let i = 0; i < normalizedWords.length - 1; i += 1) {
+			if (
+				options.pair !== undefined &&
+				!options.pair(normalizedWords[i] ?? '', normalizedWords[i + 1] ?? '')
+			) {
+				continue
+			}
+			const limit = Math.min(upperWidth, normalizedWords.length - i)
+			for (let width = 2; width <= limit; width += 1) {
+				if (options.phrase(normalizedWords.slice(i, i + width).join(' '))) return true
+			}
+		}
+
+		if (collectMultiTokens) {
+			const phraseTokenPattern = !/[^\u0020-\u007e\r\n\t]/u.test(lowerText)
+				? /\$?[a-z0-9]+(?:[&'/._-][a-z0-9]+)*'?|&/g
+				: tokenPattern
+			const tokenWords: string[] = []
+			const tokenDiffIdx: number[] = []
+			const baseTokenWords: string[] = []
+			const baseDiffIdx: number[] = []
+			const punctSplitBaseWords: string[] = []
+			const splitDiffIdx: number[] = []
+			for (const match of lowerText.matchAll(phraseTokenPattern)) {
+				const rawToken = match[0]
+				const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
+				if (token.length === 0) continue
+				const tokIdx = tokenWords.length
+				tokenWords.push(token)
+				if (/[&'/._-]/u.test(token)) {
+					tokenDiffIdx.push(tokIdx)
+				}
+				const baseToken = !token.includes("'")
+					? token
+					: token.endsWith("'s") && token.length > 2
+						? token.slice(0, -2)
+						: token.endsWith("'") && token.length > 1
+							? token.slice(0, -1)
+							: token
+				if (hasApostrophe) {
+					const baseIdx = baseTokenWords.length
+					baseTokenWords.push(baseToken)
+					if (baseToken !== token) {
+						baseDiffIdx.push(baseIdx)
+					}
+				}
+				if (hasSplitPunct) {
+					for (const seg of baseToken.split(/[/._-]+/u)) {
+						if (seg.length === 0) continue
 						const baseSeg =
 							seg.endsWith("'s") && seg.length > 2
 								? seg.slice(0, -2)
 								: seg.endsWith("'") && seg.length > 1
 									? seg.slice(0, -1)
 									: seg
-						return [baseSeg]
-					}),
-				)
-			: []
-		const sequences: ReadonlyArray<readonly string[]> = [
-			normalizedWords,
-			...(collectMultiTokens
-				? [
-						tokenWords,
-						...(hasApostrophe ? [baseTokenWords] : []),
-						...(hasSplitPunct ? [punctSplitBaseWords] : []),
-					]
-				: []),
-		]
-		for (const sequence of sequences) {
-			for (let i = 0; i < sequence.length - 1; i += 1) {
-				if (options.pair !== undefined && !options.pair(sequence[i] ?? '', sequence[i + 1] ?? '')) {
-					continue
+						const splitIdx = punctSplitBaseWords.length
+						punctSplitBaseWords.push(baseSeg)
+						if (baseSeg !== seg || baseSeg.includes('&') || baseSeg.includes("'")) {
+							splitDiffIdx.push(splitIdx)
+						}
+					}
 				}
-				const limit = Math.min(upperWidth, sequence.length - i)
-				const widths = Array.from({ length: Math.max(0, limit - 1) }, (_, idx) => idx + 2)
-				for (const width of widths) {
-					if (options.phrase(sequence.slice(i, i + width).join(' '))) return true
+			}
+
+			const diffSequences: ReadonlyArray<readonly [readonly string[], readonly number[]]> = [
+				[tokenWords, tokenDiffIdx],
+				...(hasApostrophe ? [[baseTokenWords, baseDiffIdx] as const] : []),
+				...(hasSplitPunct ? [[punctSplitBaseWords, splitDiffIdx] as const] : []),
+			]
+			for (const [sequence, diffIdx] of diffSequences) {
+				if (diffIdx.length === 0) continue
+				for (let p = 0; p < diffIdx.length; p += 1) {
+					const diffPos = diffIdx[p] ?? 0
+					const prevDiff = p > 0 ? (diffIdx[p - 1] ?? -upperWidth) : -upperWidth
+					const start = Math.max(prevDiff + 1, diffPos - upperWidth + 1, 0)
+					const end = Math.min(sequence.length - 2, diffPos)
+					for (let i = start; i <= end; i += 1) {
+						if (
+							options.pair !== undefined &&
+							!options.pair(sequence[i] ?? '', sequence[i + 1] ?? '')
+						) {
+							continue
+						}
+						const limit = Math.min(upperWidth, sequence.length - i)
+						for (let width = 2; width <= limit; width += 1) {
+							if (options.phrase(sequence.slice(i, i + width).join(' '))) return true
+						}
+					}
 				}
 			}
 		}

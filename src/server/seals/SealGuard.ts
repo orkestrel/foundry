@@ -91,6 +91,8 @@ export class SealGuard implements SealGuardInterface {
 	#key: Uint8Array | undefined = undefined
 	#digest: Digest = FOUNDRY_ZERO_DIGEST
 	#cache: SealGuardCache | undefined = undefined
+	#ent2PrefixH1 = 0
+	#ent2PrefixH2 = 0
 	#vaultState:
 		| {
 				readonly mtimeMs: number
@@ -157,16 +159,18 @@ export class SealGuard implements SealGuardInterface {
 
 	#refreshIfVaultStale(): void {
 		if (this.#cache === undefined) return
-		if (!attempt(() => assertNoSymlinkPath(this.#keyPath)).success) {
+		const dbDir = dirname(this.#dbPath)
+		const keyDir = dirname(this.#keyPath)
+		if (!attempt(() => assertNoSymlinkPath(dbDir)).success) {
+			this.close()
+			return
+		}
+		if (keyDir !== dbDir && !attempt(() => assertNoSymlinkPath(keyDir)).success) {
 			this.close()
 			return
 		}
 		for (const suffix of ['', '-wal', '-shm']) {
 			const sidecarPath = `${this.#dbPath}${suffix}`
-			if (!attempt(() => assertNoSymlinkPath(sidecarPath)).success) {
-				this.close()
-				return
-			}
 			const sidecarStat = attempt(() => lstatSync(sidecarPath))
 			if (
 				sidecarStat.success &&
@@ -818,6 +822,8 @@ export class SealGuard implements SealGuardInterface {
 			this.#key = undefined
 		}
 		this.#cache = undefined
+		this.#ent2PrefixH1 = 0
+		this.#ent2PrefixH2 = 0
 		this.#vaultState = undefined
 		this.#digest = FOUNDRY_ZERO_DIGEST
 	}
@@ -1105,6 +1111,16 @@ export class SealGuard implements SealGuardInterface {
 			})
 			const minWindow = Math.min(...this.#windows)
 			const bloomSeeds = deriveSealBloomSeeds(key)
+			let p1 = bloomSeeds[0] ^ 0x9e3779b9
+			let p2 = bloomSeeds[1] ^ 0x85ebca6b
+			const pfx = '__ent2__:'
+			for (let idx = 0; idx < pfx.length; idx += 1) {
+				const code = pfx.charCodeAt(idx)
+				p1 = Math.imul(p1 ^ code, 0x01000193) >>> 0
+				p2 = Math.imul(p2 ^ (code + bloomSeeds[2]), 0x85ebca6b) >>> 0
+			}
+			this.#ent2PrefixH1 = p1
+			this.#ent2PrefixH2 = p2
 			const cache: SealGuardCache = Object.freeze({
 				key,
 				bloom: Object.freeze({
@@ -1221,8 +1237,7 @@ export class SealGuard implements SealGuardInterface {
 			limit: DEFAULT_SEAL_MAX_ENTITY_WORDS,
 			words,
 			single: (candidate) => this.#matchesSingleEntity(candidate, cache),
-			pair: (first, second) =>
-				matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, `__ent2__:${first}`, second),
+			pair: (first, second) => this.#matchesEnt2BloomBit(cache, first, second),
 			phrase: (phrase) => cache.entities.has(computeKeyedHMAC(cache.key, `entity:${phrase}`)),
 		})
 		return matched
@@ -1318,6 +1333,32 @@ export class SealGuard implements SealGuardInterface {
 		const b2 = ((raw2 ^ (raw2 >>> 15)) >>> 0) % bitCount
 		bloom[b1 >>> 3] = (bloom[b1 >>> 3] ?? 0) | (1 << (b1 & 7))
 		bloom[b2 >>> 3] = (bloom[b2 >>> 3] ?? 0) | (1 << (b2 & 7))
+	}
+
+	#matchesEnt2BloomBit(cache: SealGuardCache, firstWord: string, secondWord: string): boolean {
+		const bloom = cache.bloom.bytes
+		const seeds = cache.bloom.seeds
+		const s2 = seeds[2]
+		const s3 = seeds[3]
+		let midH1 = this.#ent2PrefixH1
+		let midH2 = this.#ent2PrefixH2
+		for (let idx = 0; idx < firstWord.length; idx += 1) {
+			const code = firstWord.charCodeAt(idx)
+			midH1 = Math.imul(midH1 ^ code, 0x01000193) >>> 0
+			midH2 = Math.imul(midH2 ^ (code + s2), 0x85ebca6b) >>> 0
+		}
+		let rawH1 = Math.imul(midH1 ^ 0xff, 0x01000193) >>> 0
+		let rawH2 = Math.imul(midH2 ^ 0x55, 0xc2b2ae35) >>> 0
+		for (let idx = 0; idx < secondWord.length; idx += 1) {
+			const code = secondWord.charCodeAt(idx)
+			rawH1 = Math.imul(rawH1 ^ (code + s3), 0x01000193) >>> 0
+			rawH2 = Math.imul(rawH2 ^ code, 0x27d4eb2f) >>> 0
+		}
+		const bitCount = bloom.length * 8
+		const b1 = ((rawH1 ^ (rawH1 >>> 16)) >>> 0) % bitCount
+		if (((bloom[b1 >>> 3] ?? 0) & (1 << (b1 & 7))) === 0) return false
+		const b2 = ((rawH2 ^ (rawH2 >>> 15)) >>> 0) % bitCount
+		return ((bloom[b2 >>> 3] ?? 0) & (1 << (b2 & 7))) !== 0
 	}
 
 	#matchesQuadBit(

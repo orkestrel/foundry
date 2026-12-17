@@ -12,6 +12,7 @@ import {
 	isRecord,
 	isSafeInteger,
 	isString,
+	optionalOption,
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
@@ -27,21 +28,28 @@ import {
 	requireGDriveEntries,
 	resolveContainedReleasePath,
 } from '../helpers.js'
-import { isExternalCommandFunction, isGDriveBufferLimit, isGDriveTimeout } from '../validators.js'
+import {
+	isExternalCommandFunction,
+	isGDriveBufferLimit,
+	isGDriveProject,
+	isGDriveTimeout,
+} from '../validators.js'
 
 /** Provides an external `gdrive` CLI transport implementing `DriveClientInterface`. */
 export class GDriveClient implements DriveClientInterface {
 	readonly #timeout: number
 	readonly #limit: number
+	readonly #project: string | undefined
 	readonly #runner: ExternalCommandFunction
 
-	/** Creates a Google Drive CLI adapter configured with timeout, buffer cap, and command runner. */
+	/** Creates a Google Drive CLI adapter configured with timeout, buffer cap, optional quota project, and runner. */
 	constructor(options?: GDriveClientOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
 				timeout: defaultOption(isGDriveTimeout, DEFAULT_GDRIVE_TIMEOUT),
 				limit: defaultOption(isGDriveBufferLimit, DEFAULT_GDRIVE_BUFFER_LIMIT),
+				project: optionalOption(isGDriveProject),
 				runner: defaultOption(isExternalCommandFunction, executeExternalCommand),
 			},
 			{
@@ -55,6 +63,7 @@ export class GDriveClient implements DriveClientInterface {
 		)
 		this.#timeout = resolved.timeout
 		this.#limit = resolved.limit
+		this.#project = resolved.project
 		this.#runner = resolved.runner
 	}
 
@@ -134,7 +143,14 @@ export class GDriveClient implements DriveClientInterface {
 		}
 		const fileSize = statOutcome.value.size
 		const uploadTimeout = this.#scaleTimeout(fileSize)
-		const args = ['mutate', 'upload', full, '--parent', safeFolderId, '--json']
+		const args = this.#withGlobalFlags([
+			'mutate',
+			'upload',
+			full,
+			'--parent',
+			safeFolderId,
+			'--json',
+		])
 		const res = await this.#runner('gdrive', args, {
 			timeout: uploadTimeout,
 			limit: this.#limit,
@@ -153,10 +169,14 @@ export class GDriveClient implements DriveClientInterface {
 		}
 		const uploadedName = parsed['name']
 		if (uploadedName !== name) {
-			const renameRes = await this.#runner('gdrive', ['mutate', 'rename', fileId, name, '--json'], {
-				timeout: this.#timeout,
-				limit: this.#limit,
-			})
+			const renameRes = await this.#runner(
+				'gdrive',
+				this.#withGlobalFlags(['mutate', 'rename', fileId, name, '--json']),
+				{
+					timeout: this.#timeout,
+					limit: this.#limit,
+				},
+			)
 			const renameParsed = parseFoundryValue(renameRes.stdout, isRecord)
 			if (
 				renameParsed === undefined ||
@@ -194,7 +214,7 @@ export class GDriveClient implements DriveClientInterface {
 		const safeFolderId = this.#requireSafeDriveId(folderId, 'folder')
 		const res = await this.#runner(
 			'gdrive',
-			['readonly', 'ls', safeFolderId, '--max', '0', '--json'],
+			this.#withGlobalFlags(['readonly', 'ls', safeFolderId, '--max', '0', '--json']),
 			{
 				timeout: this.#timeout,
 				limit: this.#limit,
@@ -210,10 +230,14 @@ export class GDriveClient implements DriveClientInterface {
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-read-'))
 		const outPath = resolve(scratchDir, 'payload.txt')
 		try {
-			await this.#runner('gdrive', ['readonly', 'download', safeFileId, '--out', outPath], {
-				timeout,
-				limit: this.#limit,
-			})
+			await this.#runner(
+				'gdrive',
+				this.#withGlobalFlags(['readonly', 'download', safeFileId, '--out', outPath]),
+				{
+					timeout,
+					limit: this.#limit,
+				},
+			)
 			if (!existsSync(outPath)) {
 				throw new FoundryError(`Drive download did not materialize file for "${safeFileId}".`, {
 					code: 'PUBLISH',
@@ -232,10 +256,14 @@ export class GDriveClient implements DriveClientInterface {
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-digest-'))
 		const outPath = resolve(scratchDir, 'payload.bin')
 		try {
-			await this.#runner('gdrive', ['readonly', 'download', safeFileId, '--out', outPath], {
-				timeout,
-				limit: this.#limit,
-			})
+			await this.#runner(
+				'gdrive',
+				this.#withGlobalFlags(['readonly', 'download', safeFileId, '--out', outPath]),
+				{
+					timeout,
+					limit: this.#limit,
+				},
+			)
 			if (!existsSync(outPath)) {
 				throw new FoundryError(`Drive download did not materialize file for "${safeFileId}".`, {
 					code: 'PUBLISH',
@@ -265,13 +293,13 @@ export class GDriveClient implements DriveClientInterface {
 		if (existing !== undefined) {
 			return await this.#ensureSegments(segments, index + 1, existing)
 		}
-		const args = [
+		const args = this.#withGlobalFlags([
 			'mutate',
 			'mkdir',
 			segment,
 			...(parent === undefined ? [] : ['--parent', parent]),
 			'--json',
-		]
+		])
 		const res = await this.#runner('gdrive', args, {
 			timeout: this.#timeout,
 			limit: this.#limit,
@@ -313,14 +341,14 @@ export class GDriveClient implements DriveClientInterface {
 
 	async #findFolderId(name: string, parent: string | undefined): Promise<string | undefined> {
 		const safeParent = parent === undefined ? undefined : this.#requireSafeDriveId(parent, 'folder')
-		const args = [
+		const args = this.#withGlobalFlags([
 			'readonly',
 			'ls',
 			...(safeParent === undefined ? [] : [safeParent]),
 			'--max',
 			'0',
 			'--json',
-		]
+		])
 		const res = await this.#runner('gdrive', args, {
 			timeout: this.#timeout,
 			limit: this.#limit,
@@ -392,5 +420,11 @@ export class GDriveClient implements DriveClientInterface {
 			)
 		}
 		return matches[0]
+	}
+
+	#withGlobalFlags(args: readonly string[]): readonly string[] {
+		return this.#project === undefined
+			? args
+			: Object.freeze([...args, '--quota_project_id', this.#project])
 	}
 }

@@ -521,10 +521,11 @@ export type ExternalCommandFunction = (
 	options?: { readonly timeout?: number; readonly limit?: number },
 ) => Promise<{ readonly stdout: string; readonly stderr: string }>
 
-/** Configures `GDriveClient` subprocess timeout, buffer `limit`, and optional runner seam. */
+/** Configures `GDriveClient` subprocess timeout, buffer `limit`, optional GCP quota `project`, and `runner` seam. */
 export interface GDriveClientOptions {
 	readonly timeout?: number
 	readonly limit?: number
+	readonly project?: string
 	readonly runner?: ExternalCommandFunction
 }
 

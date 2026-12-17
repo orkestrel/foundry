@@ -33,7 +33,12 @@ import {
 	isLakeTokenBucket,
 	parseFoundryValue,
 } from '@src/core'
-import { isLakeLicenceProof, isSafeReleaseName, parseLakeLicenceProof } from '@src/server'
+import {
+	isGDriveProject,
+	isLakeLicenceProof,
+	isSafeReleaseName,
+	parseLakeLicenceProof,
+} from '@src/server'
 import {
 	FOUNDRY_COMMAND_OPTIONS,
 	FOUNDRY_EXECUTABLE_NAME,
@@ -493,10 +498,17 @@ export function validatePublishVerbArgs(
 	readonly key?: string
 	readonly ledger: readonly string[]
 	readonly prefix?: string
+	readonly project?: string
 	readonly timeout?: number
 	readonly dry?: boolean
 	readonly resume?: boolean
 } {
+	const project = validateOptionalStringFlag(values.project, 'project')
+	if (project !== undefined && !isGDriveProject(project)) {
+		throw new UsageError(
+			`Invalid GCP quota project identifier "${project}" for --project; expected 6-30 lowercase letters, digits, or hyphens.`,
+		)
+	}
 	return Object.freeze({
 		help: false,
 		json,
@@ -507,6 +519,7 @@ export function validatePublishVerbArgs(
 		...pickDefined({
 			key: validateOptionalStringFlag(values.key, 'key'),
 			prefix: validateOptionalStringFlag(values.prefix, 'prefix'),
+			project,
 			timeout: validateOptionalIntegerFlag(values.timeout, 'timeout', { min: 1, max: 3_600_000 }),
 			dry: validateBooleanFlag(values.dry, 'dry'),
 			resume: validateBooleanFlag(values.resume, 'resume'),

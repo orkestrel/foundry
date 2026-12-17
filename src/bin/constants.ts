@@ -51,6 +51,7 @@ export const FOUNDRY_COMMAND_OPTIONS: ParseArgsOptionsConfig = Object.freeze({
 	seed: Object.freeze({ type: 'string' }),
 	context: Object.freeze({ type: 'string' }),
 	prefix: Object.freeze({ type: 'string' }),
+	project: Object.freeze({ type: 'string' }),
 	timeout: Object.freeze({ type: 'string' }),
 	compress: Object.freeze({ type: 'boolean' }),
 	dry: Object.freeze({ type: 'boolean' }),
@@ -114,6 +115,7 @@ export const FOUNDRY_VERB_OPTIONS: Readonly<Record<FoundryCLIVerb, readonly stri
 			'key',
 			'ledger',
 			'prefix',
+			'project',
 			'timeout',
 			'dry',
 			'resume',
@@ -133,6 +135,6 @@ export const FOUNDRY_USAGE_LINES: readonly string[] = Object.freeze([
 	'  reclean   Upgrade an existing sovereign release into an immutable target release (--no-compress)',
 	'  audit     Verify manifest checksums, catalog stats, and seal index parity',
 	'  export    Sample a deterministic seeded kiln JSONL slice from sovereign-lake.sqlite (--context)',
-	'  publish   Run the 4-gate zero-leak check and mirror a sovereign release to Drive (--timeout, --resume)',
+	'  publish   Run the 4-gate zero-leak check and mirror a sovereign release to Drive (--project, --timeout, --resume)',
 	'  verify    Execute independent self-checks over SQLite, seals, PII, and release gates',
 ])

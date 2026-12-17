@@ -57,8 +57,34 @@ describe('FoundryCLI', () => {
 		expect(await cli.execute(['verify', '--bogus'])).toBe(FOUNDRY_EXIT_USAGE)
 		expect(await cli.execute(['seal', '--dry'])).toBe(FOUNDRY_EXIT_USAGE)
 		expect(await cli.execute(['export', '--root', 'r', '--release', 'v1'])).toBe(FOUNDRY_EXIT_USAGE)
+		expect(
+			await cli.execute([
+				'publish',
+				'--root',
+				'r',
+				'--release',
+				'v1',
+				'--database',
+				'seal.sqlite',
+				'--project',
+				'bad!proj',
+			]),
+		).toBe(FOUNDRY_EXIT_USAGE)
 		expect(out).toStrictEqual([])
-		expect(diag).toHaveLength(5)
+		expect(diag).toHaveLength(6)
+		expect(
+			await cli.execute([
+				'publish',
+				'--root',
+				'r',
+				'--release',
+				'v1',
+				'--database',
+				'missing-seal.sqlite',
+				'--project',
+				'orkestrel-data-lake',
+			]),
+		).toBe(FOUNDRY_EXIT_REFUSAL)
 	})
 
 	it('executes seal, ingest, audit, reclean, export, publish, and verify end to end', async () => {

@@ -135,6 +135,11 @@ export function isGDriveBufferLimit(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 1024 && value <= 256 * 1024 * 1024
 }
 
+/** Checks whether an unknown value is a valid Google Cloud quota project identifier. */
+export function isGDriveProject(value: unknown): value is string {
+	return isString(value) && /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/u.test(value)
+}
+
 /** Checks whether an unknown value is an external command runner callback. */
 export function isExternalCommandFunction(value: unknown): value is ExternalCommandFunction {
 	return isFunction(value)

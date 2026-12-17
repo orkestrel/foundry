@@ -340,5 +340,23 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 				/Invalid remote Drive file identifier/i,
 			)
 		}
+
+		const projectStub = createStubGDriveRunner()
+		const projectClient = new GDriveClient({
+			project: 'orkestrel-data-lake',
+			runner: projectStub.runner,
+		})
+		const scopedFolder = await projectClient.mkdir('OrkestrelData/probe/sovereign')
+		await projectClient.upload(payloadFile, scopedFolder, 'manifest.json')
+		await projectClient.list(scopedFolder)
+		await projectClient.read((await projectClient.list(scopedFolder))[0]?.id ?? '')
+		expect(projectStub.invocations.length).toBeGreaterThanOrEqual(4)
+		for (const inv of projectStub.invocations) {
+			expect(inv.args.slice(-2)).toStrictEqual(['--quota_project_id', 'orkestrel-data-lake'])
+		}
+		expect(() => new GDriveClient({ project: '-bad-proj' })).toThrow(/project/i)
+		expect(() => new GDriveClient({ project: 'UPPER_BAD' })).toThrow(/project/i)
+		expect(() => new GDriveClient({ project: 'short' })).toThrow(/project/i)
+		expect(() => new GDriveClient({ project: 'bad:proj' })).toThrow(/project/i)
 	})
 })

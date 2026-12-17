@@ -279,9 +279,11 @@ export class FoundryCLI implements FoundryCLIInterface {
 					const ledgers = this.#resolveLedgers(command.ledger)
 					const client =
 						this.#drive ??
-						(command.timeout === undefined
+						(command.timeout === undefined && command.project === undefined
 							? undefined
-							: createGDriveClient({ timeout: command.timeout }))
+							: createGDriveClient(
+									pickDefined({ timeout: command.timeout, project: command.project }),
+								))
 					const publisher = createDrivePublisher(pickDefined({ client }))
 					const result = await publisher.publish({
 						root: resolve(this.#cwd, command.root),

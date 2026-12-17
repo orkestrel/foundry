@@ -1,5 +1,5 @@
 import { parseJSON } from '@orkestrel/contract'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { FoundryError } from '@src/core'
@@ -36,6 +36,7 @@ import {
 	verifyIsolationCheck,
 } from '../../../src/bin/helpers.js'
 import {
+	collectAsyncItems,
 	createServerScratchDir,
 	writeSyntheticTarGz,
 	writeSyntheticZip,
@@ -67,7 +68,7 @@ describe('CLI and verifier helpers', () => {
 		)
 	})
 
-	it('collects sorted sealed files recursively from directories', () => {
+	it('collects sorted sealed files recursively from directories', async () => {
 		const scratch = createServerScratchDir('foundry-bin-sealed-')
 		try {
 			const nested = join(scratch.path, 'sub')
@@ -79,6 +80,35 @@ describe('CLI and verifier helpers', () => {
 
 			const collected = collectSealedInputFiles([scratch.path])
 			expect(collected).toStrictEqual([fileB, fileA])
+
+			const externalScratch = createServerScratchDir('foundry-bin-ext-')
+			const nestedLinked = join(externalScratch.path, 'c.jsonl')
+			writeFileSync(nestedLinked, '{}\n', 'utf8')
+			const linkDir = join(scratch.path, 'z-link')
+			const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+			symlinkSync(externalScratch.path, linkDir, linkType)
+			const withJunction = collectSealedInputFiles([scratch.path])
+			expect(withJunction).toHaveLength(3)
+			externalScratch.dispose()
+			expect(() => collectSealedInputFiles([scratch.path])).toThrow(/broken sealed input symlink/i)
+
+			const largeNdjson = join(scratch.path, 'multi-chunk.ndjson')
+			const filler = 'x'.repeat(1024)
+			const validLine = JSON.stringify({
+				key: 'k',
+				source: { name: 's', locator: 'local://s' },
+				payload: filler,
+				licence: {
+					identifier: 'CC0-1.0',
+					evidence: 'PD',
+					proof: 'repository_file',
+					verified: true,
+				},
+			})
+			const badTailLine = JSON.stringify({ invalid: true })
+			const lines = [...Array.from({ length: 70 }, () => validLine), badTailLine]
+			writeFileSync(largeNdjson, `${lines.join('\n')}\n`, 'utf8')
+			await expect(collectAsyncItems(streamFoundryInputs([largeNdjson]))).rejects.toThrow(/71/)
 		} finally {
 			scratch.dispose()
 		}

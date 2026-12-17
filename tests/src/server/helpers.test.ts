@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -23,6 +23,7 @@ import {
 	extractRawInputContent,
 	extractSealedRecordStrings,
 	extractSealEntityCandidates,
+	findNearestExistingAncestor,
 	iterateSpoolBatches,
 	matchesSealBloomBit,
 	matchesZoneReleaseShardName,
@@ -40,6 +41,7 @@ import {
 	collectAsyncItems,
 	createServerScratchDir,
 	verifySymlinkContainmentIfSupported,
+	writeSyntheticZip,
 } from '../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -420,5 +422,118 @@ describe('server helper utilities', () => {
 		)
 
 		expect(matchesZoneReleaseShardName('adapter-V1-00000.jsonl.zst', 'adapter', 'v1')).toBe(true)
+	})
+
+	it('rejects ZIP false EOCD in comments, detects binary/non-UTF-8 EML and HTML tags, guards junctions, and isolates re-split chunk IDs', async () => {
+		const tmp = createServerScratchDir('foundry-hlp-r5-')
+		disposers.push(() => tmp.dispose())
+
+		const fakeEocdZip = join(tmp.path, 'comment-eocd.zip')
+		writeSyntheticZip(fakeEocdZip, [['docs/a.txt', 'hello zip']], { commentWithFakeEocd: true })
+		const entries = await new ArchiveReader().list(fakeEocdZip)
+		expect(entries).toHaveLength(1)
+
+		const intake = buildFoundryIntake()
+		const angleText = await extractRawInputContent(
+			{
+				...buildRawLakeInputFixture({ key: 'angle', payload: '<|eos|> not HTML markup.' }),
+				canonical: false,
+			},
+			intake,
+		)
+		expect(angleText).toMatchObject({ ok: true, format: 'text' })
+
+		const emlBytes = Buffer.concat([
+			Buffer.from('From: a@b.com\r\nSubject: Hi\r\n\r\nBody text ', 'utf8'),
+			Buffer.from([0xff, 0xfe]),
+		])
+		const emlOut = await extractRawInputContent(
+			buildRawLakeInputFixture({ key: 'eml-raw', payload: emlBytes }),
+			intake,
+		)
+		expect(emlOut).toMatchObject({ ok: true, format: 'eml' })
+
+		const releaseRoot = join(tmp.path, 'release-root')
+		const outsideDir = join(tmp.path, 'outside-dir')
+		mkdirSync(releaseRoot, { recursive: true })
+		mkdirSync(outsideDir, { recursive: true })
+		writeFileSync(join(outsideDir, 'secret.txt'), 'secret', 'utf8')
+		const escapeJunction = join(releaseRoot, 'link-dir')
+		const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+		symlinkSync(outsideDir, escapeJunction, linkType)
+		expect(() => resolveContainedReleasePath(releaseRoot, 'link-dir/secret.txt')).toThrow(
+			/escaped release root/i,
+		)
+		expect(() => resolveContainedReleasePath(releaseRoot, 'link-dir/nested/new.txt')).toThrow(
+			/escaped release root/i,
+		)
+		rmSync(outsideDir, { recursive: true, force: true })
+		expect(() => resolveContainedReleasePath(releaseRoot, 'link-dir')).toThrow(/Dangling symlink/i)
+		expect(findNearestExistingAncestor(join(releaseRoot, 'a', 'b', 'c.txt'), releaseRoot)).toBe(
+			releaseRoot,
+		)
+
+		const srcRec = {
+			id: 'a'.repeat(64),
+			name: 'unit-source',
+			locator: 'https://example.org/corpus',
+			digest: 'b'.repeat(64),
+			date: '2026-12-16',
+			publisher: 'Orkestrel',
+			licence: 'MIT',
+			evidence: 'Repository root LICENSE',
+			attribution: 'Orkestrel Corpus Contributors',
+			verified: true,
+		}
+		const baseRaw = buildRawLakeInputFixture({ key: 'resplit-doc', payload: 'Part text.' })
+		const resplitChild1 = await assembleChunkRecords({
+			raw: { ...baseRaw, canonical: true, chunk: { index: 0, count: 2 } },
+			sourceRecord: srcRec,
+			format: 'text',
+			zone: 'sovereign',
+			eligible: true,
+			sealedDigest: 'c'.repeat(64),
+			cleanedText: 'Part text.',
+			chunkIndex: 1,
+			chunkCount: 2,
+			chunkDigest: 'd'.repeat(64),
+			parentDigest: 'e'.repeat(64),
+			piiReplacements: 0,
+			hygiene: { status: 'clean', total: 0, score: 1 },
+			signals: evaluateChunkSignals(
+				baseRaw,
+				'text',
+				'Part text.',
+				parseLayoutProvenance('Part text.')[0],
+			),
+			tokenCount: 3,
+			tokenMode: 'estimated',
+			nowIso: '2026-12-16T00:00:00.000Z',
+		})
+		const siblingV1 = await assembleChunkRecords({
+			raw: { ...baseRaw, canonical: true, chunk: { index: 1, count: 2 } },
+			sourceRecord: srcRec,
+			format: 'text',
+			zone: 'sovereign',
+			eligible: true,
+			sealedDigest: 'c'.repeat(64),
+			cleanedText: 'Sibling text.',
+			chunkIndex: 0,
+			chunkCount: 1,
+			chunkDigest: 'f'.repeat(64),
+			parentDigest: 'e'.repeat(64),
+			piiReplacements: 0,
+			hygiene: { status: 'clean', total: 0, score: 1 },
+			signals: evaluateChunkSignals(
+				baseRaw,
+				'text',
+				'Sibling text.',
+				parseLayoutProvenance('Sibling text.')[0],
+			),
+			tokenCount: 3,
+			tokenMode: 'estimated',
+			nowIso: '2026-12-16T00:00:00.000Z',
+		})
+		expect(resplitChild1.document.id).not.toBe(siblingV1.document.id)
 	})
 })

@@ -247,5 +247,31 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 				ledgers: [ledgerPath],
 			}),
 		).rejects.toThrow(/integrity mismatch/i)
+
+		const v1ManifestObj = JSON.parse(readFileSync(manifestPath, 'utf8'))
+		writeFileSync(manifestPath, JSON.stringify({ ...v1ManifestObj }, undefined, '\t'), 'utf8')
+		const v1Res = await pipeline.ingest({
+			release: 'v1-resplit',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'split-key',
+					payload: `${'Re-split multi chunk sentence '.repeat(1200)}\n\n${'Second block of v1 document '.repeat(1200)}`,
+				}),
+			],
+			seal,
+			compress: false,
+			ledgers: [ledgerPath],
+		})
+		expect(v1Res.counts.sovereign).toBe(2)
+
+		const resplitReclean = await recleaner.reclean({
+			root: lakeRoot,
+			source: 'v1-resplit',
+			release: 'v2-resplit',
+			seal,
+			ledgers: [ledgerPath],
+		})
+		expect(resplitReclean.manifest.totals.rows).toBe(2)
 	})
 })

@@ -596,7 +596,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 		const minPlantedCorruptedCaught = 90
 		const minNaturalLowHygieneCaught = 75
 		const maxGovernanceFalseAdmissions = 0
-		const maxStreamingPeakDeltaBytes = 100_663_296
+		const maxStreamingPeakDeltaBytes = 167_772_160
 		const maxRetainedFloorDeltaBytes = 33_554_432
 
 		const cleanPermissiveSources = [
@@ -882,7 +882,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					release: 'v1-large',
 					root: join(scratch.path, 'lake-large'),
 					inputs: generateK1Stream(
-						2350,
+						3600,
 						'large',
 						(sample) => {
 							largeHeapSamples.push(sample)
@@ -913,12 +913,13 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					.trim()
 					.split(/\r?\n/u)
 				expect(smallResult.counts.sovereign).toBe(100)
-				expect(streamResult.counts.sovereign).toBe(2350)
+				expect(streamResult.counts.sovereign).toBe(3600)
 				expect(streamResult.sovereign?.shards.length ?? 0).toBeGreaterThanOrEqual(3)
 				expect(sumsLines.some((line) => line.endsWith('  attribution.csv'))).toBe(true)
 				expect(sumsLines).toHaveLength((streamResult.sovereign?.shards.length ?? 0) + 2)
 				expect(totalStreamedBytes).toBeGreaterThan(maxStreamingPeakDeltaBytes)
 				expect(heapDeltaSmall).toBeLessThan(maxStreamingPeakDeltaBytes)
+				expect(heapDeltaLarge).toBeLessThan(maxStreamingPeakDeltaBytes)
 				expect(heapDeltaLarge).toBeLessThan(totalStreamedBytes)
 				expect(retainedFloorSecondHalf).toBeLessThan(maxRetainedFloorDeltaBytes)
 			} finally {
@@ -927,5 +928,5 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 		} finally {
 			scratch.destroy()
 		}
-	}, 90_000)
+	}, 120_000)
 })

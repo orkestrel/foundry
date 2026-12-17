@@ -152,6 +152,13 @@ export class ArchiveReader implements ArchiveReaderInterface {
 						code: 'ARCHIVE',
 					})
 				}
+				const localFlags = localHeader.readUInt16LE(6)
+				if ((entry.flags & 0x0001) !== 0 || (localFlags & 0x0001) !== 0) {
+					throw new FoundryError(`Refused encrypted ZIP archive entry "${entry.path}".`, {
+						code: 'ARCHIVE',
+						context: { path: entry.path },
+					})
+				}
 				const nameLen = localHeader.readUInt16LE(26)
 				const extraLen = localHeader.readUInt16LE(28)
 				const payloadOffset = entry.offset + 30 + nameLen + extraLen

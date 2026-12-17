@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ArchiveReader } from '@src/server'
@@ -103,5 +104,20 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 		const bigTar = join(tmp.path, 'big.tar.gz')
 		writeSyntheticTarGz(bigTar, [['docs/big.txt', 'a'.repeat(2048)]])
 		await expect(collectAsyncItems(reader.extract(bigTar))).rejects.toThrow(/exceeds size cap/i)
+
+		const encryptedZip = join(tmp.path, 'enc.zip')
+		writeSyntheticZip(encryptedZip, [['docs/secret.txt', 'encrypted bytes']], { encrypted: true })
+		await expect(collectAsyncItems(new ArchiveReader().extract(encryptedZip))).rejects.toThrow(
+			/encrypted ZIP archive entry/i,
+		)
+
+		const validTarGz = join(tmp.path, 'crc-check.tar.gz')
+		writeSyntheticTarGz(validTarGz, [['docs/a.txt', 'ok']])
+		const rawGz = Buffer.from(readFileSync(validTarGz))
+		rawGz[rawGz.length - 6] = (rawGz[rawGz.length - 6] ?? 0) ^ 0xff
+		writeFileSync(validTarGz, rawGz)
+		await expect(collectAsyncItems(new ArchiveReader().extract(validTarGz))).rejects.toThrow(
+			/Failed streaming tar archive/i,
+		)
 	})
 })

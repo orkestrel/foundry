@@ -263,5 +263,28 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			const plan = explainSQLiteQueryPlan(dbFile, sql).join(' ')
 			expect(plan).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/i)
 		}
+
+		const reopenCat = new CatalogStore({ zone: 'sovereign', path: sovDbPath })
+		disposers.push(() => reopenCat.close())
+		reopenCat.open()
+		expect(reopenCat.meta()?.zone).toBe('sovereign')
+		expect(reopenCat.shards()).toHaveLength(1)
+		expect(() =>
+			reopenCat.revoke({
+				record: '0'.repeat(64),
+				revocation: 'takedown',
+				evidence: 'Missing record check',
+				date: '2026-12-16',
+			}),
+		).toThrow(/Cannot revoke missing catalog record/i)
+		const unverifiedSource = Object.freeze({
+			...(await buildLakeSourceFixture('MIT')),
+			id: 'c'.repeat(64),
+			name: 'unverified-src',
+			verified: false,
+		})
+		expect(() =>
+			reopenCat.insert({ sources: [unverifiedSource], shards: [], documents: [] }),
+		).toThrow(/CHECK constraint failed/i)
 	})
 })

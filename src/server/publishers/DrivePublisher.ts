@@ -1,3 +1,4 @@
+import type { FoundryErrorCode } from '@src/core'
 import type {
 	DriveClientInterface,
 	DrivePublisherInterface,
@@ -24,8 +25,8 @@ import {
 	FOUNDRY_APPLICATION_IDS,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
-	type FoundryErrorCode,
 	isFoundryError,
+	isSafeRelativeManifestPath,
 } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
@@ -102,6 +103,19 @@ export class DrivePublisher implements DrivePublisherInterface {
 				code: 'ARGUMENT',
 				context: { gate: 'argument' },
 			})
+		}
+		if (input.prefix !== undefined && !isString(input.prefix)) {
+			throw new FoundryError('DrivePublisher prefix option must be a string.', {
+				code: 'ARGUMENT',
+				context: { gate: 'argument' },
+			})
+		}
+		const normalizedPrefix = (input.prefix ?? DEFAULT_DRIVE_RELEASE_PREFIX).replace(/\/+$/u, '')
+		if (!isSafeRelativeManifestPath(normalizedPrefix)) {
+			throw new FoundryError(
+				`Invalid Drive release prefix "${String(input.prefix)}": must be a safe relative path.`,
+				{ code: 'ARGUMENT', context: { gate: 'argument' } },
+			)
 		}
 
 		// Gate 1: Seal snapshot freshness, look-ledger parity, and path prohibition
@@ -405,6 +419,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 							)
 						}
 						const catalogDoc = catalog.record(row.record)
+						const catalogSource =
+							catalogDoc === undefined ? undefined : catalog.source(catalogDoc.source)
 						if (
 							catalogDoc === undefined ||
 							!catalogDoc.eligible ||
@@ -413,7 +429,12 @@ export class DrivePublisher implements DrivePublisherInterface {
 							catalogDoc.seal.digest !== sealDigest ||
 							catalogDoc.digests.content !== row.content ||
 							catalogDoc.licence !== row.licence ||
-							catalogDoc.tokens.count !== row.tokens
+							catalogDoc.tokens.count !== row.tokens ||
+							catalogDoc.key !== row.key ||
+							catalogDoc.taxonomy.domain !== row.domain ||
+							catalogDoc.evidence !== row.evidence ||
+							catalogDoc.attribution !== row.attribution ||
+							catalogSource?.name !== row.source
 						) {
 							throw new FoundryError(
 								`Shard record "${row.record}" failed 1:1 catalog reconciliation.`,
@@ -431,6 +452,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 							row.domain,
 							row.language,
 							row.evidence,
+							catalogDoc.taxonomy.category,
 							...(row.attribution === undefined ? [] : [row.attribution]),
 							...(catalogDoc.taxonomy.subdomain.length === 0
 								? []
@@ -519,8 +541,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 
 		// Gate 4: Refuse non-empty destination (or resume incomplete without manifest.json), upload -> verify -> manifest.json LAST
-		const prefix = input.prefix ?? DEFAULT_DRIVE_RELEASE_PREFIX
-		const remoteReleasePath = `${prefix.replace(/\/+$/u, '')}/${input.release}`
+		const remoteReleasePath = `${normalizedPrefix}/${input.release}`
 		const releaseFolderId = await this.#runAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.mkdir(remoteReleasePath),
 		)

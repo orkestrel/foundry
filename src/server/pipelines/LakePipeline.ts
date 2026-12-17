@@ -16,6 +16,9 @@ import type {
 	LakeParquetFunction,
 	LakePipelineInterface,
 	LakePipelineOptions,
+	LakeRawInput,
+	SealCheckResult,
+	SealGuardInterface,
 	SourceAccumulatorInterface,
 } from '../types.js'
 import {
@@ -34,6 +37,7 @@ import { checkRowProvenance } from '@orkestrel/train'
 import { randomUUID } from 'node:crypto'
 import {
 	closeSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	openSync,
@@ -97,6 +101,13 @@ import {
 
 /**
  * Streams heterogeneous raw datasets through licence, seal, PII, interpret, and dedup gates into isolated zone catalogs.
+ *
+ * @example
+ * ```ts
+ * import { LakePipeline } from './LakePipeline.js'
+ *
+ * const pipeline = new LakePipeline({ shards: { compress: false } })
+ * ```
  */
 export class LakePipeline implements LakePipelineInterface {
 	readonly #batch: number
@@ -156,6 +167,16 @@ export class LakePipeline implements LakePipelineInterface {
 				},
 			)
 		}
+		if (
+			typeof input.inputs !== 'object' ||
+			input.inputs === null ||
+			(!(Symbol.asyncIterator in input.inputs) && !(Symbol.iterator in input.inputs))
+		) {
+			throw new FoundryError(
+				'LakePipeline.ingest requires an iterable or async-iterable inputs stream.',
+				{ code: 'ARGUMENT' },
+			)
+		}
 		const releaseVersion = input.version ?? 1
 
 		const paths = resolveZonePaths(input.root, input.release)
@@ -191,10 +212,6 @@ export class LakePipeline implements LakePipelineInterface {
 		const adapterStageShardsDir = resolve(tmpDir, 'adapter-shards')
 		const stressStageShardsDir = resolve(tmpDir, 'stress-shards')
 		const sovereignStageCatalogPath = resolve(sovereignStageDir, 'catalog', 'sovereign-lake.sqlite')
-		mkdirSync(tmpDir, { recursive: true })
-		mkdirSync(sovereignStageShardsDir, { recursive: true })
-		mkdirSync(adapterStageShardsDir, { recursive: true })
-		mkdirSync(stressStageShardsDir, { recursive: true })
 
 		const sovSpoolPath = resolve(tmpDir, 'sovereign.ndjson')
 		const adpSpoolPath = resolve(tmpDir, 'adapter.ndjson')
@@ -203,87 +220,124 @@ export class LakePipeline implements LakePipelineInterface {
 		const adpLocPath = resolve(tmpDir, 'adapter-loc.ndjson')
 		const strLocPath = resolve(tmpDir, 'stress-loc.ndjson')
 
-		const sovChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
-		const adpChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
-		const strChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
-
-		const sovSpoolFd = openSync(sovSpoolPath, 'w')
-		const adpSpoolFd = openSync(adpSpoolPath, 'w')
-		const strSpoolFd = openSync(strSpoolPath, 'w')
-		const sovLocFd = openSync(sovLocPath, 'w')
-		const adpLocFd = openSync(adpLocPath, 'w')
-		const strLocFd = openSync(strLocPath, 'w')
-		const openFds = new Set<number>([
-			sovSpoolFd,
-			adpSpoolFd,
-			strSpoolFd,
-			sovLocFd,
-			adpLocFd,
-			strLocFd,
-		])
-		const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>([
-			sovChannel,
-			adpChannel,
-			strChannel,
-		])
-
-		const writeOptsBase = {
-			release: input.release,
-			...(input.compress === undefined ? {} : { compress: input.compress }),
-		}
-		const sovShardPromise = this.#shards
-			.write(sovereignStageShardsDir, sovChannel.iterate(), {
-				...writeOptsBase,
-				zone: 'sovereign',
-				prefix: `sovereign-${input.release}`,
-				locate: (loc) => writeJsonLineSync(sovLocFd, loc),
-			})
-			.catch((error: unknown) => {
-				sovChannel.fail(error)
-				throw error
-			})
-		const adpShardPromise = this.#shards
-			.write(adapterStageShardsDir, adpChannel.iterate(), {
-				...writeOptsBase,
-				zone: 'adapter',
-				prefix: `adapter-${input.release}`,
-				locate: (loc) => writeJsonLineSync(adpLocFd, loc),
-			})
-			.catch((error: unknown) => {
-				adpChannel.fail(error)
-				throw error
-			})
-		const strShardPromise = this.#shards
-			.write(stressStageShardsDir, strChannel.iterate(), {
-				...writeOptsBase,
-				zone: 'stress',
-				prefix: `stress-${input.release}`,
-				locate: (loc) => writeJsonLineSync(strLocFd, loc),
-			})
-			.catch((error: unknown) => {
-				strChannel.fail(error)
-				throw error
-			})
-		sovShardPromise.then(undefined, () => undefined)
-		adpShardPromise.then(undefined, () => undefined)
-		strShardPromise.then(undefined, () => undefined)
-
-		const sovDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-sovereign.sqlite'))
-		const adpDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-adapter.sqlite'))
-		const strDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-stress.sqlite'))
-		const sovSourceAcc = createSourceAccumulator(resolve(tmpDir, 'sov-sources.sqlite'))
-		const adpSourceAcc = createSourceAccumulator(resolve(tmpDir, 'adp-sources.sqlite'))
-		const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
-		const metricsDb = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
-		const existingAdpCatalog = existsSync(paths.adapterCatalogPath)
-			? new CatalogStore({ zone: 'adapter', path: paths.adapterCatalogPath, readonly: true })
-			: undefined
-		const existingStrCatalog = existsSync(paths.stressCatalogPath)
-			? new CatalogStore({ zone: 'stress', path: paths.stressCatalogPath, readonly: true })
-			: undefined
+		const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>()
+		const shardPromises: Array<Promise<unknown>> = []
+		const closers: Array<() => void> = []
 		const locatorGuardCache = new Map<string, boolean>()
 
 		try {
+			mkdirSync(tmpDir, { recursive: true })
+			mkdirSync(sovereignStageShardsDir, { recursive: true })
+			mkdirSync(adapterStageShardsDir, { recursive: true })
+			mkdirSync(stressStageShardsDir, { recursive: true })
+
+			const sovChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
+			const adpChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
+			const strChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
+			activeChannels.add(sovChannel)
+			activeChannels.add(adpChannel)
+			activeChannels.add(strChannel)
+
+			const openFds = new Set<number>()
+			const sovSpoolFd = openSync(sovSpoolPath, 'w')
+			openFds.add(sovSpoolFd)
+			closers.push(() => {
+				if (openFds.delete(sovSpoolFd)) closeSync(sovSpoolFd)
+			})
+			const adpSpoolFd = openSync(adpSpoolPath, 'w')
+			openFds.add(adpSpoolFd)
+			closers.push(() => {
+				if (openFds.delete(adpSpoolFd)) closeSync(adpSpoolFd)
+			})
+			const strSpoolFd = openSync(strSpoolPath, 'w')
+			openFds.add(strSpoolFd)
+			closers.push(() => {
+				if (openFds.delete(strSpoolFd)) closeSync(strSpoolFd)
+			})
+			const sovLocFd = openSync(sovLocPath, 'w')
+			openFds.add(sovLocFd)
+			closers.push(() => {
+				if (openFds.delete(sovLocFd)) closeSync(sovLocFd)
+			})
+			const adpLocFd = openSync(adpLocPath, 'w')
+			openFds.add(adpLocFd)
+			closers.push(() => {
+				if (openFds.delete(adpLocFd)) closeSync(adpLocFd)
+			})
+			const strLocFd = openSync(strLocPath, 'w')
+			openFds.add(strLocFd)
+			closers.push(() => {
+				if (openFds.delete(strLocFd)) closeSync(strLocFd)
+			})
+
+			const writeOptsBase = {
+				release: input.release,
+				...(input.compress === undefined ? {} : { compress: input.compress }),
+			}
+			const sovShardPromise = this.#shards
+				.write(sovereignStageShardsDir, sovChannel.iterate(), {
+					...writeOptsBase,
+					zone: 'sovereign',
+					prefix: `sovereign-${input.release}`,
+					locate: (loc) => writeJsonLineSync(sovLocFd, loc),
+				})
+				.catch((error: unknown) => {
+					sovChannel.fail(error)
+					throw error
+				})
+			const adpShardPromise = this.#shards
+				.write(adapterStageShardsDir, adpChannel.iterate(), {
+					...writeOptsBase,
+					zone: 'adapter',
+					prefix: `adapter-${input.release}`,
+					locate: (loc) => writeJsonLineSync(adpLocFd, loc),
+				})
+				.catch((error: unknown) => {
+					adpChannel.fail(error)
+					throw error
+				})
+			const strShardPromise = this.#shards
+				.write(stressStageShardsDir, strChannel.iterate(), {
+					...writeOptsBase,
+					zone: 'stress',
+					prefix: `stress-${input.release}`,
+					locate: (loc) => writeJsonLineSync(strLocFd, loc),
+				})
+				.catch((error: unknown) => {
+					strChannel.fail(error)
+					throw error
+				})
+			sovShardPromise.then(undefined, () => undefined)
+			adpShardPromise.then(undefined, () => undefined)
+			strShardPromise.then(undefined, () => undefined)
+			shardPromises.push(sovShardPromise, adpShardPromise, strShardPromise)
+
+			const sovDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-sovereign.sqlite'))
+			closers.push(() => sovDedup.close())
+			const adpDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-adapter.sqlite'))
+			closers.push(() => adpDedup.close())
+			const strDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-stress.sqlite'))
+			closers.push(() => strDedup.close())
+			const sovSourceAcc = createSourceAccumulator(resolve(tmpDir, 'sov-sources.sqlite'))
+			closers.push(() => sovSourceAcc.close())
+			const adpSourceAcc = createSourceAccumulator(resolve(tmpDir, 'adp-sources.sqlite'))
+			closers.push(() => adpSourceAcc.close())
+			const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
+			closers.push(() => strSourceAcc.close())
+			const metricsDb = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
+			closers.push(() => metricsDb.close())
+			const existingAdpCatalog = existsSync(paths.adapterCatalogPath)
+				? new CatalogStore({ zone: 'adapter', path: paths.adapterCatalogPath, readonly: true })
+				: undefined
+			if (existingAdpCatalog !== undefined) {
+				closers.push(() => existingAdpCatalog.close())
+			}
+			const existingStrCatalog = existsSync(paths.stressCatalogPath)
+				? new CatalogStore({ zone: 'stress', path: paths.stressCatalogPath, readonly: true })
+				: undefined
+			if (existingStrCatalog !== undefined) {
+				closers.push(() => existingStrCatalog.close())
+			}
 			existingAdpCatalog?.open()
 			existingStrCatalog?.open()
 			for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
@@ -379,6 +433,24 @@ export class LakePipeline implements LakePipelineInterface {
 							raw.format,
 						),
 						true,
+					)
+					continue
+				}
+
+				const matchedMetaSeal = this.#findMetadataSealMatch(input.seal, raw)
+				if (matchedMetaSeal !== undefined) {
+					this.#bumpMetric(metricsDb, 'seal', 1)
+					this.#stageQuarantine(
+						metricsDb,
+						buildQuarantineRecord(
+							raw,
+							'seal',
+							matchedMetaSeal.match ?? 'seal_match',
+							nowIso,
+							matchedMetaSeal.detail,
+							raw.format,
+						),
+						false,
 					)
 					continue
 				}
@@ -780,27 +852,12 @@ export class LakePipeline implements LakePipelineInterface {
 						)
 					: undefined
 
-			if (input.seal.digest !== sealDigest) {
-				throw new FoundryError('Seal digest changed while ingest was in flight.', {
-					code: 'SEAL',
-				})
-			}
-			input.seal.ledgers(input.ledgers, beforeLedgers)
-
+			const adpStageCatalogPath = resolve(tmpDir, 'adapter.sqlite')
+			const strStageCatalogPath = resolve(tmpDir, 'parser-stress.sqlite')
 			if (adpCount > 0) {
-				const movedAdpShards: string[] = []
-				const adpCatalog = new CatalogStore({
-					zone: 'adapter',
-					path: paths.adapterCatalogPath,
-				})
+				this.#copySQLiteSnapshot(paths.adapterCatalogPath, adpStageCatalogPath)
+				const adpCatalog = new CatalogStore({ zone: 'adapter', path: adpStageCatalogPath })
 				try {
-					mkdirSync(paths.adapterShardsDir, { recursive: true })
-					for (const shard of adpShardsRes.shards) {
-						const name = basename(shard.path)
-						const destPath = resolve(paths.adapterShardsDir, name)
-						renameSync(resolve(adapterStageShardsDir, name), destPath)
-						movedAdpShards.push(destPath)
-					}
 					adpCatalog.open()
 					await this.#flushZoneCatalog(
 						adpCatalog,
@@ -811,32 +868,15 @@ export class LakePipeline implements LakePipelineInterface {
 					)
 					adpCatalog.stamp(versionUpdate)
 					adpCatalog.compact()
-				} catch (error) {
-					for (const movedPath of movedAdpShards) {
-						if (existsSync(movedPath)) unlinkSync(movedPath)
-					}
-					throw error
 				} finally {
 					adpCatalog.close()
 				}
 			}
 
 			if (strCount > 0 || stagedQuarantineCount > 0) {
-				const movedStrShards: string[] = []
-				const stressCatalog = new CatalogStore({
-					zone: 'stress',
-					path: paths.stressCatalogPath,
-				})
+				this.#copySQLiteSnapshot(paths.stressCatalogPath, strStageCatalogPath)
+				const stressCatalog = new CatalogStore({ zone: 'stress', path: strStageCatalogPath })
 				try {
-					if (strCount > 0) {
-						mkdirSync(paths.stressShardsDir, { recursive: true })
-						for (const shard of strShardsRes.shards) {
-							const name = basename(shard.path)
-							const destPath = resolve(paths.stressShardsDir, name)
-							renameSync(resolve(stressStageShardsDir, name), destPath)
-							movedStrShards.push(destPath)
-						}
-					}
 					stressCatalog.open()
 					if (strCount > 0) {
 						await this.#flushZoneCatalog(
@@ -852,19 +892,71 @@ export class LakePipeline implements LakePipelineInterface {
 					}
 					stressCatalog.stamp(versionUpdate)
 					stressCatalog.compact()
-				} catch (error) {
-					for (const movedPath of movedStrShards) {
-						if (existsSync(movedPath)) unlinkSync(movedPath)
-					}
-					throw error
 				} finally {
 					stressCatalog.close()
 				}
 			}
 
-			if (sovereignManifest !== undefined) {
-				mkdirSync(dirname(paths.sovereignDir), { recursive: true })
-				renameSync(sovereignStageDir, paths.sovereignDir)
+			if (input.seal.digest !== sealDigest) {
+				throw new FoundryError('Seal digest changed while ingest was in flight.', {
+					code: 'SEAL',
+				})
+			}
+			input.seal.ledgers(input.ledgers, beforeLedgers)
+
+			const backupDir = resolve(tmpDir, 'swap-backups')
+			const swapRollbacks: Array<() => void> = []
+			try {
+				if (adpCount > 0) {
+					mkdirSync(paths.adapterShardsDir, { recursive: true })
+					for (const shard of adpShardsRes.shards) {
+						const name = basename(shard.path)
+						const destPath = resolve(paths.adapterShardsDir, name)
+						renameSync(resolve(adapterStageShardsDir, name), destPath)
+						swapRollbacks.push(() => {
+							if (existsSync(destPath)) unlinkSync(destPath)
+						})
+					}
+					this.#swapZoneCatalog(
+						paths.adapterCatalogPath,
+						adpStageCatalogPath,
+						backupDir,
+						'adapter.sqlite',
+						swapRollbacks,
+					)
+				}
+
+				if (strCount > 0 || stagedQuarantineCount > 0) {
+					if (strCount > 0) {
+						mkdirSync(paths.stressShardsDir, { recursive: true })
+						for (const shard of strShardsRes.shards) {
+							const name = basename(shard.path)
+							const destPath = resolve(paths.stressShardsDir, name)
+							renameSync(resolve(stressStageShardsDir, name), destPath)
+							swapRollbacks.push(() => {
+								if (existsSync(destPath)) unlinkSync(destPath)
+							})
+						}
+					}
+					this.#swapZoneCatalog(
+						paths.stressCatalogPath,
+						strStageCatalogPath,
+						backupDir,
+						'parser-stress.sqlite',
+						swapRollbacks,
+					)
+				}
+
+				if (sovereignManifest !== undefined) {
+					mkdirSync(dirname(paths.sovereignDir), { recursive: true })
+					renameSync(sovereignStageDir, paths.sovereignDir)
+					swapRollbacks.push(() => {
+						rmSync(paths.sovereignDir, { recursive: true, force: true })
+					})
+				}
+			} catch (swapError) {
+				this.#rollbackSwaps(swapRollbacks)
+				throw swapError
 			}
 			return Object.freeze({
 				release: input.release,
@@ -885,25 +977,58 @@ export class LakePipeline implements LakePipelineInterface {
 					channel.fail(error)
 				}
 				activeChannels.clear()
-				await Promise.allSettled([sovShardPromise, adpShardPromise, strShardPromise])
+				await Promise.allSettled(shardPromises)
 			}
 			throw error
 		} finally {
-			existingAdpCatalog?.close()
-			existingStrCatalog?.close()
-			for (const fd of openFds) {
-				closeSync(fd)
+			for (const closeFn of [...closers].reverse()) {
+				attempt(closeFn)
 			}
-			openFds.clear()
-			sovDedup.close()
-			adpDedup.close()
-			strDedup.close()
-			metricsDb.close()
-			sovSourceAcc.close()
-			adpSourceAcc.close()
-			strSourceAcc.close()
 			rmSync(sovereignStageDir, { recursive: true, force: true })
 			rmSync(tmpDir, { recursive: true, force: true })
+		}
+	}
+
+	#copySQLiteSnapshot(srcPath: string, destPath: string): void {
+		for (const suffix of ['', '-wal', '-shm']) {
+			if (existsSync(`${srcPath}${suffix}`)) {
+				cpSync(`${srcPath}${suffix}`, `${destPath}${suffix}`, { force: true })
+			}
+		}
+	}
+
+	#swapZoneCatalog(
+		livePath: string,
+		stagePath: string,
+		backupDir: string,
+		prefix: string,
+		rollbacks: Array<() => void>,
+	): void {
+		mkdirSync(dirname(livePath), { recursive: true })
+		mkdirSync(backupDir, { recursive: true })
+		for (const suffix of ['', '-wal', '-shm']) {
+			const liveFile = `${livePath}${suffix}`
+			if (existsSync(liveFile)) {
+				const backupFile = resolve(backupDir, `${prefix}${suffix}`)
+				renameSync(liveFile, backupFile)
+				rollbacks.push(() => {
+					if (existsSync(backupFile)) {
+						mkdirSync(dirname(liveFile), { recursive: true })
+						renameSync(backupFile, liveFile)
+					}
+				})
+			} else if (suffix === '') {
+				rollbacks.push(() => {
+					if (existsSync(liveFile)) unlinkSync(liveFile)
+				})
+			}
+		}
+		renameSync(stagePath, livePath)
+	}
+
+	#rollbackSwaps(rollbacks: ReadonlyArray<() => void>): void {
+		for (const undo of [...rollbacks].reverse()) {
+			attempt(undo)
 		}
 	}
 
@@ -1164,5 +1289,24 @@ export class LakePipeline implements LakePipelineInterface {
 		})
 		writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
 		return manifest
+	}
+
+	#findMetadataSealMatch(seal: SealGuardInterface, raw: LakeRawInput): SealCheckResult | undefined {
+		for (const value of [
+			raw.source.name,
+			raw.source.publisher,
+			raw.key,
+			raw.domain,
+			raw.subdomain,
+			raw.generator,
+			raw.licence.evidence,
+			raw.licence.attribution,
+		]) {
+			if (isString(value) && value.length > 0) {
+				const scan = seal.scan(value)
+				if (!scan.clean) return scan
+			}
+		}
+		return undefined
 	}
 }

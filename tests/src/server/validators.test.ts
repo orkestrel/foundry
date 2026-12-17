@@ -46,6 +46,8 @@ describe('server type guards and option validators', () => {
 		expect(isValidInterpretLength(32_768)).toBe(true)
 		expect(isValidInterpretLength(100_000)).toBe(false)
 		expect(isSafeReleaseName('v1.2-sovereign')).toBe(true)
+		expect(isSafeReleaseName('a'.repeat(54))).toBe(true)
+		expect(isSafeReleaseName('a'.repeat(55))).toBe(false)
 		expect(isSafeReleaseName('../escape')).toBe(false)
 		expect(isSafeArchiveMember('docs/a.txt')).toBe(true)
 		expect(isSafeArchiveMember('../../etc/passwd')).toBe(false)

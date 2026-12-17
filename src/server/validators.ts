@@ -18,7 +18,6 @@ import {
 	isString,
 } from '@orkestrel/contract'
 import { isFoundryDigestString } from '@src/core'
-
 import { DEFAULT_CATALOG_BATCH_LIMIT, FOUNDRY_INTERPRET_LENGTH } from './constants.js'
 
 /** Checks whether an unknown value is a non-negative integer busy timeout. */
@@ -43,7 +42,7 @@ export function isValidInterpretLength(value: unknown): value is number {
 
 /** Checks whether an unknown value is a safe release identifier without traversal tokens. */
 export function isSafeReleaseName(value: unknown): value is string {
-	return isString(value) && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u.test(value)
+	return isString(value) && value.length <= 54 && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,53}$/u.test(value)
 }
 
 /** Checks whether an unknown value is a traversal-free archive member path. */

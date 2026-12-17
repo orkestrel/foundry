@@ -117,6 +117,23 @@ describe('foundry core helpers', () => {
 		expect(scrubbed.text).not.toContain('BEGIN PRIVATE KEY')
 		expect(scrubbed.text).toContain('10.20.30.40')
 		expect(scrubbed.text).toContain('v1.2.3.4')
+
+		const extraKeysText = [
+			'-----BEGIN PGP PRIVATE KEY BLOCK-----',
+			'lQOYBGP...',
+			'-----END PGP PRIVATE KEY BLOCK-----',
+			'-----BEGIN DSA PRIVATE KEY-----',
+			'MIIBuwIBAAKB...',
+			'-----END DSA PRIVATE KEY-----',
+			'-----BEGIN ENCRYPTED PRIVATE KEY-----',
+			'MIIFHDBOBgkq...',
+			'-----END ENCRYPTED PRIVATE KEY-----',
+		].join('\n')
+		const extraScrubbed = scrubFoundryPII(extraKeysText)
+		expect(extraScrubbed.secrets).toBe(3)
+		expect(extraScrubbed.text).not.toContain('BEGIN PGP PRIVATE KEY BLOCK')
+		expect(extraScrubbed.text).not.toContain('BEGIN DSA PRIVATE KEY')
+		expect(extraScrubbed.text).not.toContain('BEGIN ENCRYPTED PRIVATE KEY')
 	})
 
 	it('exempts code indentation and generics when scanHygiene format is code', () => {

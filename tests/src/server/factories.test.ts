@@ -4,13 +4,18 @@ import {
 	createArchiveReader,
 	createCatalogStore,
 	createDrivePublisher,
+	createExportScratchIndex,
 	createGdriveClient,
 	createInterpretScorer,
 	createLakeExporter,
 	createLakePipeline,
 	createLakeRecleaner,
+	createPublishSeenIndex,
+	createRecleanScratchIndex,
 	createSealGuard,
 	createShardStore,
+	createSourceAccumulator,
+	createStreamingDedupIndex,
 	isDriveClientInterface,
 	isSealGuardInterface,
 } from '@src/server'
@@ -48,6 +53,16 @@ describe('server factory constructors', () => {
 		const gdrive = createGdriveClient({ timeout: 5000, limit: 4096, runner: stubRunner.runner })
 		const stubDrive = createStubDriveClient()
 		const publisher = createDrivePublisher({ client: stubDrive })
+		const dedup = createStreamingDedupIndex(join(tmp.path, 'dedup.sqlite'))
+		disposers.push(() => dedup.close())
+		const exportIdx = createExportScratchIndex(join(tmp.path, 'export-idx.sqlite'))
+		disposers.push(() => exportIdx.close())
+		const recleanIdx = createRecleanScratchIndex(join(tmp.path, 'reclean-idx.sqlite'))
+		disposers.push(() => recleanIdx.close())
+		const publishIdx = createPublishSeenIndex(join(tmp.path, 'publish-idx.sqlite'))
+		disposers.push(() => publishIdx.close())
+		const sourceAcc = createSourceAccumulator(join(tmp.path, 'source-acc.sqlite'))
+		disposers.push(() => sourceAcc.close())
 
 		expect(scorer.name).toBe('interpret')
 		expect(catalog.zone).toBe('sovereign')
@@ -59,6 +74,13 @@ describe('server factory constructors', () => {
 		expect(typeof exporter.export).toBe('function')
 		expect(isDriveClientInterface(gdrive)).toBe(true)
 		expect(typeof publisher.publish).toBe('function')
+		expect(dedup.exact).toBe(0)
+		expect(dedup.near).toBe(0)
+		exportIdx.tally(42)
+		expect(exportIdx.written).toStrictEqual({ rows: 1, tokens: 42 })
+		expect(recleanIdx.scanned).toBe(0)
+		expect(publishIdx.rows).toBe(0)
+		expect(sourceAcc.count).toBe(0)
 	})
 
 	it('rejects malformed options forwarded into factory doors', () => {

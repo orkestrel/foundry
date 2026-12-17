@@ -137,6 +137,24 @@ export const SEAL_IGNORED_METADATA_KEYS: readonly string[] = Object.freeze([
 /** Holds the canonical Google Drive root prefix for immutable sovereign releases. */
 export const DEFAULT_DRIVE_RELEASE_PREFIX = 'foundry/v1/sovereign'
 
+/** Lists ordered primary content property names concatenated first when screening sealed records. */
+export const SEAL_PRIMARY_TEXT_KEYS: readonly string[] = Object.freeze([
+	'text',
+	'prompt',
+	'completion',
+	'context',
+	'question',
+	'answer',
+	'raw',
+	'body',
+	'content',
+	'passage',
+	'response',
+	'input',
+	'output',
+	'instruction',
+])
+
 /** Holds the PDF binary magic prefix `%PDF-`. */
 export const PDF_MAGIC_PREFIX: readonly number[] = Object.freeze([0x25, 0x50, 0x44, 0x46, 0x2d])
 

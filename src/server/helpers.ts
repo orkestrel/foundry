@@ -24,7 +24,7 @@ import type {
 	CatalogStoreInterface,
 	LakeParquetFunction,
 	LakeRawInput,
-	RecleanScratchIndex,
+	RecleanScratchIndexInterface,
 	SealGuardInterface,
 	ShardRowLocation,
 	ShardStoreInterface,
@@ -62,6 +62,7 @@ import {
 	inferPDFPageCategory,
 	renderPDFText,
 } from '@orkestrel/pdf'
+import { extractNormalizedWords } from '@orkestrel/train'
 import { execFile } from 'node:child_process'
 import { createHash, createHmac } from 'node:crypto'
 import {
@@ -69,6 +70,7 @@ import {
 	createReadStream,
 	existsSync,
 	fstatSync,
+	lstatSync,
 	openSync,
 	readFileSync,
 	readSync,
@@ -77,7 +79,7 @@ import {
 	writeFileSync,
 	writeSync,
 } from 'node:fs'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32, createGunzip } from 'node:zlib'
@@ -106,6 +108,7 @@ import {
 	DEFAULT_SEAL_BLOOM_SEED_LABEL,
 	PDF_MAGIC_PREFIX,
 	SEAL_IGNORED_METADATA_KEYS,
+	SEAL_PRIMARY_TEXT_KEYS,
 	TAR_BLOCK_BYTES,
 	ZIP_CENTRAL_SIGNATURE,
 	ZIP_EOCD_SIGNATURE,
@@ -160,6 +163,11 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 				? `CHECK (licence IN (${adapterAndSovereignList}))`
 				: 'CHECK (length(licence) > 0)'
 
+	const sourceZoneCheck =
+		zone === 'sovereign'
+			? 'verified INTEGER NOT NULL DEFAULT 1 CHECK (verified = 1),'
+			: 'verified INTEGER NOT NULL DEFAULT 1 CHECK (verified IN (0, 1)),'
+
 	const recordZoneConstraint =
 		zone === 'sovereign'
 			? `CHECK (zone = 'sovereign' AND eligible = 1 AND hygiene_status = 'clean' AND hygiene_total = 0 AND pii_scrubbed = 1 AND seal_verified = 1 AND licence IN (${sovereignList}))`
@@ -189,7 +197,7 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			evidence TEXT NOT NULL CHECK (length(trim(evidence)) > 0),
 			attribution TEXT,
 			compilation TEXT,
-			verified INTEGER NOT NULL DEFAULT 1 CHECK (verified IN (0, 1)),
+			${sourceZoneCheck}
 			CHECK (licence != 'US-Gov-PD'),
 			CHECK (licence != 'LicenseRef-US-Gov-PD' OR ${statuteClause}),
 			CHECK (${attributionClause})
@@ -627,7 +635,7 @@ export function buildExportProjectionSQL(filter: CatalogQuery): {
 				: ''
 	const offsetSql = filter.offset !== undefined ? `OFFSET ${String(filter.offset)}` : ''
 	return {
-		sql: `SELECT id, shard, sample_key, token_count, content_sha256 FROM trainable ${whereSql} ORDER BY sample_key ASC, id ASC ${limitSql} ${offsetSql}`.trim(),
+		sql: `SELECT id, shard, sample_key, token_count, content_sha256, licence FROM trainable ${whereSql} ORDER BY sample_key ASC, id ASC ${limitSql} ${offsetSql}`.trim(),
 		params,
 	}
 }
@@ -748,30 +756,37 @@ export function matchesSealBloomBit(
 	)
 }
 
-/** Normalizes a ticker symbol, dotted share class, or numeric SEC CIK into canonical entity tokens. */
+/** Normalizes a ticker symbol, dotted share class, company phrase, or numeric SEC CIK into canonical entity tokens. */
 export function normalizeSealEntity(rawEntity: string): string {
-	const trimmed = rawEntity.trim().toLowerCase()
-	if (trimmed.length === 0) return ''
-	const cikMatch = /^cik[-_:\s]*0*(\d{1,10})$/iu.exec(trimmed)
+	const stripped = rawEntity.trim().toLowerCase().replace(/^\$+/u, '')
+	if (stripped.length === 0) return ''
+	const cikMatch = /^cik[-_:\s]*0*(\d{1,10})$/iu.exec(stripped)
 	if (cikMatch !== null) {
 		const digits = (cikMatch[1] ?? '').replace(/^0+/u, '')
 		return `cik:${digits.length === 0 ? '0' : digits}`
 	}
-	if (/^\d{4,10}$/u.test(trimmed)) {
-		const digits = trimmed.replace(/^0+/u, '')
+	if (/^\d{4,10}$/u.test(stripped)) {
+		const digits = stripped.replace(/^0+/u, '')
 		return `cik:${digits.length === 0 ? '0' : digits}`
 	}
-	return trimmed
+	const spaced = stripped.replace(/\s+/gu, ' ')
+	if (spaced.includes(' ')) {
+		return spaced
+	}
+	return /^[a-z0-9]+(?:[/._-][a-z0-9]+)+$/u.test(spaced) ? spaced.replace(/[/._-]+/gu, '.') : spaced
 }
 
-/** Extracts normalized alphanumeric tickers, dotted share classes, split sub-tokens, and SEC CIK tokens from text. */
+/** Extracts normalized tickers, share-class symbols, multi-word entity phrases, and SEC CIK tokens from text. */
 export function extractSealEntityCandidates(text: string): readonly string[] {
 	const out = new Set<string>()
-	const tokenPattern = /[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/gu
+	const tokenPattern = /\$?[A-Za-z0-9]+(?:[/._-][A-Za-z0-9]+)*/gu
 	for (const match of text.matchAll(tokenPattern)) {
-		const token = match[0].toLowerCase()
+		const token = match[0].replace(/^\$+/u, '').toLowerCase()
+		if (token.length === 0) continue
 		out.add(token)
-		const parts = token.split(/[._-]+/u)
+		const dotted = token.replace(/[/._-]+/gu, '.')
+		out.add(dotted)
+		const parts = token.split(/[/._-]+/u)
 		for (const part of parts) {
 			if (part.length === 0) continue
 			out.add(part)
@@ -783,6 +798,15 @@ export function extractSealEntityCandidates(text: string): readonly string[] {
 		if (parts.length === 1 && /^\d{4,10}$/u.test(token)) {
 			const digits = token.replace(/^0+/u, '')
 			out.add(`cik:${digits.length === 0 ? '0' : digits}`)
+		}
+	}
+	const words = extractNormalizedWords(text)
+	for (let i = 0; i < words.length; i += 1) {
+		if (i + 1 < words.length) {
+			out.add(`${words[i] ?? ''} ${words[i + 1] ?? ''}`)
+		}
+		if (i + 2 < words.length) {
+			out.add(`${words[i] ?? ''} ${words[i + 1] ?? ''} ${words[i + 2] ?? ''}`)
 		}
 	}
 	const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/giu
@@ -819,24 +843,8 @@ export function extractSealedRecordStrings(
 	}
 	if (!isRecord(record) || seen.has(record)) return
 	seen.add(record)
-	const primaryKeys = [
-		'text',
-		'prompt',
-		'completion',
-		'context',
-		'question',
-		'answer',
-		'raw',
-		'body',
-		'content',
-		'passage',
-		'response',
-		'input',
-		'output',
-		'instruction',
-	]
 	const primaryParts: string[] = []
-	for (const key of primaryKeys) {
+	for (const key of SEAL_PRIMARY_TEXT_KEYS) {
 		const val = record[key]
 		if (isString(val) && val.trim().length > 0) {
 			primaryParts.push(val)
@@ -846,6 +854,7 @@ export function extractSealedRecordStrings(
 		out.push(primaryParts.join('\n'))
 	}
 	const singlePrimary = primaryParts.length === 1 ? primaryParts[0] : undefined
+	const leafParts: string[] = []
 	for (const [key, value] of Object.entries(record)) {
 		if (isArray(value) || isRecord(value)) {
 			extractSealedRecordStrings(value, out, seen, depth + 1)
@@ -858,13 +867,31 @@ export function extractSealedRecordStrings(
 			value !== singlePrimary
 		) {
 			out.push(value)
+			leafParts.push(value)
 		}
+	}
+	if (primaryParts.length === 0 && leafParts.length > 1) {
+		out.push(leafParts.join('\n'))
 	}
 }
 
 /** Collects candidate text payloads from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
 export function collectSealedFileTexts(filePath: string): readonly string[] {
-	const raw = readFileSync(filePath, 'utf8').trim()
+	const rawBytes = readFileSync(filePath)
+	if (rawBytes.includes(0)) {
+		throw new FoundryError(`Sealed file "${filePath}" contains NUL bytes and cannot be screened.`, {
+			code: 'SEAL',
+			context: { path: filePath },
+		})
+	}
+	const decodedOutcome = attempt(() => new TextDecoder('utf-8', { fatal: true }).decode(rawBytes))
+	if (!isSuccess(decodedOutcome)) {
+		throw new FoundryError(`Sealed file "${filePath}" is not valid UTF-8 text.`, {
+			code: 'SEAL',
+			context: { path: filePath },
+		})
+	}
+	const raw = decodedOutcome.value.trim()
 	if (raw.length === 0) return []
 	const texts: string[] = []
 	if (raw.startsWith('[') || raw.startsWith('{')) {
@@ -875,6 +902,7 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 		}
 	}
 	const parser = createNDJSONParser({ strict: false })
+	const plainLines: string[] = []
 	for (const line of raw.split(/\r?\n/u)) {
 		const trimmed = line.trim()
 		if (trimmed.length === 0) continue
@@ -892,7 +920,11 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 			}
 		} else {
 			texts.push(trimmed)
+			plainLines.push(trimmed)
 		}
+	}
+	if (plainLines.length > 1) {
+		texts.push(raw)
 	}
 	return Object.freeze(texts)
 }
@@ -994,7 +1026,9 @@ export function computeArchiveCRC32(bytes: Uint8Array): number {
 /** Locates the ZIP End-of-Central-Directory signature inside a trailing file buffer. */
 export function findZipEndOffset(tail: Buffer): number {
 	for (let offset = tail.length - 22; offset >= 0; offset -= 1) {
-		if (tail.readUInt32LE(offset) === ZIP_EOCD_SIGNATURE) {
+		if (tail.readUInt32LE(offset) !== ZIP_EOCD_SIGNATURE) continue
+		const commentLen = tail.readUInt16LE(offset + 20)
+		if (offset + 22 + commentLen === tail.length) {
 			return offset
 		}
 	}
@@ -1146,6 +1180,7 @@ export function readZipCentralDirectory(
 		if (offset + 46 > cd.length || cd.readUInt32LE(offset) !== ZIP_CENTRAL_SIGNATURE) {
 			throw new FoundryError('Malformed ZIP central directory header.', { code: 'ARCHIVE' })
 		}
+		const flags = cd.readUInt16LE(offset + 8)
 		const method = cd.readUInt16LE(offset + 10)
 		const entryCrc = cd.readUInt32LE(offset + 16)
 		const compressed32 = cd.readUInt32LE(offset + 20)
@@ -1175,6 +1210,7 @@ export function readZipCentralDirectory(
 		out.push(
 			Object.freeze({
 				path: memberPath,
+				flags,
 				method,
 				crc32: entryCrc,
 				compressed: sizes.compressed,
@@ -1203,7 +1239,7 @@ export async function* iterateTarArchiveEntries(
 	const pass = new PassThrough()
 	const pipeResultPromise = settle(() => pipeline(readStream, gunzip, pass))
 	const parserState: {
-		mode: 'header' | 'payload' | 'padding'
+		mode: 'header' | 'payload' | 'padding' | 'done'
 		zeroBlocks: number
 		totalDecompressed: number
 		entriesSeen: number
@@ -1239,6 +1275,9 @@ export async function* iterateTarArchiveEntries(
 					{ code: 'ARCHIVE' },
 				)
 			}
+			if (parserState.mode === 'done') {
+				continue
+			}
 			queue.push(chunkBuf)
 
 			while (true) {
@@ -1248,7 +1287,9 @@ export async function* iterateTarArchiveEntries(
 					if (headerBlock.every((byte) => byte === 0)) {
 						parserState.zeroBlocks += 1
 						if (parserState.zeroBlocks >= 2) {
-							return
+							parserState.mode = 'done'
+							queue.skip(queue.length)
+							break
 						}
 						continue
 					}
@@ -1492,8 +1533,7 @@ export function decodeWindows1252Text(bytes: Uint8Array): string | undefined {
 
 /** Detects RFC 5322 email header markers near the beginning of raw payload bytes. */
 export function matchesEmlBytes(bytes: Uint8Array): boolean {
-	const head = decodeStrictUTF8(bytes.slice(0, Math.min(bytes.length, 4096)))
-	if (head === undefined) return false
+	const head = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 4096)))
 	return (
 		/(?:^|\r?\n)(?:From|Subject|MIME-Version|Content-Type):/iu.test(head) &&
 		/\r?\n\r?\n/u.test(head)
@@ -1512,7 +1552,12 @@ export function buildFoundryIntake(): IntakeInterface {
 			{
 				name: 'html',
 				discover: true,
-				parse: (text) => (text.trimStart().startsWith('<') ? text : undefined),
+				parse: (text) =>
+					/^\s*(?:<!doctype\s+html|<\/?(?:html|head|body|title|meta|div|span|p|table|thead|tbody|tr|td|th|article|section|main|nav|header|footer|aside|h[1-6]|ul|ol|li|dl|dt|dd|pre|code|blockquote|br|hr|a|img|form|input|script|style)\b[^>]*>)/iu.test(
+						text,
+					)
+						? text
+						: undefined,
 			},
 			{ name: 'csv', parse: (text) => (text.trim().length > 0 ? text : undefined) },
 			{ name: 'tsv', parse: (text) => (text.trim().length > 0 ? text : undefined) },
@@ -1623,7 +1668,8 @@ export async function extractRawInputContent(
 		binaryFmt ||
 		(fmt === undefined &&
 			(matchesBinaryPrefix(raw.payload, PDF_MAGIC_PREFIX) ||
-				matchesBinaryPrefix(raw.payload, CFB_MAGIC_PREFIX)))
+				matchesBinaryPrefix(raw.payload, CFB_MAGIC_PREFIX) ||
+				matchesEmlBytes(raw.payload)))
 			? raw.payload
 			: raw.encoding === 'windows-1252'
 				? decodeWindows1252Text(raw.payload)
@@ -1825,37 +1871,38 @@ export function evaluateChunkSignals(
 	const groupedCount = tables.filter((t) => t.header.length >= 2).length
 	const isCode = format === 'code'
 
-	const scanOutcome: {
-		declarations: readonly DocumentDeclaration[]
-		eligible: number
-		bound: number
-		unreadable: number
-		foreign: number
-	} = { declarations: [], eligible: 0, bound: 0, unreadable: 0, foreign: 0 }
-
-	if (!isCode && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT) {
-		const numbers = scanNumbers(chunkText, { signed: true })
-		const decls = scanDeclarations(chunkText, { signed: true, interrupted: true })
-		const declSpans = new Set(decls.map((d) => `${d.reading.start}:${d.reading.end}`))
-		scanOutcome.declarations = decls
-		for (const num of numbers) {
-			if (num.foreign !== undefined) {
-				scanOutcome.foreign += 1
-				continue
-			}
-			if (num.unreadable !== undefined) {
-				scanOutcome.unreadable += 1
-				continue
-			}
-			scanOutcome.eligible += 1
-			if (declSpans.has(`${num.start}:${num.end}`)) {
-				scanOutcome.bound += 1
-			}
+	const numbers =
+		!isCode && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
+			? scanNumbers(chunkText, { signed: true })
+			: []
+	const declarations: readonly DocumentDeclaration[] =
+		!isCode && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
+			? scanDeclarations(chunkText, { signed: true, interrupted: true })
+			: []
+	const declSpans = new Set(declarations.map((d) => `${d.reading.start}:${d.reading.end}`))
+	let eligible = 0
+	let bound = 0
+	let unreadable = 0
+	let foreign = 0
+	for (let i = 0; i < numbers.length; i += 1) {
+		const num = numbers[i]
+		if (num === undefined) continue
+		if (num.foreign !== undefined) {
+			foreign += 1
+			continue
+		}
+		if (num.unreadable !== undefined) {
+			unreadable += 1
+			continue
+		}
+		eligible += 1
+		if (declSpans.has(`${num.start}:${num.end}`)) {
+			bound += 1
 		}
 	}
 
-	const hasNumeric = tableCount > 0 || scanOutcome.declarations.some((d) => d.form === 'table')
-	const hasThreshold = scanOutcome.declarations.some((d) =>
+	const hasNumeric = tableCount > 0 || declarations.some((d) => d.form === 'table')
+	const hasThreshold = declarations.some((d) =>
 		/\b(?:at least|no more than|maximum|minimum|shall not exceed|greater than|less than|threshold|limit)\b/iu.test(
 			d.label,
 		),
@@ -1892,16 +1939,16 @@ export function evaluateChunkSignals(
 					? 'brief'
 					: 'prose')
 
-	const coverage = scanOutcome.eligible > 0 ? scanOutcome.bound / scanOutcome.eligible : undefined
+	const coverage = eligible > 0 ? bound / eligible : undefined
 	return {
 		modality,
 		structure,
 		metrics: Object.freeze({
-			declarations: scanOutcome.declarations.length,
+			declarations: declarations.length,
 			tables: tableCount,
 			grouped: groupedCount,
-			unreadable: scanOutcome.unreadable,
-			foreign: scanOutcome.foreign,
+			unreadable,
+			foreign,
 			...(coverage === undefined ? {} : { coverage }),
 		}),
 		signals: Object.freeze({
@@ -1910,7 +1957,7 @@ export function evaluateChunkSignals(
 			worked: hasWorked,
 			density,
 		}),
-		tableSignature: computeTableSignature(scanOutcome.declarations),
+		tableSignature: computeTableSignature(declarations),
 	}
 }
 
@@ -1931,6 +1978,14 @@ export function evaluateChunkHygiene(
 	return { status, total, score }
 }
 
+/** Walks up the directory chain until finding an existing ancestor or reaching `stopDir`. */
+export function findNearestExistingAncestor(targetPath: string, stopDir: string): string {
+	if (existsSync(targetPath)) return targetPath
+	const parent = dirname(targetPath)
+	if (parent === targetPath || targetPath === stopDir) return stopDir
+	return findNearestExistingAncestor(parent, stopDir)
+}
+
 /** Resolves a safe relative path strictly within `baseDir` and verifies physical containment against symlinks. */
 export function resolveContainedReleasePath(baseDir: string, relativePath: string): string {
 	if (!isSafeRelativeManifestPath(relativePath)) {
@@ -1947,16 +2002,34 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 			code: 'PUBLISH',
 		})
 	}
-	if (existsSync(resolvedBase) && existsSync(candidate)) {
+	const statOutcome = attempt(() => lstatSync(candidate))
+	if (isSuccess(statOutcome) && statOutcome.value.isSymbolicLink() && !existsSync(candidate)) {
+		throw new FoundryError(`Dangling symlink "${relativePath}" refused inside release directory.`, {
+			code: 'PUBLISH',
+			context: { path: relativePath },
+		})
+	}
+	if (existsSync(resolvedBase)) {
 		const realBase = realpathSync(resolvedBase)
-		const realCandidate = realpathSync(candidate)
-		const realRel = relative(realBase, realCandidate)
-		if (realRel.startsWith('..') || isAbsolute(realRel)) {
-			throw new FoundryError(`Symlink "${relativePath}" escaped release root "${baseDir}".`, {
-				code: 'PUBLISH',
-			})
+		if (existsSync(candidate)) {
+			const realCandidate = realpathSync(candidate)
+			const realRel = relative(realBase, realCandidate)
+			if (realRel.startsWith('..') || isAbsolute(realRel)) {
+				throw new FoundryError(`Symlink "${relativePath}" escaped release root "${baseDir}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			return realCandidate
 		}
-		return realCandidate
+		const ancestor = findNearestExistingAncestor(candidate, resolvedBase)
+		const realAncestor = realpathSync(ancestor)
+		const ancestorRel = relative(realBase, realAncestor)
+		if (ancestorRel.startsWith('..') || isAbsolute(ancestorRel)) {
+			throw new FoundryError(
+				`Parent symlink for "${relativePath}" escaped release root "${baseDir}".`,
+				{ code: 'PUBLISH' },
+			)
+		}
 	}
 	return candidate
 }
@@ -2122,6 +2195,9 @@ export async function assembleChunkRecords(params: {
 		source: params.sourceRecord.id,
 		key: params.raw.key,
 		chunkIndex: effectiveChunkIndex,
+		...(params.raw.canonical === true && params.raw.chunk !== undefined && params.chunkCount > 1
+			? { parentChunk: params.raw.chunk.index }
+			: {}),
 	})
 	const domain = params.raw.domain ?? params.sourceRecord.name
 	const category = params.signals.signals.density
@@ -2269,9 +2345,14 @@ export function buildQuarantineRecord(
 	detail?: string,
 	format?: LakeSourceFormat,
 ): CatalogQuarantine {
+	const safeKey = isString(raw.key) && raw.key.trim().length > 0 ? raw.key : '<invalid-key>'
+	const safeSource =
+		isRecord(raw.source) && isString(raw.source.name) && raw.source.name.trim().length > 0
+			? raw.source.name
+			: '<invalid-source>'
 	return Object.freeze({
-		key: raw.key,
-		source: raw.source.name,
+		key: safeKey,
+		source: safeSource,
 		...(format === undefined ? {} : { format }),
 		stage,
 		reason,
@@ -2726,7 +2807,7 @@ export async function* iterateReleaseInputs(params: {
 	readonly sourceDir: string
 	readonly shardReader: ShardStoreInterface
 	readonly catalog: CatalogStoreInterface
-	readonly scratch: RecleanScratchIndex
+	readonly scratch: RecleanScratchIndexInterface
 }): AsyncGenerator<LakeRawInput> {
 	for (const shard of params.shards) {
 		const shardFile = resolveContainedReleasePath(params.sourceDir, shard.path)

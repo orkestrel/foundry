@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { chmodSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
@@ -241,5 +241,52 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		const errorMessage = guardOutcome.success ? 'unexpected' : String(guardOutcome.error)
 		expect(guardOutcome.success).toBe(false)
 		expect(errorMessage).toMatch(/Refused restricted path|symlink creation not permitted/i)
+	})
+
+	it('covers multi-line plain text shingles, $ticker and share-class phrases, dangling junctions, and key zeroing on close', () => {
+		const tmp = createServerScratchDir('foundry-seal-r5-')
+		disposers.push(() => tmp.dispose())
+
+		const multiLineTxt = join(tmp.path, 'multiline-short.txt')
+		writeFileSync(
+			multiLineTxt,
+			['alpha bravo charlie', 'delta echo foxtrot', 'golf hotel india juliet'].join('\n'),
+			'utf8',
+		)
+		const nulTxt = join(tmp.path, 'binary-nul.txt')
+		writeFileSync(nulTxt, Buffer.from([0x61, 0x00, 0x62]))
+		const badUtf8 = join(tmp.path, 'bad-utf8.txt')
+		writeFileSync(badUtf8, Buffer.from([0xff, 0xfe, 0xfd]))
+
+		const guard = new SealGuard({
+			database: join(tmp.path, 'seal.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+			windows: [8],
+		})
+		disposers.push(() => guard.close())
+		expect(() => guard.build({ sealed: [nulTxt], ledgers: [] })).toThrow(/NUL bytes/i)
+		expect(() => guard.build({ sealed: [badUtf8], ledgers: [] })).toThrow(/not valid UTF-8/i)
+
+		guard.build({
+			sealed: [multiLineTxt],
+			ledgers: [],
+			tickers: ['AAPL', 'BRK/B', 'Acme Financial Holdings'],
+		})
+		expect(guard.scan('alpha bravo charlie delta echo foxtrot golf hotel').clean).toBe(false)
+		expect(guard.scan('Trading $AAPL options today.').match).toBe('entity_hmac')
+		expect(guard.scan('Reporting BRK.B class shares.').match).toBe('entity_hmac')
+		expect(guard.scan('Notes on Acme Financial Holdings division.').match).toBe('entity_hmac')
+
+		const junctionTarget = join(tmp.path, 'sealed-folder')
+		const junctionPath = join(tmp.path, 'sealed-junction')
+		mkdirSync(junctionTarget, { recursive: true })
+		const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+		symlinkSync(junctionTarget, junctionPath, linkType)
+		expect(() => guard.guard(junctionPath)).toThrow(/Refused restricted path/i)
+		rmSync(junctionTarget, { recursive: true, force: true })
+		expect(() => guard.guard(junctionPath)).toThrow(/Refused restricted path/i)
+
+		guard.close()
+		expect(guard.scan('Trading $AAPL options today.').clean).toBe(false)
 	})
 })

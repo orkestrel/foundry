@@ -15,9 +15,18 @@ import {
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { checkRowProvenance } from '@orkestrel/train'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from 'node:fs'
+import {
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeSync,
+} from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
+import { classifyFoundryLicence, FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH, DEFAULT_CATALOG_TIMEOUT } from '../constants.js'
@@ -25,6 +34,7 @@ import { createExportScratchIndex } from '../factories.js'
 import {
 	buildExportProjectionSQL,
 	buildLakeFeedRow,
+	computeFileDigestSync,
 	readReleaseManifestFile,
 	readSQLiteNumber,
 	readSQLiteString,
@@ -32,11 +42,19 @@ import {
 	resolveSovereignCatalogPath,
 	resolveZonePaths,
 	scoreExportSample,
+	verifyReleaseManifestChecksums,
 } from '../helpers.js'
 import { isCatalogBatchSize, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
 
 /**
  * Materializes deterministic, seal-verified curriculum slices from `sovereign-lake.sqlite` into `kiln` JSONL feeds.
+ *
+ * @example
+ * ```ts
+ * import { LakeExporter } from './LakeExporter.js'
+ *
+ * const exporter = new LakeExporter({ batch: 5000 })
+ * ```
  */
 export class LakeExporter implements LakeExporterInterface {
 	readonly #batch: number
@@ -89,6 +107,11 @@ export class LakeExporter implements LakeExporterInterface {
 				code: 'ARGUMENT',
 			})
 		}
+		if (input.seed !== undefined && (!isSafeInteger(input.seed) || input.seed < 0)) {
+			throw new FoundryError('LakeExporter seed must be a non-negative safe integer.', {
+				code: 'ARGUMENT',
+			})
+		}
 
 		const outPath = resolve(input.out)
 		input.seal.guard(outPath)
@@ -110,7 +133,61 @@ export class LakeExporter implements LakeExporterInterface {
 				{ code: 'SEAL' },
 			)
 		}
+		verifyReleaseManifestChecksums(paths.sovereignDir, manifest)
+		const sumsFile = resolveContainedReleasePath(paths.sovereignDir, manifest.sums)
+		if (!existsSync(sumsFile)) {
+			throw new FoundryError(`Missing release checksum ledger "${sumsFile}".`, { code: 'PUBLISH' })
+		}
+		input.seal.guard(sumsFile)
+		const attributionFile = resolveContainedReleasePath(paths.sovereignDir, manifest.attribution)
+		if (!existsSync(attributionFile)) {
+			throw new FoundryError(`Missing release attribution file "${attributionFile}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		input.seal.guard(attributionFile)
+		const sumEntries = new Map<string, string>()
+		const sumsContent = readFileSync(sumsFile, 'utf8')
+		for (const rawLine of sumsContent.split(/\r?\n/u)) {
+			if (rawLine.trim().length === 0) continue
+			const match = /^([0-9a-f]{64})  (.+)$/u.exec(rawLine)
+			if (match === null) {
+				throw new FoundryError(`Malformed line in SHA256SUMS: "${rawLine}".`, { code: 'DIGEST' })
+			}
+			const digest = match[1] ?? ''
+			const relTarget = match[2] ?? ''
+			resolveContainedReleasePath(paths.sovereignDir, relTarget)
+			if (sumEntries.has(relTarget)) {
+				throw new FoundryError(`Duplicate entry "${relTarget}" in SHA256SUMS.`, { code: 'DIGEST' })
+			}
+			sumEntries.set(relTarget, digest)
+		}
+		if (sumEntries.get(manifest.catalog.path) !== manifest.catalog.digest) {
+			throw new FoundryError('SHA256SUMS catalog digest mismatch against manifest.', {
+				code: 'DIGEST',
+			})
+		}
+		if (sumEntries.get(manifest.attribution) !== computeFileDigestSync(attributionFile)) {
+			throw new FoundryError('SHA256SUMS attribution.csv digest mismatch.', { code: 'DIGEST' })
+		}
+		for (const shard of manifest.shards) {
+			const expected = shard.digest.compressed ?? shard.digest.raw
+			if (sumEntries.get(shard.path) !== expected) {
+				throw new FoundryError(
+					`SHA256SUMS shard "${shard.path}" digest mismatch against manifest.`,
+					{ code: 'DIGEST' },
+				)
+			}
+		}
+		if (sumEntries.size !== manifest.shards.length + 2) {
+			throw new FoundryError(
+				`SHA256SUMS entry count (${String(sumEntries.size)}) mismatches declared release artifacts (${String(manifest.shards.length + 2)}).`,
+				{ code: 'DIGEST' },
+			)
+		}
+
 		const catalogPath = resolveSovereignCatalogPath(paths.sovereignDir)
+		input.seal.guard(catalogPath)
 		const catalog = new CatalogStore({
 			zone: 'sovereign',
 			path: catalogPath,
@@ -119,6 +196,17 @@ export class LakeExporter implements LakeExporterInterface {
 
 		const shardRelativePathById = new Map<string, string>()
 		const seed = input.seed ?? 0
+
+		const outDir = dirname(outPath)
+		if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true })
+		const scratchDir = resolve(
+			outDir,
+			`.tmp-export-${String(Date.now())}-${randomUUID().slice(0, 8)}`,
+		)
+		mkdirSync(scratchDir, { recursive: true })
+		const scratch = createExportScratchIndex(resolve(scratchDir, 'export-scratch.sqlite'))
+		const tmpOut = `${outPath}.tmp-${randomUUID().slice(0, 8)}`
+		const hasher = createHash('sha256')
 
 		try {
 			catalog.open()
@@ -134,35 +222,21 @@ export class LakeExporter implements LakeExporterInterface {
 					{ code: 'SEAL' },
 				)
 			}
+			if (stats.revoked !== 0) {
+				throw new FoundryError(
+					`Refusing export from catalog containing ${String(stats.revoked)} revoked records.`,
+					{ code: 'SEAL' },
+				)
+			}
+			if (stats.rows !== manifest.totals.rows || stats.tokens !== manifest.totals.tokens) {
+				throw new FoundryError(
+					`Catalog totals (rows=${String(stats.rows)}, tokens=${String(stats.tokens)}) mismatch manifest totals.`,
+					{ code: 'PUBLISH' },
+				)
+			}
 			for (const shard of catalog.shards()) {
 				shardRelativePathById.set(shard.id, shard.path)
 			}
-		} finally {
-			catalog.close()
-		}
-
-		const outDir = dirname(outPath)
-		if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true })
-		const scratchDir = resolve(
-			outDir,
-			`.tmp-export-${String(Date.now())}-${randomUUID().slice(0, 8)}`,
-		)
-		mkdirSync(scratchDir, { recursive: true })
-		const scratch = createExportScratchIndex(resolve(scratchDir, 'export-scratch.sqlite'))
-		const statsDb = createSQLiteDatabase({ path: resolve(scratchDir, 'export-stats.sqlite') })
-		const tmpOut = `${outPath}.tmp-${randomUUID().slice(0, 8)}`
-		const hasher = createHash('sha256')
-
-		try {
-			statsDb.connect()
-			statsDb.execute(
-				'CREATE TABLE export_stats (id INTEGER PRIMARY KEY, rows INTEGER NOT NULL, tokens INTEGER NOT NULL);',
-			)
-			statsDb.execute('INSERT INTO export_stats (id, rows, tokens) VALUES (1, 0, 0);')
-			const stmtBumpStats = statsDb.prepare(
-				'UPDATE export_stats SET rows = rows + 1, tokens = tokens + ? WHERE id = 1',
-			)
-			const stmtReadStats = statsDb.prepare('SELECT rows, tokens FROM export_stats WHERE id = 1')
 
 			const rawDb = createSQLiteDatabase({
 				path: catalogPath,
@@ -193,6 +267,7 @@ export class LakeExporter implements LakeExporterInterface {
 					readonly shard: string
 					readonly tokens: number
 					readonly content: Digest
+					readonly licence: string
 				}> = []
 				for (const row of rawDb.prepare(built.sql).iterate(built.params)) {
 					const id = readSQLiteString(row, 'id')
@@ -200,12 +275,14 @@ export class LakeExporter implements LakeExporterInterface {
 					const sample = readSQLiteNumber(row, 'sample_key')
 					const tokens = readSQLiteNumber(row, 'token_count')
 					const content = readSQLiteString(row, 'content_sha256')
+					const licence = readSQLiteString(row, 'licence')
 					batchRows.push({
 						rank: scoreExportSample(seed, sample, id),
 						id,
 						shard,
 						tokens,
 						content,
+						licence,
 					})
 					if (batchRows.length >= this.#batch) {
 						scratch.add(batchRows.splice(0, batchRows.length))
@@ -243,6 +320,31 @@ export class LakeExporter implements LakeExporterInterface {
 								{ code: 'DIGEST' },
 							)
 						}
+						if (row.licence !== selected.licence) {
+							throw new FoundryError(
+								`Shard row "${row.record}" licence "${row.licence}" mismatches catalog "${selected.licence}".`,
+								{ code: 'SEAL' },
+							)
+						}
+						const licenceClass = classifyFoundryLicence({
+							identifier: row.licence,
+							evidence: row.evidence,
+							verified: true,
+							...(row.attribution === undefined ? {} : { attribution: row.attribution }),
+						})
+						if (licenceClass.zone !== 'sovereign') {
+							throw new FoundryError(
+								`Refusing non-sovereign licence "${row.licence}" while exporting record "${row.record}".`,
+								{ code: 'SEAL' },
+							)
+						}
+						const catalogDoc = catalog.record(row.record)
+						if (catalogDoc === undefined || catalogDoc.revoked || !catalogDoc.eligible) {
+							throw new FoundryError(
+								`Export record "${row.record}" missing or revoked in sovereign catalog.`,
+								{ code: 'CATALOG' },
+							)
+						}
 						const actualContent = createHash('sha256').update(row.text, 'utf8').digest('hex')
 						if (row.content !== selected.content || actualContent !== selected.content) {
 							throw new FoundryError(
@@ -256,8 +358,13 @@ export class LakeExporter implements LakeExporterInterface {
 							row.key,
 							row.generator,
 							row.domain,
+							row.category,
 							row.language,
 							row.evidence,
+							catalogDoc.taxonomy.category,
+							...(catalogDoc.taxonomy.subdomain.length === 0
+								? []
+								: [catalogDoc.taxonomy.subdomain]),
 							...(row.attribution === undefined ? [] : [row.attribution]),
 						]) {
 							const check = input.seal.scan(candidateText)
@@ -273,15 +380,14 @@ export class LakeExporter implements LakeExporterInterface {
 						const line = `${JSON.stringify(feedRow)}\n`
 						writeSync(exportFd, line, undefined, 'utf8')
 						hasher.update(line, 'utf8')
-						stmtBumpStats.execute([row.tokens])
+						scratch.tally(row.tokens)
 					}
 				}
 
-				const statsRow = stmtReadStats.get()
-				const exportedRows = readSQLiteNumber(statsRow, 'rows', 0)
-				if (exportedRows !== selection.rows) {
+				const exported = scratch.written
+				if (exported.rows !== selection.rows) {
 					throw new FoundryError(
-						`Export row parity failed: selected ${String(selection.rows)}, wrote ${String(exportedRows)}.`,
+						`Export row parity failed: selected ${String(selection.rows)}, wrote ${String(exported.rows)}.`,
 						{ code: 'ARCHIVE' },
 					)
 				}
@@ -290,15 +396,13 @@ export class LakeExporter implements LakeExporterInterface {
 				closeSync(exportFd)
 			}
 
-			const finalStats = stmtReadStats.get()
-			const finalRows = readSQLiteNumber(finalStats, 'rows', 0)
-			const finalTokens = readSQLiteNumber(finalStats, 'tokens', 0)
+			const finalWritten = scratch.written
 			renameSync(tmpOut, outPath)
 			return Object.freeze({
 				out: outPath,
 				release: input.release,
-				rows: finalRows,
-				tokens: finalTokens,
+				rows: finalWritten.rows,
+				tokens: finalWritten.tokens,
 				digest: hasher.digest('hex'),
 				seal: sealDigest,
 			})
@@ -306,7 +410,7 @@ export class LakeExporter implements LakeExporterInterface {
 			rmSync(tmpOut, { force: true })
 			throw error
 		} finally {
-			statsDb.close()
+			catalog.close()
 			scratch.close()
 			rmSync(scratchDir, { recursive: true, force: true })
 		}

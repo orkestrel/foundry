@@ -7,6 +7,7 @@ import type {
 	LakeSource,
 } from '@src/core'
 import type { SQLiteValue } from '@orkestrel/sqlite'
+import { isArray, isRecord } from '@orkestrel/contract'
 import type {
 	DriveClientInterface,
 	DriveRemoteEntry,
@@ -15,8 +16,9 @@ import type {
 } from '@src/server'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest } from '@src/core'
+import { computeFileDigestSync } from '@src/server'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { crc32, deflateRawSync, gzipSync } from 'node:zlib'
@@ -319,6 +321,8 @@ export function writeSyntheticZip(
 		readonly method?: 0 | 8
 		readonly corruptCrc?: boolean
 		readonly zip64?: boolean
+		readonly encrypted?: boolean
+		readonly commentWithFakeEocd?: boolean
 		readonly headerOverride?: {
 			readonly rawBytes?: number
 			readonly compressedBytes?: number
@@ -326,6 +330,7 @@ export function writeSyntheticZip(
 	},
 ): void {
 	const method = options?.method ?? 8
+	const flags = options?.encrypted === true ? 0x0001 : 0x0000
 	const locals: Buffer[] = []
 	const centrals: Buffer[] = []
 	const offsetState = { offset: 0 }
@@ -342,6 +347,7 @@ export function writeSyntheticZip(
 		const localHdr = Buffer.alloc(30 + nameBuf.length)
 		localHdr.writeUInt32LE(0x04034b50, 0)
 		localHdr.writeUInt16LE(options?.zip64 === true ? 45 : 20, 4)
+		localHdr.writeUInt16LE(flags, 6)
 		localHdr.writeUInt16LE(method, 8)
 		localHdr.writeUInt32LE(crcVal, 14)
 		localHdr.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : declaredComp, 18)
@@ -363,6 +369,7 @@ export function writeSyntheticZip(
 		central.writeUInt32LE(0x02014b50, 0)
 		central.writeUInt16LE(options?.zip64 === true ? 45 : 20, 4)
 		central.writeUInt16LE(options?.zip64 === true ? 45 : 20, 6)
+		central.writeUInt16LE(flags, 8)
 		central.writeUInt16LE(method, 10)
 		central.writeUInt32LE(crcVal, 16)
 		central.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : declaredComp, 20)
@@ -408,12 +415,19 @@ export function writeSyntheticZip(
 		return
 	}
 
-	const eocd = Buffer.alloc(22)
+	const fakeComment = Buffer.alloc(30, 0)
+	fakeComment.writeUInt32LE(0x06054b50, 4)
+	const commentBuf = options?.commentWithFakeEocd === true ? fakeComment : Buffer.alloc(0)
+	const eocd = Buffer.alloc(22 + commentBuf.length)
 	eocd.writeUInt32LE(0x06054b50, 0)
 	eocd.writeUInt16LE(entries.length, 8)
 	eocd.writeUInt16LE(entries.length, 10)
 	eocd.writeUInt32LE(cdBuf.length, 12)
 	eocd.writeUInt32LE(offsetState.offset, 16)
+	eocd.writeUInt16LE(commentBuf.length, 20)
+	if (commentBuf.length > 0) {
+		commentBuf.copy(eocd, 22)
+	}
 	writeFileSync(filePath, Buffer.concat([...locals, cdBuf, eocd]))
 }
 
@@ -593,7 +607,10 @@ export function createStubDriveClient(options?: {
 }
 
 /** Creates an isolated, mock-free external CLI runner tracking `gdrive` command invocations. */
-export function createStubGdriveRunner(options?: { readonly malformedList?: boolean }): {
+export function createStubGdriveRunner(options?: {
+	readonly malformedList?: boolean
+	readonly omitUploadSize?: boolean
+}): {
 	readonly runner: ExternalCommandFunction
 	readonly invocations: ReadonlyArray<{
 		readonly command: string
@@ -676,7 +693,11 @@ export function createStubGdriveRunner(options?: { readonly malformedList?: bool
 				list.push({ id, name: uploadedName, size })
 				filesByFolder.set(parentId, list)
 				return {
-					stdout: JSON.stringify({ id, name: uploadedName, size: String(size) }),
+					stdout: JSON.stringify(
+						options?.omitUploadSize === true
+							? { id, name: uploadedName }
+							: { id, name: uploadedName, size: String(size) },
+					),
 					stderr: '',
 				}
 			}
@@ -720,6 +741,58 @@ export function verifySymlinkContainmentIfSupported(
 	} catch {
 		return true
 	}
+}
+
+/** Recomputes `manifest.json` and `SHA256SUMS` after deliberate on-disk fixture modifications. */
+export function resignReleaseFixtures(releaseDir: string): void {
+	const manifestPath = join(releaseDir, 'manifest.json')
+	const parsedManifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+	if (
+		!isRecord(parsedManifest) ||
+		!isRecord(parsedManifest['catalog']) ||
+		!isRecord(parsedManifest['totals']) ||
+		!isArray(parsedManifest['shards'])
+	) {
+		throw new Error('Invalid manifest fixture in resignReleaseFixtures.')
+	}
+	const catalogRel = String(parsedManifest['catalog']['path'])
+	const catalogDigest = computeFileDigestSync(join(releaseDir, catalogRel))
+	const attrRel = String(parsedManifest['attribution'])
+	const attrDigest = computeFileDigestSync(join(releaseDir, attrRel))
+	const updatedShards = parsedManifest['shards'].map((shard) => {
+		if (!isRecord(shard)) {
+			throw new Error('Invalid shard fixture in resignReleaseFixtures.')
+		}
+		const rel = String(shard['path'])
+		const full = join(releaseDir, rel)
+		const digest = computeFileDigestSync(full)
+		const size = statSync(full).size
+		const compressed = shard['compression'] === 'zstd'
+		return {
+			...shard,
+			path: rel,
+			bytes: { raw: size, compressed: size },
+			digest: compressed ? { raw: digest, compressed: digest } : { raw: digest },
+		}
+	})
+	const totalBytes = updatedShards.reduce((sum, shard) => sum + shard.bytes.raw, 0)
+	const nextManifest = {
+		...parsedManifest,
+		totals: { ...parsedManifest['totals'], raw: totalBytes, compressed: totalBytes },
+		catalog: { path: catalogRel, digest: catalogDigest },
+		shards: updatedShards,
+	}
+	writeFileSync(manifestPath, JSON.stringify(nextManifest, undefined, '\t'), 'utf8')
+	const lines = [
+		`${catalogDigest}  ${catalogRel}`,
+		`${attrDigest}  ${attrRel}`,
+		...updatedShards.map((shard) => {
+			const rel = shard.path
+			const d = shard.digest.compressed ?? shard.digest.raw
+			return `${d}  ${rel}`
+		}),
+	]
+	writeFileSync(join(releaseDir, 'SHA256SUMS'), `${lines.join('\n')}\n`, 'utf8')
 }
 
 /** Executes a controlled SQL statement directly on a fixture SQLite database to simulate tampering or edge state. */

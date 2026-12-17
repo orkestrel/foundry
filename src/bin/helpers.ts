@@ -26,9 +26,11 @@ import {
 	cpSync,
 	createReadStream,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	statSync,
 	writeFileSync,
 } from 'node:fs'
@@ -127,19 +129,52 @@ export function refuseBinOptionFault(fault: OptionFault): FoundryError {
 	})
 }
 
-/** Collects sorted sealed file paths, expanding any directory targets recursively. */
-export function collectSealedInputFiles(targets: readonly string[]): readonly string[] {
+/** Collects sorted sealed file paths, expanding directories and symlinks safely without cycles. */
+export function collectSealedInputFiles(
+	targets: readonly string[],
+	visitedDirs: Set<string> = new Set(),
+): readonly string[] {
 	const files: string[] = []
 	for (const target of targets) {
 		const resolved = resolve(target)
-		if (existsSync(resolved) && statSync(resolved).isDirectory()) {
-			const entries = readdirSync(resolved, { withFileTypes: true }).sort((a, b) =>
+		const rootStatOutcome = attempt(() => statSync(resolved))
+		if (!rootStatOutcome.success) {
+			const rootLstat = attempt(() => lstatSync(resolved))
+			if (rootLstat.success && rootLstat.value.isSymbolicLink()) {
+				throw new FoundryError(`Refused broken sealed input symlink "${target}".`, {
+					code: 'SEAL',
+					context: { path: target },
+				})
+			}
+			files.push(resolved)
+			continue
+		}
+		if (rootStatOutcome.value.isDirectory()) {
+			const realDir = realpathSync(resolved)
+			if (visitedDirs.has(realDir)) continue
+			visitedDirs.add(realDir)
+			const entries = readdirSync(realDir, { withFileTypes: true }).sort((a, b) =>
 				a.name.localeCompare(b.name),
 			)
 			for (const entry of entries) {
-				const child = join(resolved, entry.name)
+				const child = join(realDir, entry.name)
+				if (entry.isSymbolicLink()) {
+					const linkStat = attempt(() => statSync(child))
+					if (!linkStat.success) {
+						throw new FoundryError(`Refused broken sealed input symlink "${child}".`, {
+							code: 'SEAL',
+							context: { path: child },
+						})
+					}
+					if (linkStat.value.isDirectory()) {
+						files.push(...collectSealedInputFiles([child], visitedDirs))
+					} else if (linkStat.value.isFile()) {
+						files.push(child)
+					}
+					continue
+				}
 				if (entry.isDirectory()) {
-					files.push(...collectSealedInputFiles([child]))
+					files.push(...collectSealedInputFiles([child], visitedDirs))
 				} else if (entry.isFile()) {
 					files.push(child)
 				}
@@ -656,6 +691,7 @@ export async function* streamFoundryInputs(
 		const stream = createReadStream(fullPath, { highWaterMark: 64 * 1024 })
 		const decoder = new TextDecoder('utf-8', { fatal: true })
 		const parser = createNDJSONParser({ strict: true })
+		const chunkCounts: number[] = []
 		try {
 			for await (const rawChunk of stream) {
 				const bytes =
@@ -674,8 +710,10 @@ export async function* streamFoundryInputs(
 						cause: parsedOutcome.error,
 					})
 				}
+				const chunkBase = chunkCounts.reduce((sum, n) => sum + n, 0)
+				chunkCounts.push(parsedOutcome.value.length)
 				for (const [idx, entry] of parsedOutcome.value.entries()) {
-					yield parseLakeRawInputRecord(entry, rawPath, idx + 1)
+					yield parseLakeRawInputRecord(entry, rawPath, chunkBase + idx + 1)
 				}
 			}
 			const tailDecode = attempt(() => decoder.decode())
@@ -692,8 +730,10 @@ export async function* streamFoundryInputs(
 					cause: tailParsed.error,
 				})
 			}
+			const tailBase = chunkCounts.reduce((sum, n) => sum + n, 0)
+			chunkCounts.push(tailParsed.value.length)
 			for (const [idx, entry] of tailParsed.value.entries()) {
-				yield parseLakeRawInputRecord(entry, rawPath, idx + 1)
+				yield parseLakeRawInputRecord(entry, rawPath, tailBase + idx + 1)
 			}
 		} finally {
 			stream.destroy()

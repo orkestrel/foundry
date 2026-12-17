@@ -8,12 +8,14 @@ import type {
 	SealSnapshot,
 } from '../types.js'
 import {
+	attempt,
 	arrayOf,
 	defaultOption,
 	isArray,
 	isRecord,
 	isRegExp,
 	isString,
+	isSuccess,
 	optionalOption,
 	optionFaultToError,
 	parseJSON,
@@ -26,13 +28,15 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	statSync,
 	writeFileSync,
 } from 'node:fs'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, dirname, parse, relative, resolve } from 'node:path'
 import { FOUNDRY_LOOK_LIMIT, FOUNDRY_ZERO_DIGEST, FoundryError } from '@src/core'
 import {
 	DEFAULT_FORBIDDEN_EXPORT_PATTERNS,
@@ -49,6 +53,7 @@ import {
 	computeKeyedHmac,
 	deriveSealBloomSeeds,
 	extractSealEntityCandidates,
+	findNearestExistingAncestor,
 	initializeSealVaultSchema,
 	matchesSealBloomBit,
 	normalizeSealEntity,
@@ -61,30 +66,36 @@ import { isSealWindowWidth } from '../validators.js'
 
 /**
  * Maintains the local cryptographic `seal-exclusions.sqlite` vault and enforces zero-export guards.
+ *
+ * @example
+ * ```ts
+ * import { SealGuard } from './SealGuard.js'
+ *
+ * const guard = new SealGuard({ database: '/tmp/seal-exclusions.sqlite' })
+ * guard.close()
+ * ```
  */
 export class SealGuard implements SealGuardInterface {
 	readonly #dbPath: string
 	readonly #keyPath: string
 	readonly #patterns: readonly RegExp[]
 	readonly #windows: readonly number[]
-	readonly #state: {
-		db: SQLiteDatabaseInterface | undefined
-		key: Uint8Array | undefined
-		digest: Digest
-		cache:
-			| {
-					readonly key: Uint8Array
-					readonly bloom: Uint8Array
-					readonly bloomSeeds: readonly [number, number, number, number]
-					readonly minWindow: number
-					readonly exactHmacs: ReadonlySet<string>
-					readonly shingleHmacs: ReadonlyMap<number, ReadonlySet<string>>
-					readonly entityHmacs: ReadonlySet<string>
-					readonly fileDigests: ReadonlySet<string>
-					readonly snapshot: SealSnapshot
-			  }
-			| undefined
-	} = { db: undefined, key: undefined, digest: FOUNDRY_ZERO_DIGEST, cache: undefined }
+	#db: SQLiteDatabaseInterface | undefined = undefined
+	#key: Uint8Array | undefined = undefined
+	#digest: Digest = FOUNDRY_ZERO_DIGEST
+	#cache:
+		| {
+				readonly key: Uint8Array
+				readonly bloom: Uint8Array
+				readonly bloomSeeds: readonly [number, number, number, number]
+				readonly minWindow: number
+				readonly exactHmacs: ReadonlySet<string>
+				readonly shingleHmacs: ReadonlyMap<number, ReadonlySet<string>>
+				readonly entityHmacs: ReadonlySet<string>
+				readonly fileDigests: ReadonlySet<string>
+				readonly snapshot: SealSnapshot
+		  }
+		| undefined = undefined
 
 	/** Creates a local cryptographic guard backed by an exclusion SQLite vault and secret key. */
 	constructor(options: SealGuardOptions) {
@@ -122,7 +133,7 @@ export class SealGuard implements SealGuardInterface {
 	/** Exposes the active cryptographic seal index digest computed over suites, entities, and ledgers. */
 	get digest(): Digest {
 		const snap = this.snapshot()
-		return snap.digest
+		return snap.digest || this.#digest
 	}
 
 	/** Hashes sealed suites, word windows, entities, and look ledgers into the SQLite exclusion vault. */
@@ -155,10 +166,9 @@ export class SealGuard implements SealGuardInterface {
 				code: 'SEAL',
 			})
 		}
-		this.#state.key = keyBytes
-		this.#state.cache = undefined
-
 		this.close()
+		this.#key = keyBytes
+		this.#cache = undefined
 		const db = createSQLiteDatabase({ path: this.#dbPath, timeout: 5000, foreignKeys: true })
 		try {
 			db.connect()
@@ -183,6 +193,7 @@ export class SealGuard implements SealGuardInterface {
 			const bloom = buildEmptySealBloom()
 			const bloomSeeds = deriveSealBloomSeeds(keyBytes)
 
+			const minWindow = Math.min(...this.#windows)
 			for (const filePath of sortedSealed) {
 				if (!existsSync(filePath)) {
 					throw new FoundryError(`Sealed file missing at "${filePath}".`, {
@@ -193,9 +204,25 @@ export class SealGuard implements SealGuardInterface {
 				const fileDigest = computeFileDigestSync(filePath)
 				fileDigestPairs.push(fileDigest)
 				const texts = collectSealedFileTexts(filePath)
-				for (const entryText of texts) {
-					const words = extractNormalizedWords(entryText)
-					if (words.length === 0) continue
+				const rawText = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(filePath))
+				const rawWords = extractNormalizedWords(rawText)
+				const rawTrimmed = rawText.trimStart()
+				const isJsonInput = rawTrimmed.startsWith('{') || rawTrimmed.startsWith('[')
+				const wordLists = texts
+					.map((entryText) => extractNormalizedWords(entryText))
+					.filter((words) => words.length > 0)
+				if (
+					wordLists.length === 0 ||
+					(!isJsonInput &&
+						rawWords.length >= minWindow &&
+						!wordLists.some((words) => words.length >= minWindow))
+				) {
+					throw new FoundryError(
+						`Sealed file "${filePath}" produced zero extractable shingles despite having ${String(rawWords.length)} words.`,
+						{ code: 'SEAL', context: { path: filePath } },
+					)
+				}
+				for (const words of wordLists) {
 					recordHmacSet.add(computeKeyedHmac(keyBytes, words.join(' ')))
 					for (const width of this.#windows) {
 						const targetSet = shingleHmacs.get(width)
@@ -303,8 +330,8 @@ export class SealGuard implements SealGuardInterface {
 				])
 			})
 
-			this.#state.db = db
-			this.#state.digest = sealDigest
+			this.#db = db
+			this.#digest = sealDigest
 			return Object.freeze({
 				digest: sealDigest,
 				created,
@@ -323,7 +350,7 @@ export class SealGuard implements SealGuardInterface {
 	/** Verifies the persisted local exclusion vault cryptographically and returns its snapshot summary. */
 	snapshot(): SealSnapshot {
 		const cache = this.#ensureCache()
-		this.#state.digest = cache.snapshot.digest
+		this.#digest = cache.snapshot.digest
 		return cache.snapshot
 	}
 
@@ -332,7 +359,24 @@ export class SealGuard implements SealGuardInterface {
 		const cache = this.#ensureCache()
 		const resolved = resolve(targetPath)
 		const real = existsSync(resolved) ? realpathSync(resolved) : undefined
-		const candidates = real !== undefined && real !== resolved ? [resolved, real] : [resolved]
+		const linkStat = attempt(() => lstatSync(resolved))
+		const linkTarget =
+			isSuccess(linkStat) && linkStat.value.isSymbolicLink()
+				? resolve(dirname(resolved), readlinkSync(resolved))
+				: undefined
+		const ancestor = findNearestExistingAncestor(resolved, parse(resolved).root)
+		const realAncestor = existsSync(ancestor) ? realpathSync(ancestor) : undefined
+		const ancestorMapped =
+			realAncestor !== undefined && realAncestor !== ancestor
+				? resolve(realAncestor, relative(ancestor, resolved))
+				: undefined
+		const candidates = [
+			...new Set(
+				[resolved, real, linkTarget, ancestorMapped].filter(
+					(value): value is string => value !== undefined,
+				),
+			),
+		]
 		for (const candidate of candidates) {
 			const base = basename(candidate)
 			const normalized = candidate.replaceAll('\\', '/')
@@ -440,13 +484,17 @@ export class SealGuard implements SealGuardInterface {
 		return current
 	}
 
-	/** Releases open SQLite handles and in-memory cryptographic caches. */
+	/** Releases open SQLite handles, cached HMAC sets, and zeroed in-memory key material. */
 	close(): void {
-		if (this.#state.db !== undefined) {
-			this.#state.db.close()
-			this.#state.db = undefined
+		if (this.#db !== undefined) {
+			this.#db.close()
+			this.#db = undefined
 		}
-		this.#state.cache = undefined
+		if (this.#key !== undefined) {
+			this.#key.fill(0)
+			this.#key = undefined
+		}
+		this.#cache = undefined
 	}
 
 	#hashLedgers(
@@ -494,7 +542,7 @@ export class SealGuard implements SealGuardInterface {
 	}
 
 	#ensureReadDb(): SQLiteDatabaseInterface {
-		if (this.#state.db !== undefined) return this.#state.db
+		if (this.#db !== undefined) return this.#db
 		if (!existsSync(this.#dbPath)) {
 			throw new FoundryError(`Seal vault not found at "${this.#dbPath}".`, { code: 'SEAL' })
 		}
@@ -502,7 +550,7 @@ export class SealGuard implements SealGuardInterface {
 		try {
 			db.connect()
 			verifySealVaultSchema(db)
-			this.#state.db = db
+			this.#db = db
 			return db
 		} catch (error) {
 			db.close()
@@ -511,7 +559,7 @@ export class SealGuard implements SealGuardInterface {
 	}
 
 	#ensureKey(): Uint8Array {
-		if (this.#state.key !== undefined) return this.#state.key
+		if (this.#key !== undefined) return this.#key
 		if (!existsSync(this.#keyPath)) {
 			throw new FoundryError(`Seal HMAC key missing at "${this.#keyPath}".`, { code: 'SEAL' })
 		}
@@ -519,7 +567,7 @@ export class SealGuard implements SealGuardInterface {
 		if (key.length < 16) {
 			throw new FoundryError(`Seal HMAC key invalid at "${this.#keyPath}".`, { code: 'SEAL' })
 		}
-		this.#state.key = key
+		this.#key = key
 		return key
 	}
 
@@ -534,7 +582,7 @@ export class SealGuard implements SealGuardInterface {
 		readonly fileDigests: ReadonlySet<string>
 		readonly snapshot: SealSnapshot
 	} {
-		if (this.#state.cache !== undefined) return this.#state.cache
+		if (this.#cache !== undefined) return this.#cache
 		const db = this.#ensureReadDb()
 		const key = this.#ensureKey()
 		const snapRow = db
@@ -725,8 +773,8 @@ export class SealGuard implements SealGuardInterface {
 			fileDigests: loadedFileDigests,
 			snapshot,
 		}
-		this.#state.cache = cache
-		this.#state.digest = storedDigest
+		this.#cache = cache
+		this.#digest = storedDigest
 		return cache
 	}
 }

@@ -1,11 +1,13 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { FoundryError } from '@src/core'
 import { computeFileDigestSync, LakeExporter, LakePipeline, SealGuard } from '@src/server'
 import {
 	buildRawLakeInputFixture,
 	createServerScratchDir,
 	executeRawSQLite,
+	resignReleaseFixtures,
 } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -162,8 +164,10 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		})
 
 		const shardRel = ingested.sovereign?.shards[0]?.path ?? 'shards/sovereign-v1-00000.jsonl'
-		const shardFile = join(lakeRoot, 'zone2a-sovereign', 'v1', shardRel)
-		const row = JSON.parse(readFileSync(shardFile, 'utf8').trim())
+		const releaseDirBad = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const shardFile = join(releaseDirBad, shardRel)
+		const origShardRaw = readFileSync(shardFile, 'utf8')
+		const row = JSON.parse(origShardRaw.trim())
 		writeFileSync(
 			shardFile,
 			`${JSON.stringify({ ...row, text: 'Tampered shard text!' })}\n`,
@@ -173,6 +177,11 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		const exporter = new LakeExporter()
 		const outDir = join(tmp.path, 'out')
 		const outPath = join(outDir, 'bad.jsonl')
+		await expect(
+			exporter.export({ root: lakeRoot, release: 'v1', out: outPath, seal, budget: 100 }),
+		).rejects.toThrow(/SHA-256 mismatch/i)
+
+		resignReleaseFixtures(releaseDirBad)
 		await expect(
 			exporter.export({ root: lakeRoot, release: 'v1', out: outPath, seal, budget: 100 }),
 		).rejects.toThrow(/Content digest verification failed/i)
@@ -257,6 +266,143 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 				seal,
 				budget: 500,
 			}),
-		).rejects.toThrow(/token count.*mismatches catalog/i)
+		).rejects.toThrow(/Catalog SHA-256 mismatch/i)
+
+		resignReleaseFixtures(releaseDir)
+		await expect(
+			exporter.export({
+				root: lakeRoot,
+				release: 'v1',
+				out: join(tmp.path, 'out', 'token-drift-row.jsonl'),
+				seal,
+				budget: 500,
+			}),
+		).rejects.toThrow(/Catalog totals.*mismatch manifest totals/i)
 	})
+
+	it('refuses invalid seeds, non-sovereign or mismatched row licences, sealed categories/subdomains, and exports 2000 rows fast', async () => {
+		const tmp = createServerScratchDir('foundry-exp-r5-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential sovereign export test record sentence spanning over eight words.',
+			'utf8',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [], tickers: ['PRIVX'] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false }, batch: 500 })
+		const manyInputs = Array.from({ length: 2000 }, (_u, idx) => ({
+			...buildRawLakeInputFixture({
+				key: `fast-${String(idx)}`,
+				locator: `https://example.org/fast/${String(idx)}`,
+				payload: `Clean sovereign corpus entry ${String(idx)} studying capital adequacy and cash flow.`,
+			}),
+			subdomain: `sub_${String(idx)}`,
+		}))
+		await pipeline.ingest({
+			release: 'v1-fast',
+			root: lakeRoot,
+			inputs: manyInputs,
+			seal,
+			compress: false,
+		})
+
+		const exporter = new LakeExporter({ batch: 500 })
+		expect(() => Reflect.construct(LakeExporter, [{ batch: -1 }])).toThrow(FoundryError)
+		expect(() => Reflect.construct(LakeExporter, [{ unexpectedOption: true }])).toThrow(
+			FoundryError,
+		)
+		await expect(
+			exporter.export({
+				root: lakeRoot,
+				release: 'v1-fast',
+				out: join(tmp.path, 'out', 'bad-seed.jsonl'),
+				seal,
+				budget: 1000,
+				seed: -1,
+			}),
+		).rejects.toThrow(/non-negative safe integer/i)
+
+		const startedAt = Date.now()
+		const fastRes = await exporter.export({
+			root: lakeRoot,
+			release: 'v1-fast',
+			out: join(tmp.path, 'out', 'fast-2000.jsonl'),
+			seal,
+			budget: 1_000_000,
+			seed: 7,
+		})
+		const elapsedMs = Date.now() - startedAt
+		expect(fastRes.rows).toBe(2000)
+		expect(elapsedMs).toBeLessThan(5000)
+
+		const smallRoot = join(tmp.path, 'small-lake')
+		await pipeline.ingest({
+			release: 'v1-small',
+			root: smallRoot,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({
+						key: 'small-1',
+						payload: 'Sovereign note without any sealed tokens or leaked categories.',
+					}),
+					subdomain: 'public-finance',
+				},
+			],
+			seal,
+			compress: false,
+		})
+		const smallDir = join(smallRoot, 'zone2a-sovereign', 'v1-small')
+		const smallShard = join(smallDir, 'shards', 'sovereign-v1-small-00000.jsonl')
+		const smallRow = JSON.parse(readFileSync(smallShard, 'utf8').trim())
+		const shardTokenRow = JSON.parse(readFileSync(smallShard, 'utf8').trim())
+		writeFileSync(
+			smallShard,
+			`${JSON.stringify({ ...shardTokenRow, tokens: Number(shardTokenRow.tokens) + 5 })}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(smallDir)
+		await expect(
+			exporter.export({
+				root: smallRoot,
+				release: 'v1-small',
+				out: join(tmp.path, 'out', 'row-token-drift.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/token count.*mismatches catalog/i)
+
+		writeFileSync(
+			smallShard,
+			`${JSON.stringify({ ...smallRow, licence: 'GPL-3.0-only' })}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(smallDir)
+		await expect(
+			exporter.export({
+				root: smallRoot,
+				release: 'v1-small',
+				out: join(tmp.path, 'out', 'bad-lic.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/mismatches catalog|non-sovereign/i)
+
+		writeFileSync(smallShard, `${JSON.stringify({ ...smallRow, category: 'PRIVX' })}\n`, 'utf8')
+		resignReleaseFixtures(smallDir)
+		await expect(
+			exporter.export({
+				root: smallRoot,
+				release: 'v1-small',
+				out: join(tmp.path, 'out', 'cat-leak.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/Sealed exclusion detected/i)
+	}, 30_000)
 })

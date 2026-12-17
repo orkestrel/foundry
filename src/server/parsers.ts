@@ -26,7 +26,6 @@ import {
 	isLakeStructure,
 	isLakeTokenBucket,
 } from '@src/core'
-
 import { TAR_BLOCK_BYTES } from './constants.js'
 import { isLakeLicenceProof } from './validators.js'
 

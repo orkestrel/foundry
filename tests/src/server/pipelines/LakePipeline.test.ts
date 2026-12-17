@@ -479,4 +479,72 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		})
 		expect(retryRes.counts.sovereign).toBe(1)
 	})
+
+	it('refuses non-iterable inputs, handles non-string keys, and drops metadata-field seal matches cleanly', async () => {
+		const tmp = createServerScratchDir('foundry-pipe-r5-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential metadata leak phrase spanning eight words clean.',
+			'utf8',
+		)
+		const seal = new SealGuard({
+			database: join(tmp.path, 'seal.sqlite'),
+		})
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [], tickers: ['SEALTKR'] })
+
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const lakeRoot = join(tmp.path, 'lake')
+		await expect(
+			pipeline.ingest({
+				release: 'v-bad-iter',
+				root: lakeRoot,
+				inputs: JSON.parse('{"notIterable":true}'),
+				seal,
+				compress: false,
+			}),
+		).rejects.toThrow(/iterable or async-iterable/i)
+
+		const nonStringKeyItem = {
+			...buildRawLakeInputFixture({
+				key: 'placeholder',
+				payload: 'Valid payload paired with non-string key for quarantine check.',
+			}),
+			key: String(123),
+		}
+		Reflect.set(nonStringKeyItem, 'key', 123)
+		const metaRes = await pipeline.ingest({
+			release: 'v-meta-seal',
+			root: lakeRoot,
+			inputs: [
+				nonStringKeyItem,
+				buildRawLakeInputFixture({
+					key: 'SEALTKR-key-leak',
+					locator: 'https://example.org/meta-key',
+					payload: 'Benign body text paired with leaked ticker inside key field.',
+				}),
+				{
+					...buildRawLakeInputFixture({
+						key: 'meta-domain-clean-key',
+						locator: 'https://example.org/meta-domain',
+						payload: 'Benign body text paired with leaked ticker inside domain field.',
+					}),
+					domain: 'SEALTKR',
+				},
+				buildRawLakeInputFixture({
+					key: 'meta-ok',
+					locator: 'https://example.org/meta-ok',
+					payload: 'Sovereign benign financial record with clean metadata fields.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+		expect(metaRes.counts.quarantined).toBe(1)
+		expect(metaRes.counts.seal).toBe(2)
+		expect(metaRes.counts.sovereign).toBe(1)
+	})
 })

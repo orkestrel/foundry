@@ -58,7 +58,11 @@ export class GdriveClient implements DriveClientInterface {
 	/** Creates nested Google Drive folders recursively and returns the leaf folder id. */
 	async mkdir(path: string): Promise<string> {
 		const segments = path.split('/').filter((seg) => seg.length > 0)
-		if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
+		if (
+			segments.length === 0 ||
+			path.includes('\\') ||
+			segments.some((seg) => seg === '.' || seg === '..' || seg.includes(':') || seg.includes('\\'))
+		) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
 		}
 		return await this.#ensureSegments(segments, 0, undefined)
@@ -141,11 +145,11 @@ export class GdriveClient implements DriveClientInterface {
 				limit: this.#limit,
 			})
 		}
-		const rawBytes = Number(parsed['bytes'] ?? parsed['size'] ?? 0)
+		const rawBytes = Number(parsed['bytes'] ?? parsed['size'] ?? fileSize)
 		return Object.freeze({
 			id: fileId,
 			name,
-			bytes: Number.isSafeInteger(rawBytes) && rawBytes >= 0 ? rawBytes : 0,
+			bytes: Number.isSafeInteger(rawBytes) && rawBytes >= 0 ? rawBytes : fileSize,
 		})
 	}
 

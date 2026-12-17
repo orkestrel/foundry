@@ -539,9 +539,10 @@ export interface TarArchiveItem {
 	readonly bytes?: Uint8Array
 }
 
-/** Represents one decoded ZIP or ZIP64 central directory entry location and checksum. */
+/** Represents one decoded ZIP or ZIP64 central directory entry location, flags, and checksum. */
 export interface ZipCentralEntry {
 	readonly path: string
+	readonly flags: number
 	readonly method: number
 	readonly crc32: number
 	readonly compressed: number
@@ -591,9 +592,9 @@ export interface ZoneWorkspacePaths {
 }
 
 /** Classifies exact and near duplicates using an out-of-core SQLite scratch index. */
-export interface StreamingDedupIndex {
-	readonly exactCount: number
-	readonly lshCount: number
+export interface StreamingDedupIndexInterface {
+	readonly exact: number
+	readonly near: number
 	/** Checks content digest and text shingles against the out-of-core dedup index. */
 	classify(
 		contentDigestHex: string,
@@ -620,7 +621,7 @@ export interface SourceAccumulatorInterface {
 	close(): void
 }
 
-/** Describes one target-release document comparison input for `RecleanScratchIndex`. */
+/** Describes one target-release document comparison input for `RecleanScratchIndexInterface`. */
 export interface RecleanDocumentInput {
 	readonly id: Digest
 	readonly content: Digest
@@ -640,7 +641,7 @@ export interface RecleanScratchSummary {
 }
 
 /** Provides an out-of-core SQLite scratch index tracking prior release lineage, diffs, and revocations. */
-export interface RecleanScratchIndex {
+export interface RecleanScratchIndexInterface {
 	/** Inserts prior-release document metadata rows into scratch storage. */
 	add(
 		rows: ReadonlyArray<{
@@ -684,7 +685,7 @@ export interface RecleanScratchIndex {
 }
 
 /** Provides an out-of-core SQLite scratch sorter and selector for curriculum export projection. */
-export interface ExportScratchIndex {
+export interface ExportScratchIndexInterface {
 	/** Inserts deterministic ranked candidate export rows into scratch storage. */
 	add(
 		rows: ReadonlyArray<{
@@ -693,20 +694,26 @@ export interface ExportScratchIndex {
 			readonly shard: string
 			readonly tokens: number
 			readonly content: Digest
+			readonly licence: string
 		}>,
 	): void
 	/** Marks top ranked rows whose token sum fits within the budget. */
 	select(budget: number): { readonly rows: number; readonly tokens: number }
 	/** Lists distinct shard paths touched by the selected export rows. */
 	shards(): readonly string[]
-	/** Retrieves expected digest and token metadata for one selected document digest. */
-	get(id: Digest): { readonly content: Digest; readonly tokens: number } | undefined
+	/** Retrieves expected digest, token, and licence metadata for one selected document digest. */
+	get(
+		id: Digest,
+	): { readonly content: Digest; readonly tokens: number; readonly licence: string } | undefined
+	/** Accumulates exported row and token counters across streamed shard writes. */
+	tally(tokens: number): void
+	readonly written: { readonly rows: number; readonly tokens: number }
 	/** Releases the temporary export scratch SQLite database. */
 	close(): void
 }
 
 /** Provides an out-of-core SQLite deduplication tracker reconciling shard records against catalog totals. */
-export interface PublishSeenIndex {
+export interface PublishSeenIndexInterface {
 	/** Records a scanned shard record digest and token count, returning whether it is unique. */
 	claim(id: Digest, tokens?: number): boolean
 	readonly rows: number

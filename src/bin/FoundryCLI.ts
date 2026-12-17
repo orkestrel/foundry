@@ -138,8 +138,10 @@ export class FoundryCLI implements FoundryCLIInterface {
 					const ledgers = this.#resolveLedgers(command.ledger)
 					const snapshot = seal.build({
 						sealed,
-						...(ledgers === undefined ? {} : { ledgers }),
-						...(command.tickers.length > 0 ? { tickers: command.tickers } : {}),
+						...pickDefined({
+							ledgers,
+							tickers: command.tickers.length > 0 ? command.tickers : undefined,
+						}),
 					})
 					this.#emit({ verb: 'seal', ...snapshot }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -163,8 +165,10 @@ export class FoundryCLI implements FoundryCLIInterface {
 						root: resolve(this.#cwd, command.root),
 						inputs: streamFoundryInputs(inputs),
 						seal,
-						...(command.compress === undefined ? {} : { compress: command.compress }),
-						...(ledgers === undefined ? {} : { ledgers }),
+						...pickDefined({
+							compress: command.compress,
+							ledgers,
+						}),
 					})
 					this.#emit({ verb: 'ingest', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -187,8 +191,10 @@ export class FoundryCLI implements FoundryCLIInterface {
 						release: command.release,
 						root: resolve(this.#cwd, command.root),
 						seal,
-						...(command.compress === undefined ? {} : { compress: command.compress }),
-						...(ledgers === undefined ? {} : { ledgers }),
+						...pickDefined({
+							compress: command.compress,
+							ledgers,
+						}),
 					})
 					this.#emit({ verb: 'reclean', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -207,8 +213,8 @@ export class FoundryCLI implements FoundryCLIInterface {
 						database:
 							command.database === undefined ? undefined : resolve(this.#cwd, command.database),
 						key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
+						ledgers,
 					}),
-					...(ledgers === undefined ? {} : { ledgers }),
 				})
 				this.#emit({ verb: 'audit', ...audit }, command.json)
 				return FOUNDRY_EXIT_CLEAN
@@ -229,9 +235,11 @@ export class FoundryCLI implements FoundryCLIInterface {
 						out: resolve(this.#cwd, command.out),
 						seal,
 						budget: command.budget,
-						...(command.seed === undefined ? {} : { seed: command.seed }),
-						...(Object.keys(command.query).length > 0 ? { query: command.query } : {}),
-						...(ledgers === undefined ? {} : { ledgers }),
+						...pickDefined({
+							seed: command.seed,
+							query: Object.keys(command.query).length > 0 ? command.query : undefined,
+							ledgers,
+						}),
 					})
 					this.#emit({ verb: 'export', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -259,10 +267,12 @@ export class FoundryCLI implements FoundryCLIInterface {
 						root: resolve(this.#cwd, command.root),
 						release: command.release,
 						seal,
-						...(command.prefix === undefined ? {} : { prefix: command.prefix }),
-						...(command.dry === undefined ? {} : { dry: command.dry }),
-						...(command.resume === undefined ? {} : { resume: command.resume }),
-						...(ledgers === undefined ? {} : { ledgers }),
+						...pickDefined({
+							prefix: command.prefix,
+							dry: command.dry,
+							resume: command.resume,
+							ledgers,
+						}),
 					})
 					this.#emit({ verb: 'publish', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN

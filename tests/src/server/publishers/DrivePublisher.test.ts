@@ -502,5 +502,52 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
 			.catch((err: unknown) => err)
 		expect(isFoundryError(langErr) && langErr.context?.['gate']).toBe('provenance')
+
+		await expect(
+			new DrivePublisher({ client: createStubDriveClient() }).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+				prefix: '../escape',
+				dry: true,
+			}),
+		).rejects.toThrow(/Invalid Drive release prefix/i)
+
+		const domainDriftRow = { ...origShardRow, domain: 'tampered-domain' }
+		writeFileSync(shardFilePath, `${JSON.stringify(domainDriftRow)}\n`, 'utf8')
+		const ddDigest = computeFileDigestSync(shardFilePath)
+		const ddBytes = readFileSync(shardFilePath).length
+		writeFileSync(
+			join(releaseDir, 'manifest.json'),
+			JSON.stringify(
+				{
+					...manifest,
+					totals: { ...manifest.totals, raw: ddBytes, compressed: ddBytes },
+					shards: [
+						{
+							...manifest.shards[0],
+							bytes: { raw: ddBytes, compressed: ddBytes },
+							digest: { raw: ddDigest },
+						},
+					],
+				},
+				undefined,
+				'\t',
+			),
+			'utf8',
+		)
+		writeFileSync(
+			join(releaseDir, 'SHA256SUMS'),
+			sumsText.replace(/^[0-9a-f]{64}(?= {2}shards\/)/mu, ddDigest),
+			'utf8',
+		)
+		await expect(
+			new DrivePublisher({ client: createStubDriveClient() }).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+				dry: true,
+			}),
+		).rejects.toThrow(/1:1 catalog reconciliation/i)
 	})
 })

@@ -6,6 +6,7 @@ import {
 } from '../../../src/bin/factories.js'
 import { FoundryCLI } from '../../../src/bin/FoundryCLI.js'
 import { FoundryVerifier } from '../../../src/bin/FoundryVerifier.js'
+import { LocalDriveClient } from '../../../src/bin/LocalDriveClient.js'
 import { createServerScratchDir } from '../../setupServer.js'
 
 describe('bin factories', () => {
@@ -18,6 +19,7 @@ describe('bin factories', () => {
 		const scratch = createServerScratchDir('foundry-bin-fac-')
 		try {
 			const drive = createLocalDriveClient(scratch.path)
+			expect(drive).toBeInstanceOf(LocalDriveClient)
 			const folder = await drive.mkdir('foundry/v1')
 			expect(await drive.list(folder)).toStrictEqual([])
 		} finally {

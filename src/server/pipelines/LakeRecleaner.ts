@@ -7,7 +7,7 @@ import type {
 	LakeRecleanerOptions,
 	LakeRecleanInput,
 	LakeRecleanResult,
-	RecleanScratchIndex,
+	RecleanScratchIndexInterface,
 } from '../types.js'
 import {
 	defaultOption,
@@ -17,8 +17,8 @@ import {
 	resolveOptions,
 } from '@orkestrel/contract'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
@@ -128,85 +128,113 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			readonly: true,
 		})
 		const nowIso = new Date().toISOString()
-
-		try {
-			const ingestResult = await this.#runRecleanIngest(
-				sourceCatalog,
-				sourceCatalogPath,
-				sourceManifest,
-				sourcePaths.sovereignDir,
-				input,
-				scratch,
-				nowIso,
-			)
-
-			if (ingestResult.sovereign === undefined) {
-				throw new FoundryError(
-					`Reclean of release "${input.source}" produced zero surviving sovereign rows.`,
-					{ code: 'ARCHIVE' },
-				)
-			}
-
-			input.seal.ledgers(input.ledgers, beforeLedgers)
-
-			if (scratch.revoked > 0) {
-				const stressCatalog = new CatalogStore({
-					zone: 'stress',
-					path: targetPaths.stressCatalogPath,
-				})
-				try {
-					stressCatalog.open()
-					for (const revBatch of scratch.quarantines(this.#batch)) {
-						stressCatalog.quarantine(revBatch)
-					}
-					stressCatalog.compact()
-				} finally {
-					stressCatalog.close()
-				}
-			}
-
-			const targetCatalog = new CatalogStore({
-				zone: 'sovereign',
-				path: targetPaths.sovereignCatalogPath,
-				readonly: true,
-			})
-			try {
-				targetCatalog.open()
-				for (const doc of targetCatalog.iterate({})) {
-					scratch.compare({
-						id: doc.id,
-						content: doc.digests.content,
-						tables: doc.metrics.tables,
-						pii: doc.pii.replacements,
+		const stressBackupDir = resolve(tmpDir, 'stress-backup')
+		const hadStressCatalog = existsSync(targetPaths.stressCatalogPath)
+		if (hadStressCatalog) {
+			mkdirSync(stressBackupDir, { recursive: true })
+			for (const suffix of ['', '-wal', '-shm']) {
+				const liveFile = `${targetPaths.stressCatalogPath}${suffix}`
+				if (existsSync(liveFile)) {
+					cpSync(liveFile, resolve(stressBackupDir, `parser-stress.sqlite${suffix}`), {
+						force: true,
 					})
 				}
-			} finally {
-				targetCatalog.close()
 			}
+		}
 
-			const versionedManifest = ingestResult.sovereign
-			input.seal.ledgers(input.ledgers, beforeLedgers)
-			const comparison = scratch.summary()
-			const diff = buildLakeRecleanDiff({
-				scanned: scratch.scanned,
-				retained: comparison.retained,
-				promoted: comparison.promoted,
-				updated: comparison.updated,
-				quarantined: ingestResult.counts.quarantined,
-				sealDropped: ingestResult.counts.seal,
-				duplicateDropped: ingestResult.counts.duplicate,
-				revokedDropped: scratch.revoked,
-				piiChanges: comparison.changes.pii,
-				tableChanges: comparison.changes.tables,
-				tokensBefore: scratch.tokens,
-				tokensAfter: versionedManifest.totals.tokens,
-			})
+		try {
+			try {
+				const ingestResult = await this.#runRecleanIngest(
+					sourceCatalog,
+					sourceCatalogPath,
+					sourceManifest,
+					sourcePaths.sovereignDir,
+					input,
+					scratch,
+					nowIso,
+				)
 
-			return Object.freeze({
-				release: input.release,
-				manifest: versionedManifest,
-				diff,
-			})
+				if (ingestResult.sovereign === undefined) {
+					throw new FoundryError(
+						`Reclean of release "${input.source}" produced zero surviving sovereign rows.`,
+						{ code: 'ARCHIVE' },
+					)
+				}
+
+				input.seal.ledgers(input.ledgers, beforeLedgers)
+
+				if (scratch.revoked > 0) {
+					const stressCatalog = new CatalogStore({
+						zone: 'stress',
+						path: targetPaths.stressCatalogPath,
+					})
+					try {
+						stressCatalog.open()
+						for (const revBatch of scratch.quarantines(this.#batch)) {
+							stressCatalog.quarantine(revBatch)
+						}
+						stressCatalog.compact()
+					} finally {
+						stressCatalog.close()
+					}
+				}
+
+				const targetCatalog = new CatalogStore({
+					zone: 'sovereign',
+					path: targetPaths.sovereignCatalogPath,
+					readonly: true,
+				})
+				try {
+					targetCatalog.open()
+					for (const doc of targetCatalog.iterate({})) {
+						scratch.compare({
+							id: doc.id,
+							content: doc.digests.content,
+							tables: doc.metrics.tables,
+							pii: doc.pii.replacements,
+						})
+					}
+				} finally {
+					targetCatalog.close()
+				}
+
+				const versionedManifest = ingestResult.sovereign
+				input.seal.ledgers(input.ledgers, beforeLedgers)
+				const comparison = scratch.summary()
+				const diff = buildLakeRecleanDiff({
+					scanned: scratch.scanned,
+					retained: comparison.retained,
+					promoted: comparison.promoted,
+					updated: comparison.updated,
+					quarantined: ingestResult.counts.quarantined,
+					sealDropped: ingestResult.counts.seal,
+					duplicateDropped: ingestResult.counts.duplicate,
+					revokedDropped: scratch.revoked,
+					piiChanges: comparison.changes.pii,
+					tableChanges: comparison.changes.tables,
+					tokensBefore: scratch.tokens,
+					tokensAfter: versionedManifest.totals.tokens,
+				})
+
+				return Object.freeze({
+					release: input.release,
+					manifest: versionedManifest,
+					diff,
+				})
+			} catch (error) {
+				rmSync(targetPaths.sovereignDir, { recursive: true, force: true })
+				for (const suffix of ['', '-wal', '-shm']) {
+					const liveFile = `${targetPaths.stressCatalogPath}${suffix}`
+					const backupFile = resolve(stressBackupDir, `parser-stress.sqlite${suffix}`)
+					if (hadStressCatalog && existsSync(backupFile)) {
+						mkdirSync(dirname(liveFile), { recursive: true })
+						cpSync(backupFile, liveFile, { force: true })
+					} else {
+						rmSync(liveFile, { force: true })
+					}
+				}
+				throw error
+			}
 		} finally {
 			scratch.close()
 			rmSync(tmpDir, { recursive: true, force: true })
@@ -219,7 +247,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		sourceManifest: LakeReleaseManifest,
 		sourceSovereignDir: string,
 		input: LakeRecleanInput,
-		scratch: RecleanScratchIndex,
+		scratch: RecleanScratchIndexInterface,
 		nowIso: string,
 	): Promise<LakeIngestResult> {
 		sourceCatalog.open()

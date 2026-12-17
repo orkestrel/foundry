@@ -1,6 +1,6 @@
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createLocalDriveClient } from '../../../src/bin/factories.js'
@@ -87,6 +87,21 @@ describe('LocalDriveClient contained filesystem Drive mirror', () => {
 		)
 		await expect(client.digest('foundry/v1/sovereign/v1/missing.txt')).rejects.toThrow(
 			/Missing mirrored Drive file/i,
+		)
+
+		expect(() => new LocalDriveClient('   ')).toThrow(/Invalid local Drive mirror root/i)
+		for (const badFolder of ['   ', ' -flag', 'foo/   /bar', ' leading']) {
+			await expect(client.mkdir(badFolder)).rejects.toThrow(/Invalid local Drive mirror folder/i)
+		}
+		for (const badName of ['   ', ' -flag', 'manifest.json ', ' leading.txt']) {
+			await expect(client.upload(safeFile, validFolder, badName)).rejects.toThrow(
+				/Invalid upload artifact name/i,
+			)
+		}
+		const subDir = join(scratch.path, 'mirror-subdir')
+		mkdirSync(subDir, { recursive: true })
+		await expect(client.upload(subDir, validFolder, 'dir.txt')).rejects.toThrow(
+			/missing or non-file/i,
 		)
 	})
 })

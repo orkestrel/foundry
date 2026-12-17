@@ -1,9 +1,10 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { StreamingDedupIndexInterface } from '../types.js'
+import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeMinHashSignature } from '@orkestrel/train'
-import { FoundryError, isFoundryNonEmptyText, measureMinHashSimilarity } from '@src/core'
+import { FoundryError, measureMinHashSimilarity } from '@src/core'
 import { DEFAULT_MINHASH_BAND_WIDTH, DEFAULT_MINHASH_THRESHOLD } from '../constants.js'
 import { readSQLiteNumber } from '../helpers.js'
 
@@ -33,7 +34,11 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 
 	/** Opens or creates the scratch SQLite tables backing streaming exact and MinHash deduplication. */
 	constructor(scratchDbPath: string) {
-		if (!isFoundryNonEmptyText(scratchDbPath)) {
+		if (
+			!isString(scratchDbPath) ||
+			scratchDbPath.trim().length === 0 ||
+			scratchDbPath.includes('\0')
+		) {
 			throw new FoundryError('Streaming dedup index requires a non-empty SQLite path.', {
 				code: 'CATALOG',
 			})

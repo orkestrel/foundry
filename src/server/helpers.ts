@@ -41,6 +41,7 @@ import type {
 import {
 	attempt,
 	isArray,
+	isObject,
 	isRecord,
 	isSafeInteger,
 	isString,
@@ -76,6 +77,7 @@ import {
 	createReadStream,
 	existsSync,
 	fstatSync,
+	fsyncSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -85,12 +87,12 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
+	statSync,
 	unlinkSync,
 	writeFileSync,
 	writeSync,
 } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve } from 'node:path'
-import { crc32 } from 'node:zlib'
+import { dirname, isAbsolute, relative, resolve, sep as pathSep } from 'node:path'
 import {
 	classifyTokenBucket,
 	computeCanonicalDigest,
@@ -103,11 +105,11 @@ import {
 	FoundryError,
 	isFoundryDigestString,
 	isFoundryError,
-	isFoundryNonEmptyText,
 	isLakeReleaseManifest,
 	isSafeRelativeManifestPath,
 	normalizeCanonicalText,
 	scanHygiene,
+	scrubFoundryPII,
 	stripLatexPreamble,
 } from '@src/core'
 import {
@@ -349,6 +351,7 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 		CREATE INDEX IF NOT EXISTS idx_records_shard ON records (shard, line_number, byte_offset);
 		CREATE INDEX IF NOT EXISTS idx_records_parent ON records (parent_sha256, chunk_index);
 		CREATE INDEX IF NOT EXISTS idx_records_seal ON records (seal_verified, seal_digest);
+		CREATE INDEX IF NOT EXISTS idx_sources_name_id ON sources (name, id);
 
 		CREATE VIEW IF NOT EXISTS trainable AS
 		SELECT r.*
@@ -852,6 +855,7 @@ export function foldSealTypography(text: string): string {
 			'',
 		)
 		.normalize('NFKC')
+		.replace(/\u0130|[iI]\u0307/gu, 'i')
 		.replace(/[\u2018\u2019\u02BC\u2032\uFF07]/gu, "'")
 		.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/gu, '-')
 }
@@ -1279,11 +1283,6 @@ export function verifySealVaultSchema(db: SQLiteDatabaseInterface): void {
 /** Builds a clean zeroed prefix Bloom filter buffer of size `DEFAULT_SEAL_BLOOM_BYTES`. */
 export function buildEmptySealBloom(): Uint8Array {
 	return new Uint8Array(DEFAULT_SEAL_BLOOM_BYTES)
-}
-
-/** Computes unsigned IEEE CRC-32 checksum over raw archive entry bytes. */
-export function computeArchiveCRC32(bytes: Uint8Array): number {
-	return crc32(bytes) >>> 0
 }
 
 /** Locates the ZIP End-of-Central-Directory signature inside a trailing file buffer. */
@@ -2536,18 +2535,23 @@ export function buildQuarantineRecord(
 	detail?: string,
 	format?: LakeSourceFormat,
 ): CatalogQuarantine {
-	const safeKey = isString(raw.key) && raw.key.trim().length > 0 ? raw.key : '<invalid-key>'
-	const safeSource =
+	const rawKey = isString(raw.key) && raw.key.trim().length > 0 ? raw.key : '<invalid-key>'
+	const safeKey =
+		rawKey === '<invalid-key>' ? rawKey : scrubFoundryPII(rawKey, { modality: 'tabular' }).text
+	const rawSource =
 		isRecord(raw.source) && isString(raw.source.name) && raw.source.name.trim().length > 0
 			? raw.source.name
 			: '<invalid-source>'
+	const safeSource = rawSource === '<invalid-source>' ? rawSource : scrubFoundryPII(rawSource).text
+	const safeDetail =
+		detail === undefined ? undefined : scrubFoundryPII(detail, { modality: 'tabular' }).text
 	return Object.freeze({
 		key: safeKey,
 		source: safeSource,
 		...(format === undefined ? {} : { format }),
 		stage,
 		reason,
-		...(detail === undefined ? {} : { detail }),
+		...(safeDetail === undefined ? {} : { detail: safeDetail }),
 		date,
 	})
 }
@@ -3330,7 +3334,14 @@ export function buildLakeRecleanDiff(params: {
 
 /** Acquires an exclusive process write lock file under `root` and returns an idempotent token-checked releaser. */
 export function acquireLakeWriteLock(root: string, owner: string): () => void {
-	if (!isFoundryNonEmptyText(root) || !isFoundryNonEmptyText(owner)) {
+	if (
+		!isString(root) ||
+		root.trim().length === 0 ||
+		root.includes('\0') ||
+		!isString(owner) ||
+		owner.trim().length === 0 ||
+		owner.includes('\0')
+	) {
 		throw new FoundryError('Foundry write lock requires non-empty root and owner labels.', {
 			code: 'ARGUMENT',
 		})
@@ -3345,27 +3356,80 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		pid: process.pid,
 		started: new Date().toISOString(),
 	})
-	const openOutcome = attempt(() => {
-		const fd = openSync(lockPath, 'wx')
-		try {
-			writeAllSync(fd, payload)
-		} finally {
-			closeSync(fd)
+	const stalePath = `${lockPath}.stale-${token.slice(0, 8)}`
+	for (let pass = 0; pass < 2; pass += 1) {
+		const openOutcome = attempt(() => {
+			const fd = openSync(lockPath, 'wx')
+			try {
+				writeAllSync(fd, payload)
+				fsyncSync(fd)
+			} finally {
+				closeSync(fd)
+			}
+		})
+		if (openOutcome.success) {
+			return () => {
+				if (!existsSync(lockPath)) return
+				const parsed = attempt(() => parseJSON(readFileSync(lockPath, 'utf8')))
+				if (parsed.success && isRecord(parsed.value) && parsed.value['token'] === token) {
+					rmSync(lockPath, { force: true })
+				}
+			}
 		}
-	})
-	if (!openOutcome.success) {
+		if (pass === 0 && existsSync(lockPath)) {
+			const existingRaw = attempt(() => readFileSync(lockPath, 'utf8'))
+			const parsedExisting = existingRaw.success
+				? attempt(() => parseJSON(existingRaw.value))
+				: undefined
+			const existingPid =
+				parsedExisting?.success === true &&
+				isRecord(parsedExisting.value) &&
+				isSafeInteger(parsedExisting.value['pid']) &&
+				parsedExisting.value['pid'] > 0
+					? parsedExisting.value['pid']
+					: undefined
+			if (existingPid !== undefined) {
+				const ping = attempt(() => process.kill(existingPid, 0))
+				const errCode =
+					!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
+				if (!ping.success && errCode === 'ESRCH') {
+					const renamed = attempt(() => {
+						renameSync(lockPath, stalePath)
+					})
+					if (renamed.success) {
+						const verified = attempt(() => parseJSON(readFileSync(stalePath, 'utf8')))
+						if (
+							verified.success &&
+							isRecord(verified.value) &&
+							verified.value['pid'] === existingPid
+						) {
+							rmSync(stalePath, { force: true })
+							continue
+						}
+					}
+				}
+			} else {
+				const statOutcome = attempt(() => statSync(lockPath))
+				if (statOutcome.success && Date.now() - statOutcome.value.mtimeMs > 5000) {
+					const renamed = attempt(() => {
+						renameSync(lockPath, stalePath)
+					})
+					if (renamed.success) {
+						rmSync(stalePath, { force: true })
+						continue
+					}
+				}
+			}
+		}
 		throw new FoundryError(
 			`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
 			{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
 		)
 	}
-	return () => {
-		if (!existsSync(lockPath)) return
-		const parsed = attempt(() => parseJSON(readFileSync(lockPath, 'utf8')))
-		if (parsed.success && isRecord(parsed.value) && parsed.value['token'] === token) {
-			rmSync(lockPath, { force: true })
-		}
-	}
+	throw new FoundryError(
+		`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+		{ code: 'CATALOG', context: { lock: lockPath } },
+	)
 }
 
 /** Recovers or cleans up an interrupted lake zone swap journal left under `root`. */
@@ -3386,37 +3450,94 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 				code: 'CATALOG',
 			})
 		}
+		const stagingRel = parsed['staging'].split(pathSep).join('/')
+		const backupRel = parsed['backup'].split(pathSep).join('/')
+		if (
+			parsed['staging'].trim() !== parsed['staging'] ||
+			parsed['backup'].trim() !== parsed['backup'] ||
+			isAbsolute(parsed['staging']) ||
+			isAbsolute(parsed['backup'])
+		) {
+			throw new FoundryError(`Swap journal paths must stay relative to "${rootDir}".`, {
+				code: 'CATALOG',
+			})
+		}
+		const stagingDir = resolveContainedReleasePath(rootDir, stagingRel)
+		resolveContainedReleasePath(rootDir, backupRel)
+		const sovereignRaw = parsed['sovereign']
+		if (
+			isString(sovereignRaw) &&
+			sovereignRaw.length > 0 &&
+			(isAbsolute(sovereignRaw) || sovereignRaw.trim() !== sovereignRaw)
+		) {
+			throw new FoundryError(`Swap journal sovereign path must stay relative to "${rootDir}".`, {
+				code: 'CATALOG',
+			})
+		}
+		const sovereignDir =
+			isString(sovereignRaw) && sovereignRaw.length > 0
+				? resolveContainedReleasePath(rootDir, sovereignRaw.split(pathSep).join('/'))
+				: undefined
+		const shardPaths: string[] = []
 		for (const shardItem of parsed['shards']) {
-			if (isString(shardItem) && existsSync(shardItem)) {
-				unlinkSync(shardItem)
+			if (!isString(shardItem) || shardItem.trim() !== shardItem || isAbsolute(shardItem)) {
+				throw new FoundryError(`Malformed shard entry in "${journalPath}".`, {
+					code: 'CATALOG',
+				})
 			}
+			shardPaths.push(resolveContainedReleasePath(rootDir, shardItem.split(pathSep).join('/')))
 		}
-		if (isString(parsed['sovereign']) && existsSync(parsed['sovereign'])) {
-			rmSync(parsed['sovereign'], { recursive: true, force: true })
-		}
+		const catalogEntries: Array<{
+			readonly liveBase: string
+			readonly backupBase: string
+			readonly existed: boolean
+		}> = []
 		for (const catItem of parsed['catalogs']) {
-			if (!isRecord(catItem) || !isString(catItem['live']) || !isString(catItem['backup'])) {
+			if (
+				!isRecord(catItem) ||
+				!isString(catItem['live']) ||
+				!isString(catItem['backup']) ||
+				catItem['live'].trim() !== catItem['live'] ||
+				catItem['backup'].trim() !== catItem['backup'] ||
+				isAbsolute(catItem['live']) ||
+				isAbsolute(catItem['backup'])
+			) {
 				throw new FoundryError(`Malformed catalog journal entry in "${journalPath}".`, {
 					code: 'CATALOG',
 				})
 			}
-			const liveBase = catItem['live']
-			const backupBase = catItem['backup']
-			const existed = catItem['existed'] === true
+			catalogEntries.push({
+				liveBase: resolveContainedReleasePath(rootDir, catItem['live'].split(pathSep).join('/')),
+				backupBase: resolveContainedReleasePath(
+					rootDir,
+					catItem['backup'].split(pathSep).join('/'),
+				),
+				existed: catItem['existed'] === true,
+			})
+		}
+		for (const shardPath of shardPaths) {
+			if (existsSync(shardPath)) {
+				unlinkSync(shardPath)
+			}
+		}
+		if (sovereignDir !== undefined && existsSync(sovereignDir)) {
+			rmSync(sovereignDir, { recursive: true, force: true })
+		}
+		for (const catEntry of catalogEntries) {
 			for (const suffix of ['', '-wal', '-shm']) {
-				const liveFile = `${liveBase}${suffix}`
-				const backupFile = `${backupBase}${suffix}`
+				const liveFile = `${catEntry.liveBase}${suffix}`
+				const backupFile = `${catEntry.backupBase}${suffix}`
 				if (existsSync(backupFile)) {
 					mkdirSync(dirname(liveFile), { recursive: true })
 					cpSync(backupFile, liveFile, { force: true })
-				} else if (!existed && existsSync(liveFile)) {
+				} else if (!catEntry.existed && existsSync(liveFile)) {
 					rmSync(liveFile, { force: true })
 				}
 			}
 		}
 		rmSync(journalPath, { force: true })
-		if (parsed['staging'].length > 0 && existsSync(parsed['staging'])) {
-			rmSync(parsed['staging'], { recursive: true, force: true })
+		if (existsSync(stagingDir)) {
+			rmSync(stagingDir, { recursive: true, force: true })
 		}
 		return true
 	} catch (error) {
@@ -3432,30 +3553,90 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 	const rootDir = resolve(plan.root)
 	mkdirSync(rootDir, { recursive: true })
+	const stagingRel = relative(rootDir, resolve(rootDir, plan.staging)).split(pathSep).join('/')
+	const backupRel = relative(rootDir, resolve(rootDir, plan.backup)).split(pathSep).join('/')
+	const containedStaging = resolveContainedReleasePath(rootDir, stagingRel)
+	const containedBackup = resolveContainedReleasePath(rootDir, backupRel)
+	const sovereignRel =
+		plan.sovereign === undefined
+			? undefined
+			: {
+					stage: relative(rootDir, resolve(rootDir, plan.sovereign.stage)).split(pathSep).join('/'),
+					live: relative(rootDir, resolve(rootDir, plan.sovereign.live)).split(pathSep).join('/'),
+				}
+	const containedSovereign =
+		sovereignRel === undefined
+			? undefined
+			: {
+					stage: resolveContainedReleasePath(rootDir, sovereignRel.stage),
+					live: resolveContainedReleasePath(rootDir, sovereignRel.live),
+					liveRel: sovereignRel.live,
+				}
 	const journalPath = resolve(rootDir, '.foundry-swap-journal.json')
 	const journalTmpPath = `${journalPath}.tmp-${randomUUID().slice(0, 8)}`
 	const zoneSpecs = [
 		...(plan.adapter === undefined ? [] : [{ prefix: 'adapter-lake.sqlite', ...plan.adapter }]),
 		...(plan.stress === undefined ? [] : [{ prefix: 'parser-stress.sqlite', ...plan.stress }]),
-	]
+	].map((spec) => {
+		const catStageRel = relative(rootDir, resolve(rootDir, spec.catalog.stage))
+			.split(pathSep)
+			.join('/')
+		const catLiveRel = relative(rootDir, resolve(rootDir, spec.catalog.live))
+			.split(pathSep)
+			.join('/')
+		const shardsInfo =
+			spec.shards === undefined
+				? undefined
+				: {
+						stage: resolveContainedReleasePath(
+							rootDir,
+							relative(rootDir, resolve(rootDir, spec.shards.stage)).split(pathSep).join('/'),
+						),
+						live: resolveContainedReleasePath(
+							rootDir,
+							relative(rootDir, resolve(rootDir, spec.shards.live)).split(pathSep).join('/'),
+						),
+						liveRel: relative(rootDir, resolve(rootDir, spec.shards.live)).split(pathSep).join('/'),
+						names: spec.shards.names,
+					}
+		return {
+			prefix: spec.prefix,
+			catalog: {
+				stage: resolveContainedReleasePath(rootDir, catStageRel),
+				live: resolveContainedReleasePath(rootDir, catLiveRel),
+				liveRel: catLiveRel,
+			},
+			...(shardsInfo === undefined ? {} : { shards: shardsInfo }),
+		}
+	})
 	const plannedShardTargets = zoneSpecs.flatMap((spec) =>
 		spec.shards === undefined
 			? []
-			: spec.shards.names.map((name) => resolve(spec.shards?.live ?? '', name)),
+			: spec.shards.names.map((name) => {
+					const rel = `${spec.shards?.liveRel ?? ''}/${name}`
+					resolveContainedReleasePath(rootDir, rel)
+					return rel
+				}),
 	)
 	const plannedCatalogs = zoneSpecs.map((spec) => ({
-		live: spec.catalog.live,
-		backup: resolve(plan.backup, spec.prefix),
+		live: spec.catalog.liveRel,
+		backup: `${backupRel}/${spec.prefix}`,
 		existed: existsSync(spec.catalog.live),
 	}))
 	const journalPayload = JSON.stringify({
-		staging: plan.staging,
-		backup: plan.backup,
+		staging: stagingRel,
+		backup: backupRel,
 		shards: plannedShardTargets,
 		catalogs: plannedCatalogs,
-		...(plan.sovereign === undefined ? {} : { sovereign: plan.sovereign.live }),
+		...(containedSovereign === undefined ? {} : { sovereign: containedSovereign.liveRel }),
 	})
-	writeFileSync(journalTmpPath, journalPayload, 'utf8')
+	const jFd = openSync(journalTmpPath, 'w')
+	try {
+		writeAllSync(jFd, journalPayload)
+		fsyncSync(jFd)
+	} finally {
+		closeSync(jFd)
+	}
 	renameSync(journalTmpPath, journalPath)
 
 	const rollbacks: Array<() => void> = []
@@ -3472,11 +3653,11 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 				}
 			}
 			mkdirSync(dirname(spec.catalog.live), { recursive: true })
-			mkdirSync(plan.backup, { recursive: true })
+			mkdirSync(containedBackup, { recursive: true })
 			for (const suffix of ['', '-wal', '-shm']) {
 				const liveFile = `${spec.catalog.live}${suffix}`
 				if (existsSync(liveFile)) {
-					const backupFile = resolve(plan.backup, `${spec.prefix}${suffix}`)
+					const backupFile = resolve(containedBackup, `${spec.prefix}${suffix}`)
 					renameSync(liveFile, backupFile)
 					rollbacks.push(() => {
 						if (existsSync(backupFile)) {
@@ -3493,10 +3674,10 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 			renameSync(spec.catalog.stage, spec.catalog.live)
 		}
 
-		if (plan.sovereign !== undefined) {
-			const liveSovDir = plan.sovereign.live
+		if (containedSovereign !== undefined) {
+			const liveSovDir = containedSovereign.live
 			mkdirSync(dirname(liveSovDir), { recursive: true })
-			renameSync(plan.sovereign.stage, liveSovDir)
+			renameSync(containedSovereign.stage, liveSovDir)
 			rollbacks.push(() => {
 				rmSync(liveSovDir, { recursive: true, force: true })
 			})
@@ -3515,11 +3696,11 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 		}
 		if (failures.length > 0) {
 			throw new FoundryError(
-				`Zone swap rollback incomplete; backups preserved in "${plan.staging}": ${failures.join('; ')}`,
+				`Zone swap rollback incomplete; backups preserved in "${containedStaging}": ${failures.join('; ')}`,
 				{
 					code: 'CATALOG',
 					cause: swapError,
-					context: { preserveTmpDir: true, backupDir: plan.staging },
+					context: { preserveTmpDir: true, backupDir: containedStaging },
 				},
 			)
 		}

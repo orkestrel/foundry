@@ -618,15 +618,134 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		})
 		metaCat.open()
 		const metaDocs = metaCat.query({})
-		expect(metaDocs[0]?.key).toBe('[EMAIL]')
+		expect(metaDocs[0]?.key).toMatch(/^\[EMAIL\]#[0-9a-f]{12}$/u)
 		expect(metaDocs[0]?.attribution).toContain('[EMAIL]')
 		expect(metaDocs[0]?.evidence).toContain('[EMAIL]')
 		expect(metaDocs[0]?.pii.replacements).toBeGreaterThanOrEqual(4)
 		metaCat.close()
 
+		// Full metadata + quarantine PII scrubbing, disambiguated PII keys, and 54-char release name
+		const fullMetaRoot = join(tmp.path, 'full-meta-pii-lake')
+		const maxRelease = `r${'a'.repeat(53)}`
+		const fullMetaRes = await pipeline.ingest({
+			release: maxRelease,
+			root: fullMetaRoot,
+			compress: false,
+			seal,
+			inputs: [
+				{
+					key: 'doc-alice@example.com',
+					source: {
+						name: 'Alice Corp alice@example.com',
+						locator: 'https://example.org/a',
+						publisher: 'Bob bob@example.org',
+						date: '2026-12-16',
+					},
+					format: 'text',
+					origin: 'human',
+					domain: 'ops@example.com',
+					subdomain: 'sub@example.com',
+					language: 'en-dev@example.com',
+					generator: 'gen@example.com',
+					licence: {
+						identifier: 'MIT',
+						evidence: 'MIT Licence',
+						attribution: 'Copyright 2026 Example Corp',
+						compilation: 'Curated by carol@example.org',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: 'Clean audited sovereign text without body secrets.',
+				},
+				{
+					key: 'doc-bob@example.com',
+					source: {
+						name: 'Alice Corp alice@example.com',
+						locator: 'https://example.org/a',
+						publisher: 'Bob bob@example.org',
+						date: '2026-12-16',
+					},
+					format: 'text',
+					origin: 'human',
+					domain: 'ops@example.com',
+					subdomain: 'sub@example.com',
+					language: 'en-dev@example.com',
+					generator: 'gen@example.com',
+					licence: {
+						identifier: 'MIT',
+						evidence: 'MIT Licence',
+						attribution: 'Copyright 2026 Example Corp',
+						compilation: 'Curated by carol@example.org',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: 'Second distinct sovereign document sharing identical email pattern key.',
+				},
+				{
+					key: 'quar-dave@example.com',
+					source: {
+						name: 'DaveSrc dave@example.org',
+						locator: '/tmp/zone2b-adapter/raw.txt',
+						date: '2026-12-16',
+					},
+					format: 'text',
+					origin: 'human',
+					licence: {
+						identifier: 'MIT',
+						evidence: 'MIT Licence',
+						attribution: 'Copyright 2026 DaveSrc',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: 'Blocked by forbidden locator path.',
+				},
+			],
+		})
+		expect(fullMetaRes.counts.sovereign).toBe(2)
+		expect(fullMetaRes.counts.duplicate).toBe(0)
+		expect(fullMetaRes.counts.seal).toBe(1)
+		const fullAttr = readFileSync(
+			join(fullMetaRoot, 'zone2a-sovereign', maxRelease, 'attribution.csv'),
+			'utf8',
+		)
+		for (const leakedEmail of ['alice@example.com', 'bob@example.org', 'carol@example.org']) {
+			expect(fullAttr).not.toContain(leakedEmail)
+		}
+		const fullSovCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(fullMetaRoot, 'zone2a-sovereign', maxRelease, 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		fullSovCat.open()
+		const fullDocs = fullSovCat.query({})
+		expect(fullDocs).toHaveLength(2)
+		expect(fullDocs[0]?.id).not.toBe(fullDocs[1]?.id)
+		for (const docItem of fullDocs) {
+			expect(docItem.taxonomy.domain).toBe('[EMAIL]')
+			expect(docItem.taxonomy.subdomain).toBe('[EMAIL]')
+			expect(docItem.taxonomy.generator).toBe('[EMAIL]')
+		}
+		fullSovCat.close()
+		const fullStressCat = new CatalogStore({
+			zone: 'stress',
+			path: join(fullMetaRoot, 'zone1-parser-stress', 'parser-stress.sqlite'),
+			readonly: true,
+		})
+		fullStressCat.open()
+		const fullStressEvents = fullStressCat.quarantines()
+		expect(fullStressEvents[0]?.key).not.toContain('dave@example.com')
+		expect(fullStressEvents[0]?.source).not.toContain('dave@example.org')
+		fullStressCat.close()
+
+		// Live PID write lock refuses concurrent access while dead-PID crash lock recovers automatically
 		writeFileSync(
 			join(piiMetaRoot, '.foundry-write.lock'),
-			JSON.stringify({ owner: 'other', token: 't', pid: 1, started: '2026-12-16T00:00:00.000Z' }),
+			JSON.stringify({
+				owner: 'other',
+				token: 't',
+				pid: process.pid,
+				started: '2026-12-16T00:00:00.000Z',
+			}),
 			'utf8',
 		)
 		await expect(
@@ -638,5 +757,28 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				inputs: [buildRawLakeInputFixture({ key: 'locked-1' })],
 			}),
 		).rejects.toThrow(/Concurrent Foundry write lock/i)
+		writeFileSync(
+			join(piiMetaRoot, '.foundry-write.lock'),
+			JSON.stringify({
+				owner: 'crashed',
+				token: 'dead',
+				pid: 2_147_483_640,
+				started: '2026-12-16T00:00:00.000Z',
+			}),
+			'utf8',
+		)
+		const recoveredIngest = await pipeline.ingest({
+			release: 'v-stale-recovered',
+			root: piiMetaRoot,
+			seal,
+			compress: false,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'recovered-1',
+					payload: 'Audited sovereign document recovering cleanly from a dead-PID crash lock.',
+				}),
+			],
+		})
+		expect(recoveredIngest.counts.sovereign).toBe(1)
 	})
 })

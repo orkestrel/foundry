@@ -11,11 +11,17 @@ import type {
 	LakeStructure,
 	LakeTokenBucket,
 } from '@src/core'
-import { isArray, isRecord, isSafeInteger, isString, parseJSON } from '@orkestrel/contract'
+import {
+	isArray,
+	isNonEmptyString,
+	isRecord,
+	isSafeInteger,
+	isString,
+	parseJSON,
+} from '@orkestrel/contract'
 import {
 	isFoundryDateString,
 	isFoundryDigestString,
-	isFoundryNonEmptyText,
 	isFoundryRevocation,
 	isFoundryTier,
 	isFoundryZone,
@@ -125,19 +131,19 @@ export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 		!isFoundryDigestString(record) ||
 		!isString(text) ||
 		text.length === 0 ||
-		!isFoundryNonEmptyText(source) ||
-		!isFoundryNonEmptyText(key) ||
-		!isFoundryNonEmptyText(domain) ||
-		!isFoundryNonEmptyText(category) ||
-		!isFoundryNonEmptyText(language) ||
+		!isNonEmptyString(source) ||
+		!isNonEmptyString(key) ||
+		!isNonEmptyString(domain) ||
+		!isNonEmptyString(category) ||
+		!isNonEmptyString(language) ||
 		modality === undefined ||
 		structure === undefined ||
 		format === undefined ||
 		origin === undefined ||
-		!isFoundryNonEmptyText(generator) ||
+		!isNonEmptyString(generator) ||
 		!isFoundryDateString(date) ||
-		!isFoundryNonEmptyText(licence) ||
-		!isFoundryNonEmptyText(evidence) ||
+		!isNonEmptyString(licence) ||
+		!isNonEmptyString(evidence) ||
 		(attribution !== undefined && !isString(attribution)) ||
 		!isFoundryDigestString(digest) ||
 		!isFoundryDigestString(content) ||
@@ -215,10 +221,10 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 		const parsedBytes =
 			isString(rawSize) && /^\d+$/u.test(rawSize) ? Number.parseInt(rawSize, 10) : rawSize
 		if (
-			!isFoundryNonEmptyText(id) ||
+			!isNonEmptyString(id) ||
 			id.trim() !== id ||
 			id.startsWith('-') ||
-			!isFoundryNonEmptyText(name) ||
+			!isNonEmptyString(name) ||
 			!isSafeInteger(parsedBytes) ||
 			parsedBytes < 0
 		) {

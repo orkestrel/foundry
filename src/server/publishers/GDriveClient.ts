@@ -9,6 +9,7 @@ import {
 	defaultOption,
 	isArray,
 	isRecord,
+	isString,
 	optionFaultToError,
 	parseJSON,
 	resolveOptions,
@@ -16,7 +17,7 @@ import {
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
 import {
 	computeFileDigestSync,
@@ -57,22 +58,33 @@ export class GDriveClient implements DriveClientInterface {
 
 	/** Creates nested Google Drive folders recursively and returns the leaf folder id. */
 	async mkdir(path: string): Promise<string> {
-		const segments = path.split('/').filter((seg) => seg.length > 0)
 		if (
-			segments.length === 0 ||
+			!isString(path) ||
+			path.trim().length === 0 ||
+			path.trim() !== path ||
 			path.includes('\\') ||
-			segments.some(
+			path.includes('\0')
+		) {
+			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
+		}
+		const rawSegments = path.split('/').filter((seg) => seg.length > 0)
+		if (
+			rawSegments.length === 0 ||
+			rawSegments.some(
 				(seg) =>
+					seg.trim().length === 0 ||
+					seg.trim() !== seg ||
 					seg === '.' ||
 					seg === '..' ||
 					seg.startsWith('-') ||
 					seg.includes(':') ||
-					seg.includes('\\'),
+					seg.includes('\\') ||
+					seg.includes('\0'),
 			)
 		) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
 		}
-		return await this.#ensureSegments(segments, 0, undefined)
+		return await this.#ensureSegments(rawSegments, 0, undefined)
 	}
 
 	async #ensureSegments(
@@ -106,7 +118,7 @@ export class GDriveClient implements DriveClientInterface {
 		})
 		const parsed = parseJSON(res.stdout)
 		const id =
-			isRecord(parsed) && isFoundryNonEmptyText(parsed['id'])
+			isRecord(parsed) && isString(parsed['id']) && parsed['id'].trim().length > 0
 				? this.#requireSafeDriveId(parsed['id'], 'folder')
 				: undefined
 		if (id === undefined) {
@@ -120,15 +132,26 @@ export class GDriveClient implements DriveClientInterface {
 	/** Uploads one local file into a target Drive folder and renames it when remote name differs. */
 	async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
 		const safeFolderId = this.#requireSafeDriveId(folderId, 'folder')
+		if (
+			!isString(localPath) ||
+			localPath.trim().length === 0 ||
+			localPath.trim() !== localPath ||
+			localPath.includes('\0')
+		) {
+			throw new FoundryError(`Invalid local upload file path "${localPath}".`, { code: 'PUBLISH' })
+		}
 		const full = resolve(localPath)
-		if (!existsSync(full)) {
-			throw new FoundryError(`Cannot upload missing file "${full}".`, { code: 'PUBLISH' })
+		if (!existsSync(full) || !statSync(full).isFile()) {
+			throw new FoundryError(`Cannot upload missing or non-file "${full}".`, { code: 'PUBLISH' })
 		}
 		if (
-			!isFoundryNonEmptyText(name) ||
+			!isString(name) ||
+			name.trim().length === 0 ||
+			name.trim() !== name ||
 			name.startsWith('-') ||
 			name.includes('/') ||
 			name.includes('\\') ||
+			name.includes('\0') ||
 			name === '.' ||
 			name === '..'
 		) {
@@ -142,13 +165,14 @@ export class GDriveClient implements DriveClientInterface {
 			limit: this.#limit,
 		})
 		const parsed = parseJSON(res.stdout)
-		if (!isRecord(parsed) || !isFoundryNonEmptyText(parsed['id'])) {
+		if (!isRecord(parsed) || !isString(parsed['id']) || parsed['id'].trim().length === 0) {
 			throw new FoundryError(`Unexpected gdrive upload response for "${full}".`, {
 				code: 'PUBLISH',
 			})
 		}
 		const fileId = this.#requireSafeDriveId(parsed['id'], 'file')
-		const uploadedName = isFoundryNonEmptyText(parsed['name']) ? parsed['name'] : basename(full)
+		const uploadedName =
+			isString(parsed['name']) && parsed['name'].length > 0 ? parsed['name'] : basename(full)
 		if (uploadedName !== name) {
 			await this.#runner('gdrive', ['mutate', 'rename', fileId, name, '--json'], {
 				timeout: this.#timeout,
@@ -222,7 +246,7 @@ export class GDriveClient implements DriveClientInterface {
 	}
 
 	#requireSafeDriveId(id: unknown, label: string): string {
-		if (!isFoundryNonEmptyText(id) || id.trim() !== id || id.startsWith('-')) {
+		if (!isString(id) || id.trim().length === 0 || id.trim() !== id || id.startsWith('-')) {
 			throw new FoundryError(`Invalid remote Drive ${label} identifier.`, { code: 'PUBLISH' })
 		}
 		return id
@@ -271,7 +295,8 @@ export class GDriveClient implements DriveClientInterface {
 				isRecord(entry) &&
 				entry['name'] === name &&
 				entry['mimeType'] === 'application/vnd.google-apps.folder' &&
-				isFoundryNonEmptyText(entry['id'])
+				isString(entry['id']) &&
+				entry['id'].trim().length > 0
 			) {
 				matches.push(this.#requireSafeDriveId(entry['id'], 'folder'))
 			}

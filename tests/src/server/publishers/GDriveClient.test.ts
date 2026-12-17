@@ -1,5 +1,5 @@
 import { createScratch } from '@orkestrel/test/server'
-import { statSync, truncateSync, writeFileSync } from 'node:fs'
+import { mkdirSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GDriveClient } from '@src/server'
@@ -146,6 +146,21 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 		)
 		await expect(badIdClient.upload(payloadFile, 'fld-ok', 'small.txt')).rejects.toThrow(
 			/Invalid remote Drive file identifier/i,
+		)
+
+		// Rejects whitespace, leading-hyphen with spaces, untrimmed names, and directory localPath
+		for (const badFolder of ['   ', ' -flag', 'foo/   /bar', ' leading']) {
+			await expect(noSizeClient.mkdir(badFolder)).rejects.toThrow(/Invalid remote Drive folder/i)
+		}
+		for (const badName of ['   ', ' -flag', 'manifest.json ', ' leading.txt']) {
+			await expect(noSizeClient.upload(payloadFile, 'fld-ok', badName)).rejects.toThrow(
+				/Invalid remote upload file name/i,
+			)
+		}
+		const subDir = join(scratch.path, 'folder-not-file')
+		mkdirSync(subDir, { recursive: true })
+		await expect(noSizeClient.upload(subDir, 'fld-ok', 'folder.txt')).rejects.toThrow(
+			/missing or non-file/i,
 		)
 	})
 })

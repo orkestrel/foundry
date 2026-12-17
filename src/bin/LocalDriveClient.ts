@@ -1,9 +1,10 @@
 import type { Digest } from '@orkestrel/infer'
 import type { DriveRemoteEntry } from '@src/server'
 import type { LocalDriveClientInterface, LocalDriveUpload } from './types.js'
+import { isString } from '@orkestrel/contract'
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { computeFileDigestSync, resolveContainedReleasePath } from '@src/server'
 
 /**
@@ -23,7 +24,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 
 	/** Initializes a contained local filesystem Drive mirror rooted at `rootDir`. */
 	constructor(rootDir: string) {
-		if (!isFoundryNonEmptyText(rootDir)) {
+		if (!isString(rootDir) || rootDir.trim().length === 0 || rootDir.includes('\0')) {
 			throw new FoundryError(`Invalid local Drive mirror root path "${rootDir}".`, {
 				code: 'PUBLISH',
 			})
@@ -44,7 +45,13 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 
 	/** Creates or resolves a folder directory relative to the local mirror root. */
 	async mkdir(folderPath: string): Promise<string> {
-		if (!isFoundryNonEmptyText(folderPath) || folderPath.includes('\\')) {
+		if (
+			!isString(folderPath) ||
+			folderPath.trim().length === 0 ||
+			folderPath.trim() !== folderPath ||
+			folderPath.includes('\\') ||
+			folderPath.includes('\0')
+		) {
 			throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
 				code: 'PUBLISH',
 			})
@@ -53,7 +60,16 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 		const relPath = cleanSegments.join('/')
 		if (
 			cleanSegments.length === 0 ||
-			cleanSegments.some((seg) => seg === '.' || seg === '..' || seg.includes(':'))
+			cleanSegments.some(
+				(seg) =>
+					seg.trim().length === 0 ||
+					seg.trim() !== seg ||
+					seg.startsWith('-') ||
+					seg === '.' ||
+					seg === '..' ||
+					seg.includes(':') ||
+					seg.includes('\0'),
+			)
 		) {
 			throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
 				code: 'PUBLISH',
@@ -68,19 +84,37 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 	/** Copies one local artifact into the mirrored folder and records upload order. */
 	async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
 		if (
-			!isFoundryNonEmptyText(name) ||
+			!isString(localPath) ||
+			localPath.trim().length === 0 ||
+			localPath.trim() !== localPath ||
+			localPath.includes('\0')
+		) {
+			throw new FoundryError(`Invalid local upload file path "${localPath}".`, { code: 'PUBLISH' })
+		}
+		const resolvedLocal = resolve(localPath)
+		if (!existsSync(resolvedLocal) || !statSync(resolvedLocal).isFile()) {
+			throw new FoundryError(`Cannot upload missing or non-file "${resolvedLocal}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		if (
+			!isString(name) ||
+			name.trim().length === 0 ||
+			name.trim() !== name ||
+			name.startsWith('-') ||
 			name.includes('/') ||
 			name.includes('\\') ||
+			name.includes(':') ||
+			name.includes('\0') ||
 			name === '.' ||
-			name === '..' ||
-			name.includes(':')
+			name === '..'
 		) {
 			throw new FoundryError(`Invalid upload artifact name "${name}".`, { code: 'PUBLISH' })
 		}
 		const targetDir = resolveContainedReleasePath(this.#base, folderId)
 		mkdirSync(targetDir, { recursive: true })
 		const targetFile = resolveContainedReleasePath(targetDir, name)
-		cpSync(resolve(localPath), targetFile, { force: true })
+		cpSync(resolvedLocal, targetFile, { force: true })
 		const bytes = statSync(targetFile).size
 		const id = `${folderId}/${name}`
 		this.#uploads = Object.freeze([

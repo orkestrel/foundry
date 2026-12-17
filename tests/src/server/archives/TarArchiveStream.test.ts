@@ -126,5 +126,56 @@ describe('TarArchiveStream incremental streaming TAR decoder', () => {
 		)
 		const mergedItems = await collect(createTarArchiveStream(mergedGlobalPath).iterate())
 		expect(mergedItems.map((item) => item.entry.path)).toStrictEqual(['global/hit.txt'])
+
+		// Global PAX size must not corrupt GNU 'L' longname metadata headers, and malformed PAX sizes fail closed
+		const longnameGlobalPath = join(tmp.path, 'pax-global-longname.tar.gz')
+		const paxGlobalSize = Buffer.from('10 size=4\n', 'utf8')
+		const paxGlobalSizePad = Buffer.alloc(512, 0)
+		paxGlobalSize.copy(paxGlobalSizePad, 0)
+		const longPath = Buffer.from('nested/longdir/item.txt\0', 'utf8')
+		const longPathPad = Buffer.alloc(512, 0)
+		longPath.copy(longPathPad, 0)
+		const targetBody = Buffer.from('hello', 'utf8')
+		const targetPad = Buffer.alloc(512, 0)
+		targetBody.copy(targetPad, 0)
+		writeFileSync(
+			longnameGlobalPath,
+			gzipSync(
+				Buffer.concat([
+					buildTarFrame('./PaxHeaders/global', paxGlobalSize, 'g', false),
+					paxGlobalSizePad,
+					buildTarFrame('././@LongLink', longPath, 'L', false),
+					longPathPad,
+					buildTarFrame('truncated.txt', targetBody, '0', false),
+					targetPad,
+					Buffer.alloc(1024, 0),
+				]),
+			),
+		)
+		const longItems = await collect(createTarArchiveStream(longnameGlobalPath).iterate())
+		expect(longItems.map((item) => item.entry.path)).toStrictEqual(['nested/longdir/item.txt'])
+		expect(Buffer.from(longItems[0]?.bytes ?? []).toString('utf8')).toBe('hell')
+
+		for (const badSizeAttr of ['11 size=-5\n', '12 size=abc\n']) {
+			const badPaxPath = join(tmp.path, `bad-pax-${badSizeAttr.length}.tar.gz`)
+			const paxRec = Buffer.from(badSizeAttr, 'utf8')
+			const paxPad = Buffer.alloc(512, 0)
+			paxRec.copy(paxPad, 0)
+			writeFileSync(
+				badPaxPath,
+				gzipSync(
+					Buffer.concat([
+						buildTarFrame('./PaxHeaders/entry', paxRec, 'x', false),
+						paxPad,
+						buildTarFrame('entry.txt', targetBody, '0', false),
+						targetPad,
+						Buffer.alloc(1024, 0),
+					]),
+				),
+			)
+			await expect(collect(createTarArchiveStream(badPaxPath).iterate())).rejects.toThrow(
+				/Malformed PAX size/i,
+			)
+		}
 	})
 })

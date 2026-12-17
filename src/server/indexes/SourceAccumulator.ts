@@ -2,9 +2,10 @@ import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { LakeSource } from '@src/core'
 import type { SourceAccumulatorInterface } from '../types.js'
+import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createHash } from 'node:crypto'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { readSQLiteNumber, readSQLiteString, rowToLakeSource } from '../helpers.js'
 
 /**
@@ -28,7 +29,11 @@ export class SourceAccumulator implements SourceAccumulatorInterface {
 
 	/** Opens or creates the scratch SQLite table tracking accumulated source digests. */
 	constructor(scratchDbPath: string) {
-		if (!isFoundryNonEmptyText(scratchDbPath)) {
+		if (
+			!isString(scratchDbPath) ||
+			scratchDbPath.trim().length === 0 ||
+			scratchDbPath.includes('\0')
+		) {
 			throw new FoundryError('Source accumulator requires a non-empty SQLite path.', {
 				code: 'CATALOG',
 			})

@@ -5,12 +5,13 @@ import {
 	attempt,
 	defaultOption,
 	isFiniteNumber,
+	isNonEmptyString,
 	isRecord,
 	isString,
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { FoundryError, isFoundryDigestString, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError, isFoundryDigestString } from '@src/core'
 import {
 	FOUNDRY_INTERPRET_CONFIG,
 	FOUNDRY_INTERPRET_COVERAGE,
@@ -34,7 +35,7 @@ export class InterpretScorer implements FoundryScorerInterface {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
-				version: defaultOption(isFoundryNonEmptyText, FOUNDRY_INTERPRET_VERSION),
+				version: defaultOption(isNonEmptyString, FOUNDRY_INTERPRET_VERSION),
 				config: defaultOption(isFoundryDigestString, FOUNDRY_INTERPRET_CONFIG),
 				coverage: defaultOption(isValidInterpretCoverage, FOUNDRY_INTERPRET_COVERAGE),
 				length: defaultOption(isValidInterpretLength, FOUNDRY_INTERPRET_LENGTH),

@@ -1,8 +1,9 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { PublishSeenIndexInterface } from '../types.js'
+import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { readSQLiteNumber } from '../helpers.js'
 
 /**
@@ -24,7 +25,11 @@ export class PublishSeenIndex implements PublishSeenIndexInterface {
 
 	/** Opens or creates the scratch SQLite tables tracking unique scanned release rows. */
 	constructor(scratchDbPath: string) {
-		if (!isFoundryNonEmptyText(scratchDbPath)) {
+		if (
+			!isString(scratchDbPath) ||
+			scratchDbPath.trim().length === 0 ||
+			scratchDbPath.includes('\0')
+		) {
 			throw new FoundryError('Publish seen index requires a non-empty SQLite path.', {
 				code: 'CATALOG',
 			})

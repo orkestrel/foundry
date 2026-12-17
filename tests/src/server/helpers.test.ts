@@ -215,7 +215,9 @@ describe('server helper utilities', () => {
 		disposers.push(() => outsideDir.destroy())
 		const outsideTarget = join(outsideDir.path, 'secret.txt')
 		writeFileSync(outsideTarget, 'secret')
-		verifySymlinkContainmentIfSupported(tmp.path, outsideTarget, resolveContainedReleasePath)
+		expect(
+			verifySymlinkContainmentIfSupported(tmp.path, outsideTarget, resolveContainedReleasePath),
+		).not.toBe('escaped')
 		expect(() => resolveContainedReleasePath(tmp.path, '../outside.txt')).toThrow(
 			/unsafe relative release path/i,
 		)
@@ -789,7 +791,7 @@ describe('server helper utilities', () => {
 		})
 		expect(readFileSync(liveStressCat, 'utf8')).toBe('new-cat')
 
-		// Interrupted journal recovery restores backup catalog and removes partial sovereign dir
+		// Interrupted journal recovery uses relative contained paths and refuses external escapes
 		const crashDir = join(swapRoot, 'zone2a-sovereign', 'v-crash')
 		mkdirSync(crashDir, { recursive: true })
 		writeFileSync(join(crashDir, 'partial.txt'), 'partial', 'utf8')
@@ -800,16 +802,60 @@ describe('server helper utilities', () => {
 		writeFileSync(
 			join(swapRoot, '.foundry-swap-journal.json'),
 			JSON.stringify({
-				staging: crashStage,
-				backup: crashStage,
+				staging: 'crash-stage',
+				backup: 'crash-stage',
 				shards: [],
-				sovereign: crashDir,
-				catalogs: [{ live: liveStressCat, backup: crashBackup, existed: true }],
+				sovereign: 'zone2a-sovereign/v-crash',
+				catalogs: [
+					{
+						live: 'zone1-parser-stress/parser-stress.sqlite',
+						backup: 'crash-stage/parser-stress.sqlite',
+						existed: true,
+					},
+				],
 			}),
 			'utf8',
 		)
 		expect(recoverLakeZoneSwapJournal(swapRoot)).toBe(true)
 		expect(readFileSync(liveStressCat, 'utf8')).toBe('recovered-cat')
 		expect(() => readFileSync(join(crashDir, 'partial.txt'))).toThrow(/ENOENT/i)
+
+		const outsideEscapeTarget = join(tmp.path, 'outside-do-not-delete.txt')
+		writeFileSync(outsideEscapeTarget, 'keep-me', 'utf8')
+		for (const escapedEntry of ['../outside-do-not-delete.txt', outsideEscapeTarget]) {
+			writeFileSync(
+				join(swapRoot, '.foundry-swap-journal.json'),
+				JSON.stringify({
+					staging: 'crash-stage',
+					backup: 'crash-stage',
+					shards: [escapedEntry],
+					catalogs: [],
+				}),
+				'utf8',
+			)
+			expect(() => recoverLakeZoneSwapJournal(swapRoot)).toThrow(
+				/Malformed shard entry|must stay relative|Refused unsafe relative/i,
+			)
+			expect(readFileSync(outsideEscapeTarget, 'utf8')).toBe('keep-me')
+		}
+
+		// Live PID write lock refuses concurrent access while dead-PID lock recovers automatically
+		const pidLockRoot = join(tmp.path, 'pid-lock-root')
+		mkdirSync(pidLockRoot, { recursive: true })
+		writeFileSync(
+			join(pidLockRoot, '.foundry-write.lock'),
+			JSON.stringify({ owner: 'live', token: 'tok-live', pid: process.pid }),
+			'utf8',
+		)
+		expect(() => acquireLakeWriteLock(pidLockRoot, 'caller')).toThrow(
+			/Concurrent Foundry write lock/i,
+		)
+		writeFileSync(
+			join(pidLockRoot, '.foundry-write.lock'),
+			JSON.stringify({ owner: 'dead', token: 'tok-dead', pid: 2_147_483_640 }),
+			'utf8',
+		)
+		const reclaimed = acquireLakeWriteLock(pidLockRoot, 'recoverer')
+		reclaimed()
 	})
 })

@@ -7,8 +7,9 @@ import type {
 	ArchiveStreamOptions,
 } from '../types.js'
 import {
+	defaultOption,
+	groupOption,
 	isSafeInteger,
-	optionalOption,
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
@@ -21,7 +22,7 @@ import {
 	DEFAULT_ARCHIVE_STREAM_CHUNK,
 } from '../constants.js'
 import { createTarByteQueue } from '../factories.js'
-import { isArchiveReaderLimits } from '../validators.js'
+import { isArchiveLimitCount, isArchiveRatioLimit } from '../validators.js'
 import { TarArchiveStream } from './TarArchiveStream.js'
 import { ZipArchiveStream } from './ZipArchiveStream.js'
 
@@ -39,7 +40,12 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
-				limits: optionalOption(isArchiveReaderLimits),
+				limits: groupOption({
+					entries: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRIES),
+					entry: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRY_BYTES),
+					total: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRY_BYTES * 8),
+					ratio: defaultOption(isArchiveRatioLimit, DEFAULT_ARCHIVE_RATIO_LIMIT),
+				}),
 			},
 			{
 				door: 'ArchiveReader',
@@ -50,10 +56,10 @@ export class ArchiveReader implements ArchiveReaderInterface {
 					}),
 			},
 		)
-		this.#maxEntries = resolved.limits?.entries ?? DEFAULT_ARCHIVE_ENTRIES
-		this.#maxEntryBytes = resolved.limits?.entry ?? DEFAULT_ARCHIVE_ENTRY_BYTES
-		this.#maxTotalBytes = resolved.limits?.total ?? DEFAULT_ARCHIVE_ENTRY_BYTES * 8
-		this.#maxRatio = resolved.limits?.ratio ?? DEFAULT_ARCHIVE_RATIO_LIMIT
+		this.#maxEntries = resolved.limits.entries
+		this.#maxEntryBytes = resolved.limits.entry
+		this.#maxTotalBytes = resolved.limits.total
+		this.#maxRatio = resolved.limits.ratio
 	}
 
 	/** Lists validated non-directory member entries inside a `.zip` or `.tar.gz`/`.tgz` archive in `O(1)` memory. */

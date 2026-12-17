@@ -10,6 +10,7 @@ import type {
 	RecleanScratchIndexInterface,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isBoolean,
 	isString,
@@ -226,6 +227,22 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 							matchesZoneReleaseShardName(name, 'stress', input.release),
 						)
 					: []
+				const diff = buildLakeRecleanDiff({
+					scanned: scratch.scanned,
+					retained: comparison.retained,
+					promoted: comparison.promoted,
+					updated: comparison.updated,
+					quarantined: ingestResult.counts.quarantined,
+					sealDropped: ingestResult.counts.seal,
+					duplicateDropped: ingestResult.counts.duplicate,
+					revokedDropped: scratch.revoked,
+					piiChanges: comparison.changes.pii,
+					tableChanges: comparison.changes.tables,
+					tokensBefore: scratch.tokens,
+					tokensAfter: versionedManifest.totals.tokens,
+				})
+
+				scratch.close()
 				commitLakeZoneSwap({
 					root: input.root,
 					staging: tmpDir,
@@ -254,24 +271,9 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 							}
 						: {}),
 				})
-
-				const diff = buildLakeRecleanDiff({
-					scanned: scratch.scanned,
-					retained: comparison.retained,
-					promoted: comparison.promoted,
-					updated: comparison.updated,
-					quarantined: ingestResult.counts.quarantined,
-					sealDropped: ingestResult.counts.seal,
-					duplicateDropped: ingestResult.counts.duplicate,
-					revokedDropped: scratch.revoked,
-					piiChanges: comparison.changes.pii,
-					tableChanges: comparison.changes.tables,
-					tokensBefore: scratch.tokens,
-					tokensAfter: versionedManifest.totals.tokens,
+				attempt(() => {
+					rmSync(tmpDir, { recursive: true, force: true })
 				})
-
-				scratch.close()
-				rmSync(tmpDir, { recursive: true, force: true })
 				return Object.freeze({
 					release: input.release,
 					manifest: versionedManifest,

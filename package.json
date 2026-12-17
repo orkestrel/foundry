@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/foundry",
-	"version": "0.1.0",
+	"version": "0.0.1",
 	"description": "Sovereign corpus curation, isolated multi-zone SQLite lake, and zero-leak release publisher for @orkestrel/train and @orkestrel/kiln.",
 	"keywords": [],
 	"homepage": "https://github.com/orkestrel/foundry#readme",

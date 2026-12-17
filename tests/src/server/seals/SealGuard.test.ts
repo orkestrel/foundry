@@ -208,6 +208,33 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => deletedRowGuard.snapshot()).toThrow(/integrity|digest|count/i)
 		expect(() => deletedRowGuard.guard(sealedPath)).toThrow(/integrity|digest|count/i)
 
+		// Failed #ensureCache() clears #key so subsequent calls cannot reuse stale key material
+		const failKeyPath = join(tmp.path, 'fail-cache.key')
+		const failDbPath = join(tmp.path, 'fail-cache.sqlite')
+		const prepGuard = new SealGuard({ database: failDbPath, key: failKeyPath, windows: [8] })
+		prepGuard.build({ sealed: [sealedPath], ledgers: [] })
+		prepGuard.close()
+		executeRawSQLite(failDbPath, 'DELETE FROM sealed_shingle_hmacs;')
+		const failReadGuard = new SealGuard({ database: failDbPath, key: failKeyPath, windows: [8] })
+		disposers.push(() => failReadGuard.close())
+		expect(() => failReadGuard.snapshot()).toThrow(/mismatch|incomplete/i)
+		rmSync(failKeyPath, { force: true })
+		expect(() => failReadGuard.snapshot()).toThrow(/Seal HMAC key missing/i)
+
+		// Failed build() also clears #key
+		const failBuildKey = join(tmp.path, 'fail-build.key')
+		const failBuildGuard = new SealGuard({
+			database: join(tmp.path, 'fail-build.sqlite'),
+			key: failBuildKey,
+			windows: [8],
+		})
+		disposers.push(() => failBuildGuard.close())
+		expect(() =>
+			failBuildGuard.build({ sealed: [join(tmp.path, 'does-not-exist.txt')], ledgers: [] }),
+		).toThrow(/Sealed file missing/i)
+		rmSync(failBuildKey, { force: true })
+		expect(() => failBuildGuard.snapshot()).toThrow(/Seal HMAC key missing|missing/i)
+
 		const dupDbPath = join(tmp.path, 'seal-dup.sqlite')
 		const dupGuard = new SealGuard({ database: dupDbPath, key: keyPath, windows: [8] })
 		disposers.push(() => dupGuard.close())
@@ -216,13 +243,36 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(dupGuard.snapshot().files).toBe(1)
 	})
 
-	it('enforces 0o600 permissions on pre-existing key files and checks realpathSync against restricted targets', () => {
+	it.skipIf(process.platform === 'win32')(
+		'enforces 0o600 permissions on pre-existing key files on POSIX hosts',
+		() => {
+			const tmp = createScratch({ prefix: 'foundry-seal-posix-' })
+			disposers.push(() => tmp.destroy())
+
+			const preexistingKey = join(tmp.path, 'preexisting.key')
+			writeFileSync(preexistingKey, randomBytes(32).toString('hex'), { mode: 0o644 })
+			chmodSync(preexistingKey, 0o644)
+			const sealedPath = join(tmp.path, 'sealed.txt')
+			writeFileSync(
+				sealedPath,
+				'Confidential benchmark verification sentence with nine distinct words.',
+				'utf8',
+			)
+			const guard = new SealGuard({
+				database: join(tmp.path, 'seal.sqlite'),
+				key: preexistingKey,
+				windows: [8],
+			})
+			disposers.push(() => guard.close())
+			guard.build({ sealed: [sealedPath], ledgers: [] })
+			expect(statSync(preexistingKey).mode & 0o777).toBe(0o600)
+		},
+	)
+
+	it('checks realpathSync against restricted targets and dangling symlink ancestors', () => {
 		const tmp = createScratch({ prefix: 'foundry-seal-perm-' })
 		disposers.push(() => tmp.destroy())
 
-		const preexistingKey = join(tmp.path, 'preexisting.key')
-		writeFileSync(preexistingKey, randomBytes(32).toString('hex'), { mode: 0o644 })
-		chmodSync(preexistingKey, 0o644)
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
 			sealedPath,
@@ -231,14 +281,11 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		)
 		const guard = new SealGuard({
 			database: join(tmp.path, 'seal.sqlite'),
-			key: preexistingKey,
+			key: join(tmp.path, 'perm.key'),
 			windows: [8],
 		})
 		disposers.push(() => guard.close())
 		guard.build({ sealed: [sealedPath], ledgers: [] })
-		const modeMatches =
-			process.platform === 'win32' || (statSync(preexistingKey).mode & 0o777) === 0o600
-		expect(modeMatches).toBe(true)
 
 		const realRestricted = join(tmp.path, 'zone2b-adapter')
 		mkdirSync(realRestricted, { recursive: true })
@@ -499,5 +546,29 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		).toBe(true)
 		expect(() => guard.guard('')).toThrow(/non-empty target path/i)
 		expect(() => guard.guard('   ')).toThrow(/non-empty target path/i)
+
+		// Turkish dotted capital 'İ' folds consistently across tickers, sealed corpus, and lowercase candidates
+		const turkishSealed = join(tmp.path, 'turkish-sealed.txt')
+		writeFileSync(
+			turkishSealed,
+			'Confidential memorandum regarding İzmir harbor logistics and shipping covenants.',
+			'utf8',
+		)
+		const shortSealed = join(tmp.path, 'short-phrase.txt')
+		writeFileSync(shortSealed, 'Project Phoenix', 'utf8')
+		const trGuard = new SealGuard({
+			database: join(tmp.path, 'seal-tr.sqlite'),
+			key: join(tmp.path, 'seal-tr.key'),
+			windows: [8],
+		})
+		disposers.push(() => trGuard.close())
+		trGuard.build({
+			sealed: [turkishSealed, shortSealed],
+			ledgers: [],
+			tickers: ['İZMİR', 'İSTANBUL CAPITAL CORP'],
+		})
+		expect(trGuard.scan('Shipping update discussing izmir port operations.').clean).toBe(false)
+		expect(trGuard.scan('Report on istanbul capital corp bond issuance.').clean).toBe(false)
+		expect(trGuard.scan('This mentions Project Phoenix in prose.').clean).toBe(false)
 	})
 })

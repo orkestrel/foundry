@@ -1,9 +1,15 @@
 import { createScratch } from '@orkestrel/test/server'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard } from '@src/server'
-import { buildRawLakeInputFixture, createCommitDriftSealGuard } from '../../../setupServer.js'
+import {
+	buildRawLakeInputFixture,
+	createCommitDriftSealGuard,
+	executeRawSQLite,
+	resignReleaseFixtures,
+} from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -339,5 +345,59 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 				ledgers: [retryLedger],
 			}),
 		).rejects.toThrow(/already exists/i)
+
+		// Reclean producing stress shards from flagged sovereign hygiene rows preserves live stress shards
+		const stressRoot = join(tmp.path, 'stress-reclean-lake')
+		await pipeline.ingest({
+			release: 'v1',
+			root: stressRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'flagged-1',
+					payload:
+						'Initial clean sovereign guide paragraph exceeding minimum token lengths cleanly.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'clean-1',
+					payload: 'Completely clean sovereign paragraph exceeding minimum token lengths.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+		const v1Dir = join(stressRoot, 'zone2a-sovereign', 'v1')
+		const v1Shard = join(v1Dir, 'shards', 'sovereign-v1-00000.jsonl')
+		const v1Lines = readFileSync(v1Shard, 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line))
+		const updatedV1Lines = v1Lines.map((row) => {
+			if (row.key !== 'flagged-1') return row
+			const flaggedText =
+				'Reviewed sovereign guide note <script>markup</script> with flagged HTML markup.'
+			const nextContent = createHash('sha256').update(flaggedText, 'utf8').digest('hex')
+			executeRawSQLite(
+				join(v1Dir, 'catalog', 'sovereign-lake.sqlite'),
+				`UPDATE records SET content_sha256 = '${nextContent}' WHERE id = '${String(row.record)}';`,
+			)
+			return { ...row, text: flaggedText, content: nextContent, characters: flaggedText.length }
+		})
+		writeFileSync(
+			v1Shard,
+			`${updatedV1Lines.map((row) => JSON.stringify(row)).join('\n')}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(v1Dir)
+
+		const recleanWithStress = await recleaner.reclean({
+			root: stressRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+		expect(recleanWithStress.release).toBe('v2')
+		const stressShardsDir = join(stressRoot, 'zone1-parser-stress', 'shards')
+		expect(readdirSync(stressShardsDir).some((name) => name.startsWith('stress-v2-'))).toBe(true)
 	})
 })

@@ -1,9 +1,9 @@
 import type { ShardSegmentInterface, ShardSegmentOptions } from '../types.js'
-import { optionFaultToError, requiredOption, resolveOptions } from '@orkestrel/contract'
+import { isString, optionFaultToError, requiredOption, resolveOptions } from '@orkestrel/contract'
 import { createHash } from 'node:crypto'
 import { closeSync, openSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { writeAllSync } from '../helpers.js'
 import { isSafeReleaseName, isShardIndex } from '../validators.js'
 
@@ -35,8 +35,15 @@ export class ShardSegment implements ShardSegmentInterface {
 		const resolved = resolveOptions(
 			options,
 			{
-				directory: requiredOption(isFoundryNonEmptyText),
-				prefix: requiredOption(isSafeReleaseName),
+				directory: requiredOption(
+					(value): value is string =>
+						isString(value) && value.trim().length > 0 && !value.includes('\0'),
+				),
+				prefix: requiredOption(
+					(value): value is string =>
+						isString(value) &&
+						isSafeReleaseName(value.replace(/^(?:sovereign|adapter|stress)-/u, '')),
+				),
 				index: requiredOption(isShardIndex),
 			},
 			{

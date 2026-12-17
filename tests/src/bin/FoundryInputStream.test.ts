@@ -25,6 +25,7 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 		disposers.push(() => tmp.destroy())
 
 		expect(() => new FoundryInputStream('')).toThrow(/non-empty path/i)
+		expect(() => new FoundryInputStream('   ')).toThrow(/non-empty path/i)
 		expect(() => createFoundryInputStream('a.jsonl', { chunk: 0 })).toThrow(/chunk/i)
 
 		const unsupported = join(tmp.path, 'bad.csv')

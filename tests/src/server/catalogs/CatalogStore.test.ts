@@ -141,6 +141,13 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 		expect(plan.join(' ')).toMatch(/idx_records_(?:sample|eligible_order)/i)
 		expect(plan.join(' ')).not.toMatch(/USE TEMP B-TREE/i)
 
+		const sourcesPlan = explainSQLiteQueryPlan(
+			sovereignPath,
+			'SELECT * FROM sources ORDER BY name ASC, id ASC',
+		)
+		expect(sourcesPlan.join(' ')).toMatch(/idx_sources_name_id/i)
+		expect(sourcesPlan.join(' ')).not.toMatch(/USE TEMP B-TREE/i)
+
 		catalog.compact()
 		catalog.close()
 

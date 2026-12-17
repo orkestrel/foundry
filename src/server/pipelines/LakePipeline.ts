@@ -34,7 +34,7 @@ import {
 import { parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { checkRowProvenance } from '@orkestrel/train'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, rmSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -575,36 +575,16 @@ export class LakePipeline implements LakePipelineInterface {
 						raw.licence.identifier.trim(),
 						raw.licence.evidence,
 					)
-					const keyPii = scrubFoundryPII(raw.key, { modality: 'tabular' })
-					const locatorPii = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
-					const evidencePii = scrubFoundryPII(normalizedEvidence, { modality: 'tabular' })
-					const attributionPii =
-						raw.licence.attribution === undefined
-							? undefined
-							: scrubFoundryPII(raw.licence.attribution, { modality: 'tabular' })
-					const metaPiiReplacements =
-						keyPii.replacements +
-						locatorPii.replacements +
-						evidencePii.replacements +
-						(attributionPii?.replacements ?? 0)
+					const { scrubbed: scrubbedRaw, replacements: metaPiiReplacements } =
+						this.#scrubRawMetadata(raw, normalizedEvidence)
 					if (metaPiiReplacements > 0) {
 						this.#bumpMetric(metricsDb, 'pii', metaPiiReplacements)
 					}
-					const scrubbedRaw: LakeRawInput = Object.freeze({
-						...raw,
-						key: keyPii.text,
-						source: Object.freeze({
-							...raw.source,
-							locator: locatorPii.text,
-						}),
-						licence: Object.freeze({
-							...raw.licence,
-							evidence: evidencePii.text,
-							...(attributionPii === undefined ? {} : { attribution: attributionPii.text }),
-						}),
-					})
 
-					if (raw.source.date !== undefined && !isFoundryDateString(raw.source.date)) {
+					if (
+						scrubbedRaw.source.date !== undefined &&
+						!isFoundryDateString(scrubbedRaw.source.date)
+					) {
 						this.#stageQuarantine(
 							metricsDb,
 							buildQuarantineRecord(
@@ -612,7 +592,7 @@ export class LakePipeline implements LakePipelineInterface {
 								'source',
 								'invalid_source_date',
 								nowIso,
-								raw.source.date,
+								scrubbedRaw.source.date,
 								extracted.format,
 							),
 							true,
@@ -663,7 +643,7 @@ export class LakePipeline implements LakePipelineInterface {
 						this.#stageQuarantine(
 							metricsDb,
 							buildQuarantineRecord(
-								raw,
+								scrubbedRaw,
 								'chunk',
 								'extract_empty',
 								nowIso,
@@ -682,7 +662,7 @@ export class LakePipeline implements LakePipelineInterface {
 							this.#stageQuarantine(
 								metricsDb,
 								buildQuarantineRecord(
-									raw,
+									scrubbedRaw,
 									'seal',
 									sealScan.match ?? 'seal_match',
 									nowIso,
@@ -699,7 +679,7 @@ export class LakePipeline implements LakePipelineInterface {
 							this.#stageQuarantine(
 								metricsDb,
 								buildQuarantineRecord(
-									raw,
+									scrubbedRaw,
 									'hygiene',
 									'hygiene_quarantined',
 									nowIso,
@@ -727,7 +707,12 @@ export class LakePipeline implements LakePipelineInterface {
 						const [chunkLayout] = parseLayoutProvenance(
 							extracted.format === 'code' ? chunk.text.slice(0, 8192) : chunk.text,
 						)
-						const signals = evaluateChunkSignals(raw, extracted.format, chunk.text, chunkLayout)
+						const signals = evaluateChunkSignals(
+							scrubbedRaw,
+							extracted.format,
+							chunk.text,
+							chunkLayout,
+						)
 						const assembled = await assembleChunkRecords({
 							raw: scrubbedRaw,
 							sourceRecord: sourceTemplate,
@@ -756,7 +741,7 @@ export class LakePipeline implements LakePipelineInterface {
 							this.#stageQuarantine(
 								metricsDb,
 								buildQuarantineRecord(
-									raw,
+									scrubbedRaw,
 									'provenance',
 									'provenance_refused',
 									nowIso,
@@ -945,6 +930,10 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 				input.seal.ledgers(input.ledgers, beforeLedgers)
 
+				for (const closeFn of [...closers].reverse()) {
+					attempt(closeFn)
+				}
+				closers.length = 0
 				const backupDir = resolve(tmpDir, 'swap-backups')
 				commitLakeZoneSwap({
 					root: input.root,
@@ -982,11 +971,12 @@ export class LakePipeline implements LakePipelineInterface {
 							}
 						: {}),
 				})
-				for (const closeFn of [...closers].reverse()) {
-					attempt(closeFn)
-				}
-				rmSync(sovereignStageDir, { recursive: true, force: true })
-				rmSync(tmpDir, { recursive: true, force: true })
+				attempt(() => {
+					rmSync(sovereignStageDir, { recursive: true, force: true })
+				})
+				attempt(() => {
+					rmSync(tmpDir, { recursive: true, force: true })
+				})
 				return Object.freeze({
 					release: input.release,
 					...(sovereignManifest === undefined ? {} : { sovereign: sovereignManifest }),
@@ -1294,6 +1284,63 @@ export class LakePipeline implements LakePipelineInterface {
 		})
 		writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
 		return manifest
+	}
+
+	#scrubRawMetadata(
+		raw: LakeRawInput,
+		normalizedEvidence: string,
+	): { readonly scrubbed: LakeRawInput; readonly replacements: number } {
+		const keyPii = scrubFoundryPII(raw.key, { modality: 'tabular' })
+		const disambiguatedKey =
+			keyPii.replacements > 0
+				? `${keyPii.text}#${createHash('sha256').update(raw.key, 'utf8').digest('hex').slice(0, 12)}`
+				: keyPii.text
+		const namePii = scrubFoundryPII(raw.source.name)
+		const locatorPii = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
+		const publisherPii =
+			raw.source.publisher === undefined ? undefined : scrubFoundryPII(raw.source.publisher)
+		const evidencePii = scrubFoundryPII(normalizedEvidence, { modality: 'tabular' })
+		const attributionPii =
+			raw.licence.attribution === undefined ? undefined : scrubFoundryPII(raw.licence.attribution)
+		const compilationPii =
+			raw.licence.compilation === undefined ? undefined : scrubFoundryPII(raw.licence.compilation)
+		const domainPii = raw.domain === undefined ? undefined : scrubFoundryPII(raw.domain)
+		const subdomainPii = raw.subdomain === undefined ? undefined : scrubFoundryPII(raw.subdomain)
+		const languagePii = raw.language === undefined ? undefined : scrubFoundryPII(raw.language)
+		const generatorPii = raw.generator === undefined ? undefined : scrubFoundryPII(raw.generator)
+		const replacements =
+			keyPii.replacements +
+			namePii.replacements +
+			locatorPii.replacements +
+			(publisherPii?.replacements ?? 0) +
+			evidencePii.replacements +
+			(attributionPii?.replacements ?? 0) +
+			(compilationPii?.replacements ?? 0) +
+			(domainPii?.replacements ?? 0) +
+			(subdomainPii?.replacements ?? 0) +
+			(languagePii?.replacements ?? 0) +
+			(generatorPii?.replacements ?? 0)
+		const scrubbed: LakeRawInput = Object.freeze({
+			...raw,
+			key: disambiguatedKey,
+			source: Object.freeze({
+				...raw.source,
+				name: namePii.text,
+				locator: locatorPii.text,
+				...(publisherPii === undefined ? {} : { publisher: publisherPii.text }),
+			}),
+			licence: Object.freeze({
+				...raw.licence,
+				evidence: evidencePii.text,
+				...(attributionPii === undefined ? {} : { attribution: attributionPii.text }),
+				...(compilationPii === undefined ? {} : { compilation: compilationPii.text }),
+			}),
+			...(domainPii === undefined ? {} : { domain: domainPii.text }),
+			...(subdomainPii === undefined ? {} : { subdomain: subdomainPii.text }),
+			...(languagePii === undefined ? {} : { language: languagePii.text }),
+			...(generatorPii === undefined ? {} : { generator: generatorPii.text }),
+		})
+		return { scrubbed, replacements }
 	}
 
 	#findMetadataSealMatch(seal: SealGuardInterface, raw: LakeRawInput): SealCheckResult | undefined {

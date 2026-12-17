@@ -1,10 +1,16 @@
 import type { LakeRawInput } from '@src/server'
 import type { FoundryInputStreamInterface, FoundryInputStreamOptions } from './types.js'
-import { attempt, defaultOption, optionFaultToError, resolveOptions } from '@orkestrel/contract'
+import {
+	attempt,
+	defaultOption,
+	isString,
+	optionFaultToError,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createNDJSONParser } from '@orkestrel/ndjson'
 import { createReadStream, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { createArchiveReader } from '@src/server'
 import { requireLakeRawInputRecord } from './helpers.js'
 import { isStreamChunkBytes } from './validators.js'
@@ -29,7 +35,7 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 
 	/** Creates a single-use streaming file input decoder for `path` with optional `chunk` sizing. */
 	constructor(path: string, options?: FoundryInputStreamOptions) {
-		if (!isFoundryNonEmptyText(path)) {
+		if (!isString(path) || path.trim().length === 0 || path.includes('\0')) {
 			throw new FoundryError('Foundry input stream requires a non-empty path.', {
 				code: 'ARCHIVE',
 			})

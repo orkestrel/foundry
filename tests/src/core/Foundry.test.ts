@@ -165,5 +165,23 @@ describe('Foundry', () => {
 		callerSpan[0] = 5
 		const admitted = await foundry.admit(rec2.id)
 		expect(admitted.tier).toBe('verified')
+
+		// Deep-freezes Foundry.policy without mutating caller policy, and freezes Foundry.score() outputs
+		const callerPolicy = buildFoundryPolicyFixture()
+		const isolatedFoundry = new Foundry({
+			policy: callerPolicy,
+			date: '2026-12-16',
+		})
+		expect(Object.isFrozen(callerPolicy)).toBe(false)
+		expect(Object.isFrozen(isolatedFoundry.policy)).toBe(true)
+		expect(Object.isFrozen(isolatedFoundry.policy.grades)).toBe(true)
+		expect(Object.isFrozen(isolatedFoundry.policy.grades[0])).toBe(true)
+		expect(Object.isFrozen(isolatedFoundry.policy.grades[0]?.bars)).toBe(true)
+		expect(Object.isFrozen(isolatedFoundry.policy.grades[0]?.share)).toBe(true)
+		await isolatedFoundry.add(rec2)
+		const scored = await isolatedFoundry.score(rec2.id)
+		expect(scored).toHaveLength(1)
+		expect(Object.isFrozen(scored[0]?.metrics)).toBe(true)
+		expect(Object.isFrozen(scored[0]?.findings)).toBe(true)
 	})
 })

@@ -76,7 +76,7 @@ export class Foundry implements FoundryInterface {
 			},
 		)
 		assertFoundryInterpretBars(resolved.policy)
-		this.policy = resolved.policy
+		this.policy = this.#freezePolicy(resolved.policy)
 		this.#date = resolved.date
 		this.#scorers = Object.freeze(
 			resolved.scorers.length > 0 ? [...resolved.scorers] : [new HygieneScorer()],
@@ -185,7 +185,7 @@ export class Foundry implements FoundryInterface {
 		const emitted: FoundryObservation[] = []
 		for (const scorer of this.#scorers) {
 			const res = await scorer.score(target)
-			const obs: FoundryObservation = Object.freeze({
+			const obs = freezeFoundryObservation({
 				record: id,
 				scorer: scorer.name,
 				version: scorer.version,
@@ -204,6 +204,38 @@ export class Foundry implements FoundryInterface {
 			emitted.push(obs)
 		}
 		return Object.freeze(emitted)
+	}
+
+	#freezePolicyBar(bar: FoundryPolicy['bars'][number]): FoundryPolicy['bars'][number] {
+		return Object.freeze({
+			scorer: bar.scorer,
+			version: bar.version,
+			config: bar.config,
+			metric: bar.metric,
+			...(bar.floor === undefined ? {} : { floor: bar.floor }),
+			...(bar.ceiling === undefined ? {} : { ceiling: bar.ceiling }),
+		})
+	}
+
+	#freezePolicy(policy: FoundryPolicy): FoundryPolicy {
+		const grades = Object.freeze(
+			policy.grades.map((grade) =>
+				Object.freeze({
+					tier: grade.tier,
+					origins: Object.freeze([...grade.origins]),
+					bars: Object.freeze(grade.bars.map((bar) => this.#freezePolicyBar(bar))),
+					share: Object.freeze([grade.share[0], grade.share[1]] as const),
+				}),
+			),
+		)
+		return Object.freeze({
+			name: policy.name,
+			version: policy.version,
+			track: policy.track,
+			scope: policy.scope,
+			bars: Object.freeze(policy.bars.map((bar) => this.#freezePolicyBar(bar))),
+			grades,
+		})
 	}
 
 	/** Evaluates and returns deterministic admission for stored record `id`. */

@@ -44,6 +44,7 @@ import {
 	defaultOption,
 	isArray,
 	isFiniteNumber,
+	isNonEmptyString,
 	isRecord,
 	isSafeInteger,
 	isString,
@@ -86,7 +87,7 @@ import {
 	FOUNDRY_ZERO_DIGEST,
 } from './constants.js'
 import { FoundryError, isFoundryError } from './errors.js'
-import { isFoundryDigestString, isFoundryNonEmptyText, isLakeSourceFormat } from './validators.js'
+import { isFoundryDigestString, isLakeSourceFormat } from './validators.js'
 
 /** Computes the canonical SHA-256 hex digest of any JSON-canonicalizable Foundry payload. */
 export async function computeCanonicalDigest(payload: unknown): Promise<Digest> {
@@ -245,7 +246,7 @@ export function resolveFoundryScorerOptions(
 	return resolveOptions(
 		options === undefined ? {} : options,
 		{
-			version: defaultOption(isFoundryNonEmptyText, fallbackVersion),
+			version: defaultOption(isNonEmptyString, fallbackVersion),
 			config: defaultOption(isFoundryDigestString, fallbackConfig),
 		},
 		{

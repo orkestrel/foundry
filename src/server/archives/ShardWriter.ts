@@ -10,6 +10,7 @@ import {
 	defaultOption,
 	isBoolean,
 	isFunction,
+	isString,
 	optionFaultToError,
 	optionalOption,
 	requiredOption,
@@ -30,12 +31,7 @@ import { resolve } from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { constants as zlibConstants, createZstdCompress } from 'node:zlib'
-import {
-	FOUNDRY_SHARD_RAW_BYTES,
-	FoundryError,
-	isFoundryNonEmptyText,
-	isFoundryZone,
-} from '@src/core'
+import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryZone } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
 import { isSafeReleaseName, isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardSegment } from './ShardSegment.js'
@@ -76,10 +72,17 @@ export class ShardWriter implements ShardWriterInterface {
 		const resolved = resolveOptions(
 			options,
 			{
-				directory: requiredOption(isFoundryNonEmptyText),
+				directory: requiredOption(
+					(value): value is string =>
+						isString(value) && value.trim().length > 0 && !value.includes('\0'),
+				),
 				release: requiredOption(isSafeReleaseName),
 				zone: requiredOption(isFoundryZone),
-				prefix: optionalOption(isSafeReleaseName),
+				prefix: optionalOption(
+					(value): value is string =>
+						isString(value) &&
+						isSafeReleaseName(value.replace(/^(?:sovereign|adapter|stress)-/u, '')),
+				),
 				limit: defaultOption(isShardLimit, FOUNDRY_SHARD_RAW_BYTES),
 				compress: defaultOption(isBoolean, true),
 				level: defaultOption(isZstdLevel, DEFAULT_ZSTD_LEVEL),

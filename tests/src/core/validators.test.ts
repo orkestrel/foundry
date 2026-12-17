@@ -10,7 +10,6 @@ import {
 	isFoundryFormat,
 	isFoundryHygiene,
 	isFoundryManifest,
-	isFoundryNonEmptyText,
 	isFoundryObservation,
 	isFoundryOperation,
 	isFoundryOrigin,
@@ -76,15 +75,13 @@ describe('foundry core validators', () => {
 		expect(isLakeTokenBucket('xl')).toBe(true)
 	})
 
-	it('validates digests, calendar dates, and non-empty text strings', () => {
+	it('validates digests and calendar dates', () => {
 		expect(isFoundryDigestString('0'.repeat(64))).toBe(true)
 		expect(isFoundryDigestString('0'.repeat(63))).toBe(false)
 		expect(isFoundryDateString('2026-12-16')).toBe(true)
 		expect(isFoundryDateString('2024-02-29')).toBe(true)
 		expect(isFoundryDateString('2026-02-31')).toBe(false)
 		expect(isFoundryDateString('2025-02-29')).toBe(false)
-		expect(isFoundryNonEmptyText('ok')).toBe(true)
-		expect(isFoundryNonEmptyText('')).toBe(false)
 	})
 
 	it('validates safe relative manifest paths and rejects unsafe variants', () => {

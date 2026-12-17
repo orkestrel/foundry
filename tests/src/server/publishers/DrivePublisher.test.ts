@@ -557,5 +557,69 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		).rejects.toThrow(/Local manifest\.json changed/i)
 		expect(uploadedNames).not.toContain('manifest.json')
 		writeFileSync(manifestPath, origManifest, 'utf8')
+
+		// Pre-upload local shard tamper is caught before uploading that shard
+		const shardTamperBase = createStubDriveClient()
+		const shardUploadedNames: string[] = []
+		const origShardBytes = readFileSync(shardFilePath, 'utf8')
+		await expect(
+			new DrivePublisher({
+				client: {
+					...shardTamperBase,
+					mkdir: shardTamperBase.mkdir.bind(shardTamperBase),
+					list: shardTamperBase.list.bind(shardTamperBase),
+					read: shardTamperBase.read.bind(shardTamperBase),
+					digest: shardTamperBase.digest.bind(shardTamperBase),
+					async upload(localPath: string, folderId: string, name: string) {
+						shardUploadedNames.push(name)
+						const res = await shardTamperBase.upload(localPath, folderId, name)
+						if (name === 'SHA256SUMS') {
+							writeFileSync(shardFilePath, `${origShardBytes}\n`, 'utf8')
+						}
+						return res
+					},
+				},
+			}).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+			}),
+		).rejects.toThrow(/changed between Gate 2 validation and Gate 4 upload/i)
+		expect(shardUploadedNames).toStrictEqual(['SHA256SUMS'])
+		writeFileSync(shardFilePath, origShardBytes, 'utf8')
+		resignReleaseFixtures(releaseDir)
+
+		// Gate 3 rejects unscrubbed PII in catalog sources even when attribution.csv and SHA256SUMS match
+		executeRawSQLite(
+			catalogDbPath,
+			"UPDATE sources SET publisher = 'Contact admin@example.com' WHERE 1 = 1;",
+		)
+		resignReleaseFixtures(releaseDir)
+		await expect(
+			new DrivePublisher({ client: createStubDriveClient() }).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+				dry: true,
+			}),
+		).rejects.toThrow(/Unscrubbed PII detected in catalog source/i)
+
+		// Gate 3 rejects catalog sources -> attribution.csv mismatch even on resigned harmless CSV
+		const attrFilePath = join(releaseDir, 'attribution.csv')
+		const origAttrCsv = readFileSync(attrFilePath, 'utf8')
+		executeRawSQLite(
+			catalogDbPath,
+			"UPDATE sources SET publisher = 'Different Publisher Inc' WHERE 1 = 1;",
+		)
+		resignReleaseFixtures(releaseDir)
+		await expect(
+			new DrivePublisher({ client: createStubDriveClient() }).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+				dry: true,
+			}),
+		).rejects.toThrow(/attribution\.csv does not match catalog sources table/i)
+		writeFileSync(attrFilePath, origAttrCsv, 'utf8')
 	})
 })

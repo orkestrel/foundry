@@ -7,8 +7,9 @@ import type {
 	RecleanScratchIndexInterface,
 	RecleanScratchSummary,
 } from '../types.js'
+import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { readSQLiteNumber, readSQLiteString, requireCatalogField } from '../helpers.js'
 import { parseLakeLicenceProof, parseLakeSourceFormatValue } from '../parsers.js'
 
@@ -37,7 +38,11 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 
 	/** Opens or creates the scratch SQLite tables backing immutable release recleaning. */
 	constructor(scratchDbPath: string) {
-		if (!isFoundryNonEmptyText(scratchDbPath)) {
+		if (
+			!isString(scratchDbPath) ||
+			scratchDbPath.trim().length === 0 ||
+			scratchDbPath.includes('\0')
+		) {
 			throw new FoundryError('Reclean scratch index requires a non-empty SQLite path.', {
 				code: 'CATALOG',
 			})

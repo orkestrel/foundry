@@ -728,18 +728,18 @@ export function verifySymlinkContainmentIfSupported(
 	baseDir: string,
 	outsideTarget: string,
 	checkContained: (base: string, rel: string) => string,
-): boolean {
+): 'unsupported' | 'blocked' | 'escaped' {
 	const linkPath = join(baseDir, 'escape-symlink.txt')
 	try {
 		symlinkSync(outsideTarget, linkPath)
 	} catch {
-		return false
+		return 'unsupported'
 	}
 	try {
 		checkContained(baseDir, 'escape-symlink.txt')
-		return false
+		return 'escaped'
 	} catch {
-		return true
+		return 'blocked'
 	}
 }
 

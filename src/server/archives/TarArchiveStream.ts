@@ -10,18 +10,21 @@ import type {
 } from '../types.js'
 import {
 	attempt,
+	defaultOption,
+	groupOption,
+	isSafeInteger,
+	isString,
 	optionalOption,
 	optionFaultToError,
 	resolveOptions,
 	settle,
-	isSafeInteger,
 } from '@orkestrel/contract'
 import { createReadStream, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
-import { FoundryError, isFoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError, isFoundryError } from '@src/core'
 import {
 	DEFAULT_ARCHIVE_ENTRIES,
 	DEFAULT_ARCHIVE_ENTRY_BYTES,
@@ -31,7 +34,12 @@ import {
 	TAR_BLOCK_BYTES,
 } from '../constants.js'
 import { parsePAXHeaderRecords, parseTarHeaderBlock } from '../parsers.js'
-import { isArchiveReaderLimits, isSafeArchiveMember, isTarByteQueue } from '../validators.js'
+import {
+	isArchiveLimitCount,
+	isArchiveRatioLimit,
+	isSafeArchiveMember,
+	isTarByteQueue,
+} from '../validators.js'
 import { TarByteQueue } from './TarByteQueue.js'
 
 /**
@@ -69,7 +77,7 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 
 	/** Creates a single-use TAR archive stream bound to `archivePath` and validated limits. */
 	constructor(archivePath: string, options?: TarArchiveStreamOptions) {
-		if (!isFoundryNonEmptyText(archivePath)) {
+		if (!isString(archivePath) || archivePath.trim().length === 0 || archivePath.includes('\0')) {
 			throw new FoundryError('TAR archive stream requires a non-empty archive path.', {
 				code: 'ARCHIVE',
 			})
@@ -77,7 +85,12 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
-				limits: optionalOption(isArchiveReaderLimits),
+				limits: groupOption({
+					entries: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRIES),
+					entry: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRY_BYTES),
+					total: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRY_BYTES * 8),
+					ratio: defaultOption(isArchiveRatioLimit, DEFAULT_ARCHIVE_RATIO_LIMIT),
+				}),
 				queue: optionalOption(isTarByteQueue),
 			},
 			{
@@ -91,10 +104,10 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 		)
 		this.#path = resolve(archivePath)
 		this.#queue = resolved.queue ?? new TarByteQueue()
-		this.#maxEntries = resolved.limits?.entries ?? DEFAULT_ARCHIVE_ENTRIES
-		this.#maxEntryBytes = resolved.limits?.entry ?? DEFAULT_ARCHIVE_ENTRY_BYTES
-		this.#maxTotalBytes = resolved.limits?.total ?? DEFAULT_ARCHIVE_ENTRY_BYTES * 8
-		this.#maxRatio = resolved.limits?.ratio ?? DEFAULT_ARCHIVE_RATIO_LIMIT
+		this.#maxEntries = resolved.limits.entries
+		this.#maxEntryBytes = resolved.limits.entry
+		this.#maxTotalBytes = resolved.limits.total
+		this.#maxRatio = resolved.limits.ratio
 	}
 
 	/** Iterates decoded TAR archive entries with full regular-file payloads bounded by `limits.entry`. */
@@ -196,16 +209,22 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 								code: 'ARCHIVE',
 							})
 						}
-						const paxSizeRaw = this.#nextPax?.get('size') ?? this.#globalPax?.get('size')
-						const resolvedSize =
-							paxSizeRaw !== undefined && /^\d+$/u.test(paxSizeRaw)
-								? Number.parseInt(paxSizeRaw, 10)
-								: parsed.size
 						const isMetadata =
 							parsed.category === 'x' ||
 							parsed.category === 'g' ||
 							parsed.category === 'L' ||
 							parsed.category === 'K'
+						const paxSizeRaw = isMetadata
+							? undefined
+							: (this.#nextPax?.get('size') ?? this.#globalPax?.get('size'))
+						if (paxSizeRaw !== undefined && !/^\d+$/u.test(paxSizeRaw)) {
+							throw new FoundryError(
+								`Malformed PAX size "${paxSizeRaw}" on tar entry "${parsed.name}".`,
+								{ code: 'ARCHIVE' },
+							)
+						}
+						const resolvedSize =
+							paxSizeRaw !== undefined ? Number.parseInt(paxSizeRaw, 10) : parsed.size
 						const sizeCap = isMetadata
 							? Math.min(this.#maxEntryBytes, DEFAULT_TAR_METADATA_BYTES)
 							: this.#maxEntryBytes

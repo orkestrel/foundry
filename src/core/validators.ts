@@ -20,6 +20,7 @@ import {
 	isArray,
 	isFiniteNumber,
 	isFunction,
+	isNonEmptyString,
 	isObject,
 	isRecord,
 	isSafeInteger,
@@ -65,11 +66,6 @@ export function isFoundryDigestString(value: unknown): value is string {
 /** Checks whether a value is a calendar-valid `YYYY-MM-DD` Foundry date string. */
 export function isFoundryDateString(value: unknown): value is string {
 	return isString(value) && matchesCalendarDate(value)
-}
-
-/** Checks whether a value is a non-empty string. */
-export function isFoundryNonEmptyText(value: unknown): value is string {
-	return isString(value) && value.length > 0
 }
 
 /** Checks whether a value is a safe relative manifest path without traversal segments, leading slashes, backslashes, or drive letters. */
@@ -120,8 +116,8 @@ export function isFoundryScorer(value: unknown): value is FoundryScorerInterface
 	return holds(
 		() =>
 			isObject(value) &&
-			isFoundryNonEmptyText(Reflect.get(value, 'name')) &&
-			isFoundryNonEmptyText(Reflect.get(value, 'version')) &&
+			isNonEmptyString(Reflect.get(value, 'name')) &&
+			isNonEmptyString(Reflect.get(value, 'version')) &&
 			isFoundryDigestString(Reflect.get(value, 'config')) &&
 			isFunction(Reflect.get(value, 'score')),
 	)
@@ -237,7 +233,7 @@ export function isLakeFeedRow(value: unknown): value is LakeFeedRow {
 	return holds(
 		() =>
 			isRecord(value) &&
-			isFoundryNonEmptyText(value['text']) &&
+			isNonEmptyString(value['text']) &&
 			isString(value['group']) &&
 			isFoundryDigestString(value['record']) &&
 			isFoundryDigestString(value['seal']) &&
@@ -284,7 +280,7 @@ export function isFoundryManifest(value: unknown): value is FoundryManifest {
 		}
 		for (const overlap of overlaps) {
 			if (!isRecord(overlap)) return false
-			if (!isFoundryNonEmptyText(overlap['split'])) return false
+			if (!isNonEmptyString(overlap['split'])) return false
 			const exact = overlap['exact']
 			if (!isSafeInteger(exact) || exact < 0) return false
 			const windows = overlap['windows']

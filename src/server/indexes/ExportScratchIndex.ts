@@ -1,8 +1,9 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { ExportScratchIndexInterface } from '../types.js'
+import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError } from '@src/core'
 import { readSQLiteNumber, readSQLiteString } from '../helpers.js'
 
 /**
@@ -33,7 +34,11 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 
 	/** Opens or creates the scratch SQLite tables backing ranked export selection. */
 	constructor(scratchDbPath: string) {
-		if (!isFoundryNonEmptyText(scratchDbPath)) {
+		if (
+			!isString(scratchDbPath) ||
+			scratchDbPath.trim().length === 0 ||
+			scratchDbPath.includes('\0')
+		) {
 			throw new FoundryError('Export scratch index requires a non-empty SQLite path.', {
 				code: 'CATALOG',
 			})
@@ -60,6 +65,7 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 				content_sha256 TEXT NOT NULL,
 				licence TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
+			CREATE INDEX IF NOT EXISTS idx_selected_docs_shard ON selected_docs (shard);
 			CREATE TABLE IF NOT EXISTS budget_state (
 				id INTEGER PRIMARY KEY CHECK (id = 1),
 				rows INTEGER NOT NULL,

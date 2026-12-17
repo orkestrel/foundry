@@ -1,20 +1,28 @@
 import type { FoundryErrorCode } from '@src/core'
+import type { Digest } from '@orkestrel/infer'
+import type { LakeReleaseManifest } from '@src/core'
 import type {
+	CatalogStoreInterface,
 	DriveClientInterface,
 	DrivePublisherInterface,
 	DrivePublisherOptions,
 	DrivePublishInput,
 	DrivePublishResult,
+	SealGuardInterface,
 } from '../types.js'
 import {
 	attempt,
+	isArray,
 	isBoolean,
+	isRecord,
 	isString,
 	lazyOption,
 	optionFaultToError,
+	parseJSON,
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
+import { createCSVWriter } from '@orkestrel/csv'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { checkRowProvenance } from '@orkestrel/train'
 import { createHash } from 'node:crypto'
@@ -26,7 +34,9 @@ import {
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
 	isFoundryError,
+	isLakeReleaseManifest,
 	isSafeRelativeManifestPath,
+	scrubFoundryPII,
 } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
@@ -35,7 +45,6 @@ import { createPublishSeenIndex } from '../factories.js'
 import {
 	buildLakeFeedRow,
 	computeFileDigestSync,
-	readReleaseManifestFile,
 	readSQLiteNumber,
 	resolveContainedReleasePath,
 	resolveZonePaths,
@@ -133,7 +142,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		})
 
 		// Gate 2: Manifest, sovereign zone, licence allowlist, SHA256SUMS, and catalog consistency
-		const manifestOutcome = attempt(() => readReleaseManifestFile(releaseDir))
+		const manifestOutcome = attempt(() => this.#readManifestAtomic(releaseDir, input.seal))
 		if (!manifestOutcome.success) {
 			if (isFoundryError(manifestOutcome.error)) {
 				const reason = manifestOutcome.error.context?.['reason']
@@ -151,7 +160,13 @@ export class DrivePublisher implements DrivePublisherInterface {
 			}
 			throw this.#wrapGateError('digest', 'PUBLISH', manifestOutcome.error)
 		}
-		const manifest = manifestOutcome.value
+		const {
+			manifest,
+			manifestFile,
+			manifestText,
+			digest: expectedManifestDigest,
+			bytes: manifestBytes,
+		} = manifestOutcome.value
 		if (manifest.release !== input.release) {
 			throw new FoundryError(
 				`Manifest release "${manifest.release}" does not match requested "${input.release}".`,
@@ -180,12 +195,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 			verifyReleaseManifestChecksums(releaseDir, manifest)
 		})
 
-		const manifestFile = this.#executeGate('seal', 'PUBLISH', () =>
-			resolveContainedReleasePath(releaseDir, 'manifest.json'),
-		)
-		const expectedManifestDigest = this.#executeGate('digest', 'PUBLISH', () =>
-			computeFileDigestSync(manifestFile),
-		)
 		const sumsFile = this.#executeGate('seal', 'PUBLISH', () =>
 			resolveContainedReleasePath(releaseDir, manifest.sums),
 		)
@@ -200,6 +209,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 			verifyReleaseSumsLedger(releaseDir, manifest),
 		)
 		const localSumsContent = sumsLedger.content
+		const actualSumsDigest = this.#executeGate('digest', 'DIGEST', () =>
+			createHash('sha256').update(localSumsContent, 'utf8').digest('hex'),
+		)
 		const actualAttrDigest = sumsLedger.attribution
 
 		this.#executeGate('seal', 'SEAL', () => {
@@ -299,24 +311,28 @@ export class DrivePublisher implements DrivePublisherInterface {
 			}
 
 			// Gate 3: Full metadata scan, provenance check, and 1:1 shard-to-catalog seal verification
-			for (const file of [manifestFile, sumsFile]) {
-				if (!existsSync(file)) {
-					throw new FoundryError(`Missing release metadata artifact "${file}".`, {
-						code: 'PUBLISH',
-						context: { gate: 'digest' },
-					})
-				}
-				this.#executeGate('seal', 'SEAL', () => {
-					input.seal.guard(file)
+			const manifestScan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(manifestText))
+			if (!manifestScan.clean) {
+				throw new FoundryError(
+					`Sealed exclusion matched in release artifact "${basename(manifestFile)}".`,
+					{ code: 'SEAL', context: { gate: 'provenance', match: manifestScan.match } },
+				)
+			}
+			if (!existsSync(sumsFile)) {
+				throw new FoundryError(`Missing release metadata artifact "${sumsFile}".`, {
+					code: 'PUBLISH',
+					context: { gate: 'digest' },
 				})
-				const fileContent = this.#executeGate('digest', 'DIGEST', () => readFileSync(file, 'utf8'))
-				const scan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(fileContent))
-				if (!scan.clean) {
-					throw new FoundryError(
-						`Sealed exclusion matched in release artifact "${basename(file)}".`,
-						{ code: 'SEAL', context: { gate: 'provenance', match: scan.match } },
-					)
-				}
+			}
+			this.#executeGate('seal', 'SEAL', () => {
+				input.seal.guard(sumsFile)
+			})
+			const sumsScan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(localSumsContent))
+			if (!sumsScan.clean) {
+				throw new FoundryError(
+					`Sealed exclusion matched in release artifact "${basename(sumsFile)}".`,
+					{ code: 'SEAL', context: { gate: 'provenance', match: sumsScan.match } },
+				)
 			}
 			this.#executeGate('seal', 'SEAL', () => {
 				input.seal.guard(attributionFile)
@@ -324,6 +340,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			this.#executeGate('provenance', 'SEAL', () => {
 				streamSealScanFile(attributionFile, input.seal)
 			})
+			this.#verifyCatalogSourcesAndAttribution(catalog, input.seal, actualAttrDigest)
 
 			for (const shard of manifest.shards) {
 				if (shard.zone !== 'sovereign') {
@@ -470,7 +487,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const sumsBytes = statSync(sumsFile).size
 		const attributionName = basename(attributionFile)
 		const attributionBytes = statSync(attributionFile).size
-		const manifestBytes = statSync(manifestFile).size
 
 		const totalFiles = shardUploads.length + 4
 		const totalBytes =
@@ -620,22 +636,26 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 
 		if (existingRootMap.get(sumsName) !== sumsBytes) {
+			this.#assertLocalArtifactDigest(sumsFile, actualSumsDigest, sumsName)
 			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(sumsFile, releaseFolderId, sumsName),
 			)
 		}
 		for (const shardItem of shardUploads) {
 			if (existingShardMap.get(shardItem.name) === shardItem.bytes) continue
+			this.#assertLocalArtifactDigest(shardItem.localPath, shardItem.digest, shardItem.name)
 			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(shardItem.localPath, shardsFolderId, shardItem.name),
 			)
 		}
 		if (existingCatalogMap.get(catalogName) !== catalogBytes) {
+			this.#assertLocalArtifactDigest(catalogPath, manifest.catalog.digest, catalogName)
 			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(catalogPath, catalogFolderId, catalogName),
 			)
 		}
 		if (existingRootMap.get(attributionName) !== attributionBytes) {
+			this.#assertLocalArtifactDigest(attributionFile, actualAttrDigest, attributionName)
 			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(attributionFile, releaseFolderId, attributionName),
 			)
@@ -725,15 +745,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 
 		this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
-		const currentManifestDigest = this.#executeGate('digest', 'DIGEST', () =>
-			computeFileDigestSync(manifestFile),
-		)
-		if (currentManifestDigest !== expectedManifestDigest) {
-			throw new FoundryError(
-				'Local manifest.json changed between Gate 2 validation and Gate 4 upload.',
-				{ code: 'DIGEST', context: { gate: 'digest' } },
-			)
-		}
+		this.#assertLocalArtifactDigest(manifestFile, expectedManifestDigest, 'manifest.json')
 
 		await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.upload(manifestFile, releaseFolderId, 'manifest.json'),
@@ -774,6 +786,159 @@ export class DrivePublisher implements DrivePublisherInterface {
 			seal: sealDigest,
 			matched: true,
 		})
+	}
+
+	#readManifestAtomic(
+		releaseDir: string,
+		seal: SealGuardInterface,
+	): {
+		readonly manifest: LakeReleaseManifest
+		readonly manifestFile: string
+		readonly manifestText: string
+		readonly digest: Digest
+		readonly bytes: number
+	} {
+		const manifestFile = resolveContainedReleasePath(releaseDir, 'manifest.json')
+		seal.guard(manifestFile)
+		if (!existsSync(manifestFile)) {
+			throw new FoundryError(`Missing manifest.json in "${releaseDir}".`, {
+				code: 'PUBLISH',
+				context: { reason: 'missing' },
+			})
+		}
+		const rawBuf = readFileSync(manifestFile)
+		const digest = createHash('sha256').update(rawBuf).digest('hex')
+		const manifestText = rawBuf.toString('utf8')
+		const parsed = parseJSON(manifestText)
+		if (isRecord(parsed)) {
+			if (isString(parsed['sums'])) resolveContainedReleasePath(releaseDir, parsed['sums'])
+			if (isString(parsed['attribution'])) {
+				resolveContainedReleasePath(releaseDir, parsed['attribution'])
+			}
+			if (isRecord(parsed['catalog']) && isString(parsed['catalog']['path'])) {
+				resolveContainedReleasePath(releaseDir, parsed['catalog']['path'])
+			}
+			if (isArray(parsed['shards'])) {
+				for (const entry of parsed['shards']) {
+					if (isRecord(entry) && isString(entry['path'])) {
+						resolveContainedReleasePath(releaseDir, entry['path'])
+					}
+				}
+			}
+		}
+		if (!isLakeReleaseManifest(parsed)) {
+			throw new FoundryError(`Invalid manifest.json payload in "${releaseDir}".`, {
+				code: 'PUBLISH',
+				context: { reason: 'malformed' },
+			})
+		}
+		resolveContainedReleasePath(releaseDir, parsed.catalog.path)
+		resolveContainedReleasePath(releaseDir, parsed.sums)
+		resolveContainedReleasePath(releaseDir, parsed.attribution)
+		for (const shard of parsed.shards) {
+			if (shard.zone !== 'sovereign') {
+				throw new FoundryError(
+					`Manifest contains forbidden shard zone "${shard.zone}" on "${shard.id}".`,
+					{ code: 'PUBLISH', context: { reason: 'zone', zone: shard.zone } },
+				)
+			}
+			resolveContainedReleasePath(releaseDir, shard.path)
+		}
+		return { manifest: parsed, manifestFile, manifestText, digest, bytes: rawBuf.byteLength }
+	}
+
+	#assertLocalArtifactDigest(filePath: string, expectedDigest: Digest, label: string): void {
+		const actualDigest = this.#executeGate('digest', 'DIGEST', () =>
+			computeFileDigestSync(filePath),
+		)
+		if (actualDigest !== expectedDigest) {
+			throw new FoundryError(
+				`Local ${label} changed between Gate 2 validation and Gate 4 upload.`,
+				{ code: 'DIGEST', context: { gate: 'digest' } },
+			)
+		}
+	}
+
+	#verifyCatalogSourcesAndAttribution(
+		catalog: CatalogStoreInterface,
+		seal: SealGuardInterface,
+		actualAttrDigest: Digest,
+	): void {
+		const writer = createCSVWriter({
+			columns: [
+				'source',
+				'locator',
+				'publisher',
+				'licence',
+				'evidence',
+				'attribution',
+				'compilation',
+			],
+		})
+		const attrHash = createHash('sha256')
+		const csvBatch: Array<Readonly<Record<string, string>>> = []
+		const sources = catalog.sources()
+		for (const src of sources) {
+			for (const val of [
+				src.name,
+				src.locator,
+				src.publisher,
+				src.evidence,
+				...(src.attribution === undefined ? [] : [src.attribution]),
+				...(src.compilation === undefined ? [] : [src.compilation]),
+			]) {
+				const scan = this.#executeGate('seal', 'SEAL', () => seal.scan(val))
+				if (!scan.clean) {
+					throw new FoundryError(`Sealed exclusion matched inside catalog source "${src.id}".`, {
+						code: 'SEAL',
+						context: { gate: 'provenance', match: scan.match },
+					})
+				}
+			}
+			if (
+				scrubFoundryPII(src.name).replacements > 0 ||
+				scrubFoundryPII(src.publisher).replacements > 0 ||
+				scrubFoundryPII(src.locator, { modality: 'tabular' }).replacements > 0 ||
+				scrubFoundryPII(src.evidence, { modality: 'tabular' }).replacements > 0 ||
+				(src.attribution !== undefined && scrubFoundryPII(src.attribution).replacements > 0) ||
+				(src.compilation !== undefined && scrubFoundryPII(src.compilation).replacements > 0)
+			) {
+				throw new FoundryError(`Unscrubbed PII detected in catalog source "${src.id}".`, {
+					code: 'SEAL',
+					context: { gate: 'provenance' },
+				})
+			}
+			csvBatch.push({
+				source: src.name,
+				locator: src.locator,
+				publisher: src.publisher,
+				licence: src.licence,
+				evidence: src.evidence,
+				attribution: src.attribution ?? '',
+				compilation: src.compilation ?? '',
+			})
+			if (csvBatch.length >= 500) {
+				const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
+				if (chunk.length > 0) attrHash.update(chunk, 'utf8')
+			}
+		}
+		if (csvBatch.length > 0) {
+			const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
+			if (chunk.length > 0) attrHash.update(chunk, 'utf8')
+		}
+		if (sources.length === 0) {
+			attrHash.update(
+				'source,locator,publisher,licence,evidence,attribution,compilation\r\n',
+				'utf8',
+			)
+		}
+		const expectedAttrCsvDigest = attrHash.digest('hex')
+		if (expectedAttrCsvDigest !== actualAttrDigest) {
+			throw new FoundryError('attribution.csv does not match catalog sources table.', {
+				code: 'PUBLISH',
+				context: { gate: 'digest' },
+			})
+		}
 	}
 
 	#executeGate<T>(

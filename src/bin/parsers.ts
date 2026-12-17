@@ -1,11 +1,6 @@
 import type { LakeRawInput } from '@src/server'
-import { isRecord, isString, parseJSON, pickDefined } from '@orkestrel/contract'
-import {
-	isFoundryDateString,
-	isFoundryNonEmptyText,
-	isLakeSourceFormat,
-	isLakeStructure,
-} from '@src/core'
+import { isNonEmptyString, isRecord, isString, parseJSON, pickDefined } from '@orkestrel/contract'
+import { isFoundryDateString, isLakeSourceFormat, isLakeStructure } from '@src/core'
 import { parseLakeLicenceProof } from '@src/server'
 
 /** Parses one decoded NDJSON value into a validated frozen `LakeRawInput` record, or returns `undefined`. */
@@ -16,13 +11,13 @@ export function parseLakeRawInputRecord(value: unknown): LakeRawInput | undefine
 	const licenceRaw = value['licence']
 	const payload = value['payload']
 	if (
-		!isFoundryNonEmptyText(key) ||
+		!isNonEmptyString(key) ||
 		!isRecord(sourceRaw) ||
-		!isFoundryNonEmptyText(sourceRaw['name']) ||
-		!isFoundryNonEmptyText(sourceRaw['locator']) ||
+		!isNonEmptyString(sourceRaw['name']) ||
+		!isNonEmptyString(sourceRaw['locator']) ||
 		!isRecord(licenceRaw) ||
-		!isFoundryNonEmptyText(licenceRaw['identifier']) ||
-		!isFoundryNonEmptyText(licenceRaw['evidence']) ||
+		!isNonEmptyString(licenceRaw['identifier']) ||
+		!isNonEmptyString(licenceRaw['evidence']) ||
 		(!isString(payload) && !(payload instanceof Uint8Array))
 	) {
 		return undefined

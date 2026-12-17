@@ -2,6 +2,7 @@ import { createScratch } from '@orkestrel/test/server'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createExportScratchIndex, ExportScratchIndex } from '@src/server'
+import { explainSQLiteQueryPlan } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -69,6 +70,13 @@ describe('ExportScratchIndex out-of-core export selection', () => {
 		index.tally(60, 2)
 		expect(index.written).toStrictEqual({ rows: 3, tokens: 110 })
 		expect(index.matched).toBe(2)
+
+		const shardPlan = explainSQLiteQueryPlan(
+			dbPath,
+			'SELECT DISTINCT shard FROM selected_docs ORDER BY shard ASC',
+		)
+		expect(shardPlan.join(' ')).toMatch(/idx_selected_docs_shard/i)
+		expect(shardPlan.join(' ')).not.toMatch(/USE TEMP B-TREE/i)
 
 		index.close()
 		index.close()

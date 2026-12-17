@@ -8,8 +8,10 @@ import type {
 	ZipCentralEntry,
 } from '../types.js'
 import {
+	defaultOption,
+	groupOption,
 	isSafeInteger,
-	optionalOption,
+	isString,
 	optionFaultToError,
 	resolveOptions,
 	settle,
@@ -19,7 +21,7 @@ import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32, createInflateRaw, inflateRawSync } from 'node:zlib'
-import { FoundryError, isFoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError, isFoundryError } from '@src/core'
 import {
 	DEFAULT_ARCHIVE_ENTRIES,
 	DEFAULT_ARCHIVE_ENTRY_BYTES,
@@ -27,8 +29,8 @@ import {
 	DEFAULT_ARCHIVE_STREAM_CHUNK,
 	ZIP_LOCAL_SIGNATURE,
 } from '../constants.js'
-import { computeArchiveCRC32, readZipCentralDirectory } from '../helpers.js'
-import { isArchiveReaderLimits } from '../validators.js'
+import { readZipCentralDirectory } from '../helpers.js'
+import { isArchiveLimitCount, isArchiveRatioLimit } from '../validators.js'
 
 /**
  * Streams verified `.zip` and ZIP64 entries incrementally using per-instance `#` state across awaits and yields.
@@ -54,7 +56,7 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 
 	/** Creates a single-use ZIP archive stream bound to `archivePath` and validated limits. */
 	constructor(archivePath: string, options?: ZipArchiveStreamOptions) {
-		if (!isFoundryNonEmptyText(archivePath)) {
+		if (!isString(archivePath) || archivePath.trim().length === 0 || archivePath.includes('\0')) {
 			throw new FoundryError('ZIP archive stream requires a non-empty archive path.', {
 				code: 'ARCHIVE',
 			})
@@ -62,7 +64,12 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
-				limits: optionalOption(isArchiveReaderLimits),
+				limits: groupOption({
+					entries: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRIES),
+					entry: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRY_BYTES),
+					total: defaultOption(isArchiveLimitCount, DEFAULT_ARCHIVE_ENTRY_BYTES * 8),
+					ratio: defaultOption(isArchiveRatioLimit, DEFAULT_ARCHIVE_RATIO_LIMIT),
+				}),
 			},
 			{
 				door: 'ZipArchiveStream',
@@ -74,10 +81,10 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 			},
 		)
 		this.#path = resolve(archivePath)
-		this.#maxEntries = resolved.limits?.entries ?? DEFAULT_ARCHIVE_ENTRIES
-		this.#maxEntryBytes = resolved.limits?.entry ?? DEFAULT_ARCHIVE_ENTRY_BYTES
-		this.#maxTotalBytes = resolved.limits?.total ?? DEFAULT_ARCHIVE_ENTRY_BYTES * 8
-		this.#maxRatio = resolved.limits?.ratio ?? DEFAULT_ARCHIVE_RATIO_LIMIT
+		this.#maxEntries = resolved.limits.entries
+		this.#maxEntryBytes = resolved.limits.entry
+		this.#maxTotalBytes = resolved.limits.total
+		this.#maxRatio = resolved.limits.ratio
 	}
 
 	/** Lists validated non-directory member entries without extracting payloads. */
@@ -147,7 +154,7 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 						{ code: 'ARCHIVE' },
 					)
 				}
-				const actualCrc = computeArchiveCRC32(rawBytes)
+				const actualCrc = crc32(rawBytes) >>> 0
 				if (actualCrc !== entry.crc32) {
 					throw new FoundryError(
 						`ZIP entry "${entry.path}" CRC-32 mismatch: expected ${entry.crc32.toString(16)}, got ${actualCrc.toString(16)}.`,

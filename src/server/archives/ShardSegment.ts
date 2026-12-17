@@ -1,9 +1,10 @@
 import type { ShardSegmentInterface, ShardSegmentOptions } from '../types.js'
 import { optionFaultToError, requiredOption, resolveOptions } from '@orkestrel/contract'
 import { createHash } from 'node:crypto'
-import { closeSync, openSync, writeSync } from 'node:fs'
+import { closeSync, openSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { writeAllSync } from '../helpers.js'
 import { isCatalogTimeout, isSafeReleaseName } from '../validators.js'
 
 /**
@@ -93,7 +94,7 @@ export class ShardSegment implements ShardSegmentInterface {
 		}
 		const offset = this.#bytes
 		const line = this.#rows + 1
-		writeSync(this.#fd, bytes)
+		writeAllSync(this.#fd, bytes)
 		this.#hash.update(bytes)
 		this.#rows += 1
 		this.#bytes += bytes.length

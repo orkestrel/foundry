@@ -64,8 +64,27 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 			expect(lsCall.args).toContain('0')
 		}
 
-		const downloadedText = await client.read(uploaded.id)
+		const downloadedText = await client.read(uploaded.id, uploaded.bytes)
 		expect(downloadedText).toBe('{"ok":true}\n')
+		const bigDigest = await client.digest(listing[1]?.id ?? '', 8 * 1024 * 1024)
+		expect(bigDigest).toHaveLength(64)
+
+		const downloadTimeouts = timeouts.filter((entry) => entry.op === 'readonly:download')
+		expect(downloadTimeouts[0]?.timeout).toBe(5000)
+		expect(downloadTimeouts[1]?.timeout).toBeGreaterThanOrEqual(32_000)
+
+		await expect(client.mkdir('-flag/v1')).rejects.toThrow(
+			/Invalid remote Drive folder path|leading hyphen/i,
+		)
+		await expect(client.upload(filePath, folderId, '-manifest.json')).rejects.toThrow(
+			/Invalid remote upload file name|leading hyphen/i,
+		)
+		await expect(client.read('-bad-id')).rejects.toThrow(
+			/Invalid remote Drive file identifier|leading hyphen/i,
+		)
+		await expect(client.digest('-bad-id')).rejects.toThrow(
+			/Invalid remote Drive file identifier|leading hyphen/i,
+		)
 	})
 
 	it('throws FoundryError when gdrive returns malformed listing JSON or duplicate folders', async () => {

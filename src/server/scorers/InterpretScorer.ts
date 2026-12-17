@@ -16,7 +16,7 @@ import {
 	FOUNDRY_INTERPRET_LENGTH,
 	FOUNDRY_INTERPRET_VERSION,
 } from '../constants.js'
-import { failClosedInterpretScore, runInterpretScans } from '../helpers.js'
+import { failClosedInterpretScore, scanInterpretText } from '../helpers.js'
 import { isValidInterpretCoverage, isValidInterpretLength } from '../validators.js'
 
 /** Measures deterministic structural numeric and declaration coverage using `@orkestrel/interpret`. */
@@ -68,7 +68,7 @@ export class InterpretScorer implements FoundryScorerInterface {
 		if (input.trim().length === 0 || input.length > this.#length) {
 			return failClosedInterpretScore()
 		}
-		const scanned = attempt(() => runInterpretScans(input))
+		const scanned = attempt(() => scanInterpretText(input))
 		if (!scanned.success) {
 			return failClosedInterpretScore()
 		}

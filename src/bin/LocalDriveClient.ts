@@ -109,7 +109,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 	}
 
 	/** Reads UTF-8 text content of one mirrored artifact by relative identifier. */
-	async read(fileId: string): Promise<string> {
+	async read(fileId: string, _bytes?: number): Promise<string> {
 		const targetFile = resolveContainedReleasePath(this.#base, fileId)
 		if (!existsSync(targetFile)) {
 			throw new FoundryError(`Missing mirrored Drive file "${fileId}".`, { code: 'PUBLISH' })
@@ -118,7 +118,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 	}
 
 	/** Computes the SHA-256 hex digest of one mirrored artifact by relative identifier. */
-	async digest(fileId: string): Promise<Digest> {
+	async digest(fileId: string, _bytes?: number): Promise<Digest> {
 		const targetFile = resolveContainedReleasePath(this.#base, fileId)
 		if (!existsSync(targetFile)) {
 			throw new FoundryError(`Missing mirrored Drive file "${fileId}".`, { code: 'PUBLISH' })

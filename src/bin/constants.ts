@@ -132,7 +132,7 @@ export const FOUNDRY_USAGE_LINES: readonly string[] = Object.freeze([
 	'  ingest    Stream raw NDJSON/archives into isolated zone SQLite DBs and shards (--no-compress)',
 	'  reclean   Upgrade an existing sovereign release into an immutable target release (--no-compress)',
 	'  audit     Verify manifest checksums, catalog stats, and seal index parity',
-	'  export    Sample a deterministic seeded kiln JSONL slice from sovereign-lake.sqlite',
+	'  export    Sample a deterministic seeded kiln JSONL slice from sovereign-lake.sqlite (--context)',
 	'  publish   Run the 4-gate zero-leak check and mirror a sovereign release to Drive (--timeout, --resume)',
 	'  verify    Execute independent self-checks over SQLite, seals, PII, and release gates',
 ])

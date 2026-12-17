@@ -208,6 +208,34 @@ export function freezeFoundryRecord(record: FoundryRecord): FoundryRecord {
 	})
 }
 
+/** Produces a deeply frozen immutable copy of a `FoundryObservation` without mutating inputs. */
+export function freezeFoundryObservation(observation: FoundryObservation): FoundryObservation {
+	const metrics = Object.freeze({ ...observation.metrics })
+	const findings = Object.freeze(
+		observation.findings.map((finding) =>
+			Object.freeze({
+				code: finding.code,
+				span: Object.freeze([finding.span[0], finding.span[1]] as const),
+			}),
+		),
+	)
+	return Object.freeze({
+		record: observation.record,
+		scorer: observation.scorer,
+		version: observation.version,
+		config: observation.config,
+		date: observation.date,
+		metrics,
+		findings,
+	})
+}
+
+/** Checks whether a candidate phone string carries a valid international or North American digit count. */
+export function hasValidPhoneDigitCount(text: string, labeled: boolean): boolean {
+	const digits = text.replace(/\D/gu, '').length
+	return labeled ? digits >= 7 && digits <= 15 : digits >= 8 && digits <= 15
+}
+
 /** Resolves and validates optional version and SHA-256 config digest metadata for Foundry scorers. */
 export function resolveFoundryScorerOptions(
 	options: FoundryScorerOptions | undefined,
@@ -989,9 +1017,16 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		const afterEmail = lineEmails === 0 ? line : line.replace(emailRegex, '[EMAIL]')
 		const lineSsns = afterEmail.match(ssnRegex)?.length ?? 0
 		const afterSsn = lineSsns === 0 ? afterEmail : afterEmail.replace(ssnRegex, '[SSN]')
-		const lineLabeledPhones = afterSsn.match(labeledPhoneRegex)?.length ?? 0
+		const labeledMatches = (afterSsn.match(labeledPhoneRegex) ?? []).filter((match) =>
+			hasValidPhoneDigitCount(match, true),
+		)
+		const lineLabeledPhones = labeledMatches.length
 		const afterLabeledPhone =
-			lineLabeledPhones === 0 ? afterSsn : afterSsn.replace(labeledPhoneRegex, '[PHONE]')
+			lineLabeledPhones === 0
+				? afterSsn
+				: afterSsn.replace(labeledPhoneRegex, (match) =>
+						hasValidPhoneDigitCount(match, true) ? '[PHONE]' : match,
+					)
 		const isTableLine = afterLabeledPhone.trimStart().startsWith('|')
 		if (!allowUnlabeled || isTableLine) {
 			emails += lineEmails
@@ -1000,11 +1035,16 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 			scrubbedLines.push(afterLabeledPhone)
 			continue
 		}
-		const lineProsePhones = afterLabeledPhone.match(prosePhoneRegex)?.length ?? 0
+		const proseMatches = (afterLabeledPhone.match(prosePhoneRegex) ?? []).filter((match) =>
+			hasValidPhoneDigitCount(match, false),
+		)
+		const lineProsePhones = proseMatches.length
 		const afterProsePhone =
 			lineProsePhones === 0
 				? afterLabeledPhone
-				: afterLabeledPhone.replace(prosePhoneRegex, '[PHONE]')
+				: afterLabeledPhone.replace(prosePhoneRegex, (match) =>
+						hasValidPhoneDigitCount(match, false) ? '[PHONE]' : match,
+					)
 		const ipMatches = [...afterProsePhone.matchAll(ipRegex)]
 		const lineIps = ipMatches.filter((match) => {
 			const offset = match.index ?? 0

@@ -71,6 +71,12 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		expect(liveRes.dry).toBe(false)
 		expect(liveRes.matched).toBe(true)
 		expect(stubDrive.uploads.at(-1)?.name).toBe('manifest.json')
+		expect(
+			stubDrive.reads.every((entry) => typeof entry.bytes === 'number' && entry.bytes > 0),
+		).toBe(true)
+		expect(
+			stubDrive.digests.every((entry) => typeof entry.bytes === 'number' && entry.bytes > 0),
+		).toBe(true)
 	})
 
 	it('refuses non-empty remote folders, tampered SHA256SUMS, revoked catalog records, and stale seals', async () => {
@@ -479,15 +485,17 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		expect(isFoundryError(langErr) && langErr.context?.['gate']).toBe('provenance')
 
 		executeRawSQLite(catalogDbPath, "UPDATE records SET language = 'en'")
-		await expect(
-			new DrivePublisher({ client: createStubDriveClient() }).publish({
-				root: lakeRoot,
-				release: 'v1',
-				seal,
-				prefix: '../escape',
-				dry: true,
-			}),
-		).rejects.toThrow(/Invalid Drive release prefix/i)
+		for (const badPrefix of ['../escape', '-leading/v1', 'foundry/-bad']) {
+			await expect(
+				new DrivePublisher({ client: createStubDriveClient() }).publish({
+					root: lakeRoot,
+					release: 'v1',
+					seal,
+					prefix: badPrefix,
+					dry: true,
+				}),
+			).rejects.toThrow(/Invalid Drive release prefix/i)
+		}
 
 		for (const mutatedRow of [
 			{ ...origShardRow, domain: 'tampered-domain' },

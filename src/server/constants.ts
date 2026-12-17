@@ -47,6 +47,12 @@ export const DEFAULT_SEAL_BLOOM_SEED_LABEL = 'foundry-seal-bloom-seed-v1'
 /** Holds the default uncompressed byte limit before rotating an archive stream read. */
 export const DEFAULT_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024
 
+/** Holds the upper byte cap (1 MiB) permitted for PAX or GNU long-name TAR metadata blocks. */
+export const DEFAULT_TAR_METADATA_BYTES = 1024 * 1024
+
+/** Holds the default chunk byte limit (`64 KiB`) emitted during `O(1)` archive member streaming. */
+export const DEFAULT_ARCHIVE_STREAM_CHUNK = 64 * 1024
+
 /** Holds the default archive compression-ratio guard (`200x`) against zip bombs. */
 export const DEFAULT_ARCHIVE_RATIO_LIMIT = 200
 

@@ -182,13 +182,13 @@ export class LakePipeline implements LakePipelineInterface {
 
 		const paths = resolveZonePaths(input.root, input.release)
 		if (
-			existsSync(paths.sovereignDir) ||
-			(existsSync(paths.adapterShardsDir) &&
-				readdirSync(paths.adapterShardsDir).some((n) =>
+			existsSync(paths.sovereign.directory) ||
+			(existsSync(paths.adapter.shards) &&
+				readdirSync(paths.adapter.shards).some((n) =>
 					matchesZoneReleaseShardName(n, 'adapter', input.release),
 				)) ||
-			(existsSync(paths.stressShardsDir) &&
-				readdirSync(paths.stressShardsDir).some((n) =>
+			(existsSync(paths.stress.shards) &&
+				readdirSync(paths.stress.shards).some((n) =>
 					matchesZoneReleaseShardName(n, 'stress', input.release),
 				))
 		) {
@@ -204,9 +204,9 @@ export class LakePipeline implements LakePipelineInterface {
 		const nowIso = new Date().toISOString()
 
 		const runNonce = `${String(Date.now())}-${randomUUID().slice(0, 8)}`
-		const tmpDir = resolve(paths.stressDir, `.tmp-ingest-${input.release}-${runNonce}`)
+		const tmpDir = resolve(paths.stress.directory, `.tmp-ingest-${input.release}-${runNonce}`)
 		const sovereignStageDir = resolve(
-			dirname(paths.sovereignDir),
+			dirname(paths.sovereign.directory),
 			`.tmp-${input.release}-${runNonce}`,
 		)
 		const sovereignStageShardsDir = resolve(sovereignStageDir, 'shards')
@@ -327,14 +327,14 @@ export class LakePipeline implements LakePipelineInterface {
 			closers.push(() => strSourceAcc.close())
 			const metricsDb = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
 			closers.push(() => metricsDb.close())
-			const existingAdpCatalog = existsSync(paths.adapterCatalogPath)
-				? new CatalogStore({ zone: 'adapter', path: paths.adapterCatalogPath, readonly: true })
+			const existingAdpCatalog = existsSync(paths.adapter.catalog)
+				? new CatalogStore({ zone: 'adapter', path: paths.adapter.catalog, readonly: true })
 				: undefined
 			if (existingAdpCatalog !== undefined) {
 				closers.push(() => existingAdpCatalog.close())
 			}
-			const existingStrCatalog = existsSync(paths.stressCatalogPath)
-				? new CatalogStore({ zone: 'stress', path: paths.stressCatalogPath, readonly: true })
+			const existingStrCatalog = existsSync(paths.stress.catalog)
+				? new CatalogStore({ zone: 'stress', path: paths.stress.catalog, readonly: true })
 				: undefined
 			if (existingStrCatalog !== undefined) {
 				closers.push(() => existingStrCatalog.close())
@@ -856,7 +856,7 @@ export class LakePipeline implements LakePipelineInterface {
 			const adpStageCatalogPath = resolve(tmpDir, 'adapter.sqlite')
 			const strStageCatalogPath = resolve(tmpDir, 'parser-stress.sqlite')
 			if (adpCount > 0) {
-				this.#copySQLiteSnapshot(paths.adapterCatalogPath, adpStageCatalogPath)
+				this.#copySQLiteSnapshot(paths.adapter.catalog, adpStageCatalogPath)
 				const adpCatalog = new CatalogStore({ zone: 'adapter', path: adpStageCatalogPath })
 				try {
 					adpCatalog.open()
@@ -875,7 +875,7 @@ export class LakePipeline implements LakePipelineInterface {
 			}
 
 			if (strCount > 0 || stagedQuarantineCount > 0) {
-				this.#copySQLiteSnapshot(paths.stressCatalogPath, strStageCatalogPath)
+				this.#copySQLiteSnapshot(paths.stress.catalog, strStageCatalogPath)
 				const stressCatalog = new CatalogStore({ zone: 'stress', path: strStageCatalogPath })
 				try {
 					stressCatalog.open()
@@ -909,17 +909,17 @@ export class LakePipeline implements LakePipelineInterface {
 			const swapRollbacks: Array<() => void> = []
 			try {
 				if (adpCount > 0) {
-					mkdirSync(paths.adapterShardsDir, { recursive: true })
+					mkdirSync(paths.adapter.shards, { recursive: true })
 					for (const shard of adpShardsRes.shards) {
 						const name = basename(shard.path)
-						const destPath = resolve(paths.adapterShardsDir, name)
+						const destPath = resolve(paths.adapter.shards, name)
 						renameSync(resolve(adapterStageShardsDir, name), destPath)
 						swapRollbacks.push(() => {
 							if (existsSync(destPath)) unlinkSync(destPath)
 						})
 					}
 					this.#swapZoneCatalog(
-						paths.adapterCatalogPath,
+						paths.adapter.catalog,
 						adpStageCatalogPath,
 						backupDir,
 						'adapter.sqlite',
@@ -929,10 +929,10 @@ export class LakePipeline implements LakePipelineInterface {
 
 				if (strCount > 0 || stagedQuarantineCount > 0) {
 					if (strCount > 0) {
-						mkdirSync(paths.stressShardsDir, { recursive: true })
+						mkdirSync(paths.stress.shards, { recursive: true })
 						for (const shard of strShardsRes.shards) {
 							const name = basename(shard.path)
-							const destPath = resolve(paths.stressShardsDir, name)
+							const destPath = resolve(paths.stress.shards, name)
 							renameSync(resolve(stressStageShardsDir, name), destPath)
 							swapRollbacks.push(() => {
 								if (existsSync(destPath)) unlinkSync(destPath)
@@ -940,7 +940,7 @@ export class LakePipeline implements LakePipelineInterface {
 						}
 					}
 					this.#swapZoneCatalog(
-						paths.stressCatalogPath,
+						paths.stress.catalog,
 						strStageCatalogPath,
 						backupDir,
 						'parser-stress.sqlite',
@@ -949,10 +949,10 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 
 				if (sovereignManifest !== undefined) {
-					mkdirSync(dirname(paths.sovereignDir), { recursive: true })
-					renameSync(sovereignStageDir, paths.sovereignDir)
+					mkdirSync(dirname(paths.sovereign.directory), { recursive: true })
+					renameSync(sovereignStageDir, paths.sovereign.directory)
 					swapRollbacks.push(() => {
-						rmSync(paths.sovereignDir, { recursive: true, force: true })
+						rmSync(paths.sovereign.directory, { recursive: true, force: true })
 					})
 				}
 			} catch (swapError) {

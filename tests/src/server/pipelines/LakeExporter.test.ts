@@ -1,5 +1,14 @@
+import { parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FoundryError } from '@src/core'
@@ -403,7 +412,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 				seal,
 				budget: 10_000,
 			}),
-		).rejects.toThrow(/inside immutable sovereign release directory/i)
+		).rejects.toThrow(/inside immutable sovereign zone/i)
 
 		await expect(
 			exporter.export({
@@ -472,5 +481,110 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			expect(row.seal).toBe(seal.digest)
 			expect(row.provenance.source).toBeTruthy()
 		}
+
+		// Dense 1-char/token split ceiling (<64 -> <= 62 UTF-8 bytes) and custom tokenizer enforcement
+		const denseCtxRoot = join(tmp.path, 'dense-ctx-lake')
+		const denseText = `${'Q'.repeat(150)} closing prose tail`
+		await pipeline.ingest({
+			release: 'v1-dense',
+			root: denseCtxRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'dense-ctx-doc', payload: denseText })],
+			seal,
+			compress: false,
+		})
+		const denseOutPath = join(tmp.path, 'out', 'dense-64.jsonl')
+		const denseRes = await exporter.export({
+			root: denseCtxRoot,
+			release: 'v1-dense',
+			out: denseOutPath,
+			seal,
+			budget: 10_000,
+			context: 64,
+		})
+		expect(denseRes.rows).toBeGreaterThanOrEqual(3)
+		for (const rawLine of readFileSync(denseOutPath, 'utf8').trim().split('\n')) {
+			const parsed = JSON.parse(rawLine)
+			expect(Buffer.byteLength(String(parsed.text), 'utf8')).toBeLessThanOrEqual(62)
+		}
+
+		const tokOutPath = join(tmp.path, 'out', 'tok-64.jsonl')
+		const tokRes = await exporter.export({
+			root: denseCtxRoot,
+			release: 'v1-dense',
+			out: tokOutPath,
+			seal,
+			budget: 10_000,
+			context: 64,
+			tokenizer: (text) => Array.from({ length: text.length }, (_, idx) => idx + 1),
+		})
+		expect(tokRes.rows).toBeGreaterThanOrEqual(3)
+		for (const rawLine of readFileSync(tokOutPath, 'utf8').trim().split('\n')) {
+			const parsed = JSON.parse(rawLine)
+			expect(String(parsed.text).length).toBeLessThanOrEqual(62)
+		}
+		await expect(
+			exporter.export(
+				Object.assign(
+					{
+						root: denseCtxRoot,
+						release: 'v1-dense',
+						out: join(tmp.path, 'out', 'bad-tok.jsonl'),
+						seal,
+						budget: 10_000,
+					},
+					parseJSON('{"tokenizer":"bad"}'),
+				),
+			),
+		).rejects.toThrow(/tokenizer option must be a function/i)
+
+		// Realpath sovereign zone containment: sibling release, ..hidden, symlink/junction & dangling link
+		const sovV1Dir = join(denseCtxRoot, 'zone2a-sovereign', 'v1-dense')
+		const linkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+		const aliasLink = join(tmp.path, 'sov-alias-link')
+		symlinkSync(sovV1Dir, aliasLink, linkType)
+		await expect(
+			exporter.export({
+				root: denseCtxRoot,
+				release: 'v1-dense',
+				out: join(aliasLink, 'escaped.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/inside immutable sovereign zone/i)
+
+		const danglingTarget = join(denseCtxRoot, 'zone2a-sovereign', 'v2-future')
+		mkdirSync(danglingTarget, { recursive: true })
+		const danglingAlias = join(tmp.path, 'sov-dangling-link')
+		symlinkSync(danglingTarget, danglingAlias, linkType)
+		rmSync(danglingTarget, { recursive: true, force: true })
+		await expect(
+			exporter.export({
+				root: denseCtxRoot,
+				release: 'v1-dense',
+				out: join(danglingAlias, 'feed.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/inside immutable sovereign zone/i)
+
+		await expect(
+			exporter.export({
+				root: denseCtxRoot,
+				release: 'v1-dense',
+				out: join(denseCtxRoot, 'zone2a-sovereign', 'v2-sibling', 'feed.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/inside immutable sovereign zone/i)
+
+		await expect(
+			exporter.export({
+				root: denseCtxRoot,
+				release: 'v1-dense',
+				out: join(denseCtxRoot, 'zone2a-sovereign', '..hidden.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/inside immutable sovereign zone/i)
 	}, 30_000)
 })

@@ -230,13 +230,13 @@ export const FOUNDRY_EMAIL_PII_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A
 /** Matches United States SSN triplets during context-safe PII scrubbing. */
 export const FOUNDRY_SSN_PII_PATTERN = /\b\d{3}-\d{2}-\d{4}\b/gu
 
-/** Matches contact-labeled phone numbers inside both prose and tabular text. */
+/** Matches North American and international contact-labeled phone numbers inside both prose and tabular text. */
 export const FOUNDRY_LABELED_PHONE_PII_PATTERN =
-	/\b(?:tel|telephone|phone|fax|mobile|cell|call)\s*[:#-]?\s*(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4}\b/giu
+	/\b(?:tel|telephone|phone|fax|mobile|cell|call)\s*[:#-]?\s*(?:(?:\+|00)[1-9]\d{0,2}(?:[-.\s]?(?:\(\d{1,5}\)|\d{1,8})){1,6}|(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]?\d{3}[-.\s]?\d{4})\b/giu
 
-/** Matches standalone North American prose phone numbers outside tables. */
+/** Matches standalone North American and international `+`-prefixed prose phone numbers outside tables. */
 export const FOUNDRY_PROSE_PHONE_PII_PATTERN =
-	/(?<!\d\.)(?<![\d\w-])(?:\+?1[-.\s]?(?:\(\d{3}\)[-.\s]?|[2-9]\d{2}[-.\s]?)\d{3}[-.\s]?\d{4}|\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}|[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4})(?![\d\w-])(?!(?:\.\d))/gu
+	/(?<!\d\.)(?<![\d\w-])(?:\+[1-9]\d{0,2}(?:[-.\s](?:\(\d{1,5}\)|\d{1,8})){2,6}|\+[1-9]\d{0,2}[-.\s]\d{6,12}|\+[1-9]\d{7,14}|\+?1[-.\s]?(?:\(\d{3}\)[-.\s]?|[2-9]\d{2}[-.\s]?)\d{3}[-.\s]?\d{4}|\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}|[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4})(?![\d\w%-])(?!(?:\.\d))/gu
 
 /** Matches dotted IPv4 addresses outside tables and semantic version tokens. */
 export const FOUNDRY_PROSE_IP_PII_PATTERN =

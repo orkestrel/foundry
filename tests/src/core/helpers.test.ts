@@ -570,5 +570,30 @@ describe('foundry core helpers', () => {
 		expect(piiOut.text).toContain('Clean trailing summary after blank line.')
 		expect(piiOut.text).not.toContain('MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA')
 		expect(piiOut.text).not.toContain('owGbwMvMwCW2U4I7I1')
+
+		const intlInput = [
+			'London desk tel: +44 20 7946 0958 and Berlin phone: +49 30 1234567.',
+			'Paris line +33 1 42 68 55 00, Sydney +61 2 9374 4000, UK trunk +44 (0) 20 7946 0958.',
+			'Tokyo support +81 3-5555-0199 or end-of-sentence +44 20 7946 0958.',
+			'Margin grew +15.2% with revenue +1,234,567 in +2024 and spread +4.50 on v1.2.3.4.',
+			'| Region | Contact |\n| EMEA | tel: +44 20 7946 0958 |\n| Host | +12345678 |',
+		].join('\n')
+		const intlOut = scrubFoundryPII(intlInput)
+		expect(intlOut.phones).toBe(8)
+		expect(intlOut.text).toContain('London desk [PHONE] and Berlin [PHONE].')
+		expect(intlOut.text).toContain('Paris line [PHONE], Sydney [PHONE], UK trunk [PHONE].')
+		expect(intlOut.text).toContain('Tokyo support [PHONE] or end-of-sentence [PHONE].')
+		expect(intlOut.text).toContain('+15.2%')
+		expect(intlOut.text).toContain('+1,234,567')
+		expect(intlOut.text).toContain('+2024')
+		expect(intlOut.text).toContain('+4.50')
+		expect(intlOut.text).toContain('v1.2.3.4')
+		expect(intlOut.text).toContain('| EMEA | [PHONE] |')
+		expect(intlOut.text).toContain('| Host | +12345678 |')
+		expect(intlOut.text).not.toContain('7946 0958')
+		expect(intlOut.text).not.toContain('1234567.')
+		expect(intlOut.text).not.toContain('42 68 55 00')
+		expect(intlOut.text).not.toContain('9374 4000')
+		expect(intlOut.text).not.toContain('5555-0199')
 	})
 })

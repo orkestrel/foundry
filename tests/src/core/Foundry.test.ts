@@ -144,5 +144,26 @@ describe('Foundry', () => {
 		expect(foundry.revoke(callerTombstone)).toBe(true)
 		expect(Object.isFrozen(callerObs)).toBe(false)
 		expect(Object.isFrozen(callerTombstone)).toBe(false)
+
+		const rec2 = await buildFoundryRecordFixture('Caller mutation isolation record.')
+		await foundry.add(rec2)
+		const callerMetrics: Record<string, number> = { 'hygiene.total': 0 }
+		const callerSpan: [number, number] = [0, 1]
+		const callerFindings = [{ code: 'spacing', span: callerSpan }]
+		const mutableObs = {
+			...buildFoundryObservationFixture(rec2.id),
+			metrics: callerMetrics,
+			findings: callerFindings,
+		}
+		expect(foundry.observe(mutableObs)).toBe(true)
+		expect(Object.isFrozen(mutableObs)).toBe(false)
+		expect(Object.isFrozen(callerMetrics)).toBe(false)
+		expect(Object.isFrozen(callerFindings)).toBe(false)
+		expect(Object.isFrozen(callerSpan)).toBe(false)
+
+		callerMetrics['hygiene.total'] = 999
+		callerSpan[0] = 5
+		const admitted = await foundry.admit(rec2.id)
+		expect(admitted.tier).toBe('verified')
 	})
 })

@@ -1193,7 +1193,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 				const v1Paths = resolveZonePaths(root, 'v1')
 				const v1Catalog = createCatalogStore({
 					zone: 'sovereign',
-					path: v1Paths.sovereignCatalogPath,
+					path: v1Paths.sovereign.catalog,
 				})
 				try {
 					v1Catalog.open()
@@ -1231,7 +1231,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 				const v2Paths = resolveZonePaths(root, 'v2')
 				const v2Catalog = createCatalogStore({
 					zone: 'sovereign',
-					path: v2Paths.sovereignCatalogPath,
+					path: v2Paths.sovereign.catalog,
 					readonly: true,
 				})
 				const v2DocsByKey = new Map<string, LakeDocument>()
@@ -1253,9 +1253,9 @@ describe('Foundry decision matrices and live contract parity', () => {
 
 				const legacyRoot = join(scratch.path, 'legacy-lake')
 				const legacyPaths = resolveZonePaths(legacyRoot, 'v1')
-				const legacyReleaseDir = legacyPaths.sovereignDir
-				const legacyShardsDir = legacyPaths.sovereignShardsDir
-				const legacyCatalogPath = legacyPaths.sovereignCatalogPath
+				const legacyReleaseDir = legacyPaths.sovereign.directory
+				const legacyShardsDir = legacyPaths.sovereign.shards
+				const legacyCatalogPath = legacyPaths.sovereign.catalog
 				mkdirSync(legacyShardsDir, { recursive: true })
 				mkdirSync(dirname(legacyCatalogPath), { recursive: true })
 
@@ -1590,7 +1590,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 
 				const legacyV2Catalog = createCatalogStore({
 					zone: 'sovereign',
-					path: resolveZonePaths(legacyRoot, 'v2').sovereignCatalogPath,
+					path: resolveZonePaths(legacyRoot, 'v2').sovereign.catalog,
 					readonly: true,
 				})
 				const legacyDocsByKey = new Map<string, LakeDocument[]>()
@@ -1853,13 +1853,13 @@ describe('Foundry decision matrices and live contract parity', () => {
 				cpSync(cleanRoot, parityRoot, { recursive: true })
 				cpSync(cleanRoot, provenanceRoot, { recursive: true })
 
-				const cleanSovDir = resolveZonePaths(cleanRoot, 'v1').sovereignDir
-				const adapterSovDir = resolveZonePaths(adapterRoot, 'v1').sovereignDir
-				const stressSovDir = resolveZonePaths(stressRoot, 'v1').sovereignDir
-				const containmentSovDir = resolveZonePaths(containmentRoot, 'v1').sovereignDir
-				const checksumSovDir = resolveZonePaths(checksumRoot, 'v1').sovereignDir
-				const paritySovDir = resolveZonePaths(parityRoot, 'v1').sovereignDir
-				const provDir = resolveZonePaths(provenanceRoot, 'v1').sovereignDir
+				const cleanSovDir = resolveZonePaths(cleanRoot, 'v1').sovereign.directory
+				const adapterSovDir = resolveZonePaths(adapterRoot, 'v1').sovereign.directory
+				const stressSovDir = resolveZonePaths(stressRoot, 'v1').sovereign.directory
+				const containmentSovDir = resolveZonePaths(containmentRoot, 'v1').sovereign.directory
+				const checksumSovDir = resolveZonePaths(checksumRoot, 'v1').sovereign.directory
+				const paritySovDir = resolveZonePaths(parityRoot, 'v1').sovereign.directory
+				const provDir = resolveZonePaths(provenanceRoot, 'v1').sovereign.directory
 
 				const cleanManifest = readReleaseManifestFile(cleanSovDir)
 				if (cleanManifest.shards[0] === undefined) {

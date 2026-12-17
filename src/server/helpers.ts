@@ -1,3 +1,4 @@
+import type { Digest } from '@orkestrel/infer'
 import type { IntakeInterface } from '@orkestrel/intake'
 import type { DocumentDeclaration, ReadNumber } from '@orkestrel/interpret'
 import type { LayoutDocument, LayoutNode, LayoutTable } from '@orkestrel/markdown'
@@ -25,16 +26,15 @@ import type {
 	DriveRemoteEntry,
 	LakeParquetFunction,
 	LakeRawInput,
+	LakeTokenizerFunction,
 	RecleanScratchIndexInterface,
 	SealGuardInterface,
 	ShardRowLocation,
 	ShardStoreInterface,
 	SymlinkResolution,
-	TarArchiveItem,
-	TarByteQueueInterface,
 	TarEntryHeader,
 	ZipCentralEntry,
-	ZoneWorkspacePaths,
+	ZoneWorkspace,
 } from './types.js'
 import {
 	attempt,
@@ -47,6 +47,7 @@ import {
 } from '@orkestrel/contract'
 import { createCSVWriter } from '@orkestrel/csv'
 import { parseDocument } from '@orkestrel/html'
+import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createIntake } from '@orkestrel/intake'
 import { scanDeclarations, scanNumbers } from '@orkestrel/interpret'
 import {
@@ -84,7 +85,6 @@ import {
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { crc32 } from 'node:zlib'
 import {
-	chunkFoundryText,
 	classifyTokenBucket,
 	computeCanonicalDigest,
 	computeSampleKey,
@@ -118,7 +118,6 @@ import {
 	ZIP64_EOCD_SIGNATURE,
 	ZIP64_EXTRA_ID,
 } from './constants.js'
-import { TarArchiveStream } from './archives/TarArchiveStream.js'
 import {
 	parseFoundryOriginValue,
 	parseFoundryTierValue,
@@ -875,9 +874,18 @@ export function matchesSealBloomBit(
 	)
 }
 
+/** Folds curly apostrophes and Unicode hyphens/dashes into canonical ASCII forms before seal hashing. */
+export function foldSealTypography(text: string): string {
+	if (!/[^\u0020-\u007e\r\n\t]/u.test(text)) return text
+	return text
+		.normalize('NFC')
+		.replace(/[\u2018\u2019\u02BC\u2032]/gu, "'")
+		.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/gu, '-')
+}
+
 /** Normalizes a ticker symbol, dotted share class, company phrase, or numeric SEC CIK into canonical entity tokens. */
 export function normalizeSealEntity(rawEntity: string): string {
-	const stripped = rawEntity.normalize('NFC').trim().toLowerCase().replace(/^\$+/u, '')
+	const stripped = foldSealTypography(rawEntity).trim().toLowerCase().replace(/^\$+/u, '')
 	if (stripped.length === 0) return ''
 	const cikMatch = /^cik[-_:\s]*0*(\d{1,10})$/iu.exec(stripped)
 	if (cikMatch !== null) {
@@ -901,38 +909,47 @@ export function normalizeSealEntity(rawEntity: string): string {
 		: single
 }
 
-/** Extracts normalized tickers, share-class symbols, multi-word entity phrases, and SEC CIK tokens from text. */
+/** Extracts normalized tickers, possessives, share-class symbols, multi-word entity phrases, and SEC CIK tokens from text. */
 export function extractSealEntityCandidates(
 	text: string,
 	maxWords = DEFAULT_SEAL_MAX_ENTITY_WORDS,
 ): readonly string[] {
-	const normalizedText = text.normalize('NFC')
+	const normalizedText = foldSealTypography(text)
 	const out = new Set<string>()
-	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'’/._-][\p{L}\p{N}]+)*|&/gu
+	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
 	const tokenWords: string[] = []
+	const baseTokenWords: string[] = []
 	for (const match of normalizedText.matchAll(tokenPattern)) {
 		const token = match[0].replace(/^\$+/u, '').toLowerCase()
 		if (token.length === 0) continue
+		const baseToken =
+			token.endsWith("'s") && token.length > 2
+				? token.slice(0, -2)
+				: token.endsWith("'") && token.length > 1
+					? token.slice(0, -1)
+					: token
 		tokenWords.push(token)
-		out.add(token)
-		const dotted = token.replace(/[/._-]+/gu, '.')
-		out.add(dotted)
-		const parts = token.split(/[/._-]+/u)
-		for (const part of parts) {
-			if (part.length === 0) continue
-			out.add(part)
-			if (/^\d{4,10}$/u.test(part)) {
-				const digits = part.replace(/^0+/u, '')
+		baseTokenWords.push(baseToken)
+		for (const variant of baseToken === token ? [token] : [token, baseToken]) {
+			out.add(variant)
+			out.add(variant.replace(/[/._-]+/gu, '.'))
+			const parts = variant.split(/[/._-]+/u)
+			for (const part of parts) {
+				if (part.length === 0) continue
+				out.add(part)
+				if (/^\d{4,10}$/u.test(part)) {
+					const digits = part.replace(/^0+/u, '')
+					out.add(`cik:${digits.length === 0 ? '0' : digits}`)
+				}
+			}
+			if (parts.length === 1 && /^\d{4,10}$/u.test(variant)) {
+				const digits = variant.replace(/^0+/u, '')
 				out.add(`cik:${digits.length === 0 ? '0' : digits}`)
 			}
 		}
-		if (parts.length === 1 && /^\d{4,10}$/u.test(token)) {
-			const digits = token.replace(/^0+/u, '')
-			out.add(`cik:${digits.length === 0 ? '0' : digits}`)
-		}
 	}
 	const upperWidth = Math.max(2, maxWords)
-	for (const sequence of [tokenWords, extractNormalizedWords(normalizedText)]) {
+	for (const sequence of [tokenWords, baseTokenWords, extractNormalizedWords(normalizedText)]) {
 		for (let i = 0; i < sequence.length; i += 1) {
 			const limit = Math.min(upperWidth, sequence.length - i)
 			for (let width = 2; width <= limit; width += 1) {
@@ -1355,18 +1372,9 @@ export function readZipCentralDirectory(
 	return Object.freeze(out)
 }
 
-/** Streams a `.tar.gz` archive block-by-block with checksum validation, PAX, GNU longname, and zip-bomb caps. */
-export async function* iterateTarArchiveEntries(
-	archivePath: string,
-	limits: {
-		readonly entries: number
-		readonly entry: number
-		readonly total: number
-		readonly ratio: number
-	},
-	queue: TarByteQueueInterface,
-): AsyncGenerator<TarArchiveItem> {
-	yield* new TarArchiveStream(archivePath, { limits, queue }).iterate()
+/** Checks whether a binary byte buffer starts with an exact magic byte sequence. */
+export function matchesBinaryPrefix(bytes: Uint8Array, prefix: readonly number[]): boolean {
+	return bytes.length >= prefix.length && prefix.every((byte, idx) => bytes[idx] === byte)
 }
 
 /** Collects every `LayoutTable` recursively from document layout tree nodes without mutating inputs. */
@@ -1396,13 +1404,8 @@ export function computeTableSignature(declarations: readonly DocumentDeclaration
 	return createHash('sha256').update(keys.join('\n'), 'utf8').digest('hex')
 }
 
-/** Checks whether a binary byte buffer starts with an exact magic byte sequence. */
-export function matchesBinaryPrefix(bytes: Uint8Array, prefix: readonly number[]): boolean {
-	return bytes.length >= prefix.length && prefix.every((byte, idx) => bytes[idx] === byte)
-}
-
 /** Executes an external executable directly without a shell and captures bounded output. */
-export async function runExternalCommand(
+export async function executeExternalCommand(
 	command: string,
 	args: readonly string[],
 	options?: { readonly timeout?: number; readonly limit?: number },
@@ -1473,7 +1476,7 @@ export function failClosedInterpretScore(): FoundryScore {
 }
 
 /** Scans numeric tokens and contextual declarations with signed and interrupted modes. */
-export function runInterpretScans(text: string): {
+export function scanInterpretText(text: string): {
 	readonly numbers: readonly ReadNumber[]
 	readonly declarations: readonly DocumentDeclaration[]
 } {
@@ -1551,15 +1554,15 @@ export async function extractPDFPayload(
 > {
 	try {
 		const source = createPDFInMemorySource(bytes)
-		const doc = await createPDFDocument(source)
-		await doc.open()
-		if (doc.count === 0) {
+		const pdfDocument = await createPDFDocument(source)
+		await pdfDocument.open()
+		if (pdfDocument.count === 0) {
 			return { ok: false, reason: 'pdf_scanned_or_blank', detail: 'zero pages' }
 		}
 		const pages: string[] = []
-		while (pages.length < doc.count) {
+		while (pages.length < pdfDocument.count) {
 			const pageIndex = pages.length
-			const page = await doc.page(pageIndex)
+			const page = await pdfDocument.page(pageIndex)
 			const analyzer = createPDFPageAnalyzer(page)
 			const profile = await analyzer.profile()
 			if (profile.hidden > 0) {
@@ -1707,8 +1710,8 @@ export async function extractRawInputContent(
 		if (!isSuccess(msgRes) || msgRes.value.chain.messages.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'msg_parse_error', format: 'msg' }
 		}
-		const renderedMessages = msgRes.value.chain.messages.map((msg) =>
-			renderMarkdown(htmlToMarkdown(messageToHTML(msg))),
+		const renderedMessages = msgRes.value.chain.messages.map((message) =>
+			renderMarkdown(htmlToMarkdown(messageToHTML(message))),
 		)
 		const mdText = normalizeCanonicalText(stripLatexPreamble(renderedMessages.join('\n\n')))
 		if (mdText.length === 0) {
@@ -1723,8 +1726,8 @@ export async function extractRawInputContent(
 		if (email === undefined || email.messages.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'eml_parse_error', format: 'eml' }
 		}
-		const renderedMessages = email.messages.map((msg) =>
-			renderMarkdown(htmlToMarkdown(messageToHTML(msg))),
+		const renderedMessages = email.messages.map((message) =>
+			renderMarkdown(htmlToMarkdown(messageToHTML(message))),
 		)
 		const mdText = normalizeCanonicalText(stripLatexPreamble(renderedMessages.join('\n\n')))
 		if (mdText.length === 0) {
@@ -2022,11 +2025,11 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 		if (!isSuccess(linkStat) || !linkStat.value.isSymbolicLink()) continue
 		const chainOutcome = attempt(() => resolveSymlinkChain(prefixPath))
 		if (!chainOutcome.success) {
-			const msg =
+			const failureMessage =
 				chainOutcome.error instanceof Error
 					? chainOutcome.error.message
 					: String(chainOutcome.error)
-			throw new FoundryError(msg, {
+			throw new FoundryError(failureMessage, {
 				code: 'PUBLISH',
 				cause: chainOutcome.error,
 				context: { path: relativePath },
@@ -2080,6 +2083,22 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 	return candidate
 }
 
+/** Writes every remaining byte of `data` synchronously into `fd`, failing closed on short zero-progress writes. */
+export function writeAllSync(fd: number, data: Uint8Array | string, offset = 0): void {
+	const bytes = typeof data === 'string' ? UTF8_ENCODER.encode(data) : data
+	if (offset >= bytes.byteLength) return
+	const written = writeSync(fd, bytes, offset, bytes.byteLength - offset)
+	if (written <= 0) {
+		throw new FoundryError(
+			`Short file write after ${String(offset)} of ${String(bytes.byteLength)} bytes.`,
+			{ code: 'ARCHIVE' },
+		)
+	}
+	if (offset + written < bytes.byteLength) {
+		writeAllSync(fd, bytes, offset + written)
+	}
+}
+
 /** Streams `attribution.csv`, `SHA256SUMS`, and `manifest.json` strictly last inside a release root. */
 export function writeReleaseArtifacts(
 	releaseDir: string,
@@ -2115,18 +2134,18 @@ export function writeReleaseArtifacts(
 			if (csvBatch.length >= 500) {
 				const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
 				if (chunk.length > 0) {
-					writeSync(attrFd, chunk, undefined, 'utf8')
+					writeAllSync(attrFd, chunk)
 				}
 			}
 		}
 		if (csvBatch.length > 0) {
 			const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
 			if (chunk.length > 0) {
-				writeSync(attrFd, chunk, undefined, 'utf8')
+				writeAllSync(attrFd, chunk)
 			}
 		}
 		if (fstatSync(attrFd).size === 0) {
-			writeSync(attrFd, headerLine, undefined, 'utf8')
+			writeAllSync(attrFd, headerLine)
 		}
 	} finally {
 		closeSync(attrFd)
@@ -2431,21 +2450,27 @@ export function matchesZoneReleaseShardName(
 }
 
 /** Resolves physical zone directories and catalog file paths under `root` for `release`. */
-export function resolveZonePaths(root: string, release: string): ZoneWorkspacePaths {
+export function resolveZonePaths(root: string, release: string): ZoneWorkspace {
 	const rootDir = resolve(root)
 	const sovereignDir = resolve(rootDir, 'zone2a-sovereign', release)
 	const adapterDir = resolve(rootDir, 'zone2b-adapter')
 	const stressDir = resolve(rootDir, 'zone1-parser-stress')
 	return Object.freeze({
-		sovereignDir,
-		sovereignShardsDir: resolve(sovereignDir, 'shards'),
-		sovereignCatalogPath: resolve(sovereignDir, 'catalog', 'sovereign-lake.sqlite'),
-		adapterDir,
-		adapterShardsDir: resolve(adapterDir, 'shards'),
-		adapterCatalogPath: resolve(adapterDir, 'adapter-lake.sqlite'),
-		stressDir,
-		stressShardsDir: resolve(stressDir, 'shards'),
-		stressCatalogPath: resolve(stressDir, 'parser-stress.sqlite'),
+		sovereign: Object.freeze({
+			directory: sovereignDir,
+			shards: resolve(sovereignDir, 'shards'),
+			catalog: resolve(sovereignDir, 'catalog', 'sovereign-lake.sqlite'),
+		}),
+		adapter: Object.freeze({
+			directory: adapterDir,
+			shards: resolve(adapterDir, 'shards'),
+			catalog: resolve(adapterDir, 'adapter-lake.sqlite'),
+		}),
+		stress: Object.freeze({
+			directory: stressDir,
+			shards: resolve(stressDir, 'shards'),
+			catalog: resolve(stressDir, 'parser-stress.sqlite'),
+		}),
 	})
 }
 
@@ -2454,6 +2479,82 @@ export function resolveSovereignCatalogPath(releaseDir: string): string {
 	const nested = resolve(releaseDir, 'catalog', 'sovereign-lake.sqlite')
 	if (existsSync(nested)) return nested
 	return resolve(releaseDir, 'sovereign-lake.sqlite')
+}
+
+/** Parses and cryptographically reconciles `SHA256SUMS` against `manifest` and `attribution.csv` digests. */
+export function verifyReleaseSumsLedger(
+	releaseDir: string,
+	manifest: LakeReleaseManifest,
+): {
+	readonly entries: ReadonlyMap<string, string>
+	readonly content: string
+	readonly attribution: Digest
+} {
+	const sumsFile = resolveContainedReleasePath(releaseDir, manifest.sums)
+	if (!existsSync(sumsFile)) {
+		throw new FoundryError(`Missing release checksum ledger "${sumsFile}".`, {
+			code: 'PUBLISH',
+			context: { gate: 'digest' },
+		})
+	}
+	const attributionFile = resolveContainedReleasePath(releaseDir, manifest.attribution)
+	if (!existsSync(attributionFile)) {
+		throw new FoundryError(`Missing release attribution file "${attributionFile}".`, {
+			code: 'PUBLISH',
+			context: { gate: 'digest' },
+		})
+	}
+	const content = readFileSync(sumsFile, 'utf8')
+	const entries = new Map<string, string>()
+	for (const rawLine of content.split(/\r?\n/u)) {
+		if (rawLine.trim().length === 0) continue
+		const match = /^([0-9a-f]{64})  (.+)$/u.exec(rawLine)
+		if (match === null) {
+			throw new FoundryError(`Malformed line in SHA256SUMS: "${rawLine}".`, {
+				code: 'DIGEST',
+				context: { gate: 'digest' },
+			})
+		}
+		const digest = match[1] ?? ''
+		const relTarget = match[2] ?? ''
+		resolveContainedReleasePath(releaseDir, relTarget)
+		if (entries.has(relTarget)) {
+			throw new FoundryError(`Duplicate entry "${relTarget}" in SHA256SUMS.`, {
+				code: 'DIGEST',
+				context: { gate: 'digest' },
+			})
+		}
+		entries.set(relTarget, digest)
+	}
+	if (entries.get(manifest.catalog.path) !== manifest.catalog.digest) {
+		throw new FoundryError('SHA256SUMS catalog digest mismatch against manifest.', {
+			code: 'DIGEST',
+			context: { gate: 'digest' },
+		})
+	}
+	const attribution = computeFileDigestSync(attributionFile)
+	if (entries.get(manifest.attribution) !== attribution) {
+		throw new FoundryError('SHA256SUMS attribution.csv digest mismatch.', {
+			code: 'DIGEST',
+			context: { gate: 'digest' },
+		})
+	}
+	for (const shard of manifest.shards) {
+		const expected = shard.digest.compressed ?? shard.digest.raw
+		if (entries.get(shard.path) !== expected) {
+			throw new FoundryError(`SHA256SUMS shard "${shard.path}" digest mismatch against manifest.`, {
+				code: 'DIGEST',
+				context: { gate: 'digest' },
+			})
+		}
+	}
+	if (entries.size !== manifest.shards.length + 2) {
+		throw new FoundryError(
+			`SHA256SUMS entry count (${String(entries.size)}) mismatches declared release artifacts (${String(manifest.shards.length + 2)}).`,
+			{ code: 'DIGEST', context: { gate: 'digest' } },
+		)
+	}
+	return Object.freeze({ entries, content, attribution })
 }
 
 /** Builds a frozen training feed row carrying verified source provenance. */
@@ -2473,37 +2574,126 @@ export function buildLakeFeedRow(row: LakeShardRow): LakeFeedRow {
 	})
 }
 
-/** Splits a `LakeShardRow` into one or more `LakeFeedRow`s fitting within `context` tokens. */
+/** Measures exact token count when `tokenizer` is supplied, or worst-case UTF-8 byte tokens. */
+export function measureExportTokens(text: string, tokenizer?: LakeTokenizerFunction): number {
+	return tokenizer !== undefined ? tokenizer(text).length : Buffer.byteLength(text, 'utf8')
+}
+
+/** Splits `text` along safe UTF-16 and word boundaries so every piece measures at most `maxTokens`. */
+export function splitTextWithinTokenLimit(
+	text: string,
+	maxTokens: number,
+	tokenizer?: LakeTokenizerFunction,
+): readonly string[] {
+	if (!isSafeInteger(maxTokens) || maxTokens < 1) {
+		throw new FoundryError('Export token ceiling must be a positive safe integer.', {
+			code: 'PUBLISH',
+		})
+	}
+	if (text.length === 0) return Object.freeze([])
+	const pieces: string[] = []
+	let offset = 0
+	for (let iter = 0; iter <= text.length; iter += 1) {
+		if (offset >= text.length) break
+		const remainingSlice = text.slice(offset)
+		if (measureExportTokens(remainingSlice, tokenizer) <= maxTokens) {
+			const trimmed = remainingSlice.trimEnd()
+			if (trimmed.length > 0) pieces.push(trimmed)
+			break
+		}
+		const stepLimit = Math.ceil(Math.log2(Math.max(2, text.length - offset))) + 4
+		let best = offset
+		let low = offset + 1
+		let high = text.length
+		for (let step = 0; step < stepLimit; step += 1) {
+			if (low > high) break
+			const midRaw = Math.floor((low + high) / 2)
+			const prev = text.charCodeAt(midRaw - 1)
+			const next = text.charCodeAt(midRaw)
+			const isSurrogate =
+				midRaw > offset + 1 && prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
+			const mid = isSurrogate ? midRaw - 1 : midRaw
+			if (mid < low) {
+				const forward = Math.min(text.length, midRaw + 1)
+				if (measureExportTokens(text.slice(offset, forward), tokenizer) <= maxTokens) {
+					best = forward
+					low = forward + 1
+				} else {
+					break
+				}
+				continue
+			}
+			if (measureExportTokens(text.slice(offset, mid), tokenizer) <= maxTokens) {
+				best = mid
+				low = mid + 1
+			} else {
+				high = mid - 1
+			}
+		}
+		if (best <= offset) {
+			throw new FoundryError('Single code point exceeds export context token limit.', {
+				code: 'PUBLISH',
+			})
+		}
+		const windowSlice = text.slice(offset, best)
+		const paraBreak = windowSlice.lastIndexOf('\n\n')
+		const lineBreak = windowSlice.lastIndexOf('\n')
+		const spaceBreak = windowSlice.lastIndexOf(' ')
+		const minKeep = Math.floor((best - offset) * 0.5)
+		const rawCut =
+			paraBreak >= minKeep
+				? paraBreak + 2
+				: lineBreak >= minKeep
+					? lineBreak + 1
+					: spaceBreak >= minKeep
+						? spaceBreak + 1
+						: best - offset
+		const splitEnd = offset + rawCut
+		const candidatePiece = text.slice(offset, splitEnd).trimEnd()
+		const fitsCandidate =
+			candidatePiece.length > 0 && measureExportTokens(candidatePiece, tokenizer) <= maxTokens
+		const fallbackPiece = text.slice(offset, best).trimEnd()
+		const pieceText = fitsCandidate ? candidatePiece : fallbackPiece
+		if (pieceText.length > 0) {
+			pieces.push(pieceText)
+		}
+		offset = fitsCandidate ? splitEnd : best
+	}
+	return Object.freeze(pieces)
+}
+
+/**
+ * Splits a `LakeShardRow` into one or more `LakeFeedRow`s fitting within `context` tokens.
+ *
+ * @remarks Enforces exact token bounds when `tokenizer` is supplied, or worst-case UTF-8 bytes otherwise.
+ */
 export async function splitLakeFeedRow(
 	row: LakeShardRow,
 	context: number,
+	tokenizer?: LakeTokenizerFunction,
 ): Promise<readonly LakeFeedRow[]> {
 	if (!isSafeInteger(context) || context < 64) {
 		throw new FoundryError('Export context token limit must be a safe integer >= 64.', {
 			code: 'PUBLISH',
 		})
 	}
-	const measuredCharsPerToken = row.text.length / Math.max(1, row.tokens)
-	const effectiveCharsPerToken = Math.min(4, measuredCharsPerToken)
-	const charLimit = Math.max(128, Math.floor((context - 2) * effectiveCharsPerToken))
-	if (row.tokens <= context - 2 && row.text.length <= charLimit) {
-		return Object.freeze([buildLakeFeedRow(row)])
-	}
+	const maxTokens = context - 2
 	const baseFeed = buildLakeFeedRow(row)
-	const pieces = await chunkFoundryText(row.text, charLimit)
-	if (pieces.length === 0) {
+	if (measureExportTokens(row.text, tokenizer) <= maxTokens) {
 		return Object.freeze([baseFeed])
 	}
+	const rawPieces = splitTextWithinTokenLimit(row.text, maxTokens, tokenizer)
+	const pieces = rawPieces.length === 0 ? [row.text] : rawPieces
 	return Object.freeze(
-		pieces.map((piece) =>
+		pieces.map((textPiece, index) =>
 			Object.freeze({
 				...baseFeed,
-				text: piece.text,
+				text: textPiece,
 				record:
 					pieces.length === 1
 						? row.record
 						: createHash('sha256')
-								.update(`${row.record}#${String(piece.index)}/${String(piece.count)}`, 'utf8')
+								.update(`${row.record}#${String(index)}/${String(pieces.length)}`, 'utf8')
 								.digest('hex'),
 			}),
 		),
@@ -2519,7 +2709,7 @@ export function scoreExportSample(seed: number, sample: number, record: string):
 
 /** Appends one JSON line atomically into an open temporary spool descriptor. */
 export function writeJsonLineSync(fd: number, payload: unknown): void {
-	writeSync(fd, `${JSON.stringify(payload)}\n`, undefined, 'utf8')
+	writeAllSync(fd, `${JSON.stringify(payload)}\n`)
 }
 
 /** Streams strict `\n`-delimited JSON objects from `spoolPath` in bounded batches. */

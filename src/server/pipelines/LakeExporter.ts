@@ -20,12 +20,11 @@ import {
 	existsSync,
 	mkdirSync,
 	openSync,
-	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
-	writeSync,
 } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 import { classifyFoundryLicence, FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
@@ -34,16 +33,19 @@ import { createExportScratchIndex } from '../factories.js'
 import {
 	buildExportProjectionSQL,
 	buildLakeFeedRow,
-	computeFileDigestSync,
+	findNearestExistingAncestor,
 	readReleaseManifestFile,
 	readSQLiteNumber,
 	readSQLiteString,
 	resolveContainedReleasePath,
 	resolveSovereignCatalogPath,
+	resolveSymlinkChain,
 	resolveZonePaths,
 	scoreExportSample,
 	splitLakeFeedRow,
 	verifyReleaseManifestChecksums,
+	verifyReleaseSumsLedger,
+	writeAllSync,
 } from '../helpers.js'
 import { isCatalogBatchSize, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
 
@@ -118,22 +120,20 @@ export class LakeExporter implements LakeExporterInterface {
 				code: 'PUBLISH',
 			})
 		}
+		if (input.tokenizer !== undefined && typeof input.tokenizer !== 'function') {
+			throw new FoundryError('LakeExporter tokenizer option must be a function.', {
+				code: 'ARGUMENT',
+			})
+		}
 
-		const outPath = resolve(input.out)
+		const paths = resolveZonePaths(input.root, input.release)
+		const outPath = this.#guardExportOutputPath(input.root, paths.sovereign.directory, input.out)
 		input.seal.guard(outPath)
 		const beforeLedgers = input.seal.ledgers(input.ledgers)
 		const sealDigest = input.seal.digest
 
-		const paths = resolveZonePaths(input.root, input.release)
-		const relOut = relative(resolve(paths.sovereignDir), outPath)
-		if (relOut === '' || (!relOut.startsWith('..') && !isAbsolute(relOut))) {
-			throw new FoundryError(
-				`Refused export output path "${input.out}" inside immutable sovereign release directory.`,
-				{ code: 'PUBLISH', context: { out: input.out, release: input.release } },
-			)
-		}
-		input.seal.guard(paths.sovereignDir)
-		const manifest = readReleaseManifestFile(paths.sovereignDir)
+		input.seal.guard(paths.sovereign.directory)
+		const manifest = readReleaseManifestFile(paths.sovereign.directory)
 		if (manifest.release !== input.release || manifest.zone !== 'sovereign' || !manifest.eligible) {
 			throw new FoundryError(
 				'Release manifest metadata mismatches expected export release or sovereign eligibility.',
@@ -146,60 +146,25 @@ export class LakeExporter implements LakeExporterInterface {
 				{ code: 'SEAL' },
 			)
 		}
-		verifyReleaseManifestChecksums(paths.sovereignDir, manifest)
-		const sumsFile = resolveContainedReleasePath(paths.sovereignDir, manifest.sums)
+		verifyReleaseManifestChecksums(paths.sovereign.directory, manifest)
+		const sumsFile = resolveContainedReleasePath(paths.sovereign.directory, manifest.sums)
 		if (!existsSync(sumsFile)) {
 			throw new FoundryError(`Missing release checksum ledger "${sumsFile}".`, { code: 'PUBLISH' })
 		}
 		input.seal.guard(sumsFile)
-		const attributionFile = resolveContainedReleasePath(paths.sovereignDir, manifest.attribution)
+		const attributionFile = resolveContainedReleasePath(
+			paths.sovereign.directory,
+			manifest.attribution,
+		)
 		if (!existsSync(attributionFile)) {
 			throw new FoundryError(`Missing release attribution file "${attributionFile}".`, {
 				code: 'PUBLISH',
 			})
 		}
 		input.seal.guard(attributionFile)
-		const sumEntries = new Map<string, string>()
-		const sumsContent = readFileSync(sumsFile, 'utf8')
-		for (const rawLine of sumsContent.split(/\r?\n/u)) {
-			if (rawLine.trim().length === 0) continue
-			const match = /^([0-9a-f]{64})  (.+)$/u.exec(rawLine)
-			if (match === null) {
-				throw new FoundryError(`Malformed line in SHA256SUMS: "${rawLine}".`, { code: 'DIGEST' })
-			}
-			const digest = match[1] ?? ''
-			const relTarget = match[2] ?? ''
-			resolveContainedReleasePath(paths.sovereignDir, relTarget)
-			if (sumEntries.has(relTarget)) {
-				throw new FoundryError(`Duplicate entry "${relTarget}" in SHA256SUMS.`, { code: 'DIGEST' })
-			}
-			sumEntries.set(relTarget, digest)
-		}
-		if (sumEntries.get(manifest.catalog.path) !== manifest.catalog.digest) {
-			throw new FoundryError('SHA256SUMS catalog digest mismatch against manifest.', {
-				code: 'DIGEST',
-			})
-		}
-		if (sumEntries.get(manifest.attribution) !== computeFileDigestSync(attributionFile)) {
-			throw new FoundryError('SHA256SUMS attribution.csv digest mismatch.', { code: 'DIGEST' })
-		}
-		for (const shard of manifest.shards) {
-			const expected = shard.digest.compressed ?? shard.digest.raw
-			if (sumEntries.get(shard.path) !== expected) {
-				throw new FoundryError(
-					`SHA256SUMS shard "${shard.path}" digest mismatch against manifest.`,
-					{ code: 'DIGEST' },
-				)
-			}
-		}
-		if (sumEntries.size !== manifest.shards.length + 2) {
-			throw new FoundryError(
-				`SHA256SUMS entry count (${String(sumEntries.size)}) mismatches declared release artifacts (${String(manifest.shards.length + 2)}).`,
-				{ code: 'DIGEST' },
-			)
-		}
+		verifyReleaseSumsLedger(paths.sovereign.directory, manifest)
 
-		const catalogPath = resolveSovereignCatalogPath(paths.sovereignDir)
+		const catalogPath = resolveSovereignCatalogPath(paths.sovereign.directory)
 		input.seal.guard(catalogPath)
 		const catalog = new CatalogStore({
 			zone: 'sovereign',
@@ -316,7 +281,7 @@ export class LakeExporter implements LakeExporterInterface {
 					if (relPath === undefined) {
 						throw new FoundryError(`Missing shard locator for "${shardId}".`, { code: 'ARCHIVE' })
 					}
-					const shardFile = resolveContainedReleasePath(paths.sovereignDir, relPath)
+					const shardFile = resolveContainedReleasePath(paths.sovereign.directory, relPath)
 					input.seal.guard(shardFile)
 					for await (const row of this.#shards.read(shardFile)) {
 						const selected = scratch.get(row.record)
@@ -351,8 +316,8 @@ export class LakeExporter implements LakeExporterInterface {
 								{ code: 'SEAL' },
 							)
 						}
-						const catalogDoc = catalog.record(row.record)
-						if (catalogDoc === undefined || catalogDoc.revoked || !catalogDoc.eligible) {
+						const catalogRecord = catalog.record(row.record)
+						if (catalogRecord === undefined || catalogRecord.revoked || !catalogRecord.eligible) {
 							throw new FoundryError(
 								`Export record "${row.record}" missing or revoked in sovereign catalog.`,
 								{ code: 'CATALOG' },
@@ -374,10 +339,10 @@ export class LakeExporter implements LakeExporterInterface {
 							row.category,
 							row.language,
 							row.evidence,
-							catalogDoc.taxonomy.category,
-							...(catalogDoc.taxonomy.subdomain.length === 0
+							catalogRecord.taxonomy.category,
+							...(catalogRecord.taxonomy.subdomain.length === 0
 								? []
-								: [catalogDoc.taxonomy.subdomain]),
+								: [catalogRecord.taxonomy.subdomain]),
 							...(row.attribution === undefined ? [] : [row.attribution]),
 						]) {
 							const check = input.seal.scan(candidateText)
@@ -391,11 +356,11 @@ export class LakeExporter implements LakeExporterInterface {
 						const feedRows =
 							input.context === undefined
 								? [buildLakeFeedRow(row)]
-								: await splitLakeFeedRow(row, input.context)
+								: await splitLakeFeedRow(row, input.context, input.tokenizer)
 						for (const feedRow of feedRows) {
 							checkRowProvenance(feedRow.provenance)
 							const line = `${JSON.stringify(feedRow)}\n`
-							writeSync(exportFd, line, undefined, 'utf8')
+							writeAllSync(exportFd, line)
 							hasher.update(line, 'utf8')
 						}
 						scratch.tally(row.tokens, feedRows.length)
@@ -431,5 +396,63 @@ export class LakeExporter implements LakeExporterInterface {
 			scratch.close()
 			rmSync(scratchDir, { recursive: true, force: true })
 		}
+	}
+
+	#guardExportOutputPath(root: string, releaseDir: string, rawOut: string): string {
+		const outPath = resolve(rawOut)
+		const sovereignRoot = resolve(root, 'zone2a-sovereign')
+		const realSovereignRoot = existsSync(sovereignRoot)
+			? realpathSync(sovereignRoot)
+			: sovereignRoot
+		const resolvedRelease = resolve(releaseDir)
+		const realReleaseDir = existsSync(resolvedRelease)
+			? realpathSync(resolvedRelease)
+			: resolvedRelease
+		const ancestor = findNearestExistingAncestor(outPath, parse(outPath).root)
+		const chain = resolveSymlinkChain(ancestor)
+		const realOut = this.#resolvePhysicalOutputPath(outPath, ancestor, chain)
+
+		const candidates = [outPath, realOut, ...chain.visited]
+		const protectedDirs = [sovereignRoot, realSovereignRoot, resolvedRelease, realReleaseDir]
+		for (const protectedDir of protectedDirs) {
+			for (const candidate of candidates) {
+				const rel = relative(protectedDir, candidate)
+				const inside =
+					rel === '' ||
+					(rel !== '..' &&
+						!rel.startsWith(`..${sep}`) &&
+						!rel.startsWith('../') &&
+						!isAbsolute(rel))
+				if (inside) {
+					throw new FoundryError(
+						`Refused export output path "${rawOut}" inside immutable sovereign zone.`,
+						{ code: 'PUBLISH', context: { out: rawOut, release: basename(releaseDir) } },
+					)
+				}
+			}
+		}
+		return outPath
+	}
+
+	#resolvePhysicalOutputPath(
+		outPath: string,
+		ancestor: string,
+		chain: ReturnType<typeof resolveSymlinkChain>,
+	): string {
+		if (!chain.dangling) {
+			return resolve(realpathSync(chain.terminal), relative(ancestor, outPath))
+		}
+		const terminalAncestor = findNearestExistingAncestor(
+			dirname(chain.terminal),
+			parse(chain.terminal).root,
+		)
+		const realBase = existsSync(terminalAncestor)
+			? realpathSync(terminalAncestor)
+			: terminalAncestor
+		return resolve(
+			realBase,
+			relative(terminalAncestor, chain.terminal),
+			relative(ancestor, outPath),
+		)
 	}
 }

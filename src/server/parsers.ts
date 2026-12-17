@@ -296,20 +296,20 @@ export function parseTarHeaderBlock(header: Buffer): TarEntryHeader | undefined 
 	const name = parseTarStringField(header, 0, 100)
 	const prefix = parseTarStringField(header, 345, 155)
 	const size = parseTarOctalField(header, 124, 12)
-	const typeFlagRaw = parseTarStringField(header, 156, 1)
-	const linkName = parseTarStringField(header, 157, 100)
+	const categoryRaw = parseTarStringField(header, 156, 1)
+	const link = parseTarStringField(header, 157, 100)
 	if (
 		name === undefined ||
 		prefix === undefined ||
 		size === undefined ||
-		typeFlagRaw === undefined ||
-		linkName === undefined
+		categoryRaw === undefined ||
+		link === undefined
 	) {
 		return undefined
 	}
-	const typeFlag = typeFlagRaw.length === 0 ? '0' : typeFlagRaw
+	const category = categoryRaw.length === 0 ? '0' : categoryRaw
 	const combined = prefix.length > 0 ? `${prefix}/${name}` : name
-	return Object.freeze({ name: combined, size, typeFlag, linkName })
+	return Object.freeze({ name: combined, size, category, link })
 }
 
 /** Parses POSIX PAX extended header key-value payload records from UTF-8 bytes, or returns `undefined`. */

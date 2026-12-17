@@ -74,52 +74,73 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 		const lower = this.#fullPath.toLowerCase()
 		if (lower.endsWith('.zip') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
 			const reader = createArchiveReader()
-			for await (const entry of reader.extract(this.#fullPath)) {
-				if (entry.bytes.length === 0) continue
-				const label = `${this.#rawPath}:${entry.path}`
-				const decoder = new TextDecoder('utf-8', { fatal: true })
-				const parser = createNDJSONParser({ strict: true })
-				let entryLine = 0
-				for (let offset = 0; offset < entry.bytes.length; offset += this.#chunk) {
-					const slice = entry.bytes.subarray(
-						offset,
-						Math.min(entry.bytes.length, offset + this.#chunk),
-					)
-					const decodedSlice = attempt(() => decoder.decode(slice, { stream: true }))
+			const activeEntries = new Map<
+				string,
+				{
+					readonly label: string
+					readonly decoder: TextDecoder
+					readonly parser: ReturnType<typeof createNDJSONParser>
+					readonly lineCounter: Float64Array
+				}
+			>()
+			for await (const item of reader.stream(this.#fullPath, { chunk: this.#chunk })) {
+				const existingState = activeEntries.get(item.path)
+				const state =
+					existingState ??
+					Object.freeze({
+						label: `${this.#rawPath}:${item.path}`,
+						decoder: new TextDecoder('utf-8', { fatal: true }),
+						parser: createNDJSONParser({ strict: true }),
+						lineCounter: new Float64Array(1),
+					})
+				if (existingState === undefined) {
+					activeEntries.set(item.path, state)
+				}
+				if (item.bytes.byteLength > 0) {
+					const decodedSlice = attempt(() => state.decoder.decode(item.bytes, { stream: true }))
 					if (!decodedSlice.success) {
 						throw new FoundryError(
-							`Archive entry "${entry.path}" in "${this.#rawPath}" is not valid UTF-8 NDJSON.`,
+							`Archive entry "${item.path}" in "${this.#rawPath}" is not valid UTF-8 NDJSON.`,
 							{ code: 'ARCHIVE', cause: decodedSlice.error },
 						)
 					}
-					const parsedSlice = attempt(() => parser.parse(decodedSlice.value))
+					const parsedSlice = attempt(() => state.parser.parse(decodedSlice.value))
 					if (!parsedSlice.success) {
 						throw new FoundryError(
-							`Archive entry "${entry.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
+							`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
 							{ code: 'ARCHIVE', cause: parsedSlice.error },
 						)
 					}
 					for (const record of parsedSlice.value) {
-						entryLine += 1
-						yield requireLakeRawInputRecord(record, label, entryLine)
+						const lineNumber = (state.lineCounter[0] ?? 0) + 1
+						state.lineCounter[0] = lineNumber
+						yield requireLakeRawInputRecord(record, state.label, lineNumber)
 					}
 				}
-				const tailDecode = attempt(() => decoder.decode())
-				if (!tailDecode.success) {
-					throw new FoundryError(
-						`Archive entry "${entry.path}" in "${this.#rawPath}" is not valid UTF-8 NDJSON.`,
-						{ code: 'ARCHIVE', cause: tailDecode.error },
-					)
-				}
-				const tailParsed = attempt(() => [...parser.parse(tailDecode.value), ...parser.flush()])
-				if (!tailParsed.success) {
-					throw new FoundryError(
-						`Archive entry "${entry.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
-						{ code: 'ARCHIVE', cause: tailParsed.error },
-					)
-				}
-				for (const [idx, record] of tailParsed.value.entries()) {
-					yield requireLakeRawInputRecord(record, label, entryLine + idx + 1)
+				if (item.done) {
+					const tailDecode = attempt(() => state.decoder.decode())
+					if (!tailDecode.success) {
+						throw new FoundryError(
+							`Archive entry "${item.path}" in "${this.#rawPath}" is not valid UTF-8 NDJSON.`,
+							{ code: 'ARCHIVE', cause: tailDecode.error },
+						)
+					}
+					const tailParsed = attempt(() => [
+						...state.parser.parse(tailDecode.value),
+						...state.parser.flush(),
+					])
+					if (!tailParsed.success) {
+						throw new FoundryError(
+							`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
+							{ code: 'ARCHIVE', cause: tailParsed.error },
+						)
+					}
+					for (const record of tailParsed.value) {
+						const lineNumber = (state.lineCounter[0] ?? 0) + 1
+						state.lineCounter[0] = lineNumber
+						yield requireLakeRawInputRecord(record, state.label, lineNumber)
+					}
+					activeEntries.delete(item.path)
 				}
 			}
 			return

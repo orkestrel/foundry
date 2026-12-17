@@ -1,7 +1,15 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+	closeSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -24,22 +32,28 @@ import {
 	deriveSealBloomSeeds,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
+	executeExternalCommand,
 	extractRawInputContent,
 	extractSealedRecordStrings,
 	extractSealEntityCandidates,
 	findNearestExistingAncestor,
+	foldSealTypography,
 	iterateSpoolBatches,
 	matchesSealBloomBit,
 	matchesZoneReleaseShardName,
+	measureExportTokens,
 	normalizeSealEntity,
 	readZip64ExtraField,
 	resolveContainedReleasePath,
 	resolveSymlinkChain,
-	runExternalCommand,
+	resolveZonePaths,
 	SealGuard,
 	setSealBloomBit,
 	splitLakeFeedRow,
+	splitTextWithinTokenLimit,
 	streamSealScanFile,
+	verifyReleaseSumsLedger,
+	writeAllSync,
 	writeReleaseArtifacts,
 } from '@src/server'
 import {
@@ -610,19 +624,44 @@ describe('server helper utilities', () => {
 			},
 			[],
 		)
+		const emptyManifestObj = {
+			...attrManifest,
+			catalog: {
+				path: 'catalog/sovereign-lake.sqlite',
+				digest: computeFileDigestSync(join(emptyAttrDir, 'catalog', 'sovereign-lake.sqlite')),
+			},
+		}
+		const ledgerVerified = verifyReleaseSumsLedger(emptyAttrDir, emptyManifestObj)
+		expect(ledgerVerified.entries.size).toBe(2)
+		expect(ledgerVerified.attribution).toHaveLength(64)
+		const writeTestPath = join(tmp.path, 'write-all.txt')
+		const writeFd = openSync(writeTestPath, 'w')
+		try {
+			writeAllSync(writeFd, 'line-one\n')
+			writeAllSync(writeFd, Buffer.from('line-two\n', 'utf8'))
+		} finally {
+			closeSync(writeFd)
+		}
+		expect(readFileSync(writeTestPath, 'utf8')).toBe('line-one\nline-two\n')
 		expect(readFileSync(join(emptyAttrDir, 'attribution.csv'), 'utf8')).toBe(
 			'source,locator,publisher,licence,evidence,attribution,compilation\r\n',
 		)
 
-		const okCmd = await runExternalCommand(process.execPath, ['-e', 'process.stdout.write("ok")'])
+		const okCmd = await executeExternalCommand(process.execPath, [
+			'-e',
+			'process.stdout.write("ok")',
+		])
 		expect(okCmd.stdout).toBe('ok')
 		await expect(
-			runExternalCommand(process.execPath, ['-e', 'process.stdout.write("x".repeat(4096))'], {
+			executeExternalCommand(process.execPath, ['-e', 'process.stdout.write("x".repeat(4096))'], {
 				limit: 64,
 			}),
 		).rejects.toThrow(/output exceeded capture limit/i)
 		await expect(
-			runExternalCommand(process.execPath, ['-e', 'process.stderr.write("boom");process.exit(2)']),
+			executeExternalCommand(process.execPath, [
+				'-e',
+				'process.stderr.write("boom");process.exit(2)',
+			]),
 		).rejects.toThrow(/failed with exit code 2: boom/i)
 
 		const denseRow = Object.freeze({
@@ -643,9 +682,51 @@ describe('server helper utilities', () => {
 		const splitRows = await splitLakeFeedRow(denseRow, 64)
 		expect(splitRows.length).toBeGreaterThan(1)
 		for (const piece of splitRows) {
-			expect(piece.text.length).toBeLessThanOrEqual(248)
+			expect(Buffer.byteLength(piece.text, 'utf8')).toBeLessThanOrEqual(62)
 			expect(piece.seal).toBe(denseRow.seal)
 			expect(piece.provenance.digest).toBe(denseRow.digest)
 		}
+
+		const denseRunRow = buildLakeShardRowFixture('9'.repeat(64), `intro prose ${'X'.repeat(150)}`)
+		const densePieces = await splitLakeFeedRow(denseRunRow, 64)
+		expect(densePieces.length).toBeGreaterThanOrEqual(3)
+		for (const piece of densePieces) {
+			expect(Buffer.byteLength(piece.text, 'utf8')).toBeLessThanOrEqual(62)
+		}
+
+		expect(
+			measureExportTokens('one two three', (text) =>
+				text
+					.split(/\s+/u)
+					.filter(Boolean)
+					.map((_, idx) => idx + 1),
+			),
+		).toBe(3)
+		expect(
+			splitTextWithinTokenLimit('', 10, (text) =>
+				text
+					.split(/\s+/u)
+					.filter(Boolean)
+					.map((_, idx) => idx + 1),
+			),
+		).toStrictEqual([])
+		const tokSplit = await splitLakeFeedRow(denseRow, 64, (text) =>
+			text
+				.split(/\s+/u)
+				.filter(Boolean)
+				.map((_, idx) => idx + 1),
+		)
+		expect(tokSplit.length).toBeGreaterThanOrEqual(3)
+		for (const piece of tokSplit) {
+			expect(piece.text.split(/\s+/u).filter(Boolean).length).toBeLessThanOrEqual(62)
+		}
+
+		expect(foldSealTypography('Moody’s — Coca\u2011Cola\u0301'.normalize('NFD'))).toBe(
+			"Moody's - Coca-Cola\u0301".normalize('NFC'),
+		)
+		const zones = resolveZonePaths(join(tmp.path, 'lake-zones'), 'v9')
+		expect(zones.sovereign.catalog).toContain('sovereign-lake.sqlite')
+		expect(zones.adapter.shards).toContain('shards')
+		expect(zones.stress.catalog).toContain('parser-stress.sqlite')
 	})
 })

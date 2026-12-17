@@ -85,9 +85,9 @@ export interface LocalDriveClientInterface extends DriveClientInterface {
 	/** Lists files stored inside one mirrored folder sorted by filename. */
 	list(folderId: string): Promise<readonly DriveRemoteEntry[]>
 	/** Reads UTF-8 text content of one mirrored artifact by relative identifier. */
-	read(fileId: string): Promise<string>
+	read(fileId: string, bytes?: number): Promise<string>
 	/** Computes the SHA-256 hex digest of one mirrored artifact by relative identifier. */
-	digest(fileId: string): Promise<Digest>
+	digest(fileId: string, bytes?: number): Promise<Digest>
 }
 
 /** Summarizes CLI audit metrics for a data root or release directory. */

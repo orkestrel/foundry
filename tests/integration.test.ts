@@ -396,7 +396,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 			expect(Number(ingestCounts.seal ?? 0)).toBeGreaterThanOrEqual(1)
 
 			const v1Paths = resolveZonePaths(root, 'v1')
-			const v1Manifest = readReleaseManifestFile(v1Paths.sovereignDir)
+			const v1Manifest = readReleaseManifestFile(v1Paths.sovereign.directory)
 			expect(v1Manifest.version).toBe(1)
 
 			const auditCode = await cli.execute([
@@ -419,7 +419,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 
 			const v1Catalog = createCatalogStore({
 				zone: 'sovereign',
-				path: v1Paths.sovereignCatalogPath,
+				path: v1Paths.sovereign.catalog,
 			})
 			try {
 				v1Catalog.open()
@@ -457,12 +457,12 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 			expect(recleanCode).toBe(FOUNDRY_EXIT_CLEAN)
 
 			const v2Paths = resolveZonePaths(root, 'v2')
-			const v2Manifest = readReleaseManifestFile(v2Paths.sovereignDir)
+			const v2Manifest = readReleaseManifestFile(v2Paths.sovereign.directory)
 			expect(v2Manifest.version).toBe(2)
 
 			const v2Catalog = createCatalogStore({
 				zone: 'sovereign',
-				path: v2Paths.sovereignCatalogPath,
+				path: v2Paths.sovereign.catalog,
 				readonly: true,
 			})
 			try {
@@ -575,8 +575,8 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 			])
 			expect(duplicatePublishCode).toBe(FOUNDRY_EXIT_REFUSAL)
 
-			mkdirSync(resolveZonePaths(v2OnlyRoot, 'v2').sovereignDir, { recursive: true })
-			cpSync(v2Paths.sovereignDir, resolveZonePaths(v2OnlyRoot, 'v2').sovereignDir, {
+			mkdirSync(resolveZonePaths(v2OnlyRoot, 'v2').sovereign.directory, { recursive: true })
+			cpSync(v2Paths.sovereign.directory, resolveZonePaths(v2OnlyRoot, 'v2').sovereign.directory, {
 				recursive: true,
 			})
 			const verifyCode = await cli.execute(['verify', '--root', v2OnlyRoot, '--json'])

@@ -117,4 +117,60 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 			/Failed streaming tar archive/i,
 		)
 	})
+
+	it('streams multi-chunk DEFLATE ZIP and tar.gz payloads in O(1) chunks and aborts mid-stream bombs or corrupt CRCs', async () => {
+		const tmp = createScratch({ prefix: 'foundry-arch-stream-' })
+		disposers.push(() => tmp.destroy())
+
+		const largePayload = Array.from(
+			{ length: 4000 },
+			(_, idx) => `row-${String(idx)}-${((idx * 2654435761) >>> 0).toString(16)}\n`,
+		).join('')
+		const streamZip = join(tmp.path, 'stream.zip')
+		const streamTar = join(tmp.path, 'stream.tar.gz')
+		writeSyntheticZip(streamZip, [['large/data.jsonl', largePayload]])
+		writeSyntheticTarGz(streamTar, [['large/data.jsonl', largePayload]])
+
+		const reader = new ArchiveReader()
+		const zipChunks = await collect(reader.stream(streamZip, { chunk: 16_384 }))
+		expect(zipChunks.length).toBeGreaterThan(4)
+		expect(zipChunks.at(-1)?.done).toBe(true)
+		for (const c of zipChunks) {
+			expect(c.path).toBe('large/data.jsonl')
+			expect(c.bytes.byteLength).toBeLessThanOrEqual(16_384)
+		}
+		expect(Buffer.concat(zipChunks.map((c) => Buffer.from(c.bytes))).toString('utf8')).toBe(
+			largePayload,
+		)
+
+		const tarChunks = await collect(reader.stream(streamTar, { chunk: 16_384 }))
+		expect(tarChunks.length).toBeGreaterThan(4)
+		expect(tarChunks.at(-1)?.done).toBe(true)
+		expect(Buffer.concat(tarChunks.map((c) => Buffer.from(c.bytes))).toString('utf8')).toBe(
+			largePayload,
+		)
+
+		const badZip = join(tmp.path, 'bad-stream.zip')
+		writeSyntheticZip(badZip, [['docs/a.txt', largePayload]], { corruptCrc: true })
+		await expect(collect(reader.stream(badZip, { chunk: 16_384 }))).rejects.toThrow(
+			/CRC-32 mismatch/i,
+		)
+
+		const bombZip = join(tmp.path, 'bomb-stream.zip')
+		writeSyntheticZip(bombZip, [['docs/bomb.txt', 'B'.repeat(250_000)]])
+		const tinyReader = new ArchiveReader({
+			limits: { entry: 65_536, total: 131_072, ratio: 10_000 },
+		})
+		await expect(collect(tinyReader.stream(bombZip, { chunk: 16_384 }))).rejects.toThrow(
+			/exceeds maxEntryBytes|total extracted bytes exceeded cap/i,
+		)
+
+		const forgedStreamBombZip = join(tmp.path, 'forged-stream-bomb.zip')
+		writeSyntheticZip(forgedStreamBombZip, [['docs/forged.txt', largePayload]], {
+			headerOverride: { rawBytes: 512 },
+		})
+		await expect(collect(reader.stream(forgedStreamBombZip, { chunk: 16_384 }))).rejects.toThrow(
+			/exceeds maxEntryBytes or declared size/i,
+		)
+	})
 })

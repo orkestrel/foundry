@@ -104,26 +104,26 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		const sourcePaths = resolveZonePaths(input.root, input.source)
 		const targetPaths = resolveZonePaths(input.root, input.release)
 		if (
-			existsSync(targetPaths.sovereignDir) ||
-			(existsSync(targetPaths.stressShardsDir) &&
-				readdirSync(targetPaths.stressShardsDir).some((entry) =>
+			existsSync(targetPaths.sovereign.directory) ||
+			(existsSync(targetPaths.stress.shards) &&
+				readdirSync(targetPaths.stress.shards).some((entry) =>
 					matchesZoneReleaseShardName(entry, 'stress', input.release),
 				))
 		) {
 			throw new FoundryError(
-				`Target release "${input.release}" already exists at "${targetPaths.sovereignDir}".`,
+				`Target release "${input.release}" already exists at "${targetPaths.sovereign.directory}".`,
 				{ code: 'PUBLISH' },
 			)
 		}
 
-		const sourceManifest = readReleaseManifestFile(sourcePaths.sovereignDir)
-		verifyReleaseManifestChecksums(sourcePaths.sovereignDir, sourceManifest, {
+		const sourceManifest = readReleaseManifestFile(sourcePaths.sovereign.directory)
+		verifyReleaseManifestChecksums(sourcePaths.sovereign.directory, sourceManifest, {
 			allowRevokedCatalog: true,
 		})
-		const sourceCatalogPath = resolveSovereignCatalogPath(sourcePaths.sovereignDir)
+		const sourceCatalogPath = resolveSovereignCatalogPath(sourcePaths.sovereign.directory)
 
 		const tmpDir = resolve(
-			targetPaths.stressDir,
+			targetPaths.stress.directory,
 			`.tmp-reclean-${input.release}-${String(Date.now())}-${randomUUID().slice(0, 8)}`,
 		)
 		mkdirSync(tmpDir, { recursive: true })
@@ -136,11 +136,11 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		})
 		const nowIso = new Date().toISOString()
 		const stressBackupDir = resolve(tmpDir, 'stress-backup')
-		const hadStressCatalog = existsSync(targetPaths.stressCatalogPath)
+		const hadStressCatalog = existsSync(targetPaths.stress.catalog)
 		if (hadStressCatalog) {
 			mkdirSync(stressBackupDir, { recursive: true })
 			for (const suffix of ['', '-wal', '-shm']) {
-				const liveFile = `${targetPaths.stressCatalogPath}${suffix}`
+				const liveFile = `${targetPaths.stress.catalog}${suffix}`
 				if (existsSync(liveFile)) {
 					cpSync(liveFile, resolve(stressBackupDir, `parser-stress.sqlite${suffix}`), {
 						force: true,
@@ -151,11 +151,11 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 
 		try {
 			try {
-				const ingestResult = await this.#runRecleanIngest(
+				const ingestResult = await this.#ingestRecleanedRows(
 					sourceCatalog,
 					sourceCatalogPath,
 					sourceManifest,
-					sourcePaths.sovereignDir,
+					sourcePaths.sovereign.directory,
 					input,
 					scratch,
 					nowIso,
@@ -173,7 +173,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				if (scratch.revoked > 0) {
 					const stressCatalog = new CatalogStore({
 						zone: 'stress',
-						path: targetPaths.stressCatalogPath,
+						path: targetPaths.stress.catalog,
 					})
 					try {
 						stressCatalog.open()
@@ -188,17 +188,17 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 
 				const targetCatalog = new CatalogStore({
 					zone: 'sovereign',
-					path: targetPaths.sovereignCatalogPath,
+					path: targetPaths.sovereign.catalog,
 					readonly: true,
 				})
 				try {
 					targetCatalog.open()
-					for (const doc of targetCatalog.iterate({})) {
+					for (const record of targetCatalog.iterate({})) {
 						scratch.compare({
-							id: doc.id,
-							content: doc.digests.content,
-							tables: doc.metrics.tables,
-							pii: doc.pii.replacements,
+							id: record.id,
+							content: record.digests.content,
+							tables: record.metrics.tables,
+							pii: record.pii.replacements,
 						})
 					}
 				} finally {
@@ -229,19 +229,19 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					diff,
 				})
 			} catch (error) {
-				rmSync(targetPaths.sovereignDir, { recursive: true, force: true })
-				if (existsSync(targetPaths.stressShardsDir)) {
-					for (const shardFile of readdirSync(targetPaths.stressShardsDir)) {
+				rmSync(targetPaths.sovereign.directory, { recursive: true, force: true })
+				if (existsSync(targetPaths.stress.shards)) {
+					for (const shardFile of readdirSync(targetPaths.stress.shards)) {
 						if (
 							matchesZoneReleaseShardName(shardFile, 'stress', input.release) ||
 							(shardFile.startsWith(`.stress-${input.release}-`) && shardFile.endsWith('.tmp'))
 						) {
-							rmSync(resolve(targetPaths.stressShardsDir, shardFile), { force: true })
+							rmSync(resolve(targetPaths.stress.shards, shardFile), { force: true })
 						}
 					}
 				}
 				for (const suffix of ['', '-wal', '-shm']) {
-					const liveFile = `${targetPaths.stressCatalogPath}${suffix}`
+					const liveFile = `${targetPaths.stress.catalog}${suffix}`
 					const backupFile = resolve(stressBackupDir, `parser-stress.sqlite${suffix}`)
 					if (hadStressCatalog && existsSync(backupFile)) {
 						mkdirSync(dirname(liveFile), { recursive: true })
@@ -258,7 +258,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		}
 	}
 
-	async #runRecleanIngest(
+	async #ingestRecleanedRows(
 		sourceCatalog: CatalogStore,
 		sourceCatalogPath: string,
 		sourceManifest: LakeReleaseManifest,
@@ -311,26 +311,26 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				readonly revoked: boolean
 			}> = []
 			const revocationBuffer: CatalogQuarantine[] = []
-			for (const doc of sourceCatalog.iterate({ revoked: true })) {
+			for (const record of sourceCatalog.iterate({ revoked: true })) {
 				batchBuffer.push({
-					id: doc.id,
-					source: doc.source,
-					proof: doc.proof,
-					subdomain: doc.taxonomy.subdomain,
-					content: doc.digests.content,
-					tables: doc.metrics.tables,
-					revoked: doc.revoked,
+					id: record.id,
+					source: record.source,
+					proof: record.proof,
+					subdomain: record.taxonomy.subdomain,
+					content: record.digests.content,
+					tables: record.metrics.tables,
+					revoked: record.revoked,
 				})
-				if (doc.revoked) {
-					const srcName = sourceCatalog.source(doc.source)?.name ?? doc.source
+				if (record.revoked) {
+					const srcName = sourceCatalog.source(record.source)?.name ?? record.source
 					revocationBuffer.push(
 						Object.freeze({
-							key: doc.key,
+							key: record.key,
 							source: srcName,
-							format: doc.taxonomy.format,
+							format: record.taxonomy.format,
 							stage: 'tombstone',
 							reason: 'carried_revocation',
-							detail: doc.id,
+							detail: record.id,
 							date: nowIso,
 						}),
 					)

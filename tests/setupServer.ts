@@ -502,6 +502,8 @@ export function createStubDriveClient(options?: {
 		readonly localPath: string
 		readonly bytes: number
 	}>
+	readonly reads: ReadonlyArray<{ readonly id: string; readonly bytes?: number }>
+	readonly digests: ReadonlyArray<{ readonly id: string; readonly bytes?: number }>
 } {
 	const folderIds = new Map<string, string>()
 	const filesByFolder = new Map<string, DriveRemoteEntry[]>()
@@ -523,6 +525,8 @@ export function createStubDriveClient(options?: {
 		readonly localPath: string
 		readonly bytes: number
 	}> = []
+	const readLog: Array<{ readonly id: string; readonly bytes?: number }> = []
+	const digestLog: Array<{ readonly id: string; readonly bytes?: number }> = []
 	const counter = { nextFolder: 1, nextFile: 1 }
 
 	if (options?.preseeded !== undefined) {
@@ -541,6 +545,12 @@ export function createStubDriveClient(options?: {
 		},
 		get uploads() {
 			return uploadLog
+		},
+		get reads() {
+			return readLog
+		},
+		get digests() {
+			return digestLog
 		},
 		async mkdir(path: string): Promise<string> {
 			const normalized = path.replace(/^\/+|\/+$/gu, '')
@@ -569,14 +579,20 @@ export function createStubDriveClient(options?: {
 		async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
 			return Object.freeze([...(filesByFolder.get(folderId) ?? [])])
 		},
-		async read(fileId: string): Promise<string> {
+		async read(fileId: string, bytes?: number): Promise<string> {
+			readLog.push(
+				bytes === undefined ? Object.freeze({ id: fileId }) : Object.freeze({ id: fileId, bytes }),
+			)
 			const raw = rawBytesByFileId.get(fileId)
 			if (raw === undefined) {
 				throw new Error(`Missing stub Drive file content for "${fileId}".`)
 			}
 			return raw.toString('utf8')
 		},
-		async digest(fileId: string): Promise<string> {
+		async digest(fileId: string, bytes?: number): Promise<string> {
+			digestLog.push(
+				bytes === undefined ? Object.freeze({ id: fileId }) : Object.freeze({ id: fileId, bytes }),
+			)
 			const raw = rawBytesByFileId.get(fileId)
 			if (raw === undefined) {
 				throw new Error(`Missing stub Drive file content for "${fileId}".`)

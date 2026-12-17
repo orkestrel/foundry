@@ -32,6 +32,9 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 		await expect(collect(createFoundryInputStream(unsupported).iterate())).rejects.toThrow(
 			/Unsupported input file/i,
 		)
+		await expect(
+			collect(createFoundryInputStream(join(tmp.path, 'missing.jsonl')).iterate()),
+		).rejects.toThrow(/Missing input file/i)
 
 		const ndjsonPath = join(tmp.path, 'one.ndjson')
 		writeFileSync(
@@ -66,24 +69,65 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 		await expect(
 			collect(createFoundryInputStream(badRecordPath, { chunk: 64 }).iterate()),
 		).rejects.toThrow(/Invalid empty domain at .+:2\./i)
+
+		const validBig = JSON.stringify(
+			buildRawLakeInputFixture({ key: 'big', payload: 'x'.repeat(1024) }),
+		)
+		const badTail = JSON.stringify({ invalid: true })
+		const tailFailPath = join(tmp.path, 'tail-71.ndjson')
+		writeFileSync(
+			tailFailPath,
+			`${[...Array.from({ length: 70 }, () => validBig), badTail].join('\n')}\n`,
+			'utf8',
+		)
+		await expect(collect(createFoundryInputStream(tailFailPath).iterate())).rejects.toThrow(/71/u)
 	})
 
-	it('streams NDJSON entries lazily out of .zip and .tar.gz archives', async () => {
+	it('streams NDJSON, multi-chunk ZIP, and tar.gz entries in O(1) chunks while preserving U+2028', async () => {
 		const tmp = createScratch({ prefix: 'foundry-in-arch-' })
 		disposers.push(() => tmp.destroy())
 
-		const rowZip = buildRawLakeInputFixture({ key: 'zip-row' })
-		const rowTar = buildRawLakeInputFixture({ key: 'tar-row' })
+		const rowZip = buildRawLakeInputFixture({
+			key: 'zip-row',
+			payload: `Line separator\u2028inside compressed text ${'alpha '.repeat(24)}`,
+		})
+		const rowTar = buildRawLakeInputFixture({
+			key: 'tar-row',
+			payload: `Clean tar record ${'bravo '.repeat(24)}`,
+		})
+		const multiRows = Array.from({ length: 120 }, (_, idx) =>
+			JSON.stringify(
+				buildRawLakeInputFixture({
+					key: `multi-${String(idx)}`,
+					payload: `Deterministic sovereign streaming entry ${String(idx)} ${'gamma '.repeat(300)}`,
+				}),
+			),
+		).join('\n')
 		const zipPath = join(tmp.path, 'inputs.zip')
 		const tarPath = join(tmp.path, 'inputs.tar.gz')
+		const multiZipPath = join(tmp.path, 'multi-chunk.zip')
+		const multiTarPath = join(tmp.path, 'multi-chunk.tar.gz')
 
 		writeSyntheticZip(zipPath, [['part-01.jsonl', `${JSON.stringify(rowZip)}\n`]])
 		writeSyntheticTarGz(tarPath, [['nested/part-01.ndjson', `${JSON.stringify(rowTar)}\n`]])
+		writeSyntheticZip(multiZipPath, [['part-01.jsonl', `${multiRows}\n`]])
+		writeSyntheticTarGz(multiTarPath, [['part-01.ndjson', `${multiRows}\n`]])
 
 		const fromZip = await collect(createFoundryInputStream(zipPath, { chunk: 64 }).iterate())
 		const fromTar = await collect(createFoundryInputStream(tarPath, { chunk: 64 }).iterate())
+		const fromMultiZip = await collect(
+			createFoundryInputStream(multiZipPath, { chunk: 16_384 }).iterate(),
+		)
+		const fromMultiTar = await collect(
+			createFoundryInputStream(multiTarPath, { chunk: 16_384 }).iterate(),
+		)
 		expect(fromZip.map((row) => row.key)).toStrictEqual(['zip-row'])
+		expect(fromZip[0]?.payload).toContain('\u2028')
 		expect(fromTar.map((row) => row.key)).toStrictEqual(['tar-row'])
+		expect(fromMultiZip).toHaveLength(120)
+		expect(fromMultiZip.at(-1)?.key).toBe('multi-119')
+		expect(fromMultiTar).toHaveLength(120)
+		expect(fromMultiTar.at(-1)?.key).toBe('multi-119')
 
 		const badZipPath = join(tmp.path, 'bad-entry.zip')
 		writeSyntheticZip(badZipPath, [['README.md', '# not ndjson\n']])

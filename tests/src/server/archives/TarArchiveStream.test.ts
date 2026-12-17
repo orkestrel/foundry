@@ -57,5 +57,22 @@ describe('TarArchiveStream incremental streaming TAR decoder', () => {
 		await expect(
 			collect(createTarArchiveStream(cappedPath, { limits: { entries: 1 } }).iterate()),
 		).rejects.toThrow(/entries|limit/i)
+
+		const bigTarPath = join(tmp.path, 'multi-chunk.tar.gz')
+		const bigText = 'tar-stream-row-alpha-bravo-charlie\n'.repeat(6000)
+		writeSyntheticTarGz(bigTarPath, [['sub/big.ndjson', bigText]])
+		const listed = await collect(createTarArchiveStream(bigTarPath).entries())
+		const expectedBytes = Buffer.byteLength(bigText, 'utf8')
+		expect(listed.map((entry) => [entry.path, entry.bytes])).toStrictEqual([
+			['sub/big.ndjson', { raw: expectedBytes, compressed: expectedBytes }],
+		])
+
+		const chunks = await collect(createTarArchiveStream(bigTarPath).stream({ chunk: 16_384 }))
+		expect(chunks.length).toBeGreaterThan(4)
+		expect(chunks.at(-1)?.done).toBe(true)
+		expect(Buffer.concat(chunks.map((c) => Buffer.from(c.bytes))).toString('utf8')).toBe(bigText)
+		await expect(collect(createTarArchiveStream(bigTarPath).stream({ chunk: 0 }))).rejects.toThrow(
+			/chunk size/i,
+		)
 	})
 })

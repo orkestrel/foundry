@@ -1,5 +1,11 @@
-import type { DriveClientInterface } from '@src/server'
-import type { FoundryCLIInterface, FoundryCLIOptions, FoundryOutputHandler } from './types.js'
+import type { FoundryZone, LakeReleaseManifest } from '@src/core'
+import type { DriveClientInterface, LakeRawInput, SealSnapshot } from '@src/server'
+import type {
+	FoundryAuditResult,
+	FoundryCLIInterface,
+	FoundryCLIOptions,
+	FoundryOutputHandler,
+} from './types.js'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
@@ -11,7 +17,9 @@ import {
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
+import { FoundryError } from '@src/core'
 import {
+	createCatalogStore,
 	createDrivePublisher,
 	createGDriveClient,
 	createLakeExporter,
@@ -20,8 +28,13 @@ import {
 	createSealGuard,
 	DEFAULT_SEAL_LEDGERS,
 	isDriveClientInterface,
+	readReleaseManifestFile,
+	resolveSovereignCatalogPath,
+	resolveZonePaths,
+	verifyReleaseManifestChecksums,
 } from '@src/server'
 import { FOUNDRY_EXIT_CLEAN } from './constants.js'
+import { FoundryInputStream } from './FoundryInputStream.js'
 import { FoundryVerifier } from './FoundryVerifier.js'
 import {
 	collectSealedInputFiles,
@@ -30,8 +43,6 @@ import {
 	formatCLIOutput,
 	refuseBinOptionFault,
 	renderFoundryUsage,
-	runFoundryAudit,
-	streamFoundryInputs,
 	validateFoundryCLIArgs,
 	writeDiagnostic,
 	writeOutput,
@@ -163,7 +174,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 					const result = await createLakePipeline().ingest({
 						release: command.release,
 						root: resolve(this.#cwd, command.root),
-						inputs: streamFoundryInputs(inputs),
+						inputs: this.#streamInputs(inputs),
 						seal,
 						...pickDefined({
 							compress: command.compress,
@@ -205,7 +216,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 
 			case 'audit': {
 				const ledgers = this.#resolveLedgers(command.ledger)
-				const audit = runFoundryAudit({
+				const audit = this.#auditRelease({
 					root: resolve(this.#cwd, command.root),
 					release: command.release,
 					zone: command.zone,
@@ -307,5 +318,141 @@ export class FoundryCLI implements FoundryCLIInterface {
 			existsSync(p),
 		)
 		return discovered
+	}
+
+	async *#streamInputs(inputPaths: readonly string[]): AsyncGenerator<LakeRawInput> {
+		for (const rawPath of inputPaths) {
+			yield* new FoundryInputStream(rawPath).iterate()
+		}
+	}
+
+	#verifyAuditSealGuard(input: {
+		readonly zone: FoundryZone
+		readonly sovereignDirectory: string
+		readonly database?: string
+		readonly key?: string
+		readonly ledgers?: readonly string[]
+	}): { readonly snapshot: SealSnapshot; readonly digest: string } | undefined {
+		if (input.database === undefined) return undefined
+		const guard = createSealGuard({
+			database: input.database,
+			...pickDefined({ key: input.key }),
+		})
+		try {
+			guard.ledgers(input.ledgers)
+			const snapshot = guard.snapshot()
+			if (input.zone === 'sovereign') {
+				guard.guard(input.sovereignDirectory)
+			}
+			return { snapshot, digest: snapshot.digest }
+		} finally {
+			guard.close()
+		}
+	}
+
+	#verifyAuditReleaseManifest(input: {
+		readonly zone: FoundryZone
+		readonly release: string
+		readonly sovereignDirectory: string
+		readonly sealDigest?: string
+	}): { readonly manifest?: LakeReleaseManifest; readonly verified: boolean } {
+		if (input.zone !== 'sovereign') {
+			return { verified: false }
+		}
+		const manifest = readReleaseManifestFile(input.sovereignDirectory)
+		if (manifest.release !== input.release) {
+			throw new FoundryError(
+				`Manifest release "${manifest.release}" does not match "${input.release}".`,
+				{ code: 'PUBLISH' },
+			)
+		}
+		if (manifest.zone !== 'sovereign' || !manifest.eligible) {
+			throw new FoundryError(`Refusing non-sovereign release "${input.release}".`, {
+				code: 'SEAL',
+			})
+		}
+		verifyReleaseManifestChecksums(input.sovereignDirectory, manifest)
+		if (input.sealDigest !== undefined && manifest.seal !== input.sealDigest) {
+			throw new FoundryError(
+				`Manifest seal digest mismatch: expected ${input.sealDigest}, found ${manifest.seal}.`,
+				{ code: 'SEAL' },
+			)
+		}
+		return { manifest, verified: true }
+	}
+
+	#auditRelease(input: {
+		readonly root: string
+		readonly release: string
+		readonly zone: FoundryZone
+		readonly database?: string
+		readonly key?: string
+		readonly ledgers?: readonly string[]
+	}): FoundryAuditResult {
+		const paths = resolveZonePaths(input.root, input.release)
+		const sealChecked = this.#verifyAuditSealGuard({
+			zone: input.zone,
+			sovereignDirectory: paths.sovereign.directory,
+			...pickDefined({
+				database: input.database,
+				key: input.key,
+				ledgers: input.ledgers,
+			}),
+		})
+		const manifestChecked = this.#verifyAuditReleaseManifest({
+			zone: input.zone,
+			release: input.release,
+			sovereignDirectory: paths.sovereign.directory,
+			...pickDefined({ sealDigest: sealChecked?.digest }),
+		})
+
+		const catalogPath =
+			input.zone === 'sovereign'
+				? resolveSovereignCatalogPath(paths.sovereign.directory)
+				: input.zone === 'adapter'
+					? paths.adapter.catalog
+					: paths.stress.catalog
+		const catalog = createCatalogStore({ zone: input.zone, path: catalogPath, readonly: true })
+		try {
+			catalog.open()
+			const stats = catalog.stats()
+			if (stats.zone !== input.zone) {
+				throw new FoundryError(`Catalog zone "${stats.zone}" does not match "${input.zone}".`, {
+					code: 'CATALOG',
+				})
+			}
+			if (
+				manifestChecked.manifest !== undefined &&
+				(stats.rows !== manifestChecked.manifest.totals.rows ||
+					stats.tokens !== manifestChecked.manifest.totals.tokens)
+			) {
+				throw new FoundryError(
+					`Catalog totals (${String(stats.rows)} rows / ${String(stats.tokens)} tokens) mismatch manifest.`,
+					{ code: 'CATALOG' },
+				)
+			}
+			if (sealChecked !== undefined && stats.seal !== sealChecked.digest) {
+				throw new FoundryError(
+					`Catalog seal digest mismatch: expected ${sealChecked.digest}, found ${stats.seal}.`,
+					{ code: 'SEAL' },
+				)
+			}
+			return Object.freeze({
+				release: input.release,
+				zone: input.zone,
+				rows: stats.rows,
+				tokens: stats.tokens,
+				verified: Object.freeze({
+					manifest: manifestChecked.verified,
+					seal: sealChecked !== undefined,
+				}),
+				...pickDefined({
+					snapshot: sealChecked?.snapshot,
+					manifest: manifestChecked.manifest,
+				}),
+			})
+		} finally {
+			catalog.close()
+		}
 	}
 }

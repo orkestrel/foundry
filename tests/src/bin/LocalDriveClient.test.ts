@@ -1,0 +1,92 @@
+import { createScratch } from '@orkestrel/test/server'
+import { createHash } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createLocalDriveClient } from '../../../src/bin/factories.js'
+import { LocalDriveClient } from '../../../src/bin/LocalDriveClient.js'
+
+const disposers: Array<() => void> = []
+
+describe('LocalDriveClient contained filesystem Drive mirror', () => {
+	afterEach(() => {
+		while (disposers.length > 0) {
+			disposers.pop()?.()
+		}
+	})
+
+	it('creates folders, tracks uploads in order, lists sorted files, reads content, and hashes artifacts', async () => {
+		const scratch = createScratch({ prefix: 'foundry-local-drive-' })
+		disposers.push(() => scratch.destroy())
+
+		expect(() => new LocalDriveClient('')).toThrow(/Invalid local Drive mirror root/i)
+
+		const manifestFile = join(scratch.path, 'manifest.json')
+		const sumsFile = join(scratch.path, 'SHA256SUMS')
+		const manifestText = '{"release":"v1"}\n'
+		const sumsText = 'abc123  manifest.json\n'
+		writeFileSync(manifestFile, manifestText, 'utf8')
+		writeFileSync(sumsFile, sumsText, 'utf8')
+
+		const client = createLocalDriveClient(join(scratch.path, 'drive-mirror'))
+		expect(client).toBeInstanceOf(LocalDriveClient)
+
+		const folderId = await client.mkdir('foundry/v1/sovereign/v1')
+		expect(folderId).toBe('foundry/v1/sovereign/v1')
+		expect(client.folders.get('foundry/v1/sovereign/v1')).toBe('foundry/v1/sovereign/v1')
+		expect(await client.list(folderId)).toStrictEqual([])
+
+		const uploadedSums = await client.upload(sumsFile, folderId, 'SHA256SUMS')
+		const uploadedManifest = await client.upload(manifestFile, folderId, 'manifest.json')
+		expect(uploadedSums.bytes).toBe(Buffer.byteLength(sumsText, 'utf8'))
+		expect(uploadedManifest.bytes).toBe(Buffer.byteLength(manifestText, 'utf8'))
+
+		const listed = await client.list(folderId)
+		expect(listed.map((entry) => entry.name)).toStrictEqual(['SHA256SUMS', 'manifest.json'])
+		expect(client.uploads.map((entry) => entry.name)).toStrictEqual(['SHA256SUMS', 'manifest.json'])
+		expect(Object.isFrozen(client.uploads)).toBe(true)
+
+		expect(await client.read(uploadedManifest.id, uploadedManifest.bytes)).toBe(manifestText)
+		expect(await client.digest(uploadedManifest.id, uploadedManifest.bytes)).toBe(
+			createHash('sha256').update(manifestText, 'utf8').digest('hex'),
+		)
+	})
+
+	it('refuses path traversal, backslashes, drive-letter paths, and missing remote files', async () => {
+		const scratch = createScratch({ prefix: 'foundry-local-drive-sec-' })
+		disposers.push(() => scratch.destroy())
+
+		const client = createLocalDriveClient(join(scratch.path, 'mirror'))
+		const safeFile = join(scratch.path, 'safe.txt')
+		writeFileSync(safeFile, 'ok', 'utf8')
+		const validFolder = await client.mkdir('foundry/v1/sovereign/v1')
+
+		for (const badPath of ['../escape', 'C:\\abs\\path', 'bad\\rel', 'sub/../up', '.']) {
+			await expect(client.mkdir(badPath)).rejects.toThrow(
+				/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+			)
+			await expect(client.list(badPath)).rejects.toThrow(
+				/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+			)
+			await expect(client.read(badPath)).rejects.toThrow(
+				/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+			)
+			await expect(client.digest(badPath)).rejects.toThrow(
+				/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+			)
+		}
+
+		await expect(client.upload(safeFile, validFolder, '../escape.txt')).rejects.toThrow(
+			/Invalid upload artifact name|Refused unsafe relative|Invalid local Drive mirror/i,
+		)
+		await expect(client.upload(safeFile, '../escape', 'ok.txt')).rejects.toThrow(
+			/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+		)
+		await expect(client.read('foundry/v1/sovereign/v1/missing.txt')).rejects.toThrow(
+			/Missing mirrored Drive file/i,
+		)
+		await expect(client.digest('foundry/v1/sovereign/v1/missing.txt')).rejects.toThrow(
+			/Missing mirrored Drive file/i,
+		)
+	})
+})

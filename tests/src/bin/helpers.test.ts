@@ -1,4 +1,3 @@
-import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { parseJSON } from '@orkestrel/contract'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -17,7 +16,6 @@ import {
 	FOUNDRY_VERB_OPTIONS,
 } from '../../../src/bin/constants.js'
 import { isUsageError, UsageError } from '../../../src/bin/errors.js'
-import { createLocalDriveClient } from '../../../src/bin/factories.js'
 import {
 	collectSealedInputFiles,
 	errorToExitCode,
@@ -27,17 +25,13 @@ import {
 	renderFoundryUsage,
 	requireIntegerFlag,
 	requireStringFlag,
-	runFoundryAudit,
-	streamFoundryInputs,
 	validateBooleanFlag,
 	validateFoundryCLIArgs,
 	validateOptionalIntegerFlag,
 	validateOptionalStringFlag,
 	validateReleaseFlag,
 	validateRepeatedStringFlag,
-	verifyIsolationCheck,
 } from '../../../src/bin/helpers.js'
-import { writeSyntheticTarGz, writeSyntheticZip } from '../../setupServer.js'
 
 describe('CLI and verifier helpers', () => {
 	it('formats JSON and human-readable CLI output and maps exit codes', () => {
@@ -88,97 +82,6 @@ describe('CLI and verifier helpers', () => {
 			expect(withJunction).toHaveLength(3)
 			externalScratch.destroy()
 			expect(() => collectSealedInputFiles([scratch.path])).toThrow(/broken sealed input symlink/i)
-
-			const largeNdjson = join(scratch.path, 'multi-chunk.ndjson')
-			const filler = 'x'.repeat(1024)
-			const validLine = JSON.stringify({
-				key: 'k',
-				source: { name: 's', locator: 'local://s' },
-				payload: filler,
-				licence: {
-					identifier: 'CC0-1.0',
-					evidence: 'PD',
-					proof: 'repository_file',
-					verified: true,
-				},
-			})
-			const badTailLine = JSON.stringify({ invalid: true })
-			const lines = [...Array.from({ length: 70 }, () => validLine), badTailLine]
-			writeFileSync(largeNdjson, `${lines.join('\n')}\n`, 'utf8')
-			await expect(collect(streamFoundryInputs([largeNdjson]))).rejects.toThrow(/71/)
-		} finally {
-			scratch.destroy()
-		}
-	})
-
-	it('streams NDJSON, ZIP, and tar.gz inputs while preserving U+2028 inside strings', async () => {
-		const scratch = createScratch({ prefix: 'foundry-bin-stream-' })
-		try {
-			const rowA = {
-				key: 'row-ndjson',
-				source: { name: 'corpus-a', locator: 'local://a', date: '2026-12-16' },
-				format: 'markdown',
-				payload: 'Line separator\u2028inside sovereign text.',
-				licence: {
-					identifier: 'CC0-1.0',
-					evidence: 'Public domain release',
-					proof: 'repository_file',
-					verified: true,
-				},
-			}
-			const rowB = {
-				key: 'row-zip',
-				source: { name: 'corpus-b', locator: 'local://b', date: '2026-12-16' },
-				format: 'text',
-				payload: 'Clean record from zip archive.',
-				licence: {
-					identifier: 'MIT',
-					evidence: 'Repository LICENSE',
-					attribution: 'Orkestrel',
-					proof: 'repository_file',
-					verified: true,
-				},
-			}
-			const rowC = {
-				key: 'row-tgz',
-				source: { name: 'corpus-c', locator: 'local://c', date: '2026-12-16' },
-				format: 'text',
-				payload: 'Clean record from tar.gz archive.',
-				licence: {
-					identifier: 'Unlicense',
-					evidence: 'Public domain Unlicense',
-					proof: 'repository_file',
-					verified: true,
-				},
-			}
-
-			const ndjsonPath = join(scratch.path, 'batch.ndjson')
-			const zipPath = join(scratch.path, 'batch.zip')
-			const tgzPath = join(scratch.path, 'batch.tar.gz')
-			writeFileSync(ndjsonPath, `${JSON.stringify(rowA)}\n`, 'utf8')
-			writeSyntheticZip(zipPath, [['part/rows.jsonl', `${JSON.stringify(rowB)}\n`]])
-			writeSyntheticTarGz(tgzPath, [['part/rows.ndjson', `${JSON.stringify(rowC)}\n`]])
-
-			const collected: string[] = []
-			for await (const item of streamFoundryInputs([ndjsonPath, zipPath, tgzPath])) {
-				collected.push(item.key)
-			}
-			expect(collected).toStrictEqual(['row-ndjson', 'row-zip', 'row-tgz'])
-		} finally {
-			scratch.destroy()
-		}
-	})
-
-	it('refuses missing files and unsupported archive extensions', async () => {
-		const scratch = createScratch({ prefix: 'foundry-bin-bad-stream-' })
-		try {
-			const txtPath = join(scratch.path, 'notes.txt')
-			writeFileSync(txtPath, 'hello\n', 'utf8')
-			const missingIter = streamFoundryInputs([join(scratch.path, 'missing.jsonl')])
-			await expect(missingIter.next()).rejects.toThrow(/Missing input file/u)
-
-			const unsupportedIter = streamFoundryInputs([txtPath])
-			await expect(unsupportedIter.next()).rejects.toThrow(/Unsupported input file/u)
 		} finally {
 			scratch.destroy()
 		}
@@ -340,28 +243,6 @@ describe('CLI and verifier helpers', () => {
 		).toThrow(/at least 64/u)
 	})
 
-	it('records folders and upload ordering in the in-memory Drive client', async () => {
-		const scratch = createScratch({ prefix: 'foundry-bin-drive-' })
-		try {
-			const filePath = join(scratch.path, 'manifest.json')
-			writeFileSync(filePath, '{"release":"v1"}\n', 'utf8')
-			const client = createLocalDriveClient(join(scratch.path, 'drive-mirror'))
-			const folderId = await client.mkdir('foundry/v1/sovereign/v1')
-			await client.upload(filePath, folderId, 'manifest.json')
-			const listed = await client.list(folderId)
-			expect(listed).toHaveLength(1)
-			expect(listed[0]?.name).toBe('manifest.json')
-			expect(client.uploads.at(-1)?.name).toBe('manifest.json')
-			expect(await client.read(listed[0]?.id ?? '')).toBe('{"release":"v1"}\n')
-		} finally {
-			scratch.destroy()
-		}
-	})
-
-	it('exports audit helper signature without tampering regressions', () => {
-		expect(typeof runFoundryAudit).toBe('function')
-	})
-
 	it('defines closed CLI verb and option constants and brands UsageError cleanly', () => {
 		expect(FOUNDRY_EXECUTABLE_NAME).toBe('foundry')
 		expect(FOUNDRY_EXIT_CLEAN).toBe(0)
@@ -399,44 +280,8 @@ describe('CLI and verifier helpers', () => {
 		expect(isUsageError('usage')).toBe(false)
 	})
 
-	it('enforces local Drive traversal refusals across every method and runs verifyIsolationCheck cleanly', async () => {
-		const scratch = createScratch({ prefix: 'foundry-bin-sec-' })
-		try {
-			const client = createLocalDriveClient(join(scratch.path, 'mirror'))
-			const safeFile = join(scratch.path, 'safe.txt')
-			writeFileSync(safeFile, 'ok', 'utf8')
-			const validFolder = await client.mkdir('foundry/v1/sovereign/v1')
-
-			for (const badPath of ['../escape', 'C:\\abs\\path', 'bad\\rel', 'sub/../up', '.']) {
-				await expect(client.mkdir(badPath)).rejects.toThrow(
-					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
-				)
-				await expect(client.list(badPath)).rejects.toThrow(
-					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
-				)
-				await expect(client.read(badPath)).rejects.toThrow(
-					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
-				)
-				await expect(client.digest(badPath)).rejects.toThrow(
-					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
-				)
-			}
-			expect(() => validateReleaseFlag('bad/release', 'release')).toThrow(/1-54/u)
-			expect(() => validateReleaseFlag('a'.repeat(55), 'release')).toThrow(/1-54/u)
-			await expect(client.upload(safeFile, validFolder, '../escape.txt')).rejects.toThrow(
-				/Invalid upload artifact name|Refused unsafe relative|Invalid local Drive mirror/i,
-			)
-			await expect(client.upload(safeFile, '../escape', 'ok.txt')).rejects.toThrow(
-				/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
-			)
-
-			const uploaded = await client.upload(safeFile, validFolder, 'safe.txt')
-			expect(await client.digest(uploaded.id)).toHaveLength(64)
-
-			const isolationSummary = verifyIsolationCheck(join(scratch.path, 'iso-verify'), true)
-			expect(isolationSummary).toContain('MIT attribution & US-Gov-PD statute checks')
-		} finally {
-			scratch.destroy()
-		}
+	it('rejects oversized release identifier flags', () => {
+		expect(() => validateReleaseFlag('bad/release', 'release')).toThrow(/1-54/u)
+		expect(() => validateReleaseFlag('a'.repeat(55), 'release')).toThrow(/1-54/u)
 	})
 })

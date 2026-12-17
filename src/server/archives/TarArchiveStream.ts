@@ -1,11 +1,20 @@
 import type {
+	ArchiveEntry,
+	ArchiveStreamChunk,
+	ArchiveStreamOptions,
 	TarArchiveItem,
 	TarArchiveStreamInterface,
 	TarArchiveStreamOptions,
 	TarByteQueueInterface,
 	TarEntryHeader,
 } from '../types.js'
-import { optionalOption, optionFaultToError, resolveOptions, settle } from '@orkestrel/contract'
+import {
+	optionalOption,
+	optionFaultToError,
+	resolveOptions,
+	settle,
+	isSafeInteger,
+} from '@orkestrel/contract'
 import { createReadStream, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -16,6 +25,8 @@ import {
 	DEFAULT_ARCHIVE_ENTRIES,
 	DEFAULT_ARCHIVE_ENTRY_BYTES,
 	DEFAULT_ARCHIVE_RATIO_LIMIT,
+	DEFAULT_ARCHIVE_STREAM_CHUNK,
+	DEFAULT_TAR_METADATA_BYTES,
 	TAR_BLOCK_BYTES,
 } from '../constants.js'
 import { parsePAXHeaderRecords, parseTarHeaderBlock } from '../parsers.js'
@@ -46,6 +57,9 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 	#totalDecompressed = 0
 	#entriesSeen = 0
 	#padBytes = 0
+	#remaining = 0
+	#entryPending = false
+	#activePath = ''
 	#currentHeader: TarEntryHeader | undefined = undefined
 	#nextLongName: string | undefined = undefined
 	#nextLongLink: string | undefined = undefined
@@ -82,8 +96,47 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 		this.#maxRatio = resolved.limits?.ratio ?? DEFAULT_ARCHIVE_RATIO_LIMIT
 	}
 
-	/** Iterates decoded TAR archive entries safely under bounded memory and size limits. */
+	/** Iterates decoded TAR archive entries with full regular-file payloads bounded by `limits.entry`. */
 	async *iterate(): AsyncGenerator<TarArchiveItem> {
+		for await (const frame of this.#iterateFrames('item', DEFAULT_ARCHIVE_STREAM_CHUNK)) {
+			if (frame.item !== undefined) {
+				yield frame.item
+			}
+		}
+	}
+
+	/** Lists TAR archive entries while skipping regular-file payloads in `O(1)` memory. */
+	async *entries(): AsyncGenerator<ArchiveEntry> {
+		for await (const frame of this.#iterateFrames('entry', DEFAULT_ARCHIVE_STREAM_CHUNK)) {
+			if (frame.entry !== undefined) {
+				yield frame.entry
+			}
+		}
+	}
+
+	/** Streams regular-file payloads in bounded chunks (`O(1)` memory). */
+	async *stream(options?: ArchiveStreamOptions): AsyncGenerator<ArchiveStreamChunk> {
+		const chunkSize = options?.chunk ?? DEFAULT_ARCHIVE_STREAM_CHUNK
+		if (!isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 16 * 1024 * 1024) {
+			throw new FoundryError('Archive stream chunk size must sit between 1 byte and 16 MiB.', {
+				code: 'ARCHIVE',
+			})
+		}
+		for await (const frame of this.#iterateFrames('chunk', chunkSize)) {
+			if (frame.chunk !== undefined) {
+				yield frame.chunk
+			}
+		}
+	}
+
+	async *#iterateFrames(
+		delivery: 'item' | 'entry' | 'chunk',
+		chunkSize: number,
+	): AsyncGenerator<{
+		readonly item?: TarArchiveItem
+		readonly entry?: ArchiveEntry
+		readonly chunk?: ArchiveStreamChunk
+	}> {
 		if (this.#started) {
 			throw new FoundryError(`TarArchiveStream for "${this.#path}" cannot be iterated twice.`, {
 				code: 'ARCHIVE',
@@ -91,8 +144,8 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 		}
 		this.#started = true
 		const compressedSize = statSync(this.#path).size
-		const readStream = createReadStream(this.#path)
-		const gunzip = createGunzip()
+		const readStream = createReadStream(this.#path, { highWaterMark: chunkSize })
+		const gunzip = createGunzip({ chunkSize })
 		const pass = new PassThrough()
 		const pipeResultPromise = settle(() => pipeline(readStream, gunzip, pass))
 
@@ -139,105 +192,195 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 							paxSizeRaw !== undefined && /^\d+$/u.test(paxSizeRaw)
 								? Number.parseInt(paxSizeRaw, 10)
 								: parsed.size
-						if (
-							!Number.isSafeInteger(resolvedSize) ||
-							resolvedSize < 0 ||
-							resolvedSize > this.#maxEntryBytes
-						) {
+						const isMetadata =
+							parsed.category === 'x' ||
+							parsed.category === 'g' ||
+							parsed.category === 'L' ||
+							parsed.category === 'K'
+						const sizeCap = isMetadata
+							? Math.min(this.#maxEntryBytes, DEFAULT_TAR_METADATA_BYTES)
+							: this.#maxEntryBytes
+						if (!Number.isSafeInteger(resolvedSize) || resolvedSize < 0 || resolvedSize > sizeCap) {
 							throw new FoundryError(
-								`Archive tar entry "${parsed.name}" exceeds size cap ${String(this.#maxEntryBytes)}.`,
+								`Archive tar entry "${parsed.name}" exceeds size cap ${String(sizeCap)}.`,
 								{ code: 'ARCHIVE' },
 							)
 						}
 						this.#currentHeader = Object.freeze({
 							name: parsed.name,
 							size: resolvedSize,
-							typeFlag: parsed.typeFlag,
-							linkName: parsed.linkName,
+							category: parsed.category,
+							link: parsed.link,
 						})
 						this.#padBytes = (TAR_BLOCK_BYTES - (resolvedSize % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES
+						this.#remaining = resolvedSize
+						this.#entryPending = !isMetadata
+						this.#activePath = ''
 						this.#mode = 'payload'
 					}
 
 					if (this.#mode === 'payload') {
 						const hdr = this.#currentHeader
 						if (hdr === undefined) break
-						const payloadBuf = this.#queue.take(hdr.size)
-						if (payloadBuf === undefined) break
-						const payload = new Uint8Array(payloadBuf)
-						this.#mode = this.#padBytes > 0 ? 'padding' : 'header'
 
-						if (hdr.typeFlag === 'x') {
-							const pax = parsePAXHeaderRecords(payload)
-							if (pax === undefined) {
-								throw new FoundryError('Malformed PAX header record byte length.', {
-									code: 'ARCHIVE',
-								})
-							}
-							this.#nextPax = pax
-						} else if (hdr.typeFlag === 'g') {
-							const pax = parsePAXHeaderRecords(payload)
-							if (pax === undefined) {
-								throw new FoundryError('Malformed PAX global header record byte length.', {
-									code: 'ARCHIVE',
-								})
-							}
-							this.#globalPax = pax
-						} else if (hdr.typeFlag === 'L') {
-							const endZero = payload.indexOf(0)
-							const nameSlice = endZero >= 0 ? payload.subarray(0, endZero) : payload
-							this.#nextLongName = Buffer.from(nameSlice).toString('utf8')
-						} else if (hdr.typeFlag === 'K') {
-							const endZero = payload.indexOf(0)
-							const linkSlice = endZero >= 0 ? payload.subarray(0, endZero) : payload
-							this.#nextLongLink = Buffer.from(linkSlice).toString('utf8')
-						} else {
-							const finalPath =
-								this.#nextPax?.get('path') ??
-								this.#nextLongName ??
-								this.#globalPax?.get('path') ??
-								hdr.name
-							const finalLink = this.#nextPax?.get('linkpath') ?? this.#nextLongLink ?? hdr.linkName
-							this.#nextPax = undefined
-							this.#nextLongName = undefined
-							this.#nextLongLink = undefined
-
-							if (!isSafeArchiveMember(finalPath)) {
-								throw new FoundryError(`Refused unsafe tar path "${finalPath}".`, {
-									code: 'ARCHIVE',
-									context: { path: finalPath },
-								})
-							}
-							if (
-								(hdr.typeFlag === '1' || hdr.typeFlag === '2') &&
-								finalLink.length > 0 &&
-								!isSafeArchiveMember(finalLink)
-							) {
-								throw new FoundryError(`Refused unsafe tar link target "${finalLink}".`, {
-									code: 'ARCHIVE',
-								})
-							}
-							if (
-								hdr.typeFlag !== '5' &&
-								!finalPath.endsWith('/') &&
-								(hdr.typeFlag === '0' || hdr.typeFlag === '\0')
-							) {
-								this.#entriesSeen += 1
-								if (this.#entriesSeen > this.#maxEntries) {
-									throw new FoundryError('Archive exceeded maximum entry limit.', {
+						if (
+							hdr.category === 'x' ||
+							hdr.category === 'g' ||
+							hdr.category === 'L' ||
+							hdr.category === 'K'
+						) {
+							const metaBuf = this.#queue.take(hdr.size)
+							if (metaBuf === undefined) break
+							const metaPayload = new Uint8Array(metaBuf)
+							this.#remaining = 0
+							this.#mode = this.#padBytes > 0 ? 'padding' : 'header'
+							if (hdr.category === 'x') {
+								const pax = parsePAXHeaderRecords(metaPayload)
+								if (pax === undefined) {
+									throw new FoundryError('Malformed PAX header record byte length.', {
 										code: 'ARCHIVE',
 									})
 								}
+								this.#nextPax = pax
+							} else if (hdr.category === 'g') {
+								const pax = parsePAXHeaderRecords(metaPayload)
+								if (pax === undefined) {
+									throw new FoundryError('Malformed PAX global header record byte length.', {
+										code: 'ARCHIVE',
+									})
+								}
+								this.#globalPax = pax
+							} else if (hdr.category === 'L') {
+								const endZero = metaPayload.indexOf(0)
+								const nameSlice = endZero >= 0 ? metaPayload.subarray(0, endZero) : metaPayload
+								this.#nextLongName = Buffer.from(nameSlice).toString('utf8')
+							} else {
+								const endZero = metaPayload.indexOf(0)
+								const linkSlice = endZero >= 0 ? metaPayload.subarray(0, endZero) : metaPayload
+								this.#nextLongLink = Buffer.from(linkSlice).toString('utf8')
+							}
+							this.#currentHeader = undefined
+						} else {
+							if (this.#entryPending) {
+								const finalPath =
+									this.#nextPax?.get('path') ??
+									this.#nextLongName ??
+									this.#globalPax?.get('path') ??
+									hdr.name
+								const finalLink = this.#nextPax?.get('linkpath') ?? this.#nextLongLink ?? hdr.link
+								this.#nextPax = undefined
+								this.#nextLongName = undefined
+								this.#nextLongLink = undefined
+								this.#entryPending = false
+
+								if (!isSafeArchiveMember(finalPath)) {
+									throw new FoundryError(`Refused unsafe tar path "${finalPath}".`, {
+										code: 'ARCHIVE',
+										context: { path: finalPath },
+									})
+								}
+								if (
+									(hdr.category === '1' || hdr.category === '2') &&
+									finalLink.length > 0 &&
+									!isSafeArchiveMember(finalLink)
+								) {
+									throw new FoundryError(`Refused unsafe tar link target "${finalLink}".`, {
+										code: 'ARCHIVE',
+									})
+								}
+								const isRegular =
+									hdr.category !== '5' &&
+									!finalPath.endsWith('/') &&
+									(hdr.category === '0' || hdr.category === '\0')
+								if (isRegular) {
+									this.#entriesSeen += 1
+									if (this.#entriesSeen > this.#maxEntries) {
+										throw new FoundryError('Archive exceeded maximum entry limit.', {
+											code: 'ARCHIVE',
+										})
+									}
+									this.#activePath = finalPath
+									if (delivery === 'entry') {
+										yield {
+											entry: Object.freeze({
+												path: finalPath,
+												bytes: Object.freeze({ compressed: hdr.size, raw: hdr.size }),
+											}),
+										}
+									} else if (delivery === 'chunk' && hdr.size === 0) {
+										yield {
+											chunk: Object.freeze({
+												path: finalPath,
+												bytes: new Uint8Array(0),
+												done: true,
+											}),
+										}
+									}
+								}
+							}
+
+							if (delivery === 'item') {
+								const payloadBuf = this.#queue.take(hdr.size)
+								if (payloadBuf === undefined) break
+								const payload = new Uint8Array(payloadBuf)
+								this.#remaining = 0
+								const emitPath = this.#activePath
+								this.#activePath = ''
+								this.#currentHeader = undefined
+								this.#mode = this.#padBytes > 0 ? 'padding' : 'header'
+								if (emitPath.length > 0) {
+									yield {
+										item: {
+											entry: Object.freeze({
+												path: emitPath,
+												bytes: Object.freeze({ compressed: hdr.size, raw: hdr.size }),
+											}),
+											bytes: payload,
+										},
+									}
+								}
+							} else if (delivery === 'entry' || this.#activePath.length === 0) {
+								const skipBytes = Math.min(this.#remaining, this.#queue.length)
+								if (skipBytes > 0) {
+									this.#queue.skip(skipBytes)
+									this.#remaining -= skipBytes
+								}
+								if (this.#remaining > 0) break
+								this.#activePath = ''
+								this.#currentHeader = undefined
+								this.#mode = this.#padBytes > 0 ? 'padding' : 'header'
+							} else if (this.#remaining === 0) {
+								this.#activePath = ''
+								this.#currentHeader = undefined
+								this.#mode = this.#padBytes > 0 ? 'padding' : 'header'
+							} else {
+								const step = Math.min(this.#remaining, chunkSize, this.#queue.length)
+								if (step === 0) break
+								const sliceBuf = this.#queue.take(step)
+								if (sliceBuf === undefined) break
+								this.#remaining -= step
 								yield {
-									entry: Object.freeze({
-										path: finalPath,
-										bytes: Object.freeze({ compressed: hdr.size, raw: hdr.size }),
+									chunk: Object.freeze({
+										path: this.#activePath,
+										bytes: new Uint8Array(sliceBuf),
+										done: false,
 									}),
-									bytes: payload,
+								}
+								if (this.#remaining === 0) {
+									const donePath = this.#activePath
+									this.#activePath = ''
+									this.#currentHeader = undefined
+									this.#mode = this.#padBytes > 0 ? 'padding' : 'header'
+									yield {
+										chunk: Object.freeze({
+											path: donePath,
+											bytes: new Uint8Array(0),
+											done: true,
+										}),
+									}
 								}
 							}
 						}
-						this.#currentHeader = undefined
 					}
 
 					if (this.#mode === 'padding') {

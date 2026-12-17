@@ -27,6 +27,7 @@ import {
 	collectLineage,
 	computeAdmission,
 	computeCanonicalDigest,
+	freezeFoundryObservation,
 	freezeFoundryRecord,
 } from './helpers.js'
 import { HygieneScorer } from './HygieneScorer.js'
@@ -149,7 +150,7 @@ export class Foundry implements FoundryInterface {
 		if (!this.#records.has(observation.record)) {
 			return false
 		}
-		const stored = Object.freeze({ ...observation })
+		const stored = freezeFoundryObservation(observation)
 		const prior = this.#observations.get(observation.record) ?? []
 		this.#observations.set(observation.record, Object.freeze([...prior, stored]))
 		const tokenMetric = observation.metrics['tokens.total']

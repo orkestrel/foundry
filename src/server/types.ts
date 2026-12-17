@@ -1,4 +1,5 @@
 import type { Digest, TokenizerInterface } from '@orkestrel/infer'
+import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type {
 	FoundryRevocation,
 	FoundryScorerOptions,
@@ -238,6 +239,18 @@ export interface ArchivePayload {
 	readonly bytes: Uint8Array
 }
 
+/** Delivers one bounded byte chunk streamed from an archive member entry. */
+export interface ArchiveStreamChunk {
+	readonly path: string
+	readonly bytes: Uint8Array
+	readonly done: boolean
+}
+
+/** Configures bounded chunk size for incremental archive streaming. */
+export interface ArchiveStreamOptions {
+	readonly chunk?: number
+}
+
 /** Configures archive streaming limits guarding against zip bombs and path traversal. */
 export interface ArchiveReaderOptions {
 	readonly limits?: {
@@ -248,12 +261,14 @@ export interface ArchiveReaderOptions {
 	}
 }
 
-/** Lists and inspects entries safely from ZIP/ZIP64 and tar.gz archives. */
+/** Lists, streams, and inspects entries safely from ZIP/ZIP64 and tar.gz archives. */
 export interface ArchiveReaderInterface {
-	/** Reads and validates archive headers without extracting payloads to disk. */
+	/** Reads and validates archive headers without buffering regular-file payloads to RAM. */
 	list(archivePath: string): Promise<readonly ArchiveEntry[]>
-	/** Streams verified archive member payloads under ratio and size bounds. */
+	/** Materializes validated archive member payloads one entry at a time under `limits.entry`. */
 	extract(archivePath: string): AsyncGenerator<ArchivePayload>
+	/** Streams verified archive member payloads in bounded chunks (`O(1)` memory). */
+	stream(archivePath: string, options?: ArchiveStreamOptions): AsyncGenerator<ArchiveStreamChunk>
 }
 
 /** Configures sharded JSONL/JSONL.ZST defaults on a `ShardStore`. */
@@ -459,6 +474,9 @@ export interface LakeExporterOptions {
 	readonly batch?: number
 }
 
+/** Encodes UTF-8 text into model token ids for exact export chunking. */
+export type LakeTokenizerFunction = (text: string) => readonly number[]
+
 /** Configures deterministic curriculum sampling from `sovereign-lake.sqlite` to a `kiln`-ready feed. */
 export interface LakeExportInput {
 	readonly root: string
@@ -468,6 +486,7 @@ export interface LakeExportInput {
 	readonly budget: number
 	readonly seed?: number
 	readonly context?: number
+	readonly tokenizer?: LakeTokenizerFunction
 	readonly query?: CatalogQuery
 	readonly ledgers?: readonly string[]
 }
@@ -518,9 +537,9 @@ export interface DriveClientInterface {
 	/** Lists files stored directly inside one remote folder with byte sizes. */
 	list(folderId: string): Promise<readonly DriveRemoteEntry[]>
 	/** Reads UTF-8 text content of one remote file by identifier for checksum verification. */
-	read(fileId: string): Promise<string>
+	read(fileId: string, bytes?: number): Promise<string>
 	/** Computes the SHA-256 hex digest of one remote file without loading full content into memory. */
-	digest(fileId: string): Promise<Digest>
+	digest(fileId: string, bytes?: number): Promise<Digest>
 }
 
 /** Configures `DrivePublisher` with an optional injected `DriveClientInterface` transport. */
@@ -560,8 +579,8 @@ export interface DrivePublisherInterface {
 export interface TarEntryHeader {
 	readonly name: string
 	readonly size: number
-	readonly typeFlag: string
-	readonly linkName: string
+	readonly category: string
+	readonly link: string
 }
 
 /** Represents one streamed tar archive entry paired with regular-file payload bytes when present. */
@@ -600,8 +619,12 @@ export interface TarArchiveStreamOptions {
 
 /** Streams verified TAR archive entries incrementally out of compressed byte chunks. */
 export interface TarArchiveStreamInterface {
-	/** Iterates decoded TAR archive entries safely under bounded memory and size limits. */
+	/** Iterates decoded TAR archive entries with full regular-file payloads bounded by `limits.entry`. */
 	iterate(): AsyncGenerator<TarArchiveItem>
+	/** Lists TAR archive entries while skipping regular-file payloads in `O(1)` memory. */
+	entries(): AsyncGenerator<ArchiveEntry>
+	/** Streams regular-file payloads in bounded chunks (`O(1)` memory). */
+	stream(options?: ArchiveStreamOptions): AsyncGenerator<ArchiveStreamChunk>
 }
 
 /** Configures bounded backpressure capacity on an `AsyncRowChannel`. */
@@ -621,17 +644,46 @@ export interface AsyncRowChannelInterface<T> {
 	iterate(): AsyncGenerator<T>
 }
 
+/** Resolves the directory, shard directory, and catalog SQLite file path for one trust zone. */
+export interface ZoneDirectory {
+	readonly directory: string
+	readonly shards: string
+	readonly catalog: string
+}
+
 /** Resolves all directory and SQLite catalog paths under one release root. */
-export interface ZoneWorkspacePaths {
-	readonly sovereignDir: string
-	readonly sovereignShardsDir: string
-	readonly sovereignCatalogPath: string
-	readonly adapterDir: string
-	readonly adapterShardsDir: string
-	readonly adapterCatalogPath: string
-	readonly stressDir: string
-	readonly stressShardsDir: string
-	readonly stressCatalogPath: string
+export interface ZoneWorkspace {
+	readonly sovereign: ZoneDirectory
+	readonly adapter: ZoneDirectory
+	readonly stress: ZoneDirectory
+}
+
+/** Holds verified in-memory HMAC sets and Bloom prefilter state for one active `SealGuard`. */
+export interface SealGuardCache {
+	readonly key: Uint8Array
+	readonly bloom: {
+		readonly bytes: Uint8Array
+		readonly seeds: readonly [number, number, number, number]
+	}
+	readonly minimum: number
+	readonly records: ReadonlySet<string>
+	readonly shingles: ReadonlyMap<number, ReadonlySet<string>>
+	readonly entities: ReadonlySet<string>
+	readonly files: ReadonlySet<string>
+	readonly snapshot: SealSnapshot
+}
+
+/** Holds an active `CatalogStore` SQLite connection and prepared statement handles. */
+export interface CatalogStoreSession {
+	readonly database: SQLiteDatabaseInterface
+	readonly statements: {
+		readonly metadata: SQLiteStatementInterface
+		readonly source: SQLiteStatementInterface
+		readonly shard: SQLiteStatementInterface
+		readonly record: SQLiteStatementInterface
+		readonly has: SQLiteStatementInterface
+		readonly tombstone: SQLiteStatementInterface
+	}
 }
 
 /** Classifies exact and near duplicates using an out-of-core SQLite scratch index. */

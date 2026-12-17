@@ -55,7 +55,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		})
 		expect(snapshot.files).toBe(2)
 		expect(snapshot.records).toBe(5)
-		expect(snapshot.entities).toBe(3)
+		expect(snapshot.entities).toBe(6)
 		expect(guard.digest).toBe(snapshot.digest)
 		expect(() => Reflect.construct(SealGuard, [{ windows: [] }])).toThrow(FoundryError)
 
@@ -338,5 +338,95 @@ describe('SealGuard exclusion vault and leak screening', () => {
 
 		guard.close()
 		expect(guard.scan('Trading $AAPL options today.').clean).toBe(false)
+	})
+
+	it('catches possessive, curly-apostrophe, non-breaking-hyphen entities, short JSON records, and fails closed on unindexable suites', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-r7-' })
+		disposers.push(() => tmp.destroy())
+
+		const shortJson = join(tmp.path, 'sealed-short.json')
+		writeFileSync(
+			shortJson,
+			JSON.stringify({
+				rows: [
+					{ prompt: 'what is revenue growth rate', answer: 'twelve percent fiscal gain' },
+					{ prompt: 'audited EBITDA margin target', answer: 'twenty four percent' },
+				],
+			}),
+			'utf8',
+		)
+		const tooShortJson = join(tmp.path, 'too-short.json')
+		writeFileSync(
+			tooShortJson,
+			JSON.stringify([
+				{ a: 'alpha beta' },
+				{ b: 'gamma delta' },
+				{ c: 'epsilon zeta' },
+				{ d: 'eta theta' },
+				{ e: 'iota kappa' },
+			]),
+			'utf8',
+		)
+
+		const tooShortGuard = new SealGuard({
+			database: join(tmp.path, 'too-short-seal.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+			windows: [8],
+		})
+		disposers.push(() => tooShortGuard.close())
+		expect(() => tooShortGuard.build({ sealed: [tooShortJson], ledgers: [] })).toThrow(
+			/zero extractable shingles or phrases/i,
+		)
+
+		const guard = new SealGuard({
+			database: join(tmp.path, 'seal-r7.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+			windows: [8],
+		})
+		disposers.push(() => guard.close())
+		const snap = guard.build({
+			sealed: [shortJson],
+			ledgers: [],
+			tickers: [
+				'NVDA',
+				'AT&T',
+				'Jones',
+				"Moody's",
+				'Coca-Cola',
+				'Berkshire Hathaway',
+				'Bank of New York Mellon',
+			],
+		})
+		expect(snap.entities).toBeGreaterThanOrEqual(7)
+
+		expect(guard.scan("Analyst commentary on NVDA's quarterly margin.").match).toBe('entity_hmac')
+		expect(guard.scan('Analyst commentary on NVDA’s curly apostrophe report.').match).toBe(
+			'entity_hmac',
+		)
+		expect(guard.scan("Commentary on AT&T's wireless subscriber base.").match).toBe('entity_hmac')
+		expect(guard.scan("Quarterly results for Jones' family trust.").match).toBe('entity_hmac')
+		expect(guard.scan('Credit outlook from Moody\u2019s rating agency.').match).toBe('entity_hmac')
+		expect(guard.scan('Bottling volume at Coca\u2011Cola Europacific Partners.').match).toBe(
+			'entity_hmac',
+		)
+		expect(guard.scan("Letter referencing Berkshire Hathaway's insurance float.").match).toBe(
+			'entity_hmac',
+		)
+		expect(guard.scan('Custody held by Bank of New York Mellon\u2019s unit.').match).toBe(
+			'entity_hmac',
+		)
+
+		expect(
+			guard.scan(
+				'Extended paragraph containing what is revenue growth rate inside unrelated sovereign commentary.',
+			).match,
+		).toBe('entity_hmac')
+		expect(
+			guard.scan('Another sentence reporting audited EBITDA margin target without full pair.')
+				.match,
+		).toBe('entity_hmac')
+		expect(
+			guard.scan('Unrelated benign ticker NVDAX and MoodysCorp financials remain clean.').clean,
+		).toBe(true)
 	})
 })

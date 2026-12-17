@@ -20,9 +20,9 @@ import { FoundryError, isFoundryNonEmptyText } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
 import {
 	computeFileDigestSync,
+	executeExternalCommand,
 	requireGDriveEntries,
 	resolveContainedReleasePath,
-	runExternalCommand,
 } from '../helpers.js'
 import { isExternalCommandFunction, isGDriveBufferLimit, isGDriveTimeout } from '../validators.js'
 
@@ -39,7 +39,7 @@ export class GDriveClient implements DriveClientInterface {
 			{
 				timeout: defaultOption(isGDriveTimeout, DEFAULT_GDRIVE_TIMEOUT),
 				limit: defaultOption(isGDriveBufferLimit, DEFAULT_GDRIVE_BUFFER_LIMIT),
-				runner: defaultOption(isExternalCommandFunction, runExternalCommand),
+				runner: defaultOption(isExternalCommandFunction, executeExternalCommand),
 			},
 			{
 				door: 'GDriveClient',
@@ -61,7 +61,14 @@ export class GDriveClient implements DriveClientInterface {
 		if (
 			segments.length === 0 ||
 			path.includes('\\') ||
-			segments.some((seg) => seg === '.' || seg === '..' || seg.includes(':') || seg.includes('\\'))
+			segments.some(
+				(seg) =>
+					seg === '.' ||
+					seg === '..' ||
+					seg.startsWith('-') ||
+					seg.includes(':') ||
+					seg.includes('\\'),
+			)
 		) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
 		}
@@ -115,17 +122,16 @@ export class GDriveClient implements DriveClientInterface {
 		}
 		if (
 			!isFoundryNonEmptyText(name) ||
+			name.startsWith('-') ||
 			name.includes('/') ||
 			name.includes('\\') ||
+			name === '.' ||
 			name === '..'
 		) {
 			throw new FoundryError(`Invalid remote upload file name "${name}".`, { code: 'PUBLISH' })
 		}
 		const fileSize = statSync(full).size
-		const uploadTimeout = Math.max(
-			this.#timeout,
-			Math.min(86_400_000, Math.ceil(fileSize / (256 * 1024)) * 1000),
-		)
+		const uploadTimeout = this.#scaleTimeout(fileSize)
 		const args = ['mutate', 'upload', full, '--parent', folderId, '--json']
 		const res = await this.#runner('gdrive', args, {
 			timeout: uploadTimeout,
@@ -163,15 +169,16 @@ export class GDriveClient implements DriveClientInterface {
 	}
 
 	/** Downloads and reads UTF-8 text of remote file `fileId` through a bounded temporary directory. */
-	async read(fileId: string): Promise<string> {
-		if (!isFoundryNonEmptyText(fileId)) {
+	async read(fileId: string, bytes?: number): Promise<string> {
+		if (!isFoundryNonEmptyText(fileId) || fileId.startsWith('-')) {
 			throw new FoundryError('Invalid remote Drive file identifier.', { code: 'PUBLISH' })
 		}
+		const timeout = this.#scaleTimeout(bytes)
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-read-'))
 		const outPath = resolve(scratchDir, 'payload.txt')
 		try {
 			await this.#runner('gdrive', ['readonly', 'download', fileId, '--out', outPath], {
-				timeout: this.#timeout,
+				timeout,
 				limit: this.#limit,
 			})
 			if (!existsSync(outPath)) {
@@ -186,15 +193,16 @@ export class GDriveClient implements DriveClientInterface {
 	}
 
 	/** Computes the SHA-256 hex digest of remote file `fileId` in bounded memory. */
-	async digest(fileId: string): Promise<Digest> {
-		if (!isFoundryNonEmptyText(fileId)) {
+	async digest(fileId: string, bytes?: number): Promise<Digest> {
+		if (!isFoundryNonEmptyText(fileId) || fileId.startsWith('-')) {
 			throw new FoundryError('Invalid remote Drive file identifier.', { code: 'PUBLISH' })
 		}
+		const timeout = this.#scaleTimeout(bytes)
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-digest-'))
 		const outPath = resolve(scratchDir, 'payload.bin')
 		try {
 			await this.#runner('gdrive', ['readonly', 'download', fileId, '--out', outPath], {
-				timeout: this.#timeout,
+				timeout,
 				limit: this.#limit,
 			})
 			if (!existsSync(outPath)) {
@@ -206,6 +214,11 @@ export class GDriveClient implements DriveClientInterface {
 		} finally {
 			rmSync(scratchDir, { recursive: true, force: true })
 		}
+	}
+
+	#scaleTimeout(bytes?: number): number {
+		if (bytes === undefined || bytes <= 0) return this.#timeout
+		return Math.max(this.#timeout, Math.min(86_400_000, Math.ceil(bytes / (256 * 1024)) * 1000))
 	}
 
 	async #findFolderId(name: string, parent: string | undefined): Promise<string | undefined> {

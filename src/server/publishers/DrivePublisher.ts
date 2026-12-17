@@ -41,6 +41,7 @@ import {
 	resolveZonePaths,
 	streamSealScanFile,
 	verifyReleaseManifestChecksums,
+	verifyReleaseSumsLedger,
 } from '../helpers.js'
 import { isDriveClientInterface, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
 import { GDriveClient } from './GDriveClient.js'
@@ -111,20 +112,23 @@ export class DrivePublisher implements DrivePublisherInterface {
 			})
 		}
 		const normalizedPrefix = (input.prefix ?? DEFAULT_DRIVE_RELEASE_PREFIX).replace(/\/+$/u, '')
-		if (!isSafeRelativeManifestPath(normalizedPrefix)) {
+		if (
+			!isSafeRelativeManifestPath(normalizedPrefix) ||
+			normalizedPrefix.split('/').some((segment) => segment.startsWith('-'))
+		) {
 			throw new FoundryError(
-				`Invalid Drive release prefix "${String(input.prefix)}": must be a safe relative path.`,
+				`Invalid Drive release prefix "${String(input.prefix)}": must be a safe relative path without leading-hyphen segments.`,
 				{ code: 'ARGUMENT', context: { gate: 'argument' } },
 			)
 		}
 
 		// Gate 1: Seal snapshot freshness, look-ledger parity, and path prohibition
-		const beforeLedgers = this.#runGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers))
-		const snap = this.#runGate('seal', 'SEAL', () => input.seal.snapshot())
+		const beforeLedgers = this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers))
+		const snap = this.#executeGate('seal', 'SEAL', () => input.seal.snapshot())
 		const sealDigest = snap.digest
 		const paths = resolveZonePaths(input.root, input.release)
-		const releaseDir = paths.sovereignDir
-		this.#runGate('seal', 'SEAL', () => {
+		const releaseDir = paths.sovereign.directory
+		this.#executeGate('seal', 'SEAL', () => {
 			input.seal.guard(releaseDir)
 		})
 
@@ -172,89 +176,30 @@ export class DrivePublisher implements DrivePublisherInterface {
 				context: { gate: 'argument' },
 			})
 		}
-		this.#runGate('digest', 'DIGEST', () => {
+		this.#executeGate('digest', 'DIGEST', () => {
 			verifyReleaseManifestChecksums(releaseDir, manifest)
 		})
 
-		const manifestFile = this.#runGate('seal', 'PUBLISH', () =>
+		const manifestFile = this.#executeGate('seal', 'PUBLISH', () =>
 			resolveContainedReleasePath(releaseDir, 'manifest.json'),
 		)
-		const sumsFile = this.#runGate('seal', 'PUBLISH', () =>
+		const sumsFile = this.#executeGate('seal', 'PUBLISH', () =>
 			resolveContainedReleasePath(releaseDir, manifest.sums),
 		)
-		const attributionFile = this.#runGate('seal', 'PUBLISH', () =>
+		const attributionFile = this.#executeGate('seal', 'PUBLISH', () =>
 			resolveContainedReleasePath(releaseDir, manifest.attribution),
 		)
-		const catalogPath = this.#runGate('seal', 'PUBLISH', () =>
+		const catalogPath = this.#executeGate('seal', 'PUBLISH', () =>
 			resolveContainedReleasePath(releaseDir, manifest.catalog.path),
 		)
 
-		if (!existsSync(sumsFile)) {
-			throw new FoundryError(`Missing release checksum ledger "${sumsFile}".`, {
-				code: 'PUBLISH',
-				context: { gate: 'digest' },
-			})
-		}
-		if (!existsSync(attributionFile)) {
-			throw new FoundryError(`Missing release attribution file "${attributionFile}".`, {
-				code: 'PUBLISH',
-				context: { gate: 'digest' },
-			})
-		}
-		const sumEntries = new Map<string, string>()
-		const localSumsContent = this.#runGate('digest', 'DIGEST', () => readFileSync(sumsFile, 'utf8'))
-		for (const rawLine of localSumsContent.split(/\r?\n/u)) {
-			if (rawLine.trim().length === 0) continue
-			const match = /^([0-9a-f]{64})  (.+)$/u.exec(rawLine)
-			if (match === null) {
-				throw new FoundryError(`Malformed line in SHA256SUMS: "${rawLine}".`, {
-					code: 'DIGEST',
-					context: { gate: 'digest' },
-				})
-			}
-			const digest = match[1] ?? ''
-			const relTarget = match[2] ?? ''
-			this.#runGate('seal', 'PUBLISH', () => resolveContainedReleasePath(releaseDir, relTarget))
-			if (sumEntries.has(relTarget)) {
-				throw new FoundryError(`Duplicate entry "${relTarget}" in SHA256SUMS.`, {
-					code: 'DIGEST',
-					context: { gate: 'digest' },
-				})
-			}
-			sumEntries.set(relTarget, digest)
-		}
-		if (sumEntries.get(manifest.catalog.path) !== manifest.catalog.digest) {
-			throw new FoundryError('SHA256SUMS catalog digest mismatch against manifest.', {
-				code: 'DIGEST',
-				context: { gate: 'digest' },
-			})
-		}
-		const actualAttrDigest = this.#runGate('digest', 'DIGEST', () =>
-			computeFileDigestSync(attributionFile),
+		const sumsLedger = this.#executeGate('digest', 'DIGEST', () =>
+			verifyReleaseSumsLedger(releaseDir, manifest),
 		)
-		if (sumEntries.get(manifest.attribution) !== actualAttrDigest) {
-			throw new FoundryError('SHA256SUMS attribution.csv digest mismatch.', {
-				code: 'DIGEST',
-				context: { gate: 'digest' },
-			})
-		}
-		for (const shard of manifest.shards) {
-			const expected = shard.digest.compressed ?? shard.digest.raw
-			if (sumEntries.get(shard.path) !== expected) {
-				throw new FoundryError(
-					`SHA256SUMS shard "${shard.path}" digest mismatch against manifest.`,
-					{ code: 'DIGEST', context: { gate: 'digest' } },
-				)
-			}
-		}
-		if (sumEntries.size !== manifest.shards.length + 2) {
-			throw new FoundryError(
-				`SHA256SUMS entry count (${String(sumEntries.size)}) mismatches declared release artifacts (${String(manifest.shards.length + 2)}).`,
-				{ code: 'DIGEST', context: { gate: 'digest' } },
-			)
-		}
+		const localSumsContent = sumsLedger.content
+		const actualAttrDigest = sumsLedger.attribution
 
-		this.#runGate('seal', 'SEAL', () => {
+		this.#executeGate('seal', 'SEAL', () => {
 			input.seal.guard(catalogPath)
 		})
 		const sovereignSet = new Set<string>(FOUNDRY_SOVEREIGN_LICENCES)
@@ -274,10 +219,10 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}> = []
 
 		try {
-			this.#runGate('digest', 'CATALOG', () => {
+			this.#executeGate('digest', 'CATALOG', () => {
 				catalog.open()
 			})
-			const stats = this.#runGate('digest', 'CATALOG', () => catalog.stats())
+			const stats = this.#executeGate('digest', 'CATALOG', () => catalog.stats())
 			if (stats.zone !== 'sovereign') {
 				throw new FoundryError(`Refusing catalog zone "${stats.zone}" for upload.`, {
 					code: 'CATALOG',
@@ -317,7 +262,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 				timeout: DEFAULT_CATALOG_TIMEOUT,
 			})
 			try {
-				this.#runGate('digest', 'CATALOG', () => {
+				this.#executeGate('digest', 'CATALOG', () => {
 					rawCheckDb.connect()
 					if (rawCheckDb.prepare('PRAGMA database_list').all().length !== 1) {
 						throw new FoundryError(`Refused attached databases on catalog "${catalogPath}".`, {
@@ -358,11 +303,11 @@ export class DrivePublisher implements DrivePublisherInterface {
 						context: { gate: 'digest' },
 					})
 				}
-				this.#runGate('seal', 'SEAL', () => {
+				this.#executeGate('seal', 'SEAL', () => {
 					input.seal.guard(file)
 				})
-				const fileContent = this.#runGate('digest', 'DIGEST', () => readFileSync(file, 'utf8'))
-				const scan = this.#runGate('seal', 'SEAL', () => input.seal.scan(fileContent))
+				const fileContent = this.#executeGate('digest', 'DIGEST', () => readFileSync(file, 'utf8'))
+				const scan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(fileContent))
 				if (!scan.clean) {
 					throw new FoundryError(
 						`Sealed exclusion matched in release artifact "${basename(file)}".`,
@@ -370,10 +315,10 @@ export class DrivePublisher implements DrivePublisherInterface {
 					)
 				}
 			}
-			this.#runGate('seal', 'SEAL', () => {
+			this.#executeGate('seal', 'SEAL', () => {
 				input.seal.guard(attributionFile)
 			})
-			this.#runGate('provenance', 'SEAL', () => {
+			this.#executeGate('provenance', 'SEAL', () => {
 				streamSealScanFile(attributionFile, input.seal)
 			})
 
@@ -384,14 +329,14 @@ export class DrivePublisher implements DrivePublisherInterface {
 						{ code: 'SEAL', context: { gate: 'argument' } },
 					)
 				}
-				const shardPath = this.#runGate('seal', 'PUBLISH', () =>
+				const shardPath = this.#executeGate('seal', 'PUBLISH', () =>
 					resolveContainedReleasePath(releaseDir, shard.path),
 				)
-				this.#runGate('seal', 'SEAL', () => {
+				this.#executeGate('seal', 'SEAL', () => {
 					input.seal.guard(shardPath)
 				})
 				const rowsBefore = seenIndex.rows
-				await this.#runAsyncGate('digest', 'ARCHIVE', async () => {
+				await this.#executeAsyncGate('digest', 'ARCHIVE', async () => {
 					for await (const row of this.#shards.read(shardPath)) {
 						if (!seenIndex.claim(row.record, row.tokens)) {
 							throw new FoundryError(
@@ -418,25 +363,25 @@ export class DrivePublisher implements DrivePublisherInterface {
 								{ code: 'DIGEST', context: { gate: 'digest' } },
 							)
 						}
-						const catalogDoc = catalog.record(row.record)
+						const catalogRecord = catalog.record(row.record)
 						const catalogSource =
-							catalogDoc === undefined ? undefined : catalog.source(catalogDoc.source)
+							catalogRecord === undefined ? undefined : catalog.source(catalogRecord.source)
 						if (
-							catalogDoc === undefined ||
-							!catalogDoc.eligible ||
-							catalogDoc.revoked ||
-							catalogDoc.zone !== 'sovereign' ||
-							catalogDoc.seal.digest !== sealDigest ||
-							catalogDoc.digests.content !== row.content ||
-							catalogDoc.licence !== row.licence ||
-							catalogDoc.tokens.count !== row.tokens ||
-							catalogDoc.key !== row.key ||
-							catalogDoc.taxonomy.category !== row.category ||
-							catalogDoc.taxonomy.domain !== row.domain ||
-							catalogDoc.taxonomy.language !== row.language ||
-							catalogDoc.taxonomy.generator !== row.generator ||
-							catalogDoc.evidence !== row.evidence ||
-							catalogDoc.attribution !== row.attribution ||
+							catalogRecord === undefined ||
+							!catalogRecord.eligible ||
+							catalogRecord.revoked ||
+							catalogRecord.zone !== 'sovereign' ||
+							catalogRecord.seal.digest !== sealDigest ||
+							catalogRecord.digests.content !== row.content ||
+							catalogRecord.licence !== row.licence ||
+							catalogRecord.tokens.count !== row.tokens ||
+							catalogRecord.key !== row.key ||
+							catalogRecord.taxonomy.category !== row.category ||
+							catalogRecord.taxonomy.domain !== row.domain ||
+							catalogRecord.taxonomy.language !== row.language ||
+							catalogRecord.taxonomy.generator !== row.generator ||
+							catalogRecord.evidence !== row.evidence ||
+							catalogRecord.attribution !== row.attribution ||
 							catalogSource?.name !== row.source
 						) {
 							throw new FoundryError(
@@ -444,7 +389,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 								{ code: 'PUBLISH', context: { gate: 'digest' } },
 							)
 						}
-						this.#runGate('provenance', 'SEAL', () => {
+						this.#executeGate('provenance', 'SEAL', () => {
 							checkRowProvenance(buildLakeFeedRow(row).provenance)
 						})
 						for (const candidateText of [
@@ -455,13 +400,13 @@ export class DrivePublisher implements DrivePublisherInterface {
 							row.domain,
 							row.language,
 							row.evidence,
-							catalogDoc.taxonomy.category,
+							catalogRecord.taxonomy.category,
 							...(row.attribution === undefined ? [] : [row.attribution]),
-							...(catalogDoc.taxonomy.subdomain.length === 0
+							...(catalogRecord.taxonomy.subdomain.length === 0
 								? []
-								: [catalogDoc.taxonomy.subdomain]),
+								: [catalogRecord.taxonomy.subdomain]),
 						]) {
-							const scan = this.#runGate('seal', 'SEAL', () => input.seal.scan(candidateText))
+							const scan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(candidateText))
 							if (!scan.clean) {
 								throw new FoundryError(
 									`Sealed exclusion matched inside shard "${shard.path}" record "${row.record}".`,
@@ -533,7 +478,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			manifestBytes
 
 		if (input.dry === true) {
-			this.#runGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+			this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
 			return Object.freeze({
 				release: input.release,
 				dry: true,
@@ -545,17 +490,17 @@ export class DrivePublisher implements DrivePublisherInterface {
 
 		// Gate 4: Refuse non-empty destination (or resume incomplete without manifest.json), upload -> verify -> manifest.json LAST
 		const remoteReleasePath = `${normalizedPrefix}/${input.release}`
-		const releaseFolderId = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+		const releaseFolderId = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.mkdir(remoteReleasePath),
 		)
-		const shardsFolderId = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+		const shardsFolderId = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.mkdir(`${remoteReleasePath}/shards`),
 		)
-		const catalogFolderId = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+		const catalogFolderId = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.mkdir(`${remoteReleasePath}/catalog`),
 		)
 
-		const [existingRoot, existingShards, existingCatalog] = await this.#runAsyncGate(
+		const [existingRoot, existingShards, existingCatalog] = await this.#executeAsyncGate(
 			'publish',
 			'PUBLISH',
 			() =>
@@ -618,8 +563,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 					{ code: 'PUBLISH', context: { gate: 'publish' } },
 				)
 			}
-			const remoteSumsContent = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-				this.#client.read(existingSums.id),
+			const remoteSumsContent = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+				this.#client.read(existingSums.id, existingSums.bytes),
 			)
 			if (remoteSumsContent !== localSumsContent) {
 				throw new FoundryError(
@@ -636,8 +581,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 						{ code: 'PUBLISH', context: { gate: 'publish' } },
 					)
 				}
-				const remoteShardDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-					this.#client.digest(entry.id),
+				const remoteShardDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+					this.#client.digest(entry.id, entry.bytes),
 				)
 				if (remoteShardDigest !== expectedShard.digest) {
 					throw new FoundryError(
@@ -647,8 +592,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 				}
 			}
 			for (const entry of existingCatalog) {
-				const remoteCatalogDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-					this.#client.digest(entry.id),
+				const remoteCatalogDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+					this.#client.digest(entry.id, entry.bytes),
 				)
 				if (remoteCatalogDigest !== manifest.catalog.digest) {
 					throw new FoundryError(
@@ -659,8 +604,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 			}
 			const existingAttr = existingRootEntryByName.get(attributionName)
 			if (existingAttr !== undefined) {
-				const remoteAttrDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-					this.#client.digest(existingAttr.id),
+				const remoteAttrDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+					this.#client.digest(existingAttr.id, existingAttr.bytes),
 				)
 				if (remoteAttrDigest !== actualAttrDigest) {
 					throw new FoundryError(
@@ -672,28 +617,28 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 
 		if (existingRootMap.get(sumsName) !== sumsBytes) {
-			await this.#runAsyncGate('publish', 'PUBLISH', () =>
+			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(sumsFile, releaseFolderId, sumsName),
 			)
 		}
 		for (const shardItem of shardUploads) {
 			if (existingShardMap.get(shardItem.name) === shardItem.bytes) continue
-			await this.#runAsyncGate('publish', 'PUBLISH', () =>
+			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(shardItem.localPath, shardsFolderId, shardItem.name),
 			)
 		}
 		if (existingCatalogMap.get(catalogName) !== catalogBytes) {
-			await this.#runAsyncGate('publish', 'PUBLISH', () =>
+			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(catalogPath, catalogFolderId, catalogName),
 			)
 		}
 		if (existingRootMap.get(attributionName) !== attributionBytes) {
-			await this.#runAsyncGate('publish', 'PUBLISH', () =>
+			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(attributionFile, releaseFolderId, attributionName),
 			)
 		}
 
-		const [preManifestRoot, remoteShardFiles, remoteCatalogFiles] = await this.#runAsyncGate(
+		const [preManifestRoot, remoteShardFiles, remoteCatalogFiles] = await this.#executeAsyncGate(
 			'publish',
 			'PUBLISH',
 			() =>
@@ -720,8 +665,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 					context: { gate: 'publish' },
 				})
 			}
-			const remoteShardDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-				this.#client.digest(remoteEntry.id),
+			const remoteShardDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+				this.#client.digest(remoteEntry.id, shardItem.bytes),
 			)
 			if (remoteShardDigest !== shardItem.digest) {
 				throw new FoundryError(
@@ -736,8 +681,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 				context: { gate: 'publish' },
 			})
 		}
-		const remoteCatalogDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-			this.#client.digest(preCatalogEntry.id),
+		const remoteCatalogDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+			this.#client.digest(preCatalogEntry.id, catalogBytes),
 		)
 		if (remoteCatalogDigest !== manifest.catalog.digest) {
 			throw new FoundryError(
@@ -757,8 +702,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 				context: { gate: 'publish' },
 			})
 		}
-		const preRemoteAttrDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-			this.#client.digest(preAttrEntry.id),
+		const preRemoteAttrDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+			this.#client.digest(preAttrEntry.id, attributionBytes),
 		)
 		if (preRemoteAttrDigest !== actualAttrDigest) {
 			throw new FoundryError(
@@ -766,8 +711,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 				{ code: 'PUBLISH', context: { gate: 'publish' } },
 			)
 		}
-		const preRemoteSumsContent = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-			this.#client.read(preSumsEntry.id),
+		const preRemoteSumsContent = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+			this.#client.read(preSumsEntry.id, sumsBytes),
 		)
 		if (preRemoteSumsContent !== localSumsContent) {
 			throw new FoundryError(
@@ -776,12 +721,12 @@ export class DrivePublisher implements DrivePublisherInterface {
 			)
 		}
 
-		this.#runGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+		this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
 
-		await this.#runAsyncGate('publish', 'PUBLISH', () =>
+		await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.upload(manifestFile, releaseFolderId, 'manifest.json'),
 		)
-		const finalRootFiles = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+		const finalRootFiles = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.list(releaseFolderId),
 		)
 		const finalRootMap = new Map(finalRootFiles.map((entry) => [entry.name, entry]))
@@ -797,10 +742,10 @@ export class DrivePublisher implements DrivePublisherInterface {
 				context: { gate: 'publish' },
 			})
 		}
-		const remoteManifestDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-			this.#client.digest(manifestRemoteEntry.id),
+		const remoteManifestDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
+			this.#client.digest(manifestRemoteEntry.id, manifestBytes),
 		)
-		const localManifestDigest = this.#runGate('digest', 'PUBLISH', () =>
+		const localManifestDigest = this.#executeGate('digest', 'PUBLISH', () =>
 			computeFileDigestSync(manifestFile),
 		)
 		if (remoteManifestDigest !== localManifestDigest) {
@@ -810,7 +755,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			})
 		}
 
-		this.#runGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+		this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
 		return Object.freeze({
 			release: input.release,
 			dry: false,
@@ -822,7 +767,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		})
 	}
 
-	#runGate<T>(
+	#executeGate<T>(
 		gate: 'argument' | 'seal' | 'digest' | 'provenance' | 'publish',
 		fallbackCode: FoundryErrorCode,
 		step: () => T,
@@ -832,7 +777,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		throw this.#wrapGateError(gate, fallbackCode, outcome.error)
 	}
 
-	async #runAsyncGate<T>(
+	async #executeAsyncGate<T>(
 		gate: 'argument' | 'seal' | 'digest' | 'provenance' | 'publish',
 		fallbackCode: FoundryErrorCode,
 		step: () => Promise<T>,

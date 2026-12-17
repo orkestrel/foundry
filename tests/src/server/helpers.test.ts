@@ -1221,6 +1221,17 @@ describe('server helper utilities', () => {
 				operands: [1],
 			}),
 		).toThrow(/exceeded supported input length/i)
+		const groundWhitespaceLenAttempt = attempt(() =>
+			checkFoundryGround({
+				source: ' '.repeat(70_000),
+				operands: [1],
+			}),
+		)
+		expect(
+			!groundWhitespaceLenAttempt.success &&
+				groundWhitespaceLenAttempt.error instanceof FoundryError &&
+				groundWhitespaceLenAttempt.error.code,
+		).toBe('ARGUMENT')
 
 		// auditFoundryNumericSample: clean, duplicate header, single-year mismatch + prose negative, direction, and percent conventions
 		const cleanAudit = auditFoundryNumericSample({
@@ -1316,6 +1327,30 @@ describe('server helper utilities', () => {
 		).toMatchObject({ clean: true, defects: [] })
 		expect(
 			auditFoundryNumericSample({
+				source: '| Metric | 2018 | 2019 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
+				question: 'How much did revenue grow in 2019?',
+				operation: 'minus',
+				operands: [150, 100],
+			}),
+		).toMatchObject({ clean: true, defects: [] })
+		expect(
+			auditFoundryNumericSample({
+				source: '| Metric | 2018 | 2019 |\n| --- | --- | --- |\n| Revenue | 150 | 100 |',
+				question: 'How much did revenue fall in 2019?',
+				operation: 'minus',
+				operands: [100, 150],
+			}),
+		).toMatchObject({ clean: true, defects: [] })
+		expect(
+			auditFoundryNumericSample({
+				source: '| Metric | 2018 | 2019 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
+				question: 'What was the difference in revenue in 2019?',
+				operation: 'minus',
+				operands: [150, 100],
+			}),
+		).toMatchObject({ clean: true, defects: [] })
+		expect(
+			auditFoundryNumericSample({
 				source: '| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
 				question: 'What was the increase in revenue in 2019?',
 				operation: 'minus',
@@ -1364,6 +1399,32 @@ describe('server helper utilities', () => {
 				operands: [200, 100],
 			}).defects,
 		).not.toContain('direction')
+		expect(
+			auditFoundryNumericSample({
+				source:
+					'| Metric | Q1 2019 | Q2 2019 | Q1 2020 | Q2 2020 |\n| --- | --- | --- | --- | --- |\n| Revenue | 100 | 150 | 180 | 210 |',
+				question: 'What was the increase in Q2 revenue in 2019?',
+				operation: 'minus',
+				operands: [210, 150],
+			}).defects,
+		).toContain('year')
+		expect(
+			auditFoundryNumericSample({
+				source:
+					'| Metric | Q1 2018 | Q2 2018 | Q1 2019 | Q2 2019 |\n| --- | --- | --- | --- | --- |\n| Cash | 300 | 100 | 100 | 300 |',
+				question: 'What was the increase in Q2 cash from 2018 to 2019?',
+				operation: 'minus',
+				operands: [300, 100],
+			}).defects,
+		).not.toContain('direction')
+		expect(
+			auditFoundryNumericSample({
+				source: 'Note: A \\| B.\n| Metric | 2019 | 2020 |\n|-|-|-|\n| Revenue | 100 | 150 |',
+				question: 'Revenue decrease in 2019 vs 2020?',
+				operation: 'minus',
+				operands: [150, 100],
+			}).defects,
+		).toContain('direction')
 		const auditSourceLenAttempt = attempt(() =>
 			auditFoundryNumericSample({
 				source: `${'1 '.repeat(35_000)}end`,

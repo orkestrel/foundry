@@ -851,6 +851,9 @@ describe('foundry core helpers', () => {
 		expect(
 			scanHygiene('| USD\\|Q1 | USD\\|Q1 |\n| --- | --- |\n| 10 | 20 |').map((f) => f.code),
 		).toContain('table')
+		expect(scanHygiene('| Revenue | Revenue |\n|-|-|\n| 10 | 20 |').map((f) => f.code)).toContain(
+			'table',
+		)
 		expect(scanHygiene('| - | - |\n| --- | --- |\n| 1 | 2 |').map((f) => f.code)).not.toContain(
 			'table',
 		)

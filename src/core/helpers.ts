@@ -924,8 +924,7 @@ export function scanHygiene(
 			const nextLine = lines[lineIdx + 1] ?? ''
 			const prevLine = lines[lineIdx - 1] ?? ''
 			const isMarkdownHeaderDelim =
-				rawLine.includes('|') &&
-				/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/u.test(nextLine)
+				rawLine.includes('|') && /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/u.test(nextLine)
 			const isCompactHeader =
 				!isMarkdownHeaderDelim &&
 				!trimmedLine.startsWith('|') &&

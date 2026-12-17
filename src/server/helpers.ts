@@ -4455,7 +4455,7 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 	const scannedBuckets: Array<ReadonlyArray<{ readonly value: number; readonly isYear: boolean }>> =
 		[]
 	for (const rawText of [input.source, input.question ?? '', input.notes?.join('\n') ?? '']) {
-		if (rawText.trim().length === 0) {
+		if (rawText.trim().length === 0 && rawText.length <= 65_536) {
 			scannedBuckets.push([])
 			continue
 		}
@@ -4637,13 +4637,13 @@ export function auditFoundryNumericSample(
 	} else {
 		const blockState = { started: false }
 		for (const line of sourceLines) {
-			if (!line.includes('|')) {
+			if (!/(?<!\\)\|/u.test(line)) {
 				if (blockState.started) break
 				continue
 			}
 			blockState.started = true
 			const trimmed = line.trim()
-			if (/^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/u.test(trimmed)) continue
+			if (/^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?$/u.test(trimmed)) continue
 			const stripped = trimmed.replace(/^\|/u, '').replace(/(?<!\\)\|$/u, '')
 			const cells = stripped
 				.split(/(?<!\\)\|/u)
@@ -4682,8 +4682,14 @@ export function auditFoundryNumericSample(
 	if (headerRow !== undefined) {
 		for (const yr of [...new Set([...headerYears, ...qYears])]) {
 			const yrPattern = new RegExp(`(?<!\\d)${yr}(?!\\d)`, 'u')
-			const colIdx = headerRow.findIndex((cell) => yrPattern.test(cell))
-			if (colIdx < 0) {
+			const matchingColIndices: number[] = []
+			for (let colIdx = 0; colIdx < headerRow.length; colIdx += 1) {
+				const headerCell = headerRow[colIdx]
+				if (headerCell !== undefined && yrPattern.test(headerCell)) {
+					matchingColIndices.push(colIdx)
+				}
+			}
+			if (matchingColIndices.length === 0) {
 				colValuesByYear.set(yr, [])
 				colRowValuesByYear.set(yr, [])
 				continue
@@ -4692,35 +4698,36 @@ export function auditFoundryNumericSample(
 			const rowsForCol: Array<ReadonlyArray<{ readonly value: number; readonly isYear: boolean }>> =
 				[]
 			for (const row of parsedTableRows.slice(1)) {
-				const cell = row[colIdx]
-				if (cell === undefined || cell.trim().length === 0) {
-					rowsForCol.push([])
-					continue
+				const rowParsed: Array<{ readonly value: number; readonly isYear: boolean }> = []
+				for (const colIdx of matchingColIndices) {
+					const cell = row[colIdx]
+					if (cell === undefined || (cell.trim().length === 0 && cell.length <= 65_536)) {
+						continue
+					}
+					const cellOutcome = attempt(() => scanNumbers(cell, { signed: true }))
+					if (!cellOutcome.success) {
+						throw new FoundryError('Numeric scan exceeded supported input length.', {
+							code: 'ARGUMENT',
+							cause: cellOutcome.error,
+						})
+					}
+					for (const entry of cellOutcome.value) {
+						if (!isFiniteNumber(entry.value)) continue
+						const parsedEntry = Object.freeze({
+							value: entry.value,
+							isYear:
+								entry.money !== true &&
+								entry.percent !== true &&
+								Number.isInteger(entry.value) &&
+								entry.value >= 1900 &&
+								entry.value <= 2099 &&
+								/^(?:19|20)\d{2}$/u.test(entry.raw.trim()),
+						})
+						rowParsed.push(parsedEntry)
+						vals.push(parsedEntry)
+					}
 				}
-				const cellOutcome = attempt(() => scanNumbers(cell, { signed: true }))
-				if (!cellOutcome.success) {
-					throw new FoundryError('Numeric scan exceeded supported input length.', {
-						code: 'ARGUMENT',
-						cause: cellOutcome.error,
-					})
-				}
-				const cellParsed: Array<{ readonly value: number; readonly isYear: boolean }> = []
-				for (const entry of cellOutcome.value) {
-					if (!isFiniteNumber(entry.value)) continue
-					const parsedEntry = Object.freeze({
-						value: entry.value,
-						isYear:
-							entry.money !== true &&
-							entry.percent !== true &&
-							Number.isInteger(entry.value) &&
-							entry.value >= 1900 &&
-							entry.value <= 2099 &&
-							/^(?:19|20)\d{2}$/u.test(entry.raw.trim()),
-					})
-					cellParsed.push(parsedEntry)
-					vals.push(parsedEntry)
-				}
-				rowsForCol.push(cellParsed)
+				rowsForCol.push(rowParsed)
 			}
 			colValuesByYear.set(yr, vals)
 			colRowValuesByYear.set(yr, rowsForCol)
@@ -4730,9 +4737,9 @@ export function auditFoundryNumericSample(
 	const proseText =
 		input.prose !== undefined
 			? input.prose
-			: sourceLines.filter((line) => !line.includes('|')).join('\n')
+			: sourceLines.filter((line) => !/(?<!\\)\|/u.test(line)).join('\n')
 	const proseNums: Array<{ readonly value: number; readonly isYear: boolean }> = []
-	if (proseText.trim().length > 0) {
+	if (proseText.trim().length > 0 || proseText.length > 65_536) {
 		const proseOutcome = attempt(() => scanNumbers(proseText, { signed: true }))
 		if (!proseOutcome.success) {
 			throw new FoundryError('Numeric scan exceeded supported input length.', {
@@ -4839,7 +4846,7 @@ export function auditFoundryNumericSample(
 					})
 				})
 				const asksChangeVerb =
-					/\b(?:increase|increased|decrease|decreased|change|changed|growth|grew|decline|declined|drop|dropped|gain|rise|higher|lower|reduction|yoy|year[- ]over[- ]year)\b/iu.test(
+					/\b(?:increase|increased|decrease|decreased|change|changed|growth|grow|grew|decline|declined|drop|dropped|gain|gained|rise|rose|risen|fall|fell|fallen|difference|delta|higher|lower|reduction|yoy|year[- ]over[- ]year)\b/iu.test(
 						input.question,
 					)
 				const askedRows = colRowValuesByYear.get(onlyYear) ?? []

@@ -9,8 +9,8 @@ import {
 	buildLakeSourceFixture,
 	buildRawLakeInputFixture,
 	collectAsyncItems,
-	createFakeDriveClient,
-	createFakeGdriveRunner,
+	createStubDriveClient,
+	createStubGdriveRunner,
 	createServerScratchDir,
 	explainSQLiteQueryPlan,
 	writeSyntheticTarGz,
@@ -73,7 +73,7 @@ describe('server setup harness and builders', () => {
 		const tmp = createServerScratchDir('foundry-setup-drive-')
 		disposers.push(() => tmp.dispose())
 
-		const drive = createFakeDriveClient()
+		const drive = createStubDriveClient()
 		const folder = await drive.mkdir('foundry/v1/sovereign/r1')
 		const sampleFile = join(tmp.path, 'payload.txt')
 		const rawFileContent = 'drive payload bytes'
@@ -87,7 +87,8 @@ describe('server setup harness and builders', () => {
 			catalogPath,
 			'SELECT * FROM records WHERE eligible = 1 AND revoked = 0 ORDER BY sample_key ASC, id ASC',
 		)
-		expect(plan.join(' ')).toMatch(/idx_records_sample/i)
+		expect(plan.join(' ')).toMatch(/idx_records_(?:sample|eligible_order)/i)
+		expect(plan.join(' ')).not.toMatch(/USE TEMP B-TREE/i)
 
 		const source = await buildLakeSourceFixture('MIT')
 		const shard = buildLakeShardFixture('sovereign')
@@ -95,10 +96,10 @@ describe('server setup harness and builders', () => {
 		expect(source.verified).toBe(true)
 		expect(shard.zone).toBe('sovereign')
 
-		const fakeRunner = createFakeGdriveRunner()
-		const mkRes = await fakeRunner.runner('gdrive', ['mutate', 'mkdir', 'release', '--json'])
+		const stubRunner = createStubGdriveRunner()
+		const mkRes = await stubRunner.runner('gdrive', ['mutate', 'mkdir', 'release', '--json'])
 		expect(JSON.parse(mkRes.stdout)).toStrictEqual({ id: 'dir-1' })
-		expect(fakeRunner.invocations).toHaveLength(1)
+		expect(stubRunner.invocations).toHaveLength(1)
 
 		const doc = await buildLakeDocumentFixture(source.id, shard.id)
 		expect(doc.eligible).toBe(true)

@@ -178,7 +178,7 @@ export const FOUNDRY_EVALUATION_LICENCES: readonly string[] = Object.freeze([
 ])
 
 /** Matches required statutory citation (`17 U.S.C. § 105`) for `LicenseRef-US-Gov-PD` works. */
-export const FOUNDRY_US_GOV_STATUTE_PATTERN = /17\s+U\.S\.C\.\s*(?:§|s\.)?\s*105/iu
+export const FOUNDRY_US_GOV_STATUTE_PATTERN = /17\s+U\.S\.C\.\s*(?:§|s\.)?\s*105(?!\d)/iu
 
 /** Maps each known Foundry licence scope to its precedence rank (`evaluation < adapter < sovereign`). */
 export const FOUNDRY_SCOPE_RANKS: Readonly<Record<FoundryScope, number>> = Object.freeze({

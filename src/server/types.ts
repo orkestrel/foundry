@@ -145,6 +145,8 @@ export interface CatalogStoreInterface {
 	shards(): readonly LakeShard[]
 	/** Retrieves one stored document entry by digest, if present. */
 	record(id: Digest): LakeDocument | undefined
+	/** Checks whether a record with matching digest or content digest already exists in the catalog. */
+	has(id: Digest, content: Digest): boolean
 	/** Returns all documents matching the supplied axis filters. */
 	query(filter: CatalogQuery): readonly LakeDocument[]
 	/** Streams documents matching the supplied axis filters incrementally. */
@@ -266,6 +268,18 @@ export interface ShardWriteOptions {
 	readonly locate?: (location: ShardRowLocation) => void
 }
 
+/** Configures construction options for a single-use `ShardWriter` instance. */
+export interface ShardWriterOptions {
+	readonly directory: string
+	readonly release: string
+	readonly zone: FoundryZone
+	readonly prefix?: string
+	readonly limit?: number
+	readonly compress?: boolean
+	readonly level?: number
+	readonly locate?: (location: ShardRowLocation) => void
+}
+
 /** Maps a written row digest to its shard id, line number, byte offset, and byte length. */
 export interface ShardRowLocation {
 	readonly record: Digest
@@ -291,6 +305,16 @@ export interface ShardStoreInterface {
 	): Promise<ShardWriteResult>
 	/** Streams and validates rows from one shard file lazily. */
 	read(shardPath: string): AsyncGenerator<LakeShardRow>
+}
+
+/** Manages per-call streaming shard rotation, Zstandard compression, and location spool state. */
+export interface ShardWriterInterface {
+	/** Writes one canonical shard row, rotating to a new shard file when raw size exceeds limit. */
+	write(row: LakeShardRow): Promise<void>
+	/** Finalizes the active shard handle and returns all written shard descriptors and locations. */
+	finish(): Promise<ShardWriteResult>
+	/** Closes and cleans up any unfinished temporary shard handle on failure or abort. */
+	abort(): void
 }
 
 /** Describes one raw record submitted to `LakePipeline.ingest`. */
@@ -464,6 +488,8 @@ export interface DriveClientInterface {
 	list(folderId: string): Promise<readonly DriveRemoteEntry[]>
 	/** Reads UTF-8 text content of one remote file by identifier for checksum verification. */
 	read(fileId: string): Promise<string>
+	/** Computes the SHA-256 hex digest of one remote file without loading full content into memory. */
+	digest(fileId: string): Promise<Digest>
 }
 
 /** Configures `DrivePublisher` with an optional injected `DriveClientInterface` transport. */
@@ -594,6 +620,25 @@ export interface SourceAccumulatorInterface {
 	close(): void
 }
 
+/** Describes one target-release document comparison input for `RecleanScratchIndex`. */
+export interface RecleanDocumentInput {
+	readonly id: Digest
+	readonly content: Digest
+	readonly tables: number
+	readonly pii: number
+}
+
+/** Summarizes comparison outcomes and carried PII counts for a recleaned target release. */
+export interface RecleanScratchSummary {
+	readonly retained: number
+	readonly updated: number
+	readonly promoted: number
+	readonly changes: {
+		readonly tables: number
+		readonly pii: number
+	}
+}
+
 /** Provides an out-of-core SQLite scratch index tracking prior release lineage, diffs, and revocations. */
 export interface RecleanScratchIndex {
 	/** Inserts prior-release document metadata rows into scratch storage. */
@@ -622,6 +667,14 @@ export interface RecleanScratchIndex {
 	/** Marks one prior document digest as visited during reclean comparison. */
 	mark(id: Digest): void
 	readonly revoked: number
+	/** Accumulates scanned row and token tallies in scratch storage. */
+	tally(scanned: number, tokens: number): void
+	readonly scanned: number
+	readonly tokens: number
+	/** Records one target-release comparison outcome in scratch storage. */
+	compare(record: RecleanDocumentInput): void
+	/** Summarizes comparison outcomes and carried PII replacements across the target release. */
+	summary(): RecleanScratchSummary
 	/** Stores carried revocation events out-of-core in scratch SQLite. */
 	quarantine(events: readonly CatalogQuarantine[]): void
 	/** Streams stored carried revocation events in bounded batches. */
@@ -646,17 +699,18 @@ export interface ExportScratchIndex {
 	select(budget: number): { readonly rows: number; readonly tokens: number }
 	/** Lists distinct shard paths touched by the selected export rows. */
 	shards(): readonly string[]
-	/** Retrieves expected digest metadata for one selected document digest. */
-	get(id: Digest): { readonly content: Digest } | undefined
+	/** Retrieves expected digest and token metadata for one selected document digest. */
+	get(id: Digest): { readonly content: Digest; readonly tokens: number } | undefined
 	/** Releases the temporary export scratch SQLite database. */
 	close(): void
 }
 
 /** Provides an out-of-core SQLite deduplication tracker reconciling shard records against catalog totals. */
 export interface PublishSeenIndex {
-	/** Records a scanned shard record digest and returns whether it is unique. */
-	claim(id: Digest): boolean
-	readonly count: number
+	/** Records a scanned shard record digest and token count, returning whether it is unique. */
+	claim(id: Digest, tokens?: number): boolean
+	readonly rows: number
+	readonly tokens: number
 	/** Releases the temporary publish seen SQLite database. */
 	close(): void
 }

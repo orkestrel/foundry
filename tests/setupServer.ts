@@ -15,6 +15,7 @@ import type {
 } from '@src/server'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest } from '@src/core'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -497,9 +498,10 @@ export function buildTarFrame(
 }
 
 /** Creates an isolated, mock-free in-memory `DriveClientInterface` recording uploads and folder states. */
-export function createFakeDriveClient(options?: {
+export function createStubDriveClient(options?: {
 	readonly preseeded?: Readonly<Record<string, readonly DriveRemoteEntry[]>>
 	readonly preseededContent?: Readonly<Record<string, string>>
+	readonly preseededBytes?: Readonly<Record<string, Uint8Array>>
 }): DriveClientInterface & {
 	readonly folders: ReadonlyMap<string, string>
 	readonly uploads: ReadonlyArray<{
@@ -511,7 +513,17 @@ export function createFakeDriveClient(options?: {
 } {
 	const folderIds = new Map<string, string>()
 	const filesByFolder = new Map<string, DriveRemoteEntry[]>()
-	const contentsByFileId = new Map<string, string>(Object.entries(options?.preseededContent ?? {}))
+	const rawBytesByFileId = new Map<string, Buffer>(
+		Object.entries(options?.preseededContent ?? {}).map(([id, text]) => [
+			id,
+			Buffer.from(text, 'utf8'),
+		]),
+	)
+	if (options?.preseededBytes !== undefined) {
+		for (const [id, rawBytes] of Object.entries(options.preseededBytes)) {
+			rawBytesByFileId.set(id, Buffer.from(rawBytes))
+		}
+	}
 	const uploadLog: Array<{
 		readonly folderId: string
 		readonly name: string
@@ -553,7 +565,7 @@ export function createFakeDriveClient(options?: {
 			const fileId = `file-${String(counter.nextFile)}`
 			counter.nextFile += 1
 			const entry: DriveRemoteEntry = Object.freeze({ id: fileId, name, bytes })
-			contentsByFileId.set(fileId, raw.toString('utf8'))
+			rawBytesByFileId.set(fileId, raw)
 			const list = filesByFolder.get(folderId) ?? []
 			list.push(entry)
 			filesByFolder.set(folderId, list)
@@ -564,17 +576,24 @@ export function createFakeDriveClient(options?: {
 			return Object.freeze([...(filesByFolder.get(folderId) ?? [])])
 		},
 		async read(fileId: string): Promise<string> {
-			const text = contentsByFileId.get(fileId)
-			if (text === undefined) {
-				throw new Error(`Missing fake Drive file content for "${fileId}".`)
+			const raw = rawBytesByFileId.get(fileId)
+			if (raw === undefined) {
+				throw new Error(`Missing stub Drive file content for "${fileId}".`)
 			}
-			return text
+			return raw.toString('utf8')
+		},
+		async digest(fileId: string): Promise<string> {
+			const raw = rawBytesByFileId.get(fileId)
+			if (raw === undefined) {
+				throw new Error(`Missing stub Drive file content for "${fileId}".`)
+			}
+			return createHash('sha256').update(raw).digest('hex')
 		},
 	}
 }
 
 /** Creates an isolated, mock-free external CLI runner tracking `gdrive` command invocations. */
-export function createFakeGdriveRunner(options?: { readonly malformedList?: boolean }): {
+export function createStubGdriveRunner(options?: { readonly malformedList?: boolean }): {
 	readonly runner: ExternalCommandFunction
 	readonly invocations: ReadonlyArray<{
 		readonly command: string
@@ -712,4 +731,19 @@ export function executeRawSQLite(dbPath: string, sql: string): void {
 	} finally {
 		db.close()
 	}
+}
+
+/** Streams sovereign and adapter rows while writing a drift marker into `ledgerPath` mid-stream. */
+export async function* generateLedgerDriftStream(ledgerPath: string): AsyncGenerator<LakeRawInput> {
+	yield buildRawLakeInputFixture({
+		key: 'd-sov',
+		payload: 'Sovereign entry generated before simulated ledger drift occurs.',
+	})
+	yield buildRawLakeInputFixture({
+		key: 'd-adap',
+		identifier: 'GPL-3.0-only',
+		evidence: 'COPYING',
+		payload: 'Adapter entry generated before simulated ledger drift occurs.',
+	})
+	writeFileSync(ledgerPath, JSON.stringify([{ suite: 'drift' }]), 'utf8')
 }

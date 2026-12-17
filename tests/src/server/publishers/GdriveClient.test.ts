@@ -2,7 +2,7 @@ import { statSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GdriveClient } from '@src/server'
-import { createFakeGdriveRunner, createServerScratchDir } from '../../../setupServer.js'
+import { createServerScratchDir, createStubGdriveRunner } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -18,13 +18,13 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 		disposers.push(() => tmp.dispose())
 
 		const timeouts: Array<{ readonly op: string; readonly timeout: number | undefined }> = []
-		const fake = createFakeGdriveRunner()
+		const stub = createStubGdriveRunner()
 		const client = new GdriveClient({
 			timeout: 5000,
 			limit: 8192,
 			async runner(command, args, options) {
 				timeouts.push({ op: `${args[0] ?? ''}:${args[1] ?? ''}`, timeout: options?.timeout })
-				return fake.runner(command, args, options)
+				return stub.runner(command, args, options)
 			},
 		})
 		const folderId = await client.mkdir('foundry/v1/sovereign/r1')
@@ -44,9 +44,9 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 		expect(uploadTimeouts[0]?.timeout).toBe(5000)
 		expect(uploadTimeouts[1]?.timeout).toBeGreaterThanOrEqual(32_000)
 
-		const uploadCall = fake.invocations.find((inv) => inv.args.includes('upload'))
+		const uploadCall = stub.invocations.find((inv) => inv.args.includes('upload'))
 		expect(uploadCall?.args).not.toContain('--name')
-		const renameCall = fake.invocations.find((inv) => inv.args.includes('rename'))
+		const renameCall = stub.invocations.find((inv) => inv.args.includes('rename'))
 		expect(renameCall?.args).toContain('manifest.json')
 
 		const listing = await client.list(folderId)
@@ -54,7 +54,7 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 			'manifest.json',
 			'large-shard.jsonl.zst',
 		])
-		const lsCalls = fake.invocations.filter(
+		const lsCalls = stub.invocations.filter(
 			(inv) => inv.args[0] === 'readonly' && inv.args[1] === 'ls',
 		)
 		expect(lsCalls.length).toBeGreaterThanOrEqual(1)
@@ -68,7 +68,7 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 	})
 
 	it('throws FoundryError when gdrive returns malformed listing JSON', async () => {
-		const bad = createFakeGdriveRunner({ malformedList: true })
+		const bad = createStubGdriveRunner({ malformedList: true })
 		const client = new GdriveClient({ runner: bad.runner })
 		await expect(client.list('folder-1')).rejects.toThrow(/parse|json|unexpected/i)
 		expect(() => new GdriveClient({ timeout: 0 })).toThrow(/timeout/i)

@@ -27,6 +27,7 @@ import {
 	formatFoundryRecordText,
 	FOUNDRY_HYGIENE_CONFIG,
 	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FOUNDRY_ZERO_DIGEST,
 	freezeFoundryRecord,
 	inferLicenceScope,
@@ -228,6 +229,7 @@ describe('foundry core helpers', () => {
 			classifyFoundryLicence({
 				identifier: 'GPL-3.0-only',
 				evidence: 'COPYING',
+				verified: true,
 			}).reason,
 		).toBe('licence_missing_attribution')
 
@@ -236,20 +238,42 @@ describe('foundry core helpers', () => {
 				identifier: 'GPL-3.0-only',
 				evidence: 'COPYING',
 				attribution: 'GNU Contributors',
+				verified: true,
 			}),
 		).toStrictEqual({ zone: 'adapter', eligible: false })
 
 		expect(
 			classifyFoundryLicence({
+				identifier: 'GPL-3.0-only',
+				evidence: 'COPYING',
+				attribution: 'GNU Contributors',
+			}),
+		).toStrictEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_unverified_wrapper',
+		})
+
+		expect(
+			classifyFoundryLicence({
 				identifier: 'CC-BY-NC-4.0',
 				evidence: 'NC',
+				verified: true,
 			}).zone,
 		).toBe('stress')
 
 		expect(
 			classifyFoundryLicence({
+				identifier: 'CC-BY-NC-4.0',
+				evidence: 'NC',
+			}).reason,
+		).toBe('licence_unverified_wrapper')
+
+		expect(
+			classifyFoundryLicence({
 				identifier: 'Proprietary-Custom',
 				evidence: 'Contract',
+				verified: true,
 			}).reason,
 		).toBe('licence_unknown')
 	})
@@ -445,5 +469,68 @@ describe('foundry core helpers', () => {
 		).toBe('Clean text.')
 		expect(classifyTokenBucket(40000)).toBe('xl')
 		expect(computeSampleKey('d', 'c', recA.id)).toBe(computeSampleKey('d', 'c', recA.id))
+
+		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test('17 U.S.C. § 105 federal public domain')).toBe(true)
+		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test('17 U.S.C. § 1052')).toBe(false)
+
+		const admPolicy = buildFoundryPolicyFixture()
+		const baseBadAttr = await buildFoundryRecordFixture('Ancestor text missing attribution.', {
+			group: 'grp-bad-attr',
+		})
+		const badAttrAncestor = freezeFoundryRecord({
+			...baseBadAttr,
+			source: {
+				...baseBadAttr.source,
+				licence: {
+					...baseBadAttr.source.licence,
+					identifier: 'MIT',
+					evidence: 'LICENSE',
+					attribution: '',
+				},
+			},
+		})
+		const leafWithBadAncestor = await buildFoundryRecordFixture('Clean MIT leaf text.', {
+			parent: badAttrAncestor.id,
+			origin: 'model',
+		})
+		const attrAdm = computeAdmission(leafWithBadAncestor, admPolicy, {
+			ancestors: [badAttrAncestor, leafWithBadAncestor],
+			observations: [
+				buildFoundryObservationFixture(badAttrAncestor.id),
+				buildFoundryObservationFixture(leafWithBadAncestor.id),
+			],
+			tombstones: [],
+		})
+		expect(attrAdm.tier).toBeUndefined()
+		expect(attrAdm.reasons.some((entry) => entry.cause === 'licence')).toBe(true)
+
+		const baseBadStatute = await buildFoundryRecordFixture(
+			'Ancestor text with non-matching statute 1052.',
+			{ group: 'grp-bad-statute' },
+		)
+		const badStatuteAncestor = freezeFoundryRecord({
+			...baseBadStatute,
+			source: {
+				...baseBadStatute.source,
+				licence: {
+					identifier: 'LicenseRef-US-Gov-PD',
+					evidence: '17 U.S.C. § 1052',
+				},
+			},
+		})
+		const leafWithBadStatuteAncestor = await buildFoundryRecordFixture('Clean MIT leaf text.', {
+			parent: badStatuteAncestor.id,
+			origin: 'model',
+		})
+		const statuteAdm = computeAdmission(leafWithBadStatuteAncestor, admPolicy, {
+			ancestors: [badStatuteAncestor, leafWithBadStatuteAncestor],
+			observations: [
+				buildFoundryObservationFixture(badStatuteAncestor.id),
+				buildFoundryObservationFixture(leafWithBadStatuteAncestor.id),
+			],
+			tombstones: [],
+		})
+		expect(statuteAdm.tier).toBeUndefined()
+		expect(statuteAdm.reasons.some((entry) => entry.cause === 'licence')).toBe(true)
 	})
 })

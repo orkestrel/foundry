@@ -1,3 +1,4 @@
+import type { Digest } from '@orkestrel/infer'
 import type {
 	DriveClientInterface,
 	DriveRemoteEntry,
@@ -17,7 +18,11 @@ import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
 import { FoundryError, isFoundryNonEmptyText } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
-import { runExternalCommand } from '../helpers.js'
+import {
+	computeFileDigestSync,
+	resolveContainedReleasePath,
+	runExternalCommand,
+} from '../helpers.js'
 import { parseGdriveEntryList } from '../parsers.js'
 import { isExternalCommandFunction, isGdriveBufferLimit, isGdriveTimeout } from '../validators.js'
 
@@ -56,39 +61,46 @@ export class GdriveClient implements DriveClientInterface {
 		if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
 		}
-		const state: { parent: string | undefined } = { parent: undefined }
-		for (const segment of segments) {
-			const existing = await this.#findFolderId(segment, state.parent)
-			if (existing !== undefined) {
-				state.parent = existing
-				continue
-			}
-			const args = [
-				'mutate',
-				'mkdir',
-				segment,
-				...(state.parent === undefined ? [] : ['--parent', state.parent]),
-				'--json',
-			]
-			const res = await this.#runner('gdrive', args, {
-				timeout: this.#timeout,
-				limit: this.#limit,
-			})
-			const parsed = parseJSON(res.stdout)
-			const id = isRecord(parsed) && isFoundryNonEmptyText(parsed['id']) ? parsed['id'] : undefined
-			if (id === undefined) {
-				throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
+		return await this.#ensureSegments(segments, 0, undefined)
+	}
+
+	async #ensureSegments(
+		segments: readonly string[],
+		index: number,
+		parent: string | undefined,
+	): Promise<string> {
+		const segment = segments[index]
+		if (segment === undefined) {
+			if (parent === undefined) {
+				throw new FoundryError('Drive path must contain at least one folder segment.', {
 					code: 'PUBLISH',
 				})
 			}
-			state.parent = id
+			return parent
 		}
-		if (state.parent === undefined) {
-			throw new FoundryError('Drive path must contain at least one folder segment.', {
+		const existing = await this.#findFolderId(segment, parent)
+		if (existing !== undefined) {
+			return await this.#ensureSegments(segments, index + 1, existing)
+		}
+		const args = [
+			'mutate',
+			'mkdir',
+			segment,
+			...(parent === undefined ? [] : ['--parent', parent]),
+			'--json',
+		]
+		const res = await this.#runner('gdrive', args, {
+			timeout: this.#timeout,
+			limit: this.#limit,
+		})
+		const parsed = parseJSON(res.stdout)
+		const id = isRecord(parsed) && isFoundryNonEmptyText(parsed['id']) ? parsed['id'] : undefined
+		if (id === undefined) {
+			throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
 				code: 'PUBLISH',
 			})
 		}
-		return state.parent
+		return await this.#ensureSegments(segments, index + 1, id)
 	}
 
 	/** Uploads one local file into a target Drive folder and renames it when remote name differs. */
@@ -164,6 +176,29 @@ export class GdriveClient implements DriveClientInterface {
 				})
 			}
 			return readFileSync(outPath, 'utf8')
+		} finally {
+			rmSync(scratchDir, { recursive: true, force: true })
+		}
+	}
+
+	/** Computes the SHA-256 hex digest of remote file `fileId` in bounded memory. */
+	async digest(fileId: string): Promise<Digest> {
+		if (!isFoundryNonEmptyText(fileId)) {
+			throw new FoundryError('Invalid remote Drive file identifier.', { code: 'PUBLISH' })
+		}
+		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-digest-'))
+		const outPath = resolve(scratchDir, 'payload.bin')
+		try {
+			await this.#runner('gdrive', ['readonly', 'download', fileId, '--out', outPath], {
+				timeout: this.#timeout,
+				limit: this.#limit,
+			})
+			if (!existsSync(outPath)) {
+				throw new FoundryError(`Drive download did not materialize file for "${fileId}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			return computeFileDigestSync(resolveContainedReleasePath(scratchDir, 'payload.bin'))
 		} finally {
 			rmSync(scratchDir, { recursive: true, force: true })
 		}

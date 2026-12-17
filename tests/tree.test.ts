@@ -6,7 +6,7 @@ import type {
 	LakeDocument,
 	LakeShardRow,
 } from '@src/core'
-import type { DriveRemoteEntry } from '@src/server'
+import type { DriveRemoteEntry, LakeRawInput } from '@src/server'
 import { createHash } from 'node:crypto'
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
@@ -58,6 +58,7 @@ import {
 	createShardStore,
 	readReleaseManifestFile,
 	resolveZonePaths,
+	streamSealScanFile,
 } from '@src/server'
 import {
 	buildFoundryObservationFixture,
@@ -65,7 +66,7 @@ import {
 	buildFoundryRecordFixture,
 	buildFoundryTombstoneFixture,
 } from './setup.js'
-import { createFakeDriveClient } from './setupServer.js'
+import { createStubDriveClient } from './setupServer.js'
 
 const MATRIX_DIRECTORY = join(import.meta.dirname, 'fixtures', 'matrices')
 const MATRIX_SCOPES = ['admission', 'licence', 'seal', 'reclean', 'publish'] as const
@@ -505,7 +506,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 			evidence: ['present', 'missing'],
 			statute: ['present', 'missing'],
 			attribution: ['present', 'missing'],
-			verified: [true, false],
+			verified: ['verified', 'unverified', 'omitted'],
 		})
 
 		expect(scanMatrixIdle(licence, subjects)).toEqual([])
@@ -519,14 +520,15 @@ describe('Foundry decision matrices and live contract parity', () => {
 					: subject.statute === 'present'
 						? '17 U.S.C. § 105 federal statutory public domain notice'
 						: 'SPDX repository header'
-			const verified = Boolean(subject.verified)
+			const verifiedOption =
+				subject.verified === 'omitted' ? {} : { verified: subject.verified === 'verified' }
 			const classified = classifyFoundryLicence({
 				identifier,
 				evidence,
 				...(subject.attribution === 'present'
 					? { attribution: 'Orkestrel Corpus Contributors' }
 					: {}),
-				verified,
+				...verifiedOption,
 			})
 			return {
 				label: `licence-${String(index)}`,
@@ -539,21 +541,40 @@ describe('Foundry decision matrices and live contract parity', () => {
 			}
 		})
 
-		const omittedVerified = classifyFoundryLicence({
+		const omittedSovereign = classifyFoundryLicence({
 			identifier: 'MIT',
 			evidence: 'LICENSE',
 			attribution: 'Orkestrel Corpus Contributors',
 		})
+		const omittedAdapter = classifyFoundryLicence({
+			identifier: 'GPL-3.0-only',
+			evidence: 'COPYING',
+			attribution: 'Orkestrel Corpus Contributors',
+		})
+		const omittedStress = classifyFoundryLicence({
+			identifier: 'CC-BY-NC-4.0',
+			evidence: 'LICENSE-NC',
+		})
 
 		expect(scanMatrixCases(licence, filterMatrixDistinct(cases))).toEqual([])
-		expect(omittedVerified).toEqual({
+		expect(omittedSovereign).toEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_unverified_wrapper',
+		})
+		expect(omittedAdapter).toEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_unverified_wrapper',
+		})
+		expect(omittedStress).toEqual({
 			zone: 'quarantine',
 			eligible: false,
 			reason: 'licence_unverified_wrapper',
 		})
 	})
 
-	it('verifies seal matrix against live SealGuard directory, key, window, bloom, ledger, and scan paths', () => {
+	it('verifies seal matrix against live SealGuard directory, key, window, bloom, ledger, and scan paths', async () => {
 		const sealMatrix = readMatrix(MATRIX_DIRECTORY, 'seal')
 		const subjects = buildMatrixSubjects({
 			vault: ['intact', 'empty'],
@@ -676,13 +697,25 @@ describe('Foundry decision matrices and live contract parity', () => {
 					validGuard.guard(join(scratch.path, 'zone2b-adapter', 'shard.jsonl')),
 				)
 				const fileDigestAttempt = attempt(() => validGuard.guard(exactBytesFile))
-				const exactScan = validGuard.scan(`   ${exactPhrase}   `)
-				const shingleScan = validGuard.scan(
-					'Prefix framing alpha benchmark riddle zebra equinox delta charlie foxtrot hotel india juliet kilo lima mike suffix framing.',
+				const exactTextInput = `   ${exactPhrase}   `
+				const shingleTextInput =
+					'Prefix framing alpha benchmark riddle zebra equinox delta charlie foxtrot hotel india juliet kilo lima mike suffix framing.'
+				const entityTextInput = 'Unrelated text referencing ORKX_CONFIDENTIAL inside clean prose.'
+				const exactHitFile = join(scratch.path, 'exact-hit.txt')
+				const shingleHitFile = join(scratch.path, 'shingle-hit.txt')
+				const entityHitFile = join(scratch.path, 'entity-hit.txt')
+				writeFileSync(exactHitFile, exactTextInput, 'utf8')
+				writeFileSync(shingleHitFile, shingleTextInput, 'utf8')
+				writeFileSync(entityHitFile, entityTextInput, 'utf8')
+
+				const exactScan = validGuard.scan(exactTextInput)
+				const exactFileAttempt = await attempt(() => streamSealScanFile(exactHitFile, validGuard))
+				const shingleScan = validGuard.scan(shingleTextInput)
+				const shingleFileAttempt = await attempt(() =>
+					streamSealScanFile(shingleHitFile, validGuard),
 				)
-				const entityScan = validGuard.scan(
-					'Unrelated text referencing ORKX_CONFIDENTIAL inside clean prose.',
-				)
+				const entityScan = validGuard.scan(entityTextInput)
+				const entityFileAttempt = await attempt(() => streamSealScanFile(entityHitFile, validGuard))
 				const dirAttempt = attempt(() => validGuard.guard(cleanDir))
 				const fileAttempt = attempt(() => validGuard.guard(cleanFile))
 				const textScan = validGuard.scan(
@@ -867,7 +900,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 						},
 					},
 					{
-						label: 'seal-9',
+						label: 'seal-9-text',
 						subject: {
 							vault: 'intact',
 							key: 'valid',
@@ -883,7 +916,31 @@ describe('Foundry decision matrices and live contract parity', () => {
 						},
 					},
 					{
-						label: 'seal-10',
+						label: 'seal-9-file',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'file',
+							match: 'exact_hmac',
+						},
+						observed: {
+							verdict: exactFileAttempt.success ? 'clean' : 'refuse',
+							reason: exactFileAttempt.success
+								? 'clean'
+								: isFoundryError(exactFileAttempt.error)
+									? typeof exactFileAttempt.error.context?.['match'] === 'string'
+										? exactFileAttempt.error.context['match']
+										: typeof exactFileAttempt.error.context?.['reason'] === 'string'
+											? exactFileAttempt.error.context['reason']
+											: exactFileAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-10-text',
 						subject: {
 							vault: 'intact',
 							key: 'valid',
@@ -899,7 +956,31 @@ describe('Foundry decision matrices and live contract parity', () => {
 						},
 					},
 					{
-						label: 'seal-11',
+						label: 'seal-10-file',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'file',
+							match: 'shingle_hmac',
+						},
+						observed: {
+							verdict: shingleFileAttempt.success ? 'clean' : 'refuse',
+							reason: shingleFileAttempt.success
+								? 'clean'
+								: isFoundryError(shingleFileAttempt.error)
+									? typeof shingleFileAttempt.error.context?.['match'] === 'string'
+										? shingleFileAttempt.error.context['match']
+										: typeof shingleFileAttempt.error.context?.['reason'] === 'string'
+											? shingleFileAttempt.error.context['reason']
+											: shingleFileAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'seal-11-text',
 						subject: {
 							vault: 'intact',
 							key: 'valid',
@@ -912,6 +993,30 @@ describe('Foundry decision matrices and live contract parity', () => {
 						observed: {
 							verdict: entityScan.clean ? 'clean' : 'refuse',
 							reason: entityScan.match ?? 'clean',
+						},
+					},
+					{
+						label: 'seal-11-file',
+						subject: {
+							vault: 'intact',
+							key: 'valid',
+							windows: 'complete',
+							bloom: 'intact',
+							ledger: 'valid',
+							target: 'file',
+							match: 'entity_hmac',
+						},
+						observed: {
+							verdict: entityFileAttempt.success ? 'clean' : 'refuse',
+							reason: entityFileAttempt.success
+								? 'clean'
+								: isFoundryError(entityFileAttempt.error)
+									? typeof entityFileAttempt.error.context?.['match'] === 'string'
+										? entityFileAttempt.error.context['match']
+										: typeof entityFileAttempt.error.context?.['reason'] === 'string'
+											? entityFileAttempt.error.context['reason']
+											: entityFileAttempt.error.code.toLowerCase()
+									: 'unexpected',
 						},
 					},
 					{
@@ -994,7 +1099,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 			format: [...FOUNDRY_SOURCE_FORMATS],
 			sealHit: [true, false],
 			duplicate: [true, false],
-			hygiene: ['unchanged', 'scrubbed', 'upgraded', 'quarantined'],
+			hygiene: ['unchanged', 'scrubbed', 'absent_prior', 'quarantined'],
 		})
 
 		expect(scanMatrixIdle(recleanMatrix, subjects)).toEqual([])
@@ -1028,47 +1133,48 @@ describe('Foundry decision matrices and live contract parity', () => {
 				const pipeline = createLakePipeline()
 				const recleaner = createLakeRecleaner()
 
-				const formatInputs = FOUNDRY_SOURCE_FORMATS.map((format, index) =>
-					Object.freeze({
-						key: `fmt-${format}-${String(index)}`,
-						source: { name: `source-${format}`, locator: `local://${format}` },
-						format,
-						canonical: true,
-						origin: 'human' as const,
-						licence: {
-							identifier: 'MIT',
-							evidence: 'Repository LICENSE',
-							proof: 'repository_file' as const,
-							attribution: 'Orkestrel Corpus Authors',
-							verified: true,
-						},
-						payload: `Technical passage for canonical ${format} format index ${String(index)} exploring compiler optimization passes, register allocation graphs, instruction scheduling tables, and deterministic build verification across independent runs without PII or repetition.`,
-					}),
+				const formatInputs: readonly LakeRawInput[] = FOUNDRY_SOURCE_FORMATS.map(
+					(format, index): LakeRawInput =>
+						Object.freeze<LakeRawInput>({
+							key: `fmt-${format}-${String(index)}`,
+							source: { name: `source-${format}`, locator: `local://${format}` },
+							format,
+							canonical: true,
+							origin: 'human',
+							licence: {
+								identifier: 'MIT',
+								evidence: 'Repository LICENSE',
+								proof: 'repository_file',
+								attribution: 'Orkestrel Corpus Authors',
+								verified: true,
+							},
+							payload: `Technical passage for canonical ${format} format index ${String(index)} exploring compiler optimization passes, register allocation graphs, instruction scheduling tables, and deterministic build verification across independent runs without PII or repetition.`,
+						}),
 				)
-				const revokeCandidate = Object.freeze({
+				const revokeCandidate: LakeRawInput = Object.freeze<LakeRawInput>({
 					key: 'revoke-target',
 					source: { name: 'revoke-src', locator: 'local://revoke' },
-					format: 'text' as const,
-					origin: 'human' as const,
+					format: 'text',
+					origin: 'human',
 					licence: {
 						identifier: 'MIT',
 						evidence: 'Repository LICENSE',
-						proof: 'repository_file' as const,
+						proof: 'repository_file',
 						attribution: 'Orkestrel Corpus Authors',
 						verified: true,
 					},
 					payload:
 						'Document scheduled for tombstone revocation prior to version two recleaning, covering distributed consensus protocols, quorum intersection proofs, and state machine replication invariants cleanly.',
 				})
-				const sealLaterCandidate = Object.freeze({
+				const sealLaterCandidate: LakeRawInput = Object.freeze<LakeRawInput>({
 					key: 'seal-later-target',
 					source: { name: 'seal-later', locator: 'local://seal-later' },
-					format: 'text' as const,
-					origin: 'human' as const,
+					format: 'text',
+					origin: 'human',
 					licence: {
 						identifier: 'MIT',
 						evidence: 'Repository LICENSE',
-						proof: 'repository_file' as const,
+						proof: 'repository_file',
 						attribution: 'Orkestrel Corpus Authors',
 						verified: true,
 					},
@@ -1128,10 +1234,14 @@ describe('Foundry decision matrices and live contract parity', () => {
 					path: v2Paths.sovereignCatalogPath,
 					readonly: true,
 				})
+				const v2DocsByKey = new Map<string, LakeDocument>()
 				const recleanChecks = { revokedPresent: true }
 				try {
 					v2Catalog.open()
 					const v2Docs = v2Catalog.query({})
+					for (const doc of v2Docs) {
+						v2DocsByKey.set(doc.key, doc)
+					}
 					const preservedFormats = new Set(v2Docs.map((doc) => doc.taxonomy.format))
 					expect(FOUNDRY_SOURCE_FORMATS.every((fmt) => preservedFormats.has(fmt))).toBe(true)
 					recleanChecks.revokedPresent = v2Docs.some((doc) => doc.key === 'revoke-target')
@@ -1483,12 +1593,18 @@ describe('Foundry decision matrices and live contract parity', () => {
 					path: resolveZonePaths(legacyRoot, 'v2').sovereignCatalogPath,
 					readonly: true,
 				})
+				const legacyDocsByKey = new Map<string, LakeDocument[]>()
+				const sourceShardIds = new Set(shardRows.map((row) => row.record))
 				try {
 					legacyV2Catalog.open()
-					const legacyKeys = new Set(legacyV2Catalog.query({}).map((doc) => doc.key))
+					for (const doc of legacyV2Catalog.query({})) {
+						const bucket = legacyDocsByKey.get(doc.key) ?? []
+						bucket.push(doc)
+						legacyDocsByKey.set(doc.key, bucket)
+					}
 					for (const fmt of FOUNDRY_SOURCE_FORMATS) {
-						expect(legacyKeys.has(`legacy-pii-${fmt}`)).toBe(true)
-						expect(legacyKeys.has(`legacy-split-${fmt}`)).toBe(true)
+						expect(legacyDocsByKey.has(`legacy-pii-${fmt}`)).toBe(true)
+						expect(legacyDocsByKey.has(`legacy-split-${fmt}`)).toBe(true)
 					}
 				} finally {
 					legacyV2Catalog.close()
@@ -1576,58 +1692,75 @@ describe('Foundry decision matrices and live contract parity', () => {
 							bucket: legacyReclean.diff.quarantined > 0 ? 'quarantined' : 'retained',
 						},
 					},
-					...FOUNDRY_SOURCE_FORMATS.map((format) => ({
-						label: `reclean-6-${format}`,
-						subject: {
-							targetExists: false,
-							revoked: false,
-							format,
-							sealHit: false,
-							duplicate: false,
-							hygiene: 'unchanged',
-						},
-						observed: {
-							verdict: recleanV2.diff.retained >= FOUNDRY_SOURCE_FORMATS.length ? 'admit' : 'drop',
-							bucket:
-								recleanV2.diff.retained >= FOUNDRY_SOURCE_FORMATS.length ? 'retained' : 'dropped',
-						},
-					})),
-					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => ({
-						label: `reclean-7-${format}`,
-						subject: {
-							targetExists: false,
-							revoked: false,
-							format,
-							sealHit: false,
-							duplicate: false,
-							hygiene: 'scrubbed',
-						},
-						observed: {
-							verdict:
-								legacyReclean.diff.updated >= FOUNDRY_SOURCE_FORMATS.length ? 'admit' : 'drop',
-							bucket:
-								legacyReclean.diff.updated >= FOUNDRY_SOURCE_FORMATS.length ? 'updated' : 'dropped',
-						},
-					})),
-					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => ({
-						label: `reclean-8-${format}`,
-						subject: {
-							targetExists: false,
-							revoked: false,
-							format,
-							sealHit: false,
-							duplicate: false,
-							hygiene: 'upgraded',
-						},
-						observed: {
-							verdict:
-								legacyReclean.diff.promoted >= FOUNDRY_SOURCE_FORMATS.length ? 'admit' : 'drop',
-							bucket:
-								legacyReclean.diff.promoted >= FOUNDRY_SOURCE_FORMATS.length
-									? 'promoted'
-									: 'dropped',
-						},
-					})),
+					...FOUNDRY_SOURCE_FORMATS.map((format, index): MatrixCase => {
+						const retainedDoc = v2DocsByKey.get(`fmt-${format}-${String(index)}`)
+						const isRetained =
+							retainedDoc !== undefined &&
+							retainedDoc.taxonomy.format === format &&
+							retainedDoc.pii.replacements === 0
+						return {
+							label: `reclean-6-${format}`,
+							subject: {
+								targetExists: false,
+								revoked: false,
+								format,
+								sealHit: false,
+								duplicate: false,
+								hygiene: 'unchanged',
+							},
+							observed: {
+								verdict: isRetained ? 'admit' : 'drop',
+								bucket: isRetained ? 'retained' : 'dropped',
+							},
+						}
+					}),
+					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => {
+						const updatedDocs = legacyDocsByKey.get(`legacy-pii-${format}`) ?? []
+						const isUpdated = updatedDocs.some(
+							(doc) =>
+								doc.taxonomy.format === format &&
+								doc.pii.replacements > 0 &&
+								sourceShardIds.has(doc.id),
+						)
+						return {
+							label: `reclean-7-${format}`,
+							subject: {
+								targetExists: false,
+								revoked: false,
+								format,
+								sealHit: false,
+								duplicate: false,
+								hygiene: 'scrubbed',
+							},
+							observed: {
+								verdict: isUpdated ? 'admit' : 'drop',
+								bucket: isUpdated ? 'updated' : 'dropped',
+							},
+						}
+					}),
+					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => {
+						const promotedDocs = legacyDocsByKey.get(`legacy-split-${format}`) ?? []
+						const isPromoted =
+							promotedDocs.length >= 1 &&
+							promotedDocs.every(
+								(doc) => doc.taxonomy.format === format && !sourceShardIds.has(doc.id),
+							)
+						return {
+							label: `reclean-8-${format}`,
+							subject: {
+								targetExists: false,
+								revoked: false,
+								format,
+								sealHit: false,
+								duplicate: false,
+								hygiene: 'absent_prior',
+							},
+							observed: {
+								verdict: isPromoted ? 'admit' : 'drop',
+								bucket: isPromoted ? 'promoted' : 'dropped',
+							},
+						}
+					}),
 				]
 
 				expect(recleanV2.manifest.version).toBe(2)
@@ -1856,7 +1989,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					'utf8',
 				)
 
-				const memoryClient = createFakeDriveClient()
+				const memoryClient = createStubDriveClient()
 				const dryPublisher = createDrivePublisher({ client: memoryClient })
 				const invalidAttempt = await settle(() =>
 					dryPublisher.publish({ root: cleanRoot, release: '../bad', seal }),
@@ -1903,6 +2036,9 @@ describe('Foundry decision matrices and live contract parity', () => {
 						async read() {
 							return ''
 						},
+						async digest() {
+							return ''
+						},
 					},
 				})
 				const remoteExistsAttempt = await settle(() =>
@@ -1933,7 +2069,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 						readonly id: string
 						readonly name: string
 						readonly bytes: number
-						readonly content: string
+						readonly content: Buffer
 					}>
 				>([
 					[
@@ -1943,7 +2079,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 								id: 'pre-sums-id',
 								name: cleanManifest.sums,
 								bytes: cleanSumsBytes,
-								content: cleanSumsContent,
+								content: Buffer.from(cleanSumsContent, 'utf8'),
 							},
 						],
 					],
@@ -1966,7 +2102,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 								id,
 								name,
 								bytes: buf.byteLength,
-								content: buf.toString('utf8'),
+								content: buf,
 							}
 							const bucket = partialFolders.get(folderId) ?? []
 							const next = bucket.filter((item) => item.name !== name)
@@ -1984,7 +2120,16 @@ describe('Foundry decision matrices and live contract parity', () => {
 						async read(fileId) {
 							for (const bucket of partialFolders.values()) {
 								const hit = bucket.find((item) => item.id === fileId)
-								if (hit !== undefined) return hit.content
+								if (hit !== undefined) return hit.content.toString('utf8')
+							}
+							return ''
+						},
+						async digest(fileId) {
+							for (const bucket of partialFolders.values()) {
+								const hit = bucket.find((item) => item.id === fileId)
+								if (hit !== undefined) {
+									return createHash('sha256').update(hit.content).digest('hex')
+								}
 							}
 							return ''
 						},
@@ -2029,6 +2174,11 @@ describe('Foundry decision matrices and live contract parity', () => {
 								? '0'.repeat(cleanSumsContent.length)
 								: cleanSumsContent
 						},
+						async digest(fileId) {
+							const text =
+								fileId === 'bad-sums-id' ? '0'.repeat(cleanSumsContent.length) : cleanSumsContent
+							return createHash('sha256').update(text, 'utf8').digest('hex')
+						},
 					},
 				})
 				const partialMismatchNoResumeAttempt = await settle(() =>
@@ -2071,6 +2221,10 @@ describe('Foundry decision matrices and live contract parity', () => {
 						async read(fileId) {
 							return fileId === 'pre-sums-id' ? cleanSumsContent : ''
 						},
+						async digest(fileId) {
+							const text = fileId === 'pre-sums-id' ? cleanSumsContent : ''
+							return createHash('sha256').update(text, 'utf8').digest('hex')
+						},
 					},
 				})
 				const partialVerifyFailAttempt = await settle(() =>
@@ -2095,6 +2249,9 @@ describe('Foundry decision matrices and live contract parity', () => {
 							return []
 						},
 						async read() {
+							return ''
+						},
+						async digest() {
 							return ''
 						},
 					},
@@ -2126,7 +2283,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					dry: false,
 					resume: false,
 				})
-				const liveResumeClient = createFakeDriveClient()
+				const liveResumeClient = createStubDriveClient()
 				const liveResumeResult = await createDrivePublisher({ client: liveResumeClient }).publish({
 					root: cleanRoot,
 					release: 'v1',

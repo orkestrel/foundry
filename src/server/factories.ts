@@ -21,11 +21,15 @@ import type {
 	LakeRecleanerInterface,
 	LakeRecleanerOptions,
 	PublishSeenIndex,
+	RecleanDocumentInput,
 	RecleanScratchIndex,
+	RecleanScratchSummary,
 	SealGuardInterface,
 	SealGuardOptions,
 	ShardStoreInterface,
 	ShardStoreOptions,
+	ShardWriterInterface,
+	ShardWriterOptions,
 	SourceAccumulatorInterface,
 	StreamingDedupIndex,
 	TarByteQueueInterface,
@@ -36,6 +40,7 @@ import { createHash } from 'node:crypto'
 import { measureMinHashSimilarity } from '@src/core'
 import { ArchiveReader } from './archives/ArchiveReader.js'
 import { ShardStore } from './archives/ShardStore.js'
+import { ShardWriter } from './archives/ShardWriter.js'
 import { TarByteQueue } from './archives/TarByteQueue.js'
 import { CatalogStore } from './catalogs/CatalogStore.js'
 import { DEFAULT_MINHASH_BAND_WIDTH, DEFAULT_MINHASH_THRESHOLD } from './constants.js'
@@ -322,6 +327,17 @@ export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratch
 			detail TEXT,
 			occurred_at TEXT NOT NULL
 		) STRICT;
+		CREATE TABLE IF NOT EXISTS reclean_stats (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			scanned INTEGER NOT NULL,
+			tokens INTEGER NOT NULL,
+			retained INTEGER NOT NULL,
+			updated INTEGER NOT NULL,
+			promoted INTEGER NOT NULL,
+			table_changes INTEGER NOT NULL,
+			pii_changes INTEGER NOT NULL
+		) WITHOUT ROWID, STRICT;
+		INSERT OR IGNORE INTO reclean_stats (id, scanned, tokens, retained, updated, promoted, table_changes, pii_changes) VALUES (1, 0, 0, 0, 0, 0, 0, 0);
 	`)
 	const stmtInsert = db.prepare(
 		'INSERT OR IGNORE INTO prev_records (id, source_id, proof, subdomain, content_sha256, table_count, revoked) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -330,6 +346,15 @@ export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratch
 		'SELECT source_id, proof, subdomain, content_sha256, table_count, revoked FROM prev_records WHERE id = ?',
 	)
 	const stmtMark = db.prepare('UPDATE prev_records SET seen_new = 1 WHERE id = ?')
+	const stmtTally = db.prepare(
+		'UPDATE reclean_stats SET scanned = scanned + ?, tokens = tokens + ? WHERE id = 1',
+	)
+	const stmtCompareUpdate = db.prepare(
+		'UPDATE reclean_stats SET retained = retained + ?, updated = updated + ?, promoted = promoted + ?, table_changes = table_changes + ?, pii_changes = pii_changes + ? WHERE id = 1',
+	)
+	const stmtReadStats = db.prepare(
+		'SELECT scanned, tokens, retained, updated, promoted, table_changes, pii_changes FROM reclean_stats WHERE id = 1',
+	)
 	const stmtInsertQuarantine = db.prepare(
 		'INSERT INTO carried_revocations (record_key, source_name, format, stage, reason, detail, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
 	)
@@ -367,6 +392,47 @@ export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratch
 		},
 		mark(id: Digest): void {
 			stmtMark.execute([id])
+		},
+		tally(scannedCount: number, tokensCount: number): void {
+			stmtTally.execute([scannedCount, tokensCount])
+		},
+		get scanned(): number {
+			return readSQLiteNumber(stmtReadStats.get(), 'scanned')
+		},
+		get tokens(): number {
+			return readSQLiteNumber(stmtReadStats.get(), 'tokens')
+		},
+		compare(record: RecleanDocumentInput): void {
+			db.transact(() => {
+				const prev = stmtLookup.get([record.id])
+				const piiAdd = record.pii > 0 ? record.pii : 0
+				if (prev === undefined || readSQLiteNumber(prev, 'revoked') === 1) {
+					stmtCompareUpdate.execute([0, 0, 1, 0, piiAdd])
+					return
+				}
+				stmtMark.execute([record.id])
+				const sameContent = readSQLiteString(prev, 'content_sha256') === record.content
+				const tablesChanged = readSQLiteNumber(prev, 'table_count') !== record.tables ? 1 : 0
+				stmtCompareUpdate.execute([
+					sameContent ? 1 : 0,
+					sameContent ? 0 : 1,
+					0,
+					tablesChanged,
+					piiAdd,
+				])
+			})
+		},
+		summary(): RecleanScratchSummary {
+			const row = stmtReadStats.get()
+			return Object.freeze({
+				retained: readSQLiteNumber(row, 'retained'),
+				updated: readSQLiteNumber(row, 'updated'),
+				promoted: readSQLiteNumber(row, 'promoted'),
+				changes: Object.freeze({
+					tables: readSQLiteNumber(row, 'table_changes'),
+					pii: readSQLiteNumber(row, 'pii_changes'),
+				}),
+			})
 		},
 		get revoked(): number {
 			return readSQLiteNumber(stmtCountQuarantine.get(), 'cnt')
@@ -464,7 +530,9 @@ export function createExportScratchIndex(scratchDbPath: string): ExportScratchIn
 	const stmtReadBudget = db.prepare('SELECT rows, tokens FROM budget_state WHERE id = 1')
 	const stmtUpdateBudget = db.prepare('UPDATE budget_state SET rows = ?, tokens = ? WHERE id = 1')
 	const stmtListShards = db.prepare('SELECT DISTINCT shard FROM selected_docs ORDER BY shard ASC')
-	const stmtLookupSelected = db.prepare('SELECT content_sha256 FROM selected_docs WHERE id = ?')
+	const stmtLookupSelected = db.prepare(
+		'SELECT content_sha256, tokens FROM selected_docs WHERE id = ?',
+	)
 	return {
 		add(rows): void {
 			db.transact(() => {
@@ -502,12 +570,15 @@ export function createExportScratchIndex(scratchDbPath: string): ExportScratchIn
 			})
 		},
 		shards(): readonly string[] {
-			return stmtListShards.all().map((row) => readSQLiteString(row, 'shard'))
+			return Object.freeze(stmtListShards.all().map((row) => readSQLiteString(row, 'shard')))
 		},
-		get(id: Digest): { readonly content: Digest } | undefined {
+		get(id: Digest): { readonly content: Digest; readonly tokens: number } | undefined {
 			const row = stmtLookupSelected.get([id])
 			if (row === undefined) return undefined
-			return Object.freeze({ content: readSQLiteString(row, 'content_sha256') })
+			return Object.freeze({
+				content: readSQLiteString(row, 'content_sha256'),
+				tokens: readSQLiteNumber(row, 'tokens'),
+			})
 		},
 		close(): void {
 			db.close()
@@ -526,19 +597,43 @@ export function createPublishSeenIndex(scratchDbPath: string): PublishSeenIndex 
 		CREATE TABLE IF NOT EXISTS seen_records (
 			id TEXT PRIMARY KEY
 		) WITHOUT ROWID, STRICT;
+		CREATE TABLE IF NOT EXISTS seen_totals (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			rows INTEGER NOT NULL,
+			tokens INTEGER NOT NULL
+		) WITHOUT ROWID, STRICT;
+		INSERT OR IGNORE INTO seen_totals (id, rows, tokens) VALUES (1, 0, 0);
 	`)
 	const stmtClaim = db.prepare('INSERT OR IGNORE INTO seen_records (id) VALUES (?)')
-	const stmtCount = db.prepare('SELECT COUNT(*) AS cnt FROM seen_records')
+	const stmtBumpTotals = db.prepare(
+		'UPDATE seen_totals SET rows = rows + 1, tokens = tokens + ? WHERE id = 1',
+	)
+	const stmtReadTotals = db.prepare('SELECT rows, tokens FROM seen_totals WHERE id = 1')
 	return {
-		claim(id: Digest): boolean {
-			const res = stmtClaim.execute([id])
-			return Number(res.changes) > 0
+		claim(id: Digest, tokens = 0): boolean {
+			const added = db.transact(() => {
+				const res = stmtClaim.execute([id])
+				if (Number(res.changes) > 0) {
+					stmtBumpTotals.execute([tokens])
+					return true
+				}
+				return false
+			})
+			return added
 		},
-		get count(): number {
-			return readSQLiteNumber(stmtCount.get(), 'cnt')
+		get rows(): number {
+			return readSQLiteNumber(stmtReadTotals.get(), 'rows')
+		},
+		get tokens(): number {
+			return readSQLiteNumber(stmtReadTotals.get(), 'tokens')
 		},
 		close(): void {
 			db.close()
 		},
 	}
+}
+
+/** Creates a streaming `ShardWriterInterface` bound to validated shard options. */
+export function createShardWriter(options: ShardWriterOptions): ShardWriterInterface {
+	return new ShardWriter(options)
 }

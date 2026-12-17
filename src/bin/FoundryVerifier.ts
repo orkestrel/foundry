@@ -26,7 +26,7 @@ import {
 } from './helpers.js'
 
 /**
- * Executes adversarial seal, PII, zone isolation, and release verification checks.
+ * Executes independent seal, PII, zone isolation, and release verification checks.
  *
  * @example
  * ```ts
@@ -40,7 +40,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 	readonly #verbose: boolean
 
 	/**
-	 * Creates an adversarial verifier configured with default verbosity.
+	 * Creates an independent verifier configured with default verbosity.
 	 *
 	 * @param options - Optional default verbosity configuration
 	 */

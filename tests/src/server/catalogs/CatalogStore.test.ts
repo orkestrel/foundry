@@ -138,7 +138,8 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			sovereignPath,
 			'SELECT * FROM records WHERE eligible = 1 AND revoked = 0 ORDER BY sample_key ASC, id ASC',
 		)
-		expect(plan.join(' ')).toMatch(/idx_records_sample/i)
+		expect(plan.join(' ')).toMatch(/idx_records_(?:sample|eligible_order)/i)
+		expect(plan.join(' ')).not.toMatch(/USE TEMP B-TREE/i)
 
 		catalog.compact()
 		catalog.close()
@@ -184,5 +185,83 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 		disposers.push(() => roMeta.close())
 		roMeta.open()
 		expect(roMeta.meta()?.zone).toBe('sovereign')
+	})
+
+	it('avoids TEMP B-TREE sorts on ANALYZEd catalogs, normalizes US-Gov statutes, verifies has(), and rejects blank taxonomy fields', async () => {
+		const tmp = createServerScratchDir('foundry-cat-idx-')
+		disposers.push(() => tmp.dispose())
+
+		const sovDbPath = join(tmp.path, 'sovereign-analyzed.sqlite')
+		const sov = new CatalogStore({ zone: 'sovereign', path: sovDbPath })
+		sov.open()
+		const govSource = await buildLakeSourceFixture('LicenseRef-US-Gov-PD')
+		const govWithSpacing = Object.freeze({
+			...govSource,
+			evidence: 'Statutory federal publication under 17  U.S.C.\t§ 105 notice.',
+		})
+		const shard = buildLakeShardFixture('sovereign')
+		const doc1 = await buildLakeDocumentFixture(govWithSpacing.id, shard.id)
+		const res = sov.insert({
+			sources: [govWithSpacing],
+			shards: [shard],
+			documents: [doc1],
+		})
+		expect(res.inserted).toBe(1)
+		expect(sov.has(doc1.id, doc1.digests.content)).toBe(true)
+		expect(sov.has(doc1.id, '0'.repeat(64))).toBe(true)
+		expect(sov.has('f'.repeat(64), doc1.digests.content)).toBe(true)
+		expect(sov.has('f'.repeat(64), '0'.repeat(64))).toBe(false)
+
+		const blankDomainDoc = Object.freeze({
+			...doc1,
+			id: 'e'.repeat(64),
+			digests: { ...doc1.digests, content: 'a'.repeat(64) },
+			taxonomy: { ...doc1.taxonomy, domain: '   ' },
+		})
+		expect(() => sov.insert({ sources: [], shards: [], documents: [blankDomainDoc] })).toThrow(
+			/CHECK constraint failed/i,
+		)
+		const blankLangDoc = Object.freeze({
+			...doc1,
+			id: 'd'.repeat(64),
+			digests: { ...doc1.digests, content: 'b'.repeat(64) },
+			taxonomy: { ...doc1.taxonomy, language: '' },
+		})
+		expect(() => sov.insert({ sources: [], shards: [], documents: [blankLangDoc] })).toThrow(
+			/CHECK constraint failed/i,
+		)
+
+		sov.compact()
+		sov.close()
+
+		const stressDbPath = join(tmp.path, 'stress-analyzed.sqlite')
+		const stress = new CatalogStore({ zone: 'stress', path: stressDbPath })
+		stress.open()
+		const stressSource = await buildLakeSourceFixture('CC-BY-NC-4.0')
+		const stressShard = buildLakeShardFixture('stress')
+		const stressDoc = Object.freeze({
+			...(await buildLakeDocumentFixture(stressSource.id, stressShard.id)),
+			zone: 'stress' as const,
+			eligible: false,
+		})
+		stress.insert({
+			sources: [stressSource],
+			shards: [stressShard],
+			documents: [stressDoc],
+		})
+		stress.compact()
+		stress.close()
+
+		for (const [dbFile, sql] of [
+			[
+				sovDbPath,
+				'SELECT * FROM records WHERE eligible = 1 AND revoked = 0 ORDER BY sample_key ASC, id ASC',
+			],
+			[sovDbPath, 'SELECT * FROM records WHERE eligible = 1 ORDER BY sample_key ASC, id ASC'],
+			[stressDbPath, 'SELECT * FROM records ORDER BY sample_key ASC, id ASC'],
+		] as const) {
+			const plan = explainSQLiteQueryPlan(dbFile, sql).join(' ')
+			expect(plan).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/i)
+		}
 	})
 })

@@ -20,7 +20,7 @@ import {
 	settle,
 } from '@orkestrel/contract'
 import { parseArgs } from 'node:util'
-import { extractNDJSONLines } from '@orkestrel/ndjson'
+import { createNDJSONParser, extractNDJSONLines } from '@orkestrel/ndjson'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import {
 	cpSync,
@@ -69,7 +69,7 @@ import {
 } from './constants.js'
 import { isUsageError, UsageError } from './errors.js'
 import { createLocalDriveClient } from './factories.js'
-import { parseLakeRawInputLine } from './parsers.js'
+import { parseLakeRawInputLine, parseLakeRawInputRecord } from './parsers.js'
 import { isFoundryCLIVerb } from './validators.js'
 
 /** Writes one line to standard output. */
@@ -653,33 +653,109 @@ export async function* streamFoundryInputs(
 			)
 		}
 
-		const stream = createReadStream(fullPath, { encoding: 'utf8', highWaterMark: 64 * 1024 })
-		const state = { remainder: '', lineNumber: 0 }
+		const stream = createReadStream(fullPath, { highWaterMark: 64 * 1024 })
+		const decoder = new TextDecoder('utf-8', { fatal: true })
+		const parser = createNDJSONParser({ strict: true })
 		try {
-			for await (const chunk of stream) {
-				const combined = state.remainder + String(chunk)
-				const lastNewline = combined.lastIndexOf('\n')
-				if (lastNewline === -1) {
-					state.remainder = combined
-					continue
+			for await (const rawChunk of stream) {
+				const bytes =
+					rawChunk instanceof Uint8Array ? rawChunk : Buffer.from(String(rawChunk), 'utf8')
+				const decodedOutcome = attempt(() => decoder.decode(bytes, { stream: true }))
+				if (!decodedOutcome.success) {
+					throw new FoundryError(`Input file "${rawPath}" contains invalid UTF-8 bytes.`, {
+						code: 'ARCHIVE',
+						cause: decodedOutcome.error,
+					})
 				}
-				const complete = combined.slice(0, lastNewline + 1)
-				state.remainder = combined.slice(lastNewline + 1)
-				for (const line of extractNDJSONLines(complete)) {
-					state.lineNumber += 1
-					yield parseLakeRawInputLine(line, rawPath, state.lineNumber)
+				const parsedOutcome = attempt(() => parser.parse(decodedOutcome.value))
+				if (!parsedOutcome.success) {
+					throw new FoundryError(`Input file "${rawPath}" contains malformed NDJSON.`, {
+						code: 'ARCHIVE',
+						cause: parsedOutcome.error,
+					})
+				}
+				for (const [idx, entry] of parsedOutcome.value.entries()) {
+					yield parseLakeRawInputRecord(entry, rawPath, idx + 1)
 				}
 			}
-			if (state.remainder.length > 0) {
-				for (const line of extractNDJSONLines(state.remainder)) {
-					state.lineNumber += 1
-					yield parseLakeRawInputLine(line, rawPath, state.lineNumber)
-				}
+			const tailDecode = attempt(() => decoder.decode())
+			if (!tailDecode.success) {
+				throw new FoundryError(`Input file "${rawPath}" contains invalid trailing UTF-8 bytes.`, {
+					code: 'ARCHIVE',
+					cause: tailDecode.error,
+				})
+			}
+			const tailParsed = attempt(() => [...parser.parse(tailDecode.value), ...parser.flush()])
+			if (!tailParsed.success) {
+				throw new FoundryError(`Input file "${rawPath}" contains malformed trailing NDJSON.`, {
+					code: 'ARCHIVE',
+					cause: tailParsed.error,
+				})
+			}
+			for (const [idx, entry] of tailParsed.value.entries()) {
+				yield parseLakeRawInputRecord(entry, rawPath, idx + 1)
 			}
 		} finally {
 			stream.destroy()
 		}
 	}
+}
+
+/** Verifies the seal guard, ledgers, and sovereign path against an audit run when configured. */
+export function verifyAuditSealGuard(input: {
+	readonly zone: FoundryZone
+	readonly sovereignDir: string
+	readonly database?: string
+	readonly key?: string
+	readonly ledgers?: readonly string[]
+}): { readonly snapshot: SealSnapshot; readonly digest: string } | undefined {
+	if (input.database === undefined) return undefined
+	const guard = createSealGuard({
+		database: input.database,
+		...pickDefined({ key: input.key }),
+	})
+	try {
+		guard.ledgers(input.ledgers)
+		const snapshot = guard.snapshot()
+		if (input.zone === 'sovereign') {
+			guard.guard(input.sovereignDir)
+		}
+		return { snapshot, digest: snapshot.digest }
+	} finally {
+		guard.close()
+	}
+}
+
+/** Verifies the sovereign release manifest and checksums during an audit run when zoning is sovereign. */
+export function verifyAuditReleaseManifest(input: {
+	readonly zone: FoundryZone
+	readonly release: string
+	readonly sovereignDir: string
+	readonly sealDigest?: string
+}): { readonly manifest?: LakeReleaseManifest; readonly verified: boolean } {
+	if (input.zone !== 'sovereign') {
+		return { verified: false }
+	}
+	const manifest = readReleaseManifestFile(input.sovereignDir)
+	if (manifest.release !== input.release) {
+		throw new FoundryError(
+			`Manifest release "${manifest.release}" does not match "${input.release}".`,
+			{ code: 'PUBLISH' },
+		)
+	}
+	if (manifest.zone !== 'sovereign' || !manifest.eligible) {
+		throw new FoundryError(`Refusing non-sovereign release "${input.release}".`, {
+			code: 'SEAL',
+		})
+	}
+	verifyReleaseManifestChecksums(input.sovereignDir, manifest)
+	if (input.sealDigest !== undefined && manifest.seal !== input.sealDigest) {
+		throw new FoundryError(
+			`Manifest seal digest mismatch: expected ${input.sealDigest}, found ${manifest.seal}.`,
+			{ code: 'SEAL' },
+		)
+	}
+	return { manifest, verified: true }
 }
 
 /** Audits release manifest checksums, isolated SQLite catalog stats, and optional seal vault parity. */
@@ -692,49 +768,21 @@ export function runFoundryAudit(input: {
 	readonly ledgers?: readonly string[]
 }): FoundryAuditResult {
 	const paths = resolveZonePaths(input.root, input.release)
-	const sealState: { snapshot?: SealSnapshot; digest?: string } = {}
-	if (input.database !== undefined) {
-		const guard = createSealGuard({
+	const sealChecked = verifyAuditSealGuard({
+		zone: input.zone,
+		sovereignDir: paths.sovereignDir,
+		...pickDefined({
 			database: input.database,
-			...pickDefined({ key: input.key }),
-		})
-		try {
-			guard.ledgers(input.ledgers)
-			const snapshot = guard.snapshot()
-			if (input.zone === 'sovereign') {
-				guard.guard(paths.sovereignDir)
-			}
-			sealState.snapshot = snapshot
-			sealState.digest = snapshot.digest
-		} finally {
-			guard.close()
-		}
-	}
-
-	const manifestState: { manifest?: LakeReleaseManifest; verified: boolean } = { verified: false }
-	if (input.zone === 'sovereign') {
-		const manifest = readReleaseManifestFile(paths.sovereignDir)
-		if (manifest.release !== input.release) {
-			throw new FoundryError(
-				`Manifest release "${manifest.release}" does not match "${input.release}".`,
-				{ code: 'PUBLISH' },
-			)
-		}
-		if (manifest.zone !== 'sovereign' || !manifest.eligible) {
-			throw new FoundryError(`Refusing non-sovereign release "${input.release}".`, {
-				code: 'SEAL',
-			})
-		}
-		verifyReleaseManifestChecksums(paths.sovereignDir, manifest)
-		if (sealState.digest !== undefined && manifest.seal !== sealState.digest) {
-			throw new FoundryError(
-				`Manifest seal digest mismatch: expected ${sealState.digest}, found ${manifest.seal}.`,
-				{ code: 'SEAL' },
-			)
-		}
-		manifestState.manifest = manifest
-		manifestState.verified = true
-	}
+			key: input.key,
+			ledgers: input.ledgers,
+		}),
+	})
+	const manifestChecked = verifyAuditReleaseManifest({
+		zone: input.zone,
+		release: input.release,
+		sovereignDir: paths.sovereignDir,
+		...pickDefined({ sealDigest: sealChecked?.digest }),
+	})
 
 	const catalogPath =
 		input.zone === 'sovereign'
@@ -752,18 +800,18 @@ export function runFoundryAudit(input: {
 			})
 		}
 		if (
-			manifestState.manifest !== undefined &&
-			(stats.rows !== manifestState.manifest.totals.rows ||
-				stats.tokens !== manifestState.manifest.totals.tokens)
+			manifestChecked.manifest !== undefined &&
+			(stats.rows !== manifestChecked.manifest.totals.rows ||
+				stats.tokens !== manifestChecked.manifest.totals.tokens)
 		) {
 			throw new FoundryError(
 				`Catalog totals (${String(stats.rows)} rows / ${String(stats.tokens)} tokens) mismatch manifest.`,
 				{ code: 'CATALOG' },
 			)
 		}
-		if (sealState.digest !== undefined && stats.seal !== sealState.digest) {
+		if (sealChecked !== undefined && stats.seal !== sealChecked.digest) {
 			throw new FoundryError(
-				`Catalog seal digest mismatch: expected ${sealState.digest}, found ${stats.seal}.`,
+				`Catalog seal digest mismatch: expected ${sealChecked.digest}, found ${stats.seal}.`,
 				{ code: 'SEAL' },
 			)
 		}
@@ -773,12 +821,12 @@ export function runFoundryAudit(input: {
 			rows: stats.rows,
 			tokens: stats.tokens,
 			verified: Object.freeze({
-				manifest: manifestState.verified,
-				seal: sealState.digest !== undefined,
+				manifest: manifestChecked.verified,
+				seal: sealChecked !== undefined,
 			}),
 			...pickDefined({
-				snapshot: sealState.snapshot,
-				manifest: manifestState.manifest,
+				snapshot: sealChecked?.snapshot,
+				manifest: manifestChecked.manifest,
 			}),
 		})
 	} finally {
@@ -829,7 +877,7 @@ export async function expectAsyncRefusal(
 	}
 }
 
-/** Runs the adversarial seal verification check inside `dir`. */
+/** Runs the independent seal verification check inside `dir`. */
 export function verifySealCheck(dir: string, verbose: boolean): string {
 	mkdirSync(dir, { recursive: true })
 	const sealedFile = join(dir, 'sealed-eval.jsonl')
@@ -904,7 +952,7 @@ export function verifySealCheck(dir: string, verbose: boolean): string {
 		: 'seal check passed'
 }
 
-/** Runs the adversarial multi-line secret and GitTables pipe-table PII scrub check. */
+/** Runs the independent multi-line secret and GitTables pipe-table PII scrub check. */
 export function verifyScrubCheck(verbose: boolean): string {
 	const pem = [
 		'Header line',
@@ -959,8 +1007,13 @@ export function verifyIsolationCheck(dir: string, verbose: boolean): string {
 	const missingAttr = classifyFoundryLicence({
 		identifier: 'MIT',
 		evidence: 'Repository root LICENSE',
+		verified: true,
 	})
-	if (missingAttr.zone !== 'quarantine' || missingAttr.eligible) {
+	if (
+		missingAttr.zone !== 'quarantine' ||
+		missingAttr.eligible ||
+		missingAttr.reason !== 'licence_missing_attribution'
+	) {
 		throw new FoundryError('MIT licence without attribution must be quarantined.', {
 			code: 'CATALOG',
 		})

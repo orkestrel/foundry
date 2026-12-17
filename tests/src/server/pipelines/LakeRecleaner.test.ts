@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard } from '@src/server'
@@ -164,5 +164,88 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		await expect(
 			recleaner.reclean({ root: lakeRoot, source: 'v1', release: 'v2', seal }),
 		).rejects.toThrow(/SHA-256 mismatch/i)
+	})
+
+	it('refuses look ledger drift before mutating stress catalog and checks revoked source catalog integrity', async () => {
+		const tmp = createServerScratchDir('foundry-rec-r4-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		const ledgerPath = join(tmp.path, 'looks.json')
+		writeFileSync(sealedPath, 'Sealed exclusion record text for recleaner ledger gate.', 'utf8')
+		writeFileSync(ledgerPath, '[]', 'utf8')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'rev-1',
+					payload: 'Sovereign row scheduled for revocation before ledger drift test.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'keep-1',
+					locator: 'https://example.org/keep-1',
+					payload: 'Clean sovereign row remaining active during reclean ledger test.',
+				}),
+			],
+			seal,
+			compress: false,
+			ledgers: [ledgerPath],
+		})
+
+		const catPath = join(lakeRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite')
+		const cat = new CatalogStore({ zone: 'sovereign', path: catPath })
+		cat.open()
+		const revDoc = cat.query({}).find((d) => d.key === 'rev-1')
+		if (revDoc === undefined) throw new Error('Expected rev-1 document.')
+		cat.revoke({
+			record: revDoc.id,
+			revocation: 'takedown',
+			evidence: 'Notice',
+			date: '2026-12-16',
+		})
+		cat.close()
+
+		writeFileSync(ledgerPath, JSON.stringify([{ suite: 'drift' }]), 'utf8')
+		const recleaner = new LakeRecleaner({ shards: { compress: false } })
+		await expect(
+			recleaner.reclean({
+				root: lakeRoot,
+				source: 'v1',
+				release: 'v2',
+				seal,
+				ledgers: [ledgerPath],
+			}),
+		).rejects.toThrow(/drifted/i)
+
+		const stressDbPath = join(lakeRoot, 'zone1-parser-stress', 'parser-stress.sqlite')
+		expect(existsSync(stressDbPath)).toBe(false)
+
+		writeFileSync(ledgerPath, '[]', 'utf8')
+		const manifestPath = join(lakeRoot, 'zone2a-sovereign', 'v1', 'manifest.json')
+		const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8'))
+		writeFileSync(
+			manifestPath,
+			JSON.stringify({
+				...manifestObj,
+				totals: { ...manifestObj.totals, rows: 999 },
+			}),
+			'utf8',
+		)
+		await expect(
+			recleaner.reclean({
+				root: lakeRoot,
+				source: 'v1',
+				release: 'v2-parity',
+				seal,
+				ledgers: [ledgerPath],
+			}),
+		).rejects.toThrow(/integrity mismatch/i)
 	})
 })

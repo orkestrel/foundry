@@ -15,9 +15,9 @@ import {
 	isSealGuardInterface,
 } from '@src/server'
 import {
-	createFakeDriveClient,
-	createFakeGdriveRunner,
 	createServerScratchDir,
+	createStubDriveClient,
+	createStubGdriveRunner,
 } from '../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -44,10 +44,10 @@ describe('server factory constructors', () => {
 		const pipeline = createLakePipeline()
 		const recleaner = createLakeRecleaner()
 		const exporter = createLakeExporter()
-		const fakeRunner = createFakeGdriveRunner()
-		const gdrive = createGdriveClient({ timeout: 5000, limit: 4096, runner: fakeRunner.runner })
-		const fakeDrive = createFakeDriveClient()
-		const publisher = createDrivePublisher({ client: fakeDrive })
+		const stubRunner = createStubGdriveRunner()
+		const gdrive = createGdriveClient({ timeout: 5000, limit: 4096, runner: stubRunner.runner })
+		const stubDrive = createStubDriveClient()
+		const publisher = createDrivePublisher({ client: stubDrive })
 
 		expect(scorer.name).toBe('interpret')
 		expect(catalog.zone).toBe('sovereign')

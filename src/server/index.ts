@@ -1,5 +1,6 @@
 export * from './archives/ArchiveReader.js'
 export * from './archives/ShardStore.js'
+export * from './archives/ShardWriter.js'
 export * from './archives/TarByteQueue.js'
 export * from './catalogs/CatalogStore.js'
 export * from './constants.js'

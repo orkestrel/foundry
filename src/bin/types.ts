@@ -1,3 +1,4 @@
+import type { Digest } from '@orkestrel/infer'
 import type { FoundryZone, LakeReleaseManifest } from '@src/core'
 import type { DriveClientInterface, DriveRemoteEntry, SealSnapshot } from '@src/server'
 
@@ -45,7 +46,7 @@ export interface FoundryVerifierResult {
 	readonly details: Readonly<Record<string, string>>
 }
 
-/** Runs the built-in adversarial leak, PII, isolation, and determinism suite. */
+/** Runs the built-in independent leak, PII, isolation, and determinism suite. */
 export interface FoundryVerifierInterface {
 	execute(input?: FoundryVerifierInput): Promise<FoundryVerifierResult>
 }
@@ -69,6 +70,8 @@ export interface LocalDriveClientInterface extends DriveClientInterface {
 	list(folderId: string): Promise<readonly DriveRemoteEntry[]>
 	/** Reads UTF-8 text content of one mirrored artifact by relative identifier. */
 	read(fileId: string): Promise<string>
+	/** Computes the SHA-256 hex digest of one mirrored artifact by relative identifier. */
+	digest(fileId: string): Promise<Digest>
 }
 
 /** Summarizes CLI audit metrics for a data root or release directory. */

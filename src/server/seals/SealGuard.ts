@@ -23,7 +23,15 @@ import {
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { extractNormalizedWords } from '@orkestrel/train'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 import { FOUNDRY_LOOK_LIMIT, FOUNDRY_ZERO_DIGEST, FoundryError } from '@src/core'
 import {
@@ -132,14 +140,14 @@ export class SealGuard implements SealGuardInterface {
 		if (!existsSync(this.#keyPath)) {
 			const secret = randomBytes(32)
 			writeFileSync(this.#keyPath, secret, { mode: 0o600 })
-			try {
-				chmodSync(this.#keyPath, 0o600)
-			} catch (error) {
-				const reason = error instanceof Error ? error.message : String(error)
-				process.stderr.write(
-					`Foundry warning: unable to restrict permissions on "${this.#keyPath}": ${reason}\n`,
-				)
-			}
+		}
+		try {
+			chmodSync(this.#keyPath, 0o600)
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error)
+			process.stderr.write(
+				`Foundry warning: unable to restrict permissions on "${this.#keyPath}": ${reason}\n`,
+			)
 		}
 		const keyBytes = new Uint8Array(readFileSync(this.#keyPath))
 		if (keyBytes.length < 16) {
@@ -323,21 +331,26 @@ export class SealGuard implements SealGuardInterface {
 	guard(targetPath: string): void {
 		const cache = this.#ensureCache()
 		const resolved = resolve(targetPath)
-		const base = basename(resolved)
-		const normalized = resolved.replaceAll('\\', '/')
-		for (const pattern of this.#patterns) {
-			pattern.lastIndex = 0
-			if (pattern.test(base) || pattern.test(normalized)) {
-				throw new FoundryError(
-					`Refused restricted path "${targetPath}": non-sovereign or sealed paths cannot leave local storage.`,
-					{ code: 'SEAL', context: { path: targetPath, reason: 'path' } },
-				)
+		const real = existsSync(resolved) ? realpathSync(resolved) : undefined
+		const candidates = real !== undefined && real !== resolved ? [resolved, real] : [resolved]
+		for (const candidate of candidates) {
+			const base = basename(candidate)
+			const normalized = candidate.replaceAll('\\', '/')
+			for (const pattern of this.#patterns) {
+				pattern.lastIndex = 0
+				if (pattern.test(base) || pattern.test(normalized)) {
+					throw new FoundryError(
+						`Refused restricted path "${targetPath}": non-sovereign or sealed paths cannot leave local storage.`,
+						{ code: 'SEAL', context: { path: targetPath, reason: 'path' } },
+					)
+				}
 			}
 		}
-		if (existsSync(resolved)) {
-			const stats = statSync(resolved)
+		if (resolved !== undefined && existsSync(resolved)) {
+			const digestTarget = real ?? resolved
+			const stats = statSync(digestTarget)
 			if (!stats.isFile()) return
-			const digest = computeFileDigestSync(resolved)
+			const digest = computeFileDigestSync(digestTarget)
 			if (cache.fileDigests.has(digest)) {
 				throw new FoundryError(
 					`Refused sealed file "${targetPath}" whose SHA-256 digest matches the local seal vault.`,

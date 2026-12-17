@@ -295,6 +295,6 @@ export class FoundryCLI implements FoundryCLIInterface {
 		const discovered = DEFAULT_SEAL_LEDGERS.map((entry) => resolve(this.#cwd, entry)).filter((p) =>
 			existsSync(p),
 		)
-		return discovered.length > 0 ? discovered : undefined
+		return discovered
 	}
 }

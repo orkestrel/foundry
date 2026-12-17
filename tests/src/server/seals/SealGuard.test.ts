@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { attempt } from '@orkestrel/contract'
 import { FoundryError } from '@src/core'
 import { SealGuard } from '@src/server'
 import { createServerScratchDir, executeRawSQLite } from '../../../setupServer.js'
@@ -200,5 +201,45 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		const dupSnap = dupGuard.build({ sealed: [sealedPath, sealedPath], ledgers: [] })
 		expect(dupSnap.files).toBe(1)
 		expect(dupGuard.snapshot().files).toBe(1)
+	})
+
+	it('enforces 0o600 permissions on pre-existing key files and checks realpathSync against restricted targets', () => {
+		const tmp = createServerScratchDir('foundry-seal-perm-')
+		disposers.push(() => tmp.dispose())
+
+		const preexistingKey = join(tmp.path, 'preexisting.key')
+		writeFileSync(preexistingKey, randomBytes(32).toString('hex'), { mode: 0o644 })
+		chmodSync(preexistingKey, 0o644)
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential benchmark verification sentence with nine distinct words.',
+			'utf8',
+		)
+		const guard = new SealGuard({
+			database: join(tmp.path, 'seal.sqlite'),
+			key: preexistingKey,
+			windows: [8],
+		})
+		disposers.push(() => guard.close())
+		guard.build({ sealed: [sealedPath], ledgers: [] })
+		const modeMatches =
+			process.platform === 'win32' || (statSync(preexistingKey).mode & 0o777) === 0o600
+		expect(modeMatches).toBe(true)
+
+		const realRestricted = join(tmp.path, 'zone2b-adapter', 'secret.jsonl')
+		mkdirSync(join(tmp.path, 'zone2b-adapter'), { recursive: true })
+		writeFileSync(realRestricted, 'benign content', 'utf8')
+		const innocentLink = join(tmp.path, 'innocent-looking.txt')
+		const linkAttempt = attempt(() => symlinkSync(realRestricted, innocentLink))
+		const guardOutcome = linkAttempt.success
+			? attempt(() => guard.guard(innocentLink))
+			: Object.freeze({
+					success: false,
+					error: new Error('symlink creation not permitted on host'),
+				})
+		const errorMessage = guardOutcome.success ? 'unexpected' : String(guardOutcome.error)
+		expect(guardOutcome.success).toBe(false)
+		expect(errorMessage).toMatch(/Refused restricted path|symlink creation not permitted/i)
 	})
 })

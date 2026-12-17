@@ -1,4 +1,5 @@
 import type { Digest } from '@orkestrel/infer'
+import type { SQLiteDatabaseInterface } from '@orkestrel/sqlite'
 import type {
 	LakeDocument,
 	LakeReleaseManifest,
@@ -8,6 +9,7 @@ import type {
 	LakeTokenCount,
 } from '@src/core'
 import type {
+	AsyncRowChannelInterface,
 	CatalogQuarantine,
 	LakeIngestInput,
 	LakeIngestResult,
@@ -27,6 +29,7 @@ import {
 	resolveOptions,
 } from '@orkestrel/contract'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { checkRowProvenance } from '@orkestrel/train'
 import { randomUUID } from 'node:crypto'
 import {
@@ -37,6 +40,7 @@ import {
 	readdirSync,
 	renameSync,
 	rmSync,
+	unlinkSync,
 } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -46,11 +50,11 @@ import {
 	computeCanonicalDigest,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
-	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FoundryError,
 	isFoundryDateString,
 	isFoundryError,
 	normalizeCanonicalText,
+	normalizeUSGovEvidence,
 	scrubFoundryPII,
 } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
@@ -75,10 +79,13 @@ import {
 	iterateLocationBatches,
 	iterateSpoolBatches,
 	matchesZoneReleaseShardName,
+	readSQLiteNumber,
+	readSQLiteString,
 	resolveZonePaths,
 	writeJsonLineSync,
 	writeReleaseArtifacts,
 } from '../helpers.js'
+import { parseLakeSourceFormatValue } from '../parsers.js'
 import {
 	isCatalogBatchSize,
 	isLakeLicenceProof,
@@ -200,14 +207,25 @@ export class LakePipeline implements LakePipelineInterface {
 		const adpChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
 		const strChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
 
-		const spoolFds = {
-			sov: { fd: openSync(sovSpoolPath, 'w'), closed: false },
-			adp: { fd: openSync(adpSpoolPath, 'w'), closed: false },
-			str: { fd: openSync(strSpoolPath, 'w'), closed: false },
-			sovLoc: { fd: openSync(sovLocPath, 'w'), closed: false },
-			adpLoc: { fd: openSync(adpLocPath, 'w'), closed: false },
-			strLoc: { fd: openSync(strLocPath, 'w'), closed: false },
-		}
+		const sovSpoolFd = openSync(sovSpoolPath, 'w')
+		const adpSpoolFd = openSync(adpSpoolPath, 'w')
+		const strSpoolFd = openSync(strSpoolPath, 'w')
+		const sovLocFd = openSync(sovLocPath, 'w')
+		const adpLocFd = openSync(adpLocPath, 'w')
+		const strLocFd = openSync(strLocPath, 'w')
+		const openFds = new Set<number>([
+			sovSpoolFd,
+			adpSpoolFd,
+			strSpoolFd,
+			sovLocFd,
+			adpLocFd,
+			strLocFd,
+		])
+		const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>([
+			sovChannel,
+			adpChannel,
+			strChannel,
+		])
 
 		const writeOptsBase = {
 			release: input.release,
@@ -218,7 +236,7 @@ export class LakePipeline implements LakePipelineInterface {
 				...writeOptsBase,
 				zone: 'sovereign',
 				prefix: `sovereign-${input.release}`,
-				locate: (loc) => writeJsonLineSync(spoolFds.sovLoc.fd, loc),
+				locate: (loc) => writeJsonLineSync(sovLocFd, loc),
 			})
 			.catch((error: unknown) => {
 				sovChannel.fail(error)
@@ -229,7 +247,7 @@ export class LakePipeline implements LakePipelineInterface {
 				...writeOptsBase,
 				zone: 'adapter',
 				prefix: `adapter-${input.release}`,
-				locate: (loc) => writeJsonLineSync(spoolFds.adpLoc.fd, loc),
+				locate: (loc) => writeJsonLineSync(adpLocFd, loc),
 			})
 			.catch((error: unknown) => {
 				adpChannel.fail(error)
@@ -240,7 +258,7 @@ export class LakePipeline implements LakePipelineInterface {
 				...writeOptsBase,
 				zone: 'stress',
 				prefix: `stress-${input.release}`,
-				locate: (loc) => writeJsonLineSync(spoolFds.strLoc.fd, loc),
+				locate: (loc) => writeJsonLineSync(strLocFd, loc),
 			})
 			.catch((error: unknown) => {
 				strChannel.fail(error)
@@ -250,36 +268,84 @@ export class LakePipeline implements LakePipelineInterface {
 		adpShardPromise.then(undefined, () => undefined)
 		strShardPromise.then(undefined, () => undefined)
 
-		const dedupIndex = createStreamingDedupIndex(resolve(tmpDir, 'dedup-scratch.sqlite'))
+		const sovDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-sovereign.sqlite'))
+		const adpDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-adapter.sqlite'))
+		const strDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-stress.sqlite'))
 		const sovSourceAcc = createSourceAccumulator(resolve(tmpDir, 'sov-sources.sqlite'))
 		const adpSourceAcc = createSourceAccumulator(resolve(tmpDir, 'adp-sources.sqlite'))
 		const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
+		const metricsDb = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
+		const existingAdpCatalog = existsSync(paths.adapterCatalogPath)
+			? new CatalogStore({ zone: 'adapter', path: paths.adapterCatalogPath, readonly: true })
+			: undefined
+		const existingStrCatalog = existsSync(paths.stressCatalogPath)
+			? new CatalogStore({ zone: 'stress', path: paths.stressCatalogPath, readonly: true })
+			: undefined
 		const locatorGuardCache = new Map<string, boolean>()
-		const counters = {
-			sovereign: 0,
-			sovereignTokens: 0,
-			adapter: 0,
-			stress: 0,
-			quarantined: 0,
-			duplicate: 0,
-			seal: 0,
-			pii: 0,
-			quarantinesWritten: 0,
-		}
-		const quarantineBuffer: CatalogQuarantine[] = []
-		const stressCatalog = new CatalogStore({
-			zone: 'stress',
-			path: paths.stressCatalogPath,
-		})
-		const stateFlags = {
-			channelsClosed: false,
-			stressOpen: false,
-		}
 
 		try {
+			existingAdpCatalog?.open()
+			existingStrCatalog?.open()
 			for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
+				if (!isString(raw.key) || raw.key.trim().length === 0) {
+					this.#stageQuarantine(
+						metricsDb,
+						buildQuarantineRecord(raw, 'key', 'invalid_record_key', nowIso, undefined, raw.format),
+						true,
+					)
+					continue
+				}
+				if (!isString(raw.source.name) || raw.source.name.trim().length === 0) {
+					this.#stageQuarantine(
+						metricsDb,
+						buildQuarantineRecord(
+							raw,
+							'source',
+							'invalid_source_name',
+							nowIso,
+							undefined,
+							raw.format,
+						),
+						true,
+					)
+					continue
+				}
+				if (raw.domain !== undefined && (!isString(raw.domain) || raw.domain.trim().length === 0)) {
+					this.#stageQuarantine(
+						metricsDb,
+						buildQuarantineRecord(
+							raw,
+							'taxonomy',
+							'invalid_empty_domain',
+							nowIso,
+							undefined,
+							raw.format,
+						),
+						true,
+					)
+					continue
+				}
+				if (
+					raw.language !== undefined &&
+					(!isString(raw.language) || raw.language.trim().length === 0)
+				) {
+					this.#stageQuarantine(
+						metricsDb,
+						buildQuarantineRecord(
+							raw,
+							'taxonomy',
+							'invalid_empty_language',
+							nowIso,
+							undefined,
+							raw.format,
+						),
+						true,
+					)
+					continue
+				}
 				if (!isLakeLicenceProof(raw.licence.proof)) {
-					this.#recordQuarantine(
+					this.#stageQuarantine(
+						metricsDb,
 						buildQuarantineRecord(
 							raw,
 							'licence',
@@ -288,10 +354,7 @@ export class LakePipeline implements LakePipelineInterface {
 							raw.licence.identifier,
 							raw.format,
 						),
-						quarantineBuffer,
-						stressCatalog,
-						counters,
-						stateFlags,
+						true,
 					)
 					continue
 				}
@@ -305,7 +368,8 @@ export class LakePipeline implements LakePipelineInterface {
 					verified: raw.licence.verified === true,
 				})
 				if (licenceClass.zone === 'quarantine') {
-					this.#recordQuarantine(
+					this.#stageQuarantine(
+						metricsDb,
 						buildQuarantineRecord(
 							raw,
 							'licence',
@@ -314,10 +378,7 @@ export class LakePipeline implements LakePipelineInterface {
 							raw.licence.identifier,
 							raw.format,
 						),
-						quarantineBuffer,
-						stressCatalog,
-						counters,
-						stateFlags,
+						true,
 					)
 					continue
 				}
@@ -326,49 +387,54 @@ export class LakePipeline implements LakePipelineInterface {
 					const isFileUrl = /^file:\/\//iu.test(raw.source.locator)
 					const isUrlLocator =
 						!isFileUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
-					const guardTarget = isFileUrl ? fileURLToPath(raw.source.locator) : raw.source.locator
-					if (!isUrlLocator) {
-						const cached = locatorGuardCache.get(raw.source.locator)
-						const allowed = { ok: cached ?? true }
-						if (cached === undefined) {
-							try {
-								input.seal.guard(guardTarget)
-								if (locatorGuardCache.size >= 10_000) locatorGuardCache.clear()
-								locatorGuardCache.set(raw.source.locator, true)
-							} catch (error) {
-								if (isFoundryError(error) && error.code === 'SEAL') {
-									allowed.ok = false
-									if (locatorGuardCache.size >= 10_000) locatorGuardCache.clear()
-									locatorGuardCache.set(raw.source.locator, false)
-								} else {
-									throw error
-								}
-							}
-						}
-						if (!allowed.ok) {
-							counters.seal += 1
-							this.#recordQuarantine(
-								buildQuarantineRecord(
-									raw,
-									'seal',
-									'forbidden_locator_path',
-									nowIso,
-									raw.source.locator,
-									raw.format,
-								),
-								quarantineBuffer,
-								stressCatalog,
-								counters,
-								stateFlags,
-							)
-							continue
-						}
+					const guardTargetOutcome = isFileUrl
+						? attempt(() => fileURLToPath(raw.source.locator))
+						: ({ success: true, value: raw.source.locator } as const)
+					if (!guardTargetOutcome.success) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'locator',
+								'invalid_file_locator',
+								nowIso,
+								raw.source.locator,
+								raw.format,
+							),
+							true,
+						)
+						continue
+					}
+					if (
+						!isUrlLocator &&
+						!this.#passesLocatorGuard(
+							input.seal,
+							raw.source.locator,
+							guardTargetOutcome.value,
+							locatorGuardCache,
+						)
+					) {
+						this.#bumpMetric(metricsDb, 'seal', 1)
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'seal',
+								'forbidden_locator_path',
+								nowIso,
+								raw.source.locator,
+								raw.format,
+							),
+							false,
+						)
+						continue
 					}
 				}
 
 				const extracted = await extractRawInputContent(raw, intake)
 				if (!extracted.ok) {
-					this.#recordQuarantine(
+					this.#stageQuarantine(
+						metricsDb,
 						buildQuarantineRecord(
 							raw,
 							extracted.stage,
@@ -377,17 +443,15 @@ export class LakePipeline implements LakePipelineInterface {
 							extracted.detail,
 							extracted.format,
 						),
-						quarantineBuffer,
-						stressCatalog,
-						counters,
-						stateFlags,
+						true,
 					)
 					continue
 				}
 
 				const initialNormalized = normalizeCanonicalText(extracted.text)
 				if (initialNormalized.length === 0) {
-					this.#recordQuarantine(
+					this.#stageQuarantine(
+						metricsDb,
 						buildQuarantineRecord(
 							raw,
 							'normalize',
@@ -396,18 +460,16 @@ export class LakePipeline implements LakePipelineInterface {
 							undefined,
 							extracted.format,
 						),
-						quarantineBuffer,
-						stressCatalog,
-						counters,
-						stateFlags,
+						true,
 					)
 					continue
 				}
 
 				const preScrubSeal = input.seal.scan(initialNormalized)
 				if (!preScrubSeal.clean) {
-					counters.seal += 1
-					this.#recordQuarantine(
+					this.#bumpMetric(metricsDb, 'seal', 1)
+					this.#stageQuarantine(
+						metricsDb,
 						buildQuarantineRecord(
 							raw,
 							'seal',
@@ -416,18 +478,15 @@ export class LakePipeline implements LakePipelineInterface {
 							preScrubSeal.detail,
 							extracted.format,
 						),
-						quarantineBuffer,
-						stressCatalog,
-						counters,
-						stateFlags,
+						false,
 					)
 					continue
 				}
 
-				const normalizedEvidence =
-					raw.licence.identifier.trim() === 'LicenseRef-US-Gov-PD'
-						? raw.licence.evidence.replace(FOUNDRY_US_GOV_STATUTE_PATTERN, '17 U.S.C. § 105')
-						: raw.licence.evidence
+				const normalizedEvidence = normalizeUSGovEvidence(
+					raw.licence.identifier.trim(),
+					raw.licence.evidence,
+				)
 				const normalizedRaw =
 					normalizedEvidence === raw.licence.evidence
 						? raw
@@ -437,7 +496,8 @@ export class LakePipeline implements LakePipelineInterface {
 							})
 
 				if (raw.source.date !== undefined && !isFoundryDateString(raw.source.date)) {
-					this.#recordQuarantine(
+					this.#stageQuarantine(
+						metricsDb,
 						buildQuarantineRecord(
 							raw,
 							'source',
@@ -446,10 +506,7 @@ export class LakePipeline implements LakePipelineInterface {
 							raw.source.date,
 							extracted.format,
 						),
-						quarantineBuffer,
-						stressCatalog,
-						counters,
-						stateFlags,
+						true,
 					)
 					continue
 				}
@@ -488,11 +545,14 @@ export class LakePipeline implements LakePipelineInterface {
 				const piiResult = scrubFoundryPII(initialNormalized, {
 					...(isTabular ? { modality: 'tabular' } : {}),
 				})
-				counters.pii += piiResult.replacements
+				if (piiResult.replacements > 0) {
+					this.#bumpMetric(metricsDb, 'pii', piiResult.replacements)
+				}
 
 				const chunks = await chunkFoundryText(piiResult.text)
 				if (chunks.length === 0) {
-					this.#recordQuarantine(
+					this.#stageQuarantine(
+						metricsDb,
 						buildQuarantineRecord(
 							raw,
 							'chunk',
@@ -501,10 +561,7 @@ export class LakePipeline implements LakePipelineInterface {
 							undefined,
 							extracted.format,
 						),
-						quarantineBuffer,
-						stressCatalog,
-						counters,
-						stateFlags,
+						true,
 					)
 					continue
 				}
@@ -512,8 +569,9 @@ export class LakePipeline implements LakePipelineInterface {
 				for (const chunk of chunks) {
 					const sealScan = input.seal.scan(chunk.text)
 					if (!sealScan.clean) {
-						counters.seal += 1
-						this.#recordQuarantine(
+						this.#bumpMetric(metricsDb, 'seal', 1)
+						this.#stageQuarantine(
+							metricsDb,
 							buildQuarantineRecord(
 								raw,
 								'seal',
@@ -522,17 +580,15 @@ export class LakePipeline implements LakePipelineInterface {
 								sealScan.detail,
 								extracted.format,
 							),
-							quarantineBuffer,
-							stressCatalog,
-							counters,
-							stateFlags,
+							false,
 						)
 						continue
 					}
 
 					const hygiene = evaluateChunkHygiene(chunk.text, extracted.format)
 					if (licenceClass.zone === 'sovereign' && hygiene.status === 'quarantined') {
-						this.#recordQuarantine(
+						this.#stageQuarantine(
+							metricsDb,
 							buildQuarantineRecord(
 								raw,
 								'hygiene',
@@ -541,17 +597,8 @@ export class LakePipeline implements LakePipelineInterface {
 								`findings=${String(hygiene.total)}`,
 								extracted.format,
 							),
-							quarantineBuffer,
-							stressCatalog,
-							counters,
-							stateFlags,
+							true,
 						)
-						continue
-					}
-
-					const dedupDecision = dedupIndex.classify(chunk.digest, chunk.text)
-					if (dedupDecision.duplicate) {
-						counters.duplicate += 1
 						continue
 					}
 
@@ -597,7 +644,8 @@ export class LakePipeline implements LakePipelineInterface {
 						checkRowProvenance(buildLakeFeedRow(assembled.shardRow).provenance)
 					})
 					if (!provenanceCheck.success) {
-						this.#recordQuarantine(
+						this.#stageQuarantine(
+							metricsDb,
 							buildQuarantineRecord(
 								raw,
 								'provenance',
@@ -608,16 +656,32 @@ export class LakePipeline implements LakePipelineInterface {
 									: String(provenanceCheck.error),
 								extracted.format,
 							),
-							quarantineBuffer,
-							stressCatalog,
-							counters,
-							stateFlags,
+							true,
 						)
 						continue
 					}
 
-					if (!dedupIndex.claim(assembled.document.id)) {
-						counters.duplicate += 1
+					if (
+						(targetZone === 'adapter' &&
+							existingAdpCatalog?.has(assembled.document.id, assembled.document.digests.content) ===
+								true) ||
+						(targetZone === 'stress' &&
+							existingStrCatalog?.has(assembled.document.id, assembled.document.digests.content) ===
+								true)
+					) {
+						this.#bumpMetric(metricsDb, 'duplicate', 1)
+						continue
+					}
+
+					const zoneDedup =
+						targetZone === 'sovereign' ? sovDedup : targetZone === 'adapter' ? adpDedup : strDedup
+					if (!zoneDedup.claim(assembled.document.id)) {
+						this.#bumpMetric(metricsDb, 'duplicate', 1)
+						continue
+					}
+					const dedupDecision = zoneDedup.classify(chunk.digest, chunk.text)
+					if (dedupDecision.duplicate) {
+						this.#bumpMetric(metricsDb, 'duplicate', 1)
 						continue
 					}
 
@@ -646,32 +710,31 @@ export class LakePipeline implements LakePipelineInterface {
 
 					if (targetZone === 'sovereign') {
 						await sovChannel.push(assembled.shardRow)
-						writeJsonLineSync(spoolFds.sov.fd, spoolPayload)
-						counters.sovereign += 1
-						counters.sovereignTokens += tokenCount
+						writeJsonLineSync(sovSpoolFd, spoolPayload)
+						this.#bumpMetric(metricsDb, 'sovereign', 1)
+						this.#bumpMetric(metricsDb, 'sovereignTokens', tokenCount)
 					} else if (targetZone === 'adapter') {
 						await adpChannel.push(assembled.shardRow)
-						writeJsonLineSync(spoolFds.adp.fd, spoolPayload)
-						counters.adapter += 1
+						writeJsonLineSync(adpSpoolFd, spoolPayload)
+						this.#bumpMetric(metricsDb, 'adapter', 1)
 					} else {
 						await strChannel.push(assembled.shardRow)
-						writeJsonLineSync(spoolFds.str.fd, spoolPayload)
-						counters.stress += 1
+						writeJsonLineSync(strSpoolFd, spoolPayload)
+						this.#bumpMetric(metricsDb, 'stress', 1)
 					}
 				}
 			}
 
-			for (const handle of [spoolFds.sov, spoolFds.adp, spoolFds.str]) {
-				if (!handle.closed) {
-					closeSync(handle.fd)
-					handle.closed = true
-				}
+			existingAdpCatalog?.close()
+			existingStrCatalog?.close()
+
+			for (const fd of [sovSpoolFd, adpSpoolFd, strSpoolFd]) {
+				if (openFds.delete(fd)) closeSync(fd)
 			}
 
-			sovChannel.close()
-			adpChannel.close()
-			strChannel.close()
-			stateFlags.channelsClosed = true
+			for (const channel of [sovChannel, adpChannel, strChannel]) {
+				if (activeChannels.delete(channel)) channel.close()
+			}
 
 			const [sovShardsRes, adpShardsRes, strShardsRes] = await Promise.all([
 				sovShardPromise,
@@ -679,83 +742,65 @@ export class LakePipeline implements LakePipelineInterface {
 				strShardPromise,
 			])
 
-			for (const handle of [spoolFds.sovLoc, spoolFds.adpLoc, spoolFds.strLoc]) {
-				if (!handle.closed) {
-					closeSync(handle.fd)
-					handle.closed = true
-				}
+			for (const fd of [sovLocFd, adpLocFd, strLocFd]) {
+				if (openFds.delete(fd)) closeSync(fd)
 			}
+
+			const sovCount = this.#readMetric(metricsDb, 'sovereign')
+			const sovTokens = this.#readMetric(metricsDb, 'sovereignTokens')
+			const adpCount = this.#readMetric(metricsDb, 'adapter')
+			const strCount = this.#readMetric(metricsDb, 'stress')
+			const quarantinedCount = this.#readMetric(metricsDb, 'quarantined')
+			const stagedQuarantineCount = this.#readMetric(metricsDb, 'quarantinesStaged')
+			const duplicateCount = this.#readMetric(metricsDb, 'duplicate')
+			const sealCount = this.#readMetric(metricsDb, 'seal')
+			const piiCount = this.#readMetric(metricsDb, 'pii')
 
 			const versionUpdate = {
 				seal: sealDigest,
 				versions: { pii: FOUNDRY_PII_VERSION, hygiene: FOUNDRY_HYGIENE_VERSION },
 			}
 
-			const manifestResult: { value: LakeReleaseManifest | undefined } = { value: undefined }
-			if (counters.sovereign > 0) {
-				const sovCatalog = new CatalogStore({
-					zone: 'sovereign',
-					path: sovereignStageCatalogPath,
-				})
-				try {
-					sovCatalog.open()
-					await this.#flushZoneCatalog(
-						sovCatalog,
-						sovSpoolPath,
-						sovLocPath,
-						sovSourceAcc,
-						sovShardsRes.shards,
-					)
-					sovCatalog.stamp(versionUpdate)
-					sovCatalog.compact()
-				} finally {
-					sovCatalog.close()
-				}
+			const sovereignManifest: LakeReleaseManifest | undefined =
+				sovCount > 0
+					? await this.#stageSovereignRelease(
+							sovereignStageDir,
+							sovereignStageCatalogPath,
+							sovSpoolPath,
+							sovLocPath,
+							sovSourceAcc,
+							sovShardsRes.shards,
+							releaseVersion,
+							input.release,
+							sealDigest,
+							versionUpdate,
+							nowIso,
+							sovCount,
+							sovTokens,
+						)
+					: undefined
 
-				if (input.seal.digest !== sealDigest) {
-					throw new FoundryError('Seal digest changed while ingest was in flight.', {
-						code: 'SEAL',
-					})
-				}
-
-				const rawBytes = sovShardsRes.shards.reduce((acc, s) => acc + s.bytes.raw, 0)
-				const compressedBytes = sovShardsRes.shards.reduce((acc, s) => acc + s.bytes.compressed, 0)
-				const catalogDigest: Digest = computeFileDigestSync(sovereignStageCatalogPath)
-				const manifest: LakeReleaseManifest = Object.freeze({
-					version: releaseVersion,
-					release: input.release,
-					zone: 'sovereign',
-					eligible: true,
-					seal: sealDigest,
-					versions: Object.freeze({
-						pii: FOUNDRY_PII_VERSION,
-						hygiene: FOUNDRY_HYGIENE_VERSION,
-					}),
-					created: nowIso,
-					totals: Object.freeze({
-						rows: counters.sovereign,
-						tokens: counters.sovereignTokens,
-						raw: rawBytes,
-						compressed: compressedBytes,
-					}),
-					shards: sovShardsRes.shards,
-					catalog: Object.freeze({
-						path: 'catalog/sovereign-lake.sqlite',
-						digest: catalogDigest,
-					}),
-					sums: 'SHA256SUMS',
-					attribution: 'attribution.csv',
+			if (input.seal.digest !== sealDigest) {
+				throw new FoundryError('Seal digest changed while ingest was in flight.', {
+					code: 'SEAL',
 				})
-				writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
-				manifestResult.value = manifest
 			}
+			input.seal.ledgers(input.ledgers, beforeLedgers)
 
-			if (counters.adapter > 0) {
+			if (adpCount > 0) {
+				const movedAdpShards: string[] = []
 				const adpCatalog = new CatalogStore({
 					zone: 'adapter',
 					path: paths.adapterCatalogPath,
 				})
 				try {
+					mkdirSync(paths.adapterShardsDir, { recursive: true })
+					for (const shard of adpShardsRes.shards) {
+						const name = basename(shard.path)
+						const destPath = resolve(paths.adapterShardsDir, name)
+						renameSync(resolve(adapterStageShardsDir, name), destPath)
+						movedAdpShards.push(destPath)
+					}
 					adpCatalog.open()
 					await this.#flushZoneCatalog(
 						adpCatalog,
@@ -766,23 +811,34 @@ export class LakePipeline implements LakePipelineInterface {
 					)
 					adpCatalog.stamp(versionUpdate)
 					adpCatalog.compact()
+				} catch (error) {
+					for (const movedPath of movedAdpShards) {
+						if (existsSync(movedPath)) unlinkSync(movedPath)
+					}
+					throw error
 				} finally {
 					adpCatalog.close()
 				}
-				mkdirSync(paths.adapterShardsDir, { recursive: true })
-				for (const shard of adpShardsRes.shards) {
-					const name = basename(shard.path)
-					renameSync(resolve(adapterStageShardsDir, name), resolve(paths.adapterShardsDir, name))
-				}
 			}
 
-			if (counters.stress > 0 || quarantineBuffer.length > 0 || counters.quarantinesWritten > 0) {
+			if (strCount > 0 || stagedQuarantineCount > 0) {
+				const movedStrShards: string[] = []
+				const stressCatalog = new CatalogStore({
+					zone: 'stress',
+					path: paths.stressCatalogPath,
+				})
 				try {
-					if (!stateFlags.stressOpen) {
-						stressCatalog.open()
-						stateFlags.stressOpen = true
+					if (strCount > 0) {
+						mkdirSync(paths.stressShardsDir, { recursive: true })
+						for (const shard of strShardsRes.shards) {
+							const name = basename(shard.path)
+							const destPath = resolve(paths.stressShardsDir, name)
+							renameSync(resolve(stressStageShardsDir, name), destPath)
+							movedStrShards.push(destPath)
+						}
 					}
-					if (counters.stress > 0) {
+					stressCatalog.open()
+					if (strCount > 0) {
 						await this.#flushZoneCatalog(
 							stressCatalog,
 							strSpoolPath,
@@ -791,73 +847,58 @@ export class LakePipeline implements LakePipelineInterface {
 							strShardsRes.shards,
 						)
 					}
-					if (quarantineBuffer.length > 0) {
-						counters.quarantinesWritten += stressCatalog.quarantine(
-							quarantineBuffer.splice(0, quarantineBuffer.length),
-						)
+					if (stagedQuarantineCount > 0) {
+						this.#flushStagedQuarantines(metricsDb, stressCatalog)
 					}
 					stressCatalog.stamp(versionUpdate)
 					stressCatalog.compact()
+				} catch (error) {
+					for (const movedPath of movedStrShards) {
+						if (existsSync(movedPath)) unlinkSync(movedPath)
+					}
+					throw error
 				} finally {
-					if (stateFlags.stressOpen) {
-						stressCatalog.close()
-						stateFlags.stressOpen = false
-					}
-				}
-				if (counters.stress > 0) {
-					mkdirSync(paths.stressShardsDir, { recursive: true })
-					for (const shard of strShardsRes.shards) {
-						const name = basename(shard.path)
-						renameSync(resolve(stressStageShardsDir, name), resolve(paths.stressShardsDir, name))
-					}
+					stressCatalog.close()
 				}
 			}
 
-			input.seal.ledgers(input.ledgers, beforeLedgers)
-			if (manifestResult.value !== undefined) {
+			if (sovereignManifest !== undefined) {
 				mkdirSync(dirname(paths.sovereignDir), { recursive: true })
 				renameSync(sovereignStageDir, paths.sovereignDir)
 			}
 			return Object.freeze({
 				release: input.release,
-				...(manifestResult.value === undefined ? {} : { sovereign: manifestResult.value }),
+				...(sovereignManifest === undefined ? {} : { sovereign: sovereignManifest }),
 				counts: Object.freeze({
-					sovereign: counters.sovereign,
-					adapter: counters.adapter,
-					stress: counters.stress,
-					quarantined: counters.quarantined,
-					duplicate: counters.duplicate,
-					seal: counters.seal,
-					pii: counters.pii,
+					sovereign: sovCount,
+					adapter: adpCount,
+					stress: strCount,
+					quarantined: quarantinedCount,
+					duplicate: duplicateCount,
+					seal: sealCount,
+					pii: piiCount,
 				}),
 			})
 		} catch (error) {
-			if (!stateFlags.channelsClosed) {
-				sovChannel.fail(error)
-				adpChannel.fail(error)
-				strChannel.fail(error)
+			if (activeChannels.size > 0) {
+				for (const channel of activeChannels) {
+					channel.fail(error)
+				}
+				activeChannels.clear()
 				await Promise.allSettled([sovShardPromise, adpShardPromise, strShardPromise])
 			}
 			throw error
 		} finally {
-			for (const handle of [
-				spoolFds.sov,
-				spoolFds.adp,
-				spoolFds.str,
-				spoolFds.sovLoc,
-				spoolFds.adpLoc,
-				spoolFds.strLoc,
-			]) {
-				if (!handle.closed) {
-					closeSync(handle.fd)
-					handle.closed = true
-				}
+			existingAdpCatalog?.close()
+			existingStrCatalog?.close()
+			for (const fd of openFds) {
+				closeSync(fd)
 			}
-			if (stateFlags.stressOpen) {
-				stressCatalog.close()
-				stateFlags.stressOpen = false
-			}
-			dedupIndex.close()
+			openFds.clear()
+			sovDedup.close()
+			adpDedup.close()
+			strDedup.close()
+			metricsDb.close()
 			sovSourceAcc.close()
 			adpSourceAcc.close()
 			strSourceAcc.close()
@@ -866,23 +907,126 @@ export class LakePipeline implements LakePipelineInterface {
 		}
 	}
 
-	#recordQuarantine(
+	#openMetricsScratch(scratchPath: string): SQLiteDatabaseInterface {
+		const db = createSQLiteDatabase({ path: scratchPath })
+		db.connect()
+		db.execute(`
+			PRAGMA journal_mode = WAL;
+			PRAGMA synchronous = OFF;
+			PRAGMA temp_store = MEMORY;
+			CREATE TABLE IF NOT EXISTS metrics (
+				name TEXT PRIMARY KEY,
+				value INTEGER NOT NULL
+			) WITHOUT ROWID, STRICT;
+			INSERT OR IGNORE INTO metrics (name, value) VALUES
+				('sovereign', 0),
+				('sovereignTokens', 0),
+				('adapter', 0),
+				('stress', 0),
+				('quarantined', 0),
+				('quarantinesStaged', 0),
+				('duplicate', 0),
+				('seal', 0),
+				('pii', 0);
+			CREATE TABLE IF NOT EXISTS staged_quarantines (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				item_key TEXT NOT NULL,
+				source TEXT NOT NULL,
+				format TEXT,
+				stage TEXT NOT NULL,
+				reason TEXT NOT NULL,
+				detail TEXT,
+				date TEXT NOT NULL
+			) STRICT;
+		`)
+		return db
+	}
+
+	#bumpMetric(db: SQLiteDatabaseInterface, name: string, delta: number): void {
+		db.prepare('UPDATE metrics SET value = value + ? WHERE name = ?').execute([delta, name])
+	}
+
+	#readMetric(db: SQLiteDatabaseInterface, name: string): number {
+		return readSQLiteNumber(
+			db.prepare('SELECT value FROM metrics WHERE name = ?').get([name]),
+			'value',
+		)
+	}
+
+	#stageQuarantine(
+		db: SQLiteDatabaseInterface,
 		entry: CatalogQuarantine,
-		quarantineBuffer: CatalogQuarantine[],
-		stressCatalog: CatalogStore,
-		counters: { quarantined: number; quarantinesWritten: number },
-		stateFlags: { stressOpen: boolean },
+		countAsQuarantined: boolean,
 	): void {
-		quarantineBuffer.push(entry)
-		counters.quarantined += 1
-		if (quarantineBuffer.length >= this.#batch) {
-			if (!stateFlags.stressOpen) {
-				stressCatalog.open()
-				stateFlags.stressOpen = true
-			}
-			counters.quarantinesWritten += stressCatalog.quarantine(
-				quarantineBuffer.splice(0, quarantineBuffer.length),
+		db.prepare(
+			'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
+		).execute([
+			entry.key,
+			entry.source,
+			entry.format ?? null,
+			entry.stage,
+			entry.reason,
+			entry.detail ?? null,
+			entry.date,
+		])
+		this.#bumpMetric(db, 'quarantinesStaged', 1)
+		if (countAsQuarantined) {
+			this.#bumpMetric(db, 'quarantined', 1)
+		}
+	}
+
+	#flushStagedQuarantines(db: SQLiteDatabaseInterface, stressCatalog: CatalogStore): void {
+		const buffer: CatalogQuarantine[] = []
+		const rows = db
+			.prepare(
+				'SELECT item_key, source, format, stage, reason, detail, date FROM staged_quarantines ORDER BY seq ASC',
 			)
+			.iterate()
+		for (const row of rows) {
+			const rawFormat = row['format']
+			const rawDetail = row['detail']
+			buffer.push(
+				Object.freeze({
+					key: readSQLiteString(row, 'item_key'),
+					source: readSQLiteString(row, 'source'),
+					...(typeof rawFormat === 'string' && rawFormat.length > 0
+						? { format: parseLakeSourceFormatValue(rawFormat) }
+						: {}),
+					stage: readSQLiteString(row, 'stage'),
+					reason: readSQLiteString(row, 'reason'),
+					...(typeof rawDetail === 'string' ? { detail: rawDetail } : {}),
+					date: readSQLiteString(row, 'date'),
+				}),
+			)
+			if (buffer.length >= this.#batch) {
+				stressCatalog.quarantine(buffer.splice(0, buffer.length))
+			}
+		}
+		if (buffer.length > 0) {
+			stressCatalog.quarantine(buffer.splice(0, buffer.length))
+		}
+	}
+
+	#passesLocatorGuard(
+		seal: LakeIngestInput['seal'],
+		locator: string,
+		guardTarget: string,
+		cache: Map<string, boolean>,
+	): boolean {
+		const cached = cache.get(locator)
+		if (cached !== undefined) return cached
+		try {
+			seal.guard(guardTarget)
+			if (cache.size >= 10_000) cache.clear()
+			cache.set(locator, true)
+			return true
+		} catch (error) {
+			if (isFoundryError(error) && error.code === 'SEAL') {
+				if (cache.size >= 10_000) cache.clear()
+				cache.set(locator, false)
+				return false
+			}
+			throw error
 		}
 	}
 
@@ -893,26 +1037,28 @@ export class LakePipeline implements LakePipelineInterface {
 		sources: SourceAccumulatorInterface,
 		shards: readonly LakeShard[],
 	): Promise<void> {
+		catalog.insert({
+			sources: [],
+			shards,
+			documents: [],
+		})
 		const sourceBatch: LakeSource[] = []
-		const state = { seededShards: false, scannedRows: 0 }
 		for (const src of sources.iterate()) {
 			sourceBatch.push(src)
 			if (sourceBatch.length >= this.#batch) {
 				catalog.insert({
 					sources: sourceBatch.splice(0, sourceBatch.length),
-					shards: state.seededShards ? [] : shards,
+					shards: [],
 					documents: [],
 				})
-				state.seededShards = true
 			}
 		}
-		if (sourceBatch.length > 0 || !state.seededShards) {
+		if (sourceBatch.length > 0) {
 			catalog.insert({
 				sources: sourceBatch.splice(0, sourceBatch.length),
-				shards: state.seededShards ? [] : shards,
+				shards: [],
 				documents: [],
 			})
-			state.seededShards = true
 		}
 
 		const locIter = iterateLocationBatches(locPath, this.#batch)
@@ -935,7 +1081,6 @@ export class LakePipeline implements LakePipelineInterface {
 				const hydrated = attachSpoolEntryLocation(entry, loc)
 				documents.push(hydrated.document)
 				if (hydrated.count !== undefined) counts.push(hydrated.count)
-				state.scannedRows += 1
 			}
 			const insertResult = catalog.insert({
 				sources: [],
@@ -956,5 +1101,68 @@ export class LakePipeline implements LakePipelineInterface {
 				code: 'ARCHIVE',
 			})
 		}
+	}
+
+	async #stageSovereignRelease(
+		sovereignStageDir: string,
+		sovereignStageCatalogPath: string,
+		sovSpoolPath: string,
+		sovLocPath: string,
+		sovSourceAcc: SourceAccumulatorInterface,
+		shards: readonly LakeShard[],
+		releaseVersion: number,
+		release: string,
+		sealDigest: Digest,
+		versionUpdate: {
+			readonly seal: Digest
+			readonly versions: { readonly pii: string; readonly hygiene: string }
+		},
+		nowIso: string,
+		sovCount: number,
+		sovTokens: number,
+	): Promise<LakeReleaseManifest> {
+		const sovCatalog = new CatalogStore({
+			zone: 'sovereign',
+			path: sovereignStageCatalogPath,
+		})
+		try {
+			sovCatalog.open()
+			await this.#flushZoneCatalog(sovCatalog, sovSpoolPath, sovLocPath, sovSourceAcc, shards)
+			sovCatalog.stamp(versionUpdate)
+			sovCatalog.compact()
+		} finally {
+			sovCatalog.close()
+		}
+
+		const rawBytes = shards.reduce((acc, s) => acc + s.bytes.raw, 0)
+		const compressedBytes = shards.reduce((acc, s) => acc + s.bytes.compressed, 0)
+		const catalogDigest: Digest = computeFileDigestSync(sovereignStageCatalogPath)
+		const manifest: LakeReleaseManifest = Object.freeze({
+			version: releaseVersion,
+			release,
+			zone: 'sovereign',
+			eligible: true,
+			seal: sealDigest,
+			versions: Object.freeze({
+				pii: FOUNDRY_PII_VERSION,
+				hygiene: FOUNDRY_HYGIENE_VERSION,
+			}),
+			created: nowIso,
+			totals: Object.freeze({
+				rows: sovCount,
+				tokens: sovTokens,
+				raw: rawBytes,
+				compressed: compressedBytes,
+			}),
+			shards,
+			catalog: Object.freeze({
+				path: 'catalog/sovereign-lake.sqlite',
+				digest: catalogDigest,
+			}),
+			sums: 'SHA256SUMS',
+			attribution: 'attribution.csv',
+		})
+		writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
+		return manifest
 	}
 }

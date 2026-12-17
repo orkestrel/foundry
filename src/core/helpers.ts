@@ -39,6 +39,7 @@ import type {
 	PIIScrubResult,
 } from './types.js'
 import {
+	attempt,
 	canonicalStringify,
 	defaultOption,
 	isArray,
@@ -108,23 +109,36 @@ export function classifyDiagnosticBucket(clean: boolean, high: boolean): Foundry
 export function countDiagnosticBuckets(
 	entries: ReadonlyArray<{ readonly clean: boolean; readonly high: boolean }>,
 ): Readonly<Record<FoundryDiagnosticBucket, number>> {
-	const counts = {
-		clean_high: 0,
-		clean_low: 0,
-		dirty_high: 0,
-		dirty_low: 0,
-	}
-	for (const entry of entries) {
+	let cleanHigh = 0
+	let cleanLow = 0
+	let dirtyHigh = 0
+	let dirtyLow = 0
+	for (let idx = 0; idx < entries.length; idx += 1) {
+		const entry = entries[idx]
+		if (entry === undefined) continue
 		const bucket = classifyDiagnosticBucket(entry.clean, entry.high)
-		counts[bucket] += 1
+		if (bucket === 'clean_high') {
+			cleanHigh += 1
+		} else if (bucket === 'clean_low') {
+			cleanLow += 1
+		} else if (bucket === 'dirty_high') {
+			dirtyHigh += 1
+		} else {
+			dirtyLow += 1
+		}
 	}
-	const sum = counts.clean_high + counts.clean_low + counts.dirty_high + counts.dirty_low
+	const sum = cleanHigh + cleanLow + dirtyHigh + dirtyLow
 	if (sum !== entries.length) {
 		throw new FoundryError(`Diagnostic bucket total ${sum} !== ${entries.length}.`, {
 			code: 'ARGUMENT',
 		})
 	}
-	return Object.freeze(counts)
+	return Object.freeze({
+		clean_high: cleanHigh,
+		clean_low: cleanLow,
+		dirty_high: dirtyHigh,
+		dirty_low: dirtyLow,
+	})
 }
 
 /** Refuses any `FoundryPolicy` containing a policy or grade admission bar sourced from `interpret`. */
@@ -241,7 +255,7 @@ export function shuffleDeterministic<T>(items: readonly T[], seed: number): read
 	return copy
 }
 
-/** Evaluates numeric bar requirements against the latest matching scorer observations for `recordId`. */
+/** Evaluates numeric bar requirements against the most recent matching scorer observations for `recordId`. */
 export function evaluateFoundryBars(
 	bars: readonly FoundryBar[],
 	observations: readonly FoundryObservation[],
@@ -249,22 +263,18 @@ export function evaluateFoundryBars(
 ): readonly FoundryReason[] {
 	const reasons: FoundryReason[] = []
 	for (const bar of bars) {
-		const matchState: { obs: FoundryObservation | undefined } = { obs: undefined }
-		for (let i = observations.length - 1; i >= 0; i -= 1) {
-			const entry = observations[i]
-			if (
-				entry !== undefined &&
+		const matched = observations.reduce<FoundryObservation | undefined>(
+			(best, entry) =>
 				entry.record === recordId &&
 				entry.scorer === bar.scorer &&
 				entry.version === bar.version &&
 				entry.config === bar.config
-			) {
-				matchState.obs = entry
-				break
-			}
-		}
-		const metricVal = matchState.obs?.metrics[bar.metric]
-		if (matchState.obs === undefined || metricVal === undefined || !Number.isFinite(metricVal)) {
+					? entry
+					: best,
+			undefined,
+		)
+		const metricVal = matched?.metrics[bar.metric]
+		if (matched === undefined || metricVal === undefined || !Number.isFinite(metricVal)) {
 			reasons.push(
 				Object.freeze({
 					cause: 'unread',
@@ -288,7 +298,7 @@ export function evaluateFoundryBars(
 			)
 		}
 	}
-	return reasons
+	return Object.freeze(reasons)
 }
 
 /** Returns all policy grades matching `origin`, sorted from highest to lowest precedence. */
@@ -320,6 +330,12 @@ export function matchesFoundryScope(recordScope: FoundryScope, policyScope: Foun
 	return FOUNDRY_SCOPE_RANKS[recordScope] >= FOUNDRY_SCOPE_RANKS[policyScope]
 }
 
+/** Normalizes matched `17 U.S.C. § 105` citations for `LicenseRef-US-Gov-PD` to canonical spacing. */
+export function normalizeUSGovEvidence(identifier: string, evidence: string): string {
+	if (identifier !== 'LicenseRef-US-Gov-PD') return evidence
+	return evidence.replace(FOUNDRY_US_GOV_STATUTE_PATTERN, '17 U.S.C. § 105')
+}
+
 /** Classifies a dataset or record SPDX licence into its physical isolation zone or quarantine. */
 export function classifyFoundryLicence(licence: {
 	readonly identifier: string
@@ -335,7 +351,7 @@ export function classifyFoundryLicence(licence: {
 			reason: 'licence_invalid_us_gov_pd',
 		})
 	}
-	if (licence.verified === false) {
+	if (licence.verified !== true) {
 		return Object.freeze({
 			zone: 'quarantine',
 			eligible: false,
@@ -373,13 +389,6 @@ export function classifyFoundryLicence(licence: {
 		return Object.freeze({ zone: 'adapter', eligible: false })
 	}
 	if (FOUNDRY_SOVEREIGN_LICENCES.includes(identifier)) {
-		if (licence.verified !== true) {
-			return Object.freeze({
-				zone: 'quarantine',
-				eligible: false,
-				reason: 'licence_unverified_wrapper',
-			})
-		}
 		const needsAttribution =
 			identifier !== 'CC0-1.0' &&
 			identifier !== 'Unlicense' &&
@@ -403,10 +412,10 @@ export function collectLineage(
 ): readonly FoundryRecord[] {
 	const chainReversed: FoundryRecord[] = []
 	const visited = new Set<Digest>()
-	const cursor: { next: Digest | undefined } = { next: id }
-
-	for (let step = 0; cursor.next !== undefined && step < 4096; step += 1) {
-		const currentId = cursor.next
+	while (chainReversed.length < 4096) {
+		const currentId =
+			chainReversed.length === 0 ? id : chainReversed[chainReversed.length - 1]?.parent
+		if (currentId === undefined) break
 		if (visited.has(currentId)) {
 			throw new FoundryError('Lineage cycle detected while traversing ancestors.', {
 				code: 'LINEAGE',
@@ -422,9 +431,9 @@ export function collectLineage(
 		}
 		visited.add(currentId)
 		chainReversed.push(found)
-		cursor.next = found.parent
 	}
-	if (cursor.next !== undefined) {
+	const oldest = chainReversed[chainReversed.length - 1]
+	if (oldest !== undefined && oldest.parent !== undefined) {
 		throw new FoundryError('Lineage depth exceeded maximum bound.', {
 			code: 'LINEAGE',
 			context: { id },
@@ -440,24 +449,25 @@ export function computeAdmission(
 	evidence: FoundryEvidence,
 	policyDigest: Digest = FOUNDRY_ZERO_DIGEST,
 ): FoundryAdmission {
-	const byId = new Map<Digest, FoundryRecord>()
-	for (const ancestor of evidence.ancestors) {
-		byId.set(ancestor.id, ancestor)
-	}
+	const byId = new Map<Digest, FoundryRecord>(
+		evidence.ancestors.map((ancestor) => [ancestor.id, ancestor] as const),
+	)
 	byId.set(record.id, record)
 
-	const reasons: FoundryReason[] = []
-	const lineageState: { chain: readonly FoundryRecord[] } = { chain: [record] }
-	try {
-		lineageState.chain = collectLineage(record.id, (targetId) => byId.get(targetId))
-	} catch (error) {
-		reasons.push(Object.freeze({ cause: 'lineage' }))
-		if (isFoundryError(error) && error.code !== 'LINEAGE') {
-			throw error
-		}
+	const lineageOutcome = attempt(() => collectLineage(record.id, (targetId) => byId.get(targetId)))
+	if (
+		!lineageOutcome.success &&
+		isFoundryError(lineageOutcome.error) &&
+		lineageOutcome.error.code !== 'LINEAGE'
+	) {
+		throw lineageOutcome.error
 	}
+	const lineageChain = lineageOutcome.success ? lineageOutcome.value : [record]
+	const reasons: FoundryReason[] = lineageOutcome.success
+		? []
+		: [Object.freeze({ cause: 'lineage' })]
 
-	const lineageIds = new Set(lineageState.chain.map((entry) => entry.id))
+	const lineageIds = new Set(lineageChain.map((entry) => entry.id))
 	if (evidence.tombstones.some((tomb) => lineageIds.has(tomb.record))) {
 		reasons.push(Object.freeze({ cause: 'tombstone' }))
 	}
@@ -474,9 +484,21 @@ export function computeAdmission(
 		}
 	}
 
-	const hasBadLicence = lineageState.chain.some((entry) => {
+	const hasBadLicence = lineageChain.some((entry) => {
 		const inferred = inferLicenceScope(entry.source.licence.identifier)
-		return inferred === undefined || !matchesFoundryScope(inferred, policy.scope)
+		if (inferred === undefined || !matchesFoundryScope(inferred, policy.scope)) {
+			return true
+		}
+		return (
+			classifyFoundryLicence({
+				identifier: entry.source.licence.identifier,
+				evidence: entry.source.licence.evidence,
+				...(entry.source.licence.attribution === undefined
+					? {}
+					: { attribution: entry.source.licence.attribution }),
+				verified: true,
+			}).zone === 'quarantine'
+		)
 	})
 	if (hasBadLicence) {
 		reasons.push(Object.freeze({ cause: 'licence' }))
@@ -604,44 +626,94 @@ export async function buildChunk(
 	const selectedRecords: Digest[] = []
 	const selectedReplay: Digest[] = []
 	const groupSet = new Set<string>()
-	const tokens: Record<FoundryTier, number> = { verified: 0, audited: 0, synthetic: 0 }
-	const totalState = { used: 0, replayUsed: 0 }
+	const verifiedCeil = tierCeilings.get('verified') ?? options.budget
+	const auditedCeil = tierCeilings.get('audited') ?? options.budget
+	const syntheticCeil = tierCeilings.get('synthetic') ?? options.budget
+	const replayCap = Math.floor(options.budget * replayShare)
+	const replayCandidates =
+		replaySet.size > 0 && replayShare > 0
+			? shuffleDeterministic(replayPool, options.seed ^ 0x9e37)
+			: []
 
-	if (replaySet.size > 0 && replayShare > 0) {
-		const replayCap = Math.floor(options.budget * replayShare)
-		const replayCandidates = shuffleDeterministic(replayPool, options.seed ^ 0x9e37)
-		for (const cand of replayCandidates) {
-			if (selectedSet.has(cand.record)) continue
-			const ceil = tierCeilings.get(cand.tier) ?? options.budget
-			if (totalState.used + cand.tokens > options.budget) continue
-			if (totalState.replayUsed + cand.tokens > replayCap) continue
-			if (tokens[cand.tier] + cand.tokens > ceil) continue
-			selectedSet.add(cand.record)
-			selectedRecords.push(cand.record)
-			selectedReplay.push(cand.record)
-			spentSet.add(cand.record)
-			tokens[cand.tier] += cand.tokens
-			totalState.used += cand.tokens
-			totalState.replayUsed += cand.tokens
-			if (cand.group !== undefined && cand.group.length > 0) groupSet.add(cand.group)
+	let usedAfterReplay = 0
+	let replayUsed = 0
+	let verifiedAfterReplay = 0
+	let auditedAfterReplay = 0
+	let syntheticAfterReplay = 0
+	for (let idx = 0; idx < replayCandidates.length; idx += 1) {
+		const cand = replayCandidates[idx]
+		if (cand === undefined || selectedSet.has(cand.record)) continue
+		const currentTierTokens =
+			cand.tier === 'verified'
+				? verifiedAfterReplay
+				: cand.tier === 'audited'
+					? auditedAfterReplay
+					: syntheticAfterReplay
+		const ceil =
+			cand.tier === 'verified'
+				? verifiedCeil
+				: cand.tier === 'audited'
+					? auditedCeil
+					: syntheticCeil
+		if (
+			usedAfterReplay + cand.tokens > options.budget ||
+			replayUsed + cand.tokens > replayCap ||
+			currentTierTokens + cand.tokens > ceil
+		) {
+			continue
 		}
+		selectedSet.add(cand.record)
+		selectedRecords.push(cand.record)
+		selectedReplay.push(cand.record)
+		spentSet.add(cand.record)
+		usedAfterReplay += cand.tokens
+		replayUsed += cand.tokens
+		if (cand.tier === 'verified') verifiedAfterReplay += cand.tokens
+		else if (cand.tier === 'audited') auditedAfterReplay += cand.tokens
+		else syntheticAfterReplay += cand.tokens
+		if (cand.group !== undefined && cand.group.length > 0) groupSet.add(cand.group)
 	}
 
-	for (const [offset, tier] of FOUNDRY_TIERS.entries()) {
-		const shuffled = shuffleDeterministic(tiers.get(tier) ?? [], options.seed + offset + 1)
-		const ceil = tierCeilings.get(tier) ?? options.budget
-		for (const cand of shuffled) {
-			if (spentSet.has(cand.record) || selectedSet.has(cand.record)) continue
-			if (totalState.used + cand.tokens > options.budget) continue
-			if (tokens[tier] + cand.tokens > ceil) continue
-			selectedSet.add(cand.record)
-			selectedRecords.push(cand.record)
-			spentSet.add(cand.record)
-			tokens[tier] += cand.tokens
-			totalState.used += cand.tokens
-			if (cand.group !== undefined && cand.group.length > 0) groupSet.add(cand.group)
+	const orderedTierCandidates = FOUNDRY_TIERS.flatMap((tier, offset) =>
+		shuffleDeterministic(tiers.get(tier) ?? [], options.seed + offset + 1),
+	)
+	let totalUsed = usedAfterReplay
+	let verifiedTokens = verifiedAfterReplay
+	let auditedTokens = auditedAfterReplay
+	let syntheticTokens = syntheticAfterReplay
+	for (let idx = 0; idx < orderedTierCandidates.length; idx += 1) {
+		const cand = orderedTierCandidates[idx]
+		if (cand === undefined || spentSet.has(cand.record) || selectedSet.has(cand.record)) continue
+		const currentTierTokens =
+			cand.tier === 'verified'
+				? verifiedTokens
+				: cand.tier === 'audited'
+					? auditedTokens
+					: syntheticTokens
+		const ceil =
+			cand.tier === 'verified'
+				? verifiedCeil
+				: cand.tier === 'audited'
+					? auditedCeil
+					: syntheticCeil
+		if (totalUsed + cand.tokens > options.budget || currentTierTokens + cand.tokens > ceil) {
+			continue
 		}
+		selectedSet.add(cand.record)
+		selectedRecords.push(cand.record)
+		spentSet.add(cand.record)
+		totalUsed += cand.tokens
+		if (cand.tier === 'verified') verifiedTokens += cand.tokens
+		else if (cand.tier === 'audited') auditedTokens += cand.tokens
+		else syntheticTokens += cand.tokens
+		if (cand.group !== undefined && cand.group.length > 0) groupSet.add(cand.group)
 	}
+
+	const tokens: Readonly<Record<FoundryTier, number>> = Object.freeze({
+		verified: verifiedTokens,
+		audited: auditedTokens,
+		synthetic: syntheticTokens,
+	})
 
 	if (selectedRecords.length === 0) {
 		throw new FoundryError('No eligible candidates satisfy the chunk budget and policy quotas.', {
@@ -651,8 +723,8 @@ export async function buildChunk(
 	}
 
 	for (const [tier, [floorShare, ceilingShare]] of gradeShares.entries()) {
-		const minRequired = Math.floor(floorShare * totalState.used)
-		const maxAllowed = Math.ceil(ceilingShare * totalState.used)
+		const minRequired = Math.floor(floorShare * totalUsed)
+		const maxAllowed = Math.ceil(ceilingShare * totalUsed)
 		if (minRequired > 0 && tokens[tier] < minRequired) {
 			throw new FoundryError(`Tier ${tier} failed realized minimum share quota.`, {
 				code: 'QUOTA',
@@ -670,7 +742,7 @@ export async function buildChunk(
 	const chunkInput: FoundryChunkInput = {
 		records: Object.freeze(selectedRecords),
 		replay: Object.freeze(selectedReplay),
-		tokens: Object.freeze(tokens),
+		tokens,
 		groups: groupSet.size,
 	}
 	const digest = await computeCanonicalDigest(chunkInput)
@@ -880,64 +952,90 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 	if (!isString(text)) {
 		throw new FoundryError('PII scrub input must be a string.', { code: 'ARGUMENT' })
 	}
-	const counts = { emails: 0, ssns: 0, phones: 0, ips: 0, secrets: 0 }
 	const allowUnlabeled = (options?.tables ?? true) && options?.modality !== 'tabular'
 
 	// Scrub multi-line secrets (such as PEM private keys) across the full text before splitting lines.
-	const secretScrubbed = text.replace(FOUNDRY_SECRET_PII_PATTERN, () => {
-		counts.secrets += 1
-		return '[SECRET]'
-	})
-
+	const secretRegex = new RegExp(
+		FOUNDRY_SECRET_PII_PATTERN.source,
+		FOUNDRY_SECRET_PII_PATTERN.flags,
+	)
+	const secrets = text.match(secretRegex)?.length ?? 0
+	const secretScrubbed = secrets === 0 ? text : text.replace(secretRegex, '[SECRET]')
 	const lines = secretScrubbed.split('\n')
-	const scrubbedLines = lines.map((line) => {
-		const updated = { value: line }
-		updated.value = updated.value.replace(FOUNDRY_EMAIL_PII_PATTERN, () => {
-			counts.emails += 1
-			return '[EMAIL]'
-		})
-		updated.value = updated.value.replace(FOUNDRY_SSN_PII_PATTERN, () => {
-			counts.ssns += 1
-			return '[SSN]'
-		})
-		updated.value = updated.value.replace(FOUNDRY_LABELED_PHONE_PII_PATTERN, () => {
-			counts.phones += 1
-			return '[PHONE]'
-		})
+	const emailRegex = new RegExp(FOUNDRY_EMAIL_PII_PATTERN.source, FOUNDRY_EMAIL_PII_PATTERN.flags)
+	const ssnRegex = new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
+	const labeledPhoneRegex = new RegExp(
+		FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
+		FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
+	)
+	const prosePhoneRegex = new RegExp(
+		FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
+		FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
+	)
+	const ipRegex = new RegExp(
+		FOUNDRY_PROSE_IP_PII_PATTERN.source,
+		FOUNDRY_PROSE_IP_PII_PATTERN.flags,
+	)
 
-		const trimmed = updated.value.trimStart()
-		const isTableLine = trimmed.startsWith('|')
+	let emails = 0
+	let ssns = 0
+	let phones = 0
+	let ips = 0
+	const scrubbedLines: string[] = []
+	for (let idx = 0; idx < lines.length; idx += 1) {
+		const line = lines[idx] ?? ''
+		const lineEmails = line.match(emailRegex)?.length ?? 0
+		const afterEmail = lineEmails === 0 ? line : line.replace(emailRegex, '[EMAIL]')
+		const lineSsns = afterEmail.match(ssnRegex)?.length ?? 0
+		const afterSsn = lineSsns === 0 ? afterEmail : afterEmail.replace(ssnRegex, '[SSN]')
+		const lineLabeledPhones = afterSsn.match(labeledPhoneRegex)?.length ?? 0
+		const afterLabeledPhone =
+			lineLabeledPhones === 0 ? afterSsn : afterSsn.replace(labeledPhoneRegex, '[PHONE]')
+		const isTableLine = afterLabeledPhone.trimStart().startsWith('|')
 		if (!allowUnlabeled || isTableLine) {
-			return updated.value
+			emails += lineEmails
+			ssns += lineSsns
+			phones += lineLabeledPhones
+			scrubbedLines.push(afterLabeledPhone)
+			continue
 		}
+		const lineProsePhones = afterLabeledPhone.match(prosePhoneRegex)?.length ?? 0
+		const afterProsePhone =
+			lineProsePhones === 0
+				? afterLabeledPhone
+				: afterLabeledPhone.replace(prosePhoneRegex, '[PHONE]')
+		const ipMatches = [...afterProsePhone.matchAll(ipRegex)]
+		const lineIps = ipMatches.filter((match) => {
+			const offset = match.index ?? 0
+			const before = afterProsePhone.slice(Math.max(0, offset - 2), offset)
+			return !FOUNDRY_VERSION_PREFIX_PATTERN.test(before)
+		}).length
+		const finalLine =
+			lineIps === 0
+				? afterProsePhone
+				: afterProsePhone.replace(
+						FOUNDRY_PROSE_IP_PII_PATTERN,
+						(match, offset: number, whole: string) => {
+							const before = whole.slice(Math.max(0, offset - 2), offset)
+							return FOUNDRY_VERSION_PREFIX_PATTERN.test(before) ? match : '[IP]'
+						},
+					)
+		emails += lineEmails
+		ssns += lineSsns
+		phones += lineLabeledPhones + lineProsePhones
+		ips += lineIps
+		scrubbedLines.push(finalLine)
+	}
 
-		updated.value = updated.value.replace(FOUNDRY_PROSE_PHONE_PII_PATTERN, () => {
-			counts.phones += 1
-			return '[PHONE]'
-		})
-		updated.value = updated.value.replace(
-			FOUNDRY_PROSE_IP_PII_PATTERN,
-			(match, offset: number, whole: string) => {
-				const before = whole.slice(Math.max(0, offset - 2), offset)
-				if (FOUNDRY_VERSION_PREFIX_PATTERN.test(before)) {
-					return match
-				}
-				counts.ips += 1
-				return '[IP]'
-			},
-		)
-		return updated.value
-	})
-
-	const replacements = counts.emails + counts.ssns + counts.phones + counts.ips + counts.secrets
+	const replacements = emails + ssns + phones + ips + secrets
 	return Object.freeze({
 		text: scrubbedLines.join('\n'),
 		replacements,
-		emails: counts.emails,
-		ssns: counts.ssns,
-		phones: counts.phones,
-		ips: counts.ips,
-		secrets: counts.secrets,
+		emails,
+		ssns,
+		phones,
+		ips,
+		secrets,
 	})
 }
 
@@ -961,11 +1059,10 @@ export async function chunkFoundryText(
 			context: { limit },
 		})
 	}
-	const pieces: string[] = []
+	const steps: Array<{ readonly text: string; readonly end: number }> = []
 	if (text.length <= limit) {
-		pieces.push(text)
+		steps.push({ text, end: text.length })
 	} else {
-		const steps: Array<{ readonly text: string; readonly end: number }> = []
 		while (true) {
 			const offset = steps[steps.length - 1]?.end ?? 0
 			if (offset >= text.length) break
@@ -1003,10 +1100,8 @@ export async function chunkFoundryText(
 				end: offset + cutOffset,
 			})
 		}
-		for (const step of steps) {
-			pieces.push(step.text)
-		}
 	}
+	const pieces = steps.map((step) => step.text)
 	const filtered = pieces.filter((piece) => piece.length > 0)
 	const count = filtered.length
 	const out = []
@@ -1098,7 +1193,6 @@ export function scanFoundryOverlap(
 			: ([8, 13] as const)
 	const overlaps: CorpusOverlap[] = []
 	const witnesses: FoundryOverlapWitness[] = []
-	const state = { totalLeaks: 0 }
 	const recordNorms = records.map((record) =>
 		extractNormalizedWords(formatFoundryRecordText(record)).join(' '),
 	)
@@ -1106,7 +1200,6 @@ export function scanFoundryOverlap(
 	for (const [split, texts] of Object.entries(splits)) {
 		const splitSet = new Set(texts.map((text) => extractNormalizedWords(text).join(' ')))
 		const exact = recordNorms.filter((norm) => norm.length > 0 && splitSet.has(norm)).length
-		state.totalLeaks += exact
 		const windowCounts: Record<number, number> = {}
 		for (const width of windows) {
 			const res = scanSealedOverlap(recordTexts, texts, width)
@@ -1122,16 +1215,17 @@ export function scanFoundryOverlap(
 					}),
 				)
 			}
-			const count = matchedRows.size
-			windowCounts[width] = count
-			state.totalLeaks += count
+			windowCounts[width] = matchedRows.size
 		}
 		overlaps.push(Object.freeze({ split, exact, windows: Object.freeze(windowCounts) }))
 	}
+	const clean = overlaps.every(
+		(entry) => entry.exact === 0 && Object.values(entry.windows).every((count) => count === 0),
+	)
 	return Object.freeze({
 		overlaps: Object.freeze(overlaps),
 		witnesses: Object.freeze(witnesses),
-		clean: state.totalLeaks === 0,
+		clean,
 	})
 }
 
@@ -1207,24 +1301,25 @@ export function deduplicateFoundryRecords(
 			}
 		}
 
-		const matchState: { index: number; similarity: number } = { index: -1, similarity: 0 }
-		for (const idx of candidates) {
+		const bestMatch = [...candidates].reduce<
+			{ readonly index: number; readonly similarity: number } | undefined
+		>((best, idx) => {
 			const priorSig = keptSignatures[idx]
-			if (priorSig === undefined) continue
+			if (priorSig === undefined) return best
 			const sim = measureMinHashSimilarity(signature, priorSig)
-			if (sim >= threshold && sim > matchState.similarity) {
-				matchState.index = idx
-				matchState.similarity = sim
+			if (sim >= threshold && (best === undefined || sim > best.similarity)) {
+				return { index: idx, similarity: sim }
 			}
-		}
+			return best
+		}, undefined)
 
-		const matchedRecord = matchState.index >= 0 ? kept[matchState.index] : undefined
-		if (matchedRecord !== undefined) {
+		const matchedRecord = bestMatch !== undefined ? kept[bestMatch.index] : undefined
+		if (matchedRecord !== undefined && bestMatch !== undefined) {
 			dropped.push(
 				Object.freeze({
 					record: record.id,
 					match: matchedRecord.id,
-					similarity: Math.round(matchState.similarity * 10_000) / 10_000,
+					similarity: Math.round(bestMatch.similarity * 10_000) / 10_000,
 				}),
 			)
 			continue
@@ -1302,26 +1397,41 @@ export function checkFoundrySemanticDrift(
 
 /** Aggregates per-row loss events by chunk digest into causal traceback rankings. */
 export function computeFoundryTraces(input: FoundryTracebackInput): readonly FoundryTrace[] {
-	const totals = new Map<Digest, { lossSum: number; tokenSum: number }>()
-	const overall = { lossSum: 0, tokenSum: 0 }
-	for (const event of input.events) {
-		overall.lossSum += event.loss * event.count
-		overall.tokenSum += event.count
+	const eventsByGroup = new Map<Digest, Array<FoundryTracebackInput['events'][number]>>()
+	let overallLossSum = 0
+	let overallTokenSum = 0
+	for (let idx = 0; idx < input.events.length; idx += 1) {
+		const event = input.events[idx]
+		if (event === undefined) continue
+		overallLossSum += event.loss * event.count
+		overallTokenSum += event.count
 		if (event.group === undefined || !FOUNDRY_DIGEST_PATTERN.test(event.group)) continue
-		const bucket = totals.get(event.group) ?? { lossSum: 0, tokenSum: 0 }
-		bucket.lossSum += event.loss * event.count
-		bucket.tokenSum += event.count
-		totals.set(event.group, bucket)
+		const bucket = eventsByGroup.get(event.group)
+		if (bucket !== undefined) {
+			bucket.push(event)
+		} else {
+			eventsByGroup.set(event.group, [event])
+		}
 	}
-	const overallMean = overall.tokenSum > 0 ? overall.lossSum / overall.tokenSum : 0
+	const overallMean = overallTokenSum > 0 ? overallLossSum / overallTokenSum : 0
 	const netGain = input.score.after - input.score.before
 	return Object.freeze(
 		input.chunks.map((chunk) => {
-			const bucket = totals.get(chunk.digest)
-			if (bucket === undefined || bucket.tokenSum === 0) {
+			const groupEvents = eventsByGroup.get(chunk.digest)
+			if (groupEvents === undefined || groupEvents.length === 0) {
 				return Object.freeze({ chunk: chunk.digest, delta: 0, alignment: 0 })
 			}
-			const chunkMean = bucket.lossSum / bucket.tokenSum
+			const groupTotals = groupEvents.reduce(
+				(acc, ev) => ({
+					loss: acc.loss + ev.loss * ev.count,
+					tokens: acc.tokens + ev.count,
+				}),
+				{ loss: 0, tokens: 0 },
+			)
+			if (groupTotals.tokens === 0) {
+				return Object.freeze({ chunk: chunk.digest, delta: 0, alignment: 0 })
+			}
+			const chunkMean = groupTotals.loss / groupTotals.tokens
 			const excessLoss = chunkMean - overallMean
 			const alignment =
 				overallMean > 0 ? Math.max(-1, Math.min(1, 1 - excessLoss / overallMean)) : 0

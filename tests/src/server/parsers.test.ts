@@ -98,5 +98,9 @@ describe('strict server parsers', () => {
 		const paxEntry = '21 path=sub/file.txt\n'
 		const pax = parsePAXHeaderRecords(Buffer.from(paxEntry, 'utf8'))
 		expect(pax.get('path')).toBe('sub/file.txt')
+
+		expect(() =>
+			parseGdriveEntryList(JSON.stringify([{ id: 'f-missing-size', name: 'manifest.json' }])),
+		).toThrow(/missing required byte size/i)
 	})
 })

@@ -127,6 +127,7 @@ describe('foundry core surface', () => {
 				identifier: 'GPL-3.0-only',
 				evidence: 'COPYING file',
 				attribution: 'Free Software Contributors',
+				verified: true,
 			}).zone,
 		).toBe('adapter')
 
@@ -134,8 +135,21 @@ describe('foundry core surface', () => {
 			classifyFoundryLicence({
 				identifier: 'CC-BY-NC-4.0',
 				evidence: 'Non-commercial evaluation corpus',
+				verified: true,
 			}).zone,
 		).toBe('stress')
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'GPL-3.0-only',
+				evidence: 'COPYING file',
+				attribution: 'Free Software Contributors',
+			}),
+		).toStrictEqual({
+			zone: 'quarantine',
+			eligible: false,
+			reason: 'licence_unverified_wrapper',
+		})
 
 		expect(() =>
 			checkFoundryRowLicence({

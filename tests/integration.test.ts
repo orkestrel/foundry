@@ -37,7 +37,7 @@ import {
 	buildFoundryTokenizer,
 	buildFoundryTombstoneFixture,
 } from './setup.js'
-import { createFakeDriveClient } from './setupServer.js'
+import { createStubDriveClient } from './setupServer.js'
 
 const STREAM_SUBJECTS = [
 	'algebraic topology',
@@ -83,6 +83,7 @@ async function* generateK1Stream(
 	count: number,
 	tag: string,
 	onSample: (heapUsed: number) => void,
+	onPayloadBytes?: (bytes: number) => void,
 ): AsyncGenerator<LakeRawInput> {
 	for (let index = 0; index < count; index += 1) {
 		if (index % 25 === 0) {
@@ -93,20 +94,36 @@ async function* generateK1Stream(
 		const outcome = STREAM_OUTCOMES[(index * 7) % STREAM_OUTCOMES.length] ?? 'clarity'
 		const tokenA = (((index + 1) * 7919) % 104729).toString(36)
 		const tokenB = (((index + 13) * 15485863) % 982451653).toString(36)
-		yield Object.freeze({
+		const header = `Entry ${tag} alpha-${tokenA}-${String(index)} beta-${tokenB}-${String(index * 13)} examines ${subject} under ${method} reaching ${outcome}.`
+		const segments: string[] = [header]
+		for (let seg = 0; seg < 300; seg += 1) {
+			const codeA = String(((index + 17) * 2654435761 + seg * 7919) >>> 0)
+			const codeB = String(((index + 31) * 2246822519 + seg * 104729) >>> 0)
+			const segSubject = STREAM_SUBJECTS[(index + seg) % STREAM_SUBJECTS.length] ?? 'science'
+			const segMethod = STREAM_METHODS[(index + seg * 3) % STREAM_METHODS.length] ?? 'method'
+			const segOutcome = STREAM_OUTCOMES[(index + seg * 7) % STREAM_OUTCOMES.length] ?? 'clarity'
+			segments.push(
+				`Cohort k1_${codeA} verified ${segSubject} via ${segMethod} attaining ${segOutcome} calibration baseline across independent run r_${codeB}_${String(index)}_${String(seg)}.`,
+			)
+		}
+		const payload = segments.join(' ')
+		onPayloadBytes?.(Buffer.byteLength(payload, 'utf8'))
+		const row: LakeRawInput = Object.freeze<LakeRawInput>({
 			key: `k1-${tag}-${String(index)}`,
 			source: { name: `k1-${tag}`, locator: `local://${tag}/${String(index)}` },
-			format: 'text' as const,
-			origin: 'human' as const,
+			format: 'code',
+			canonical: true,
+			origin: 'human',
 			licence: {
 				identifier: 'MIT',
 				evidence: 'Repository LICENSE',
-				proof: 'repository_file' as const,
+				proof: 'repository_file',
 				attribution: 'Orkestrel Streaming Authors',
 				verified: true,
 			},
-			payload: `Entry ${tag} alpha-${tokenA}-${String(index)} beta-${tokenB}-${String(index * 13)} examines ${subject} under ${method} across cohort gamma-${String(index + 100)} reaching ${outcome} and independent delta-${tokenA}${tokenB} verification with deterministic bound ${String((index * 97) % 1009)}.`,
+			payload,
 		})
+		yield row
 	}
 	onSample(process.memoryUsage().heapUsed)
 }
@@ -319,7 +336,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				'utf8',
 			)
 
-			const memoryDrive = createFakeDriveClient()
+			const memoryDrive = createStubDriveClient()
 			const outputs: string[] = []
 			const diagnostics: string[] = []
 			const cli = new FoundryCLI({
@@ -579,7 +596,8 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 		const minPlantedCorruptedCaught = 90
 		const minNaturalLowHygieneCaught = 75
 		const maxGovernanceFalseAdmissions = 0
-		const maxStreamingHeapDeltaBytes = 67_108_864
+		const maxStreamingPeakDeltaBytes = 100_663_296
+		const maxRetainedFloorDeltaBytes = 33_554_432
 
 		const cleanPermissiveSources = [
 			{
@@ -833,36 +851,59 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
 				const pipeline = createLakePipeline({
 					batch: 50,
-					shards: { limit: 64 * 1024, compress: true },
+					shards: { limit: 4 * 1024 * 1024, compress: true },
+				})
+				await pipeline.ingest({
+					release: 'v1-warmup',
+					root: join(scratch.path, 'lake-warmup'),
+					inputs: generateK1Stream(40, 'warmup', () => {}),
+					seal,
+					compress: true,
 				})
 				const smallHeapSamples = [process.memoryUsage().heapUsed]
 				const smallResult = await pipeline.ingest({
 					release: 'v1-small',
 					root: join(scratch.path, 'lake-small'),
-					inputs: generateK1Stream(200, 'small', (sample) => {
+					inputs: generateK1Stream(100, 'small', (sample) => {
 						smallHeapSamples.push(sample)
 					}),
 					seal,
 					compress: true,
 				})
+				smallHeapSamples.push(process.memoryUsage().heapUsed)
 				const heapDeltaSmall = Math.max(
 					0,
 					Math.max(...smallHeapSamples) - (smallHeapSamples[0] ?? 0),
 				)
 
+				const payloadByteLog: number[] = []
 				const largeHeapSamples = [process.memoryUsage().heapUsed]
 				const streamResult = await pipeline.ingest({
 					release: 'v1-large',
 					root: join(scratch.path, 'lake-large'),
-					inputs: generateK1Stream(1000, 'large', (sample) => {
-						largeHeapSamples.push(sample)
-					}),
+					inputs: generateK1Stream(
+						2350,
+						'large',
+						(sample) => {
+							largeHeapSamples.push(sample)
+						},
+						(bytes) => {
+							payloadByteLog.push(bytes)
+						},
+					),
 					seal,
 					compress: true,
 				})
+				largeHeapSamples.push(process.memoryUsage().heapUsed)
+				const totalStreamedBytes = payloadByteLog.reduce((acc, value) => acc + value, 0)
 				const heapDeltaLarge = Math.max(
 					0,
 					Math.max(...largeHeapSamples) - (largeHeapSamples[0] ?? 0),
+				)
+				const secondHalfSamples = largeHeapSamples.slice(Math.floor(largeHeapSamples.length / 2))
+				const retainedFloorSecondHalf = Math.max(
+					0,
+					Math.min(...secondHalfSamples) - (largeHeapSamples[0] ?? 0),
 				)
 
 				const sumsLines = readFileSync(
@@ -871,21 +912,20 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				)
 					.trim()
 					.split(/\r?\n/u)
-				expect(smallResult.counts.sovereign).toBe(200)
-				expect(streamResult.counts.sovereign).toBe(1000)
+				expect(smallResult.counts.sovereign).toBe(100)
+				expect(streamResult.counts.sovereign).toBe(2350)
 				expect(streamResult.sovereign?.shards.length ?? 0).toBeGreaterThanOrEqual(3)
 				expect(sumsLines.some((line) => line.endsWith('  attribution.csv'))).toBe(true)
 				expect(sumsLines).toHaveLength((streamResult.sovereign?.shards.length ?? 0) + 2)
-				expect(heapDeltaSmall).toBeLessThan(maxStreamingHeapDeltaBytes)
-				expect(heapDeltaLarge).toBeLessThan(maxStreamingHeapDeltaBytes)
-				expect(Math.max(0, heapDeltaLarge - heapDeltaSmall)).toBeLessThan(
-					maxStreamingHeapDeltaBytes,
-				)
+				expect(totalStreamedBytes).toBeGreaterThan(maxStreamingPeakDeltaBytes)
+				expect(heapDeltaSmall).toBeLessThan(maxStreamingPeakDeltaBytes)
+				expect(heapDeltaLarge).toBeLessThan(totalStreamedBytes)
+				expect(retainedFloorSecondHalf).toBeLessThan(maxRetainedFloorDeltaBytes)
 			} finally {
 				seal.close()
 			}
 		} finally {
 			scratch.destroy()
 		}
-	})
+	}, 90_000)
 })

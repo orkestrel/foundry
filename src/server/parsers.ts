@@ -230,7 +230,12 @@ export function parseGdriveEntryList(stdout: string): readonly DriveRemoteEntry[
 		}
 		const id = entry['id']
 		const name = entry['name']
-		const rawSize = entry['bytes'] ?? entry['size'] ?? 0
+		const rawSize = entry['bytes'] ?? entry['size']
+		if (rawSize === undefined || rawSize === null) {
+			throw new FoundryError('Drive CLI listing item missing required byte size.', {
+				code: 'PUBLISH',
+			})
+		}
 		const parsedBytes =
 			isString(rawSize) && /^\d+$/u.test(rawSize) ? Number.parseInt(rawSize, 10) : rawSize
 		if (
@@ -310,23 +315,22 @@ export function parseTarHeaderBlock(header: Buffer): TarEntryHeader {
 export function parsePAXHeaderRecords(payload: Uint8Array): ReadonlyMap<string, string> {
 	const buf = Buffer.from(payload)
 	const records = new Map<string, string>()
-	const cursor = { offset: 0 }
-	while (cursor.offset < buf.length) {
-		const spaceIdx = buf.indexOf(0x20, cursor.offset)
-		if (spaceIdx <= cursor.offset) {
+	for (
+		let offset = 0;
+		offset < buf.length;
+		offset += Number.parseInt(buf.toString('utf8', offset, buf.indexOf(0x20, offset)), 10)
+	) {
+		const spaceIdx = buf.indexOf(0x20, offset)
+		if (spaceIdx <= offset) {
 			throw new FoundryError('Malformed PAX header record length separator.', { code: 'ARCHIVE' })
 		}
-		const lenStr = buf.toString('utf8', cursor.offset, spaceIdx)
+		const lenStr = buf.toString('utf8', offset, spaceIdx)
 		if (!/^\d+$/u.test(lenStr)) {
 			throw new FoundryError(`Invalid PAX record length "${lenStr}".`, { code: 'ARCHIVE' })
 		}
 		const recordLen = Number.parseInt(lenStr, 10)
-		const endIdx = cursor.offset + recordLen
-		if (
-			recordLen < spaceIdx - cursor.offset + 2 ||
-			endIdx > buf.length ||
-			buf[endIdx - 1] !== 0x0a
-		) {
+		const endIdx = offset + recordLen
+		if (recordLen < spaceIdx - offset + 2 || endIdx > buf.length || buf[endIdx - 1] !== 0x0a) {
 			throw new FoundryError('Malformed PAX header record byte length.', { code: 'ARCHIVE' })
 		}
 		const kv = buf.toString('utf8', spaceIdx + 1, endIdx - 1)
@@ -334,7 +338,6 @@ export function parsePAXHeaderRecords(payload: Uint8Array): ReadonlyMap<string, 
 		if (eqIdx > 0) {
 			records.set(kv.slice(0, eqIdx), kv.slice(eqIdx + 1))
 		}
-		cursor.offset = endIdx
 	}
 	return records
 }

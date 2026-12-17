@@ -116,7 +116,12 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const fd = openSync(full, 'r')
 		try {
 			const entries = readZipCentralDirectory(fd, stats.size, this.#maxEntries, this.#maxTotalBytes)
-			const totalExtracted = { bytes: 0 }
+			const declaredTotal = entries.reduce((sum, item) => sum + item.raw, 0)
+			if (declaredTotal > this.#maxTotalBytes) {
+				throw new FoundryError('Archive total extracted bytes exceeded cap.', {
+					code: 'ARCHIVE',
+				})
+			}
 			for (const entry of entries) {
 				if (entry.raw > this.#maxEntryBytes || entry.compressed > this.#maxEntryBytes) {
 					throw new FoundryError(`Entry "${entry.path}" exceeds maxEntryBytes.`, {
@@ -168,7 +173,11 @@ export class ArchiveReader implements ArchiveReaderInterface {
 					entry.method === 0
 						? new Uint8Array(compressed)
 						: entry.method === 8
-							? new Uint8Array(inflateRawSync(compressed, { maxOutputLength: this.#maxEntryBytes }))
+							? new Uint8Array(
+									inflateRawSync(compressed, {
+										maxOutputLength: Math.min(this.#maxEntryBytes, Math.max(1, entry.raw)),
+									}),
+								)
 							: undefined
 				if (rawBytes === undefined) {
 					throw new FoundryError(`Unsupported ZIP compression method ${String(entry.method)}.`, {
@@ -187,12 +196,6 @@ export class ArchiveReader implements ArchiveReaderInterface {
 						`ZIP entry "${entry.path}" CRC-32 mismatch: expected ${entry.crc32.toString(16)}, got ${actualCrc.toString(16)}.`,
 						{ code: 'ARCHIVE' },
 					)
-				}
-				totalExtracted.bytes += rawBytes.length
-				if (totalExtracted.bytes > this.#maxTotalBytes) {
-					throw new FoundryError('Archive total extracted bytes exceeded cap.', {
-						code: 'ARCHIVE',
-					})
 				}
 				yield Object.freeze({ path: entry.path, bytes: rawBytes })
 			}

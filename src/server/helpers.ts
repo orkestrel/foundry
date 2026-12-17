@@ -34,6 +34,7 @@ import type {
 	ZoneWorkspacePaths,
 } from './types.js'
 import {
+	attempt,
 	isArray,
 	isRecord,
 	isSafeInteger,
@@ -225,10 +226,10 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			seal_verified INTEGER NOT NULL CHECK (seal_verified IN (0, 1)),
 			seal_digest TEXT NOT NULL CHECK (length(seal_digest) = 64),
 			seal_date TEXT NOT NULL,
-			category TEXT NOT NULL,
-			domain TEXT NOT NULL,
+			category TEXT NOT NULL CHECK (length(trim(category)) > 0),
+			domain TEXT NOT NULL CHECK (length(trim(domain)) > 0),
 			subdomain TEXT NOT NULL,
-			language TEXT NOT NULL,
+			language TEXT NOT NULL CHECK (length(trim(language)) > 0),
 			modality TEXT NOT NULL CHECK (modality IN ('text', 'code', 'tabular', 'symbolic', 'mixed')),
 			structure TEXT NOT NULL CHECK (structure IN ('prose', 'brief', 'list', 'table', 'record', 'dialogue', 'source', 'commit')),
 			format TEXT NOT NULL,
@@ -309,6 +310,8 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 
 		CREATE UNIQUE INDEX IF NOT EXISTS uq_records_content_sha256 ON records (content_sha256);
 		CREATE INDEX IF NOT EXISTS idx_records_sample ON records (sample_key, id) WHERE eligible = 1 AND revoked = 0;
+		CREATE INDEX IF NOT EXISTS idx_records_order ON records (sample_key, id);
+		CREATE INDEX IF NOT EXISTS idx_records_eligible_order ON records (eligible, sample_key, id);
 		CREATE INDEX IF NOT EXISTS idx_records_curriculum ON records (category, domain, token_bucket, density, sample_key, id) WHERE eligible = 1 AND revoked = 0;
 		CREATE INDEX IF NOT EXISTS idx_records_shard ON records (shard, line_number, byte_offset);
 		CREATE INDEX IF NOT EXISTS idx_records_parent ON records (parent_sha256, chunk_index);
@@ -684,7 +687,7 @@ export function mixSealBloomWord(
 		h1 = Math.imul(h1 ^ (code + seedA), mulA) >>> 0
 		h2 = Math.imul(h2 ^ (code + seedB), mulB) >>> 0
 	}
-	return [h1, h2]
+	return Object.freeze([h1, h2])
 }
 
 /** Computes two keyed 32-bit bit indices for a normalized word pair without crypto allocations. */
@@ -787,7 +790,7 @@ export function extractSealEntityCandidates(text: string): readonly string[] {
 		const digits = (match[1] ?? '').replace(/^0+/u, '')
 		out.add(`cik:${digits.length === 0 ? '0' : digits}`)
 	}
-	return [...out]
+	return Object.freeze([...out])
 }
 
 /** Walks nested objects and arrays recursively to extract sealed record text payloads safely. */
@@ -851,7 +854,7 @@ export function extractSealedRecordStrings(
 		if (
 			isString(value) &&
 			value.trim().length >= 3 &&
-			!SEAL_IGNORED_METADATA_KEYS.has(key) &&
+			!SEAL_IGNORED_METADATA_KEYS.includes(key) &&
 			value !== singlePrimary
 		) {
 			out.push(value)
@@ -865,14 +868,10 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 	if (raw.length === 0) return []
 	const texts: string[] = []
 	if (raw.startsWith('[') || raw.startsWith('{')) {
-		try {
-			const parsed = parseJSON(raw)
-			if (isArray(parsed) || isRecord(parsed)) {
-				extractSealedRecordStrings(parsed, texts)
-				if (texts.length > 0) return texts
-			}
-		} catch {
-			// Multi-line NDJSON objects start with `{` yet parse line-by-line rather than as one document.
+		const docOutcome = attempt(() => parseJSON(raw))
+		if (docOutcome.success && (isArray(docOutcome.value) || isRecord(docOutcome.value))) {
+			extractSealedRecordStrings(docOutcome.value, texts)
+			if (texts.length > 0) return Object.freeze(texts)
 		}
 	}
 	const parser = createNDJSONParser({ strict: false })
@@ -880,12 +879,12 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 		const trimmed = line.trim()
 		if (trimmed.length === 0) continue
 		if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-			try {
-				const parsed = parseJSON(trimmed)
+			const lineOutcome = attempt(() => parseJSON(trimmed))
+			if (lineOutcome.success) {
 				const prevLen = texts.length
-				extractSealedRecordStrings(parsed, texts)
+				extractSealedRecordStrings(lineOutcome.value, texts)
 				if (texts.length === prevLen) texts.push(trimmed)
-			} catch {
+			} else {
 				const parsedLines = parser.parse(`${trimmed}\n`)
 				for (const item of parsedLines) {
 					extractSealedRecordStrings(item, texts)
@@ -895,7 +894,7 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 			texts.push(trimmed)
 		}
 	}
-	return texts
+	return Object.freeze(texts)
 }
 
 /** Initializes the isolated schema and `PRAGMA application_id` on `seal-exclusions.sqlite`. */
@@ -1012,11 +1011,10 @@ export function readZip64ExtraField(
 	const needsRaw = raw32 === 0xffff_ffff
 	const needsCompressed = compressed32 === 0xffff_ffff
 	const needsOffset = offset32 === 0xffff_ffff
-	const cursor = { pos: 0 }
-	while (cursor.pos + 4 <= extra.length) {
-		const headerId = extra.readUInt16LE(cursor.pos)
-		const dataLen = extra.readUInt16LE(cursor.pos + 2)
-		const blockStart = cursor.pos + 4
+	for (let pos = 0; pos + 4 <= extra.length; pos += 4 + extra.readUInt16LE(pos + 2)) {
+		const headerId = extra.readUInt16LE(pos)
+		const dataLen = extra.readUInt16LE(pos + 2)
+		const blockStart = pos + 4
 		const blockEnd = blockStart + dataLen
 		if (blockEnd > extra.length) break
 		if (headerId === ZIP64_EXTRA_ID) {
@@ -1044,7 +1042,6 @@ export function readZip64ExtraField(
 			}
 			return { raw: rawValue, compressed: compressedValue, offset: offsetValue }
 		}
-		cursor.pos = blockEnd
 	}
 	if (needsRaw || needsCompressed || needsOffset) {
 		throw new FoundryError('ZIP entry uses 0xFFFFFFFF sentinel without ZIP64 extra field.', {
@@ -1079,17 +1076,12 @@ export function readZipCentralDirectory(
 		})
 	}
 
-	const rawMeta = {
-		entries: tail.readUInt16LE(eocdOffset + 10),
-		cdSize: tail.readUInt32LE(eocdOffset + 12),
-		cdOffset: tail.readUInt32LE(eocdOffset + 16),
-	}
-
-	if (
-		rawMeta.entries === 0xffff ||
-		rawMeta.cdSize === 0xffff_ffff ||
-		rawMeta.cdOffset === 0xffff_ffff
-	) {
+	const entries16 = tail.readUInt16LE(eocdOffset + 10)
+	const cdSize32 = tail.readUInt32LE(eocdOffset + 12)
+	const cdOffset32 = tail.readUInt32LE(eocdOffset + 16)
+	const needsZip64 = entries16 === 0xffff || cdSize32 === 0xffff_ffff || cdOffset32 === 0xffff_ffff
+	const zip64Buf = needsZip64 ? Buffer.allocUnsafe(56) : undefined
+	if (zip64Buf !== undefined) {
 		if (eocdOffset < 20 || tail.readUInt32LE(eocdOffset - 20) !== ZIP64_EOCD_LOCATOR_SIGNATURE) {
 			throw new FoundryError('Archive uses ZIP64 sentinels without ZIP64 EOCD locator.', {
 				code: 'ARCHIVE',
@@ -1105,7 +1097,6 @@ export function readZipCentralDirectory(
 				code: 'ARCHIVE',
 			})
 		}
-		const zip64Buf = Buffer.allocUnsafe(56)
 		if (readSync(fd, zip64Buf, 0, 56, zip64EocdOffset) !== 56) {
 			throw new FoundryError('Truncated ZIP64 end-of-central-directory read.', { code: 'ARCHIVE' })
 		}
@@ -1114,63 +1105,64 @@ export function readZipCentralDirectory(
 				code: 'ARCHIVE',
 			})
 		}
-		rawMeta.entries = Number(zip64Buf.readBigUInt64LE(32))
-		rawMeta.cdSize = Number(zip64Buf.readBigUInt64LE(40))
-		rawMeta.cdOffset = Number(zip64Buf.readBigUInt64LE(48))
 	}
+	const entryCount = zip64Buf !== undefined ? Number(zip64Buf.readBigUInt64LE(32)) : entries16
+	const cdSize = zip64Buf !== undefined ? Number(zip64Buf.readBigUInt64LE(40)) : cdSize32
+	const cdOffset = zip64Buf !== undefined ? Number(zip64Buf.readBigUInt64LE(48)) : cdOffset32
 
 	if (
-		!Number.isSafeInteger(rawMeta.entries) ||
-		!Number.isSafeInteger(rawMeta.cdSize) ||
-		!Number.isSafeInteger(rawMeta.cdOffset) ||
-		rawMeta.entries < 0 ||
-		rawMeta.cdSize < 0 ||
-		rawMeta.cdOffset < 0 ||
-		rawMeta.entries > maxEntries ||
-		rawMeta.cdOffset + rawMeta.cdSize > fileSize ||
-		rawMeta.cdSize > maxTotalBytes
+		!Number.isSafeInteger(entryCount) ||
+		!Number.isSafeInteger(cdSize) ||
+		!Number.isSafeInteger(cdOffset) ||
+		entryCount < 0 ||
+		cdSize < 0 ||
+		cdOffset < 0 ||
+		entryCount > maxEntries ||
+		cdOffset + cdSize > fileSize ||
+		cdSize > maxTotalBytes
 	) {
 		throw new FoundryError('ZIP central directory exceeds entry, memory, or file bounds.', {
 			code: 'ARCHIVE',
 		})
 	}
 
-	const cd = Buffer.allocUnsafe(rawMeta.cdSize)
-	const cdRead = readSync(fd, cd, 0, rawMeta.cdSize, rawMeta.cdOffset)
-	if (cdRead !== rawMeta.cdSize) {
+	const cd = Buffer.allocUnsafe(cdSize)
+	const cdRead = readSync(fd, cd, 0, cdSize, cdOffset)
+	if (cdRead !== cdSize) {
 		throw new FoundryError('Truncated ZIP central directory read.', { code: 'ARCHIVE' })
 	}
 
 	const out: ZipCentralEntry[] = []
-	const cursor = { index: 0, offset: 0 }
-	while (cursor.index < rawMeta.entries) {
-		if (
-			cursor.offset + 46 > cd.length ||
-			cd.readUInt32LE(cursor.offset) !== ZIP_CENTRAL_SIGNATURE
-		) {
+	let seen = 0
+	for (
+		let offset = 0;
+		seen < entryCount;
+		offset +=
+			46 +
+			cd.readUInt16LE(offset + 28) +
+			cd.readUInt16LE(offset + 30) +
+			cd.readUInt16LE(offset + 32)
+	) {
+		if (offset + 46 > cd.length || cd.readUInt32LE(offset) !== ZIP_CENTRAL_SIGNATURE) {
 			throw new FoundryError('Malformed ZIP central directory header.', { code: 'ARCHIVE' })
 		}
-		const method = cd.readUInt16LE(cursor.offset + 10)
-		const entryCrc = cd.readUInt32LE(cursor.offset + 16)
-		const compressed32 = cd.readUInt32LE(cursor.offset + 20)
-		const raw32 = cd.readUInt32LE(cursor.offset + 24)
-		const nameLen = cd.readUInt16LE(cursor.offset + 28)
-		const extraLen = cd.readUInt16LE(cursor.offset + 30)
-		const commentLen = cd.readUInt16LE(cursor.offset + 32)
-		const offset32 = cd.readUInt32LE(cursor.offset + 42)
-		const nextOffset = cursor.offset + 46 + nameLen + extraLen + commentLen
+		const method = cd.readUInt16LE(offset + 10)
+		const entryCrc = cd.readUInt32LE(offset + 16)
+		const compressed32 = cd.readUInt32LE(offset + 20)
+		const raw32 = cd.readUInt32LE(offset + 24)
+		const nameLen = cd.readUInt16LE(offset + 28)
+		const extraLen = cd.readUInt16LE(offset + 30)
+		const commentLen = cd.readUInt16LE(offset + 32)
+		const offset32 = cd.readUInt32LE(offset + 42)
+		const nextOffset = offset + 46 + nameLen + extraLen + commentLen
 		if (nextOffset > cd.length) {
 			throw new FoundryError('ZIP central directory entry overruns buffer bounds.', {
 				code: 'ARCHIVE',
 			})
 		}
-		const memberPath = cd.toString('utf8', cursor.offset + 46, cursor.offset + 46 + nameLen)
-		const extraBuf = cd.subarray(
-			cursor.offset + 46 + nameLen,
-			cursor.offset + 46 + nameLen + extraLen,
-		)
-		cursor.offset = nextOffset
-		cursor.index += 1
+		const memberPath = cd.toString('utf8', offset + 46, offset + 46 + nameLen)
+		const extraBuf = cd.subarray(offset + 46 + nameLen, offset + 46 + nameLen + extraLen)
+		seen += 1
 
 		if (!isSafeArchiveMember(memberPath)) {
 			throw new FoundryError(`Refused unsafe archive path "${memberPath}".`, {
@@ -1191,7 +1183,7 @@ export function readZipCentralDirectory(
 			}),
 		)
 	}
-	return out
+	return Object.freeze(out)
 }
 
 /** Streams a `.tar.gz` archive block-by-block with checksum validation, PAX, GNU longname, and zip-bomb caps. */
@@ -1209,7 +1201,6 @@ export async function* iterateTarArchiveEntries(
 	const readStream = createReadStream(archivePath)
 	const gunzip = createGunzip()
 	const pass = new PassThrough()
-	const streamState = { aborted: false }
 	const pipeResultPromise = settle(() => pipeline(readStream, gunzip, pass))
 	const parserState: {
 		mode: 'header' | 'payload' | 'padding'
@@ -1243,7 +1234,6 @@ export async function* iterateTarArchiveEntries(
 				parserState.totalDecompressed > limits.total ||
 				parserState.totalDecompressed > Math.max(1024 * 1024, compressedSize * limits.ratio)
 			) {
-				streamState.aborted = true
 				throw new FoundryError(
 					`Decompressed tar.gz exceeded safe limit (${String(limits.total)} bytes / ${String(limits.ratio)}x ratio).`,
 					{ code: 'ARCHIVE' },
@@ -1258,7 +1248,6 @@ export async function* iterateTarArchiveEntries(
 					if (headerBlock.every((byte) => byte === 0)) {
 						parserState.zeroBlocks += 1
 						if (parserState.zeroBlocks >= 2) {
-							streamState.aborted = true
 							return
 						}
 						continue
@@ -1275,7 +1264,6 @@ export async function* iterateTarArchiveEntries(
 						resolvedSize < 0 ||
 						resolvedSize > limits.entry
 					) {
-						streamState.aborted = true
 						throw new FoundryError(
 							`Archive tar entry "${parsed.name}" exceeds size cap ${String(limits.entry)}.`,
 							{ code: 'ARCHIVE' },
@@ -1325,7 +1313,6 @@ export async function* iterateTarArchiveEntries(
 						parserState.nextLongLink = undefined
 
 						if (!isSafeArchiveMember(finalPath)) {
-							streamState.aborted = true
 							throw new FoundryError(`Refused unsafe tar path "${finalPath}".`, {
 								code: 'ARCHIVE',
 								context: { path: finalPath },
@@ -1336,7 +1323,6 @@ export async function* iterateTarArchiveEntries(
 							finalLink.length > 0 &&
 							!isSafeArchiveMember(finalLink)
 						) {
-							streamState.aborted = true
 							throw new FoundryError(`Refused unsafe tar link target "${finalLink}".`, {
 								code: 'ARCHIVE',
 							})
@@ -1348,7 +1334,6 @@ export async function* iterateTarArchiveEntries(
 						) {
 							parserState.entriesSeen += 1
 							if (parserState.entriesSeen > limits.entries) {
-								streamState.aborted = true
 								throw new FoundryError('Archive exceeded maximum entry limit.', {
 									code: 'ARCHIVE',
 								})
@@ -1376,19 +1361,23 @@ export async function* iterateTarArchiveEntries(
 		if (parserState.mode === 'payload') {
 			throw new FoundryError('Truncated tar archive entry payload.', { code: 'ARCHIVE' })
 		}
+		if (parserState.mode === 'padding') {
+			throw new FoundryError('Truncated tar archive padding block.', { code: 'ARCHIVE' })
+		}
+		if (queue.length > 0) {
+			throw new FoundryError('Truncated tar archive trailing header block.', { code: 'ARCHIVE' })
+		}
 		const pipeOutcome = await pipeResultPromise
-		if (!pipeOutcome.success && !streamState.aborted) {
+		if (!pipeOutcome.success) {
 			throw pipeOutcome.error
 		}
 	} catch (error) {
-		streamState.aborted = true
 		if (error instanceof FoundryError) throw error
 		throw new FoundryError(
 			`Failed streaming tar archive "${archivePath}": ${error instanceof Error ? error.message : String(error)}`,
 			{ code: 'ARCHIVE', cause: error },
 		)
 	} finally {
-		streamState.aborted = true
 		readStream.destroy()
 		gunzip.destroy()
 		pass.destroy()
@@ -1427,13 +1416,7 @@ export function computeTableSignature(declarations: readonly DocumentDeclaration
 
 /** Checks whether a binary byte buffer starts with an exact magic byte sequence. */
 export function matchesBinaryPrefix(bytes: Uint8Array, prefix: readonly number[]): boolean {
-	if (bytes.length < prefix.length) return false
-	const cursor = { index: 0 }
-	while (cursor.index < prefix.length) {
-		if (bytes[cursor.index] !== prefix[cursor.index]) return false
-		cursor.index += 1
-	}
-	return true
+	return bytes.length >= prefix.length && prefix.every((byte, idx) => bytes[idx] === byte)
 }
 
 /** Executes an external executable directly without a shell and captures bounded output. */
@@ -1560,16 +1543,16 @@ export async function extractPDFPayload(
 			return { ok: false, reason: 'pdf_scanned_or_blank', detail: 'zero pages' }
 		}
 		const pages: string[] = []
-		const cursor = { index: 0 }
-		while (cursor.index < doc.count) {
-			const page = await doc.page(cursor.index)
+		while (pages.length < doc.count) {
+			const pageIndex = pages.length
+			const page = await doc.page(pageIndex)
 			const analyzer = createPDFPageAnalyzer(page)
 			const profile = await analyzer.profile()
 			if (profile.hidden > 0) {
-				return { ok: false, reason: 'pdf_hidden_glyphs', detail: `page=${String(cursor.index)}` }
+				return { ok: false, reason: 'pdf_hidden_glyphs', detail: `page=${String(pageIndex)}` }
 			}
 			if (profile.unmapped > 0) {
-				return { ok: false, reason: 'pdf_unmapped_glyphs', detail: `page=${String(cursor.index)}` }
+				return { ok: false, reason: 'pdf_unmapped_glyphs', detail: `page=${String(pageIndex)}` }
 			}
 			const category = inferPDFPageCategory(profile)
 			if (category !== 'digital' && category !== 'mixed') {
@@ -1577,7 +1560,6 @@ export async function extractPDFPayload(
 			}
 			const textPage = await analyzer.text()
 			pages.push(renderPDFText(textPage))
-			cursor.index += 1
 		}
 		const canonical = normalizeCanonicalText(pages.join('\n\n'))
 		if (canonical.length === 0) {
@@ -1636,30 +1618,23 @@ export async function extractRawInputContent(
 	}
 
 	const binaryFmt = fmt === 'pdf' || fmt === 'msg' || fmt === 'eml'
-	const decodedPayload: { value: string | Uint8Array | undefined } = { value: undefined }
-	if (typeof raw.payload === 'string') {
-		decodedPayload.value = raw.payload
-	} else if (
+	const decodedPayload: string | Uint8Array | undefined =
+		typeof raw.payload === 'string' ||
 		binaryFmt ||
 		(fmt === undefined &&
 			(matchesBinaryPrefix(raw.payload, PDF_MAGIC_PREFIX) ||
 				matchesBinaryPrefix(raw.payload, CFB_MAGIC_PREFIX)))
-	) {
-		decodedPayload.value = raw.payload
-	} else {
-		const decoded =
-			raw.encoding === 'windows-1252'
+			? raw.payload
+			: raw.encoding === 'windows-1252'
 				? decodeWindows1252Text(raw.payload)
 				: decodeStrictUTF8(raw.payload)
-		if (decoded === undefined) {
-			return {
-				ok: false,
-				stage: 'decode',
-				reason: 'decode_invalid_bytes',
-				...(fmt === undefined ? {} : { format: fmt }),
-			}
+	if (decodedPayload === undefined) {
+		return {
+			ok: false,
+			stage: 'decode',
+			reason: 'decode_invalid_bytes',
+			...(fmt === undefined ? {} : { format: fmt }),
 		}
-		decodedPayload.value = decoded
 	}
 
 	const admitOpts =
@@ -1668,7 +1643,7 @@ export async function extractRawInputContent(
 			: fmt === 'pdf' || fmt === 'msg' || fmt === 'eml'
 				? { binary: fmt }
 				: { format: fmt }
-	const admitted = intake.admit(decodedPayload.value, admitOpts)
+	const admitted = intake.admit(decodedPayload, admitOpts)
 	if (admitted.outcome === 'passthrough') {
 		return {
 			ok: false,
@@ -1693,10 +1668,10 @@ export async function extractRawInputContent(
 			: 'text'
 
 	if (targetFmt === 'pdf') {
-		if (!(decodedPayload.value instanceof Uint8Array)) {
+		if (!(decodedPayload instanceof Uint8Array)) {
 			return { ok: false, stage: 'extract', reason: 'pdf_requires_binary', format: 'pdf' }
 		}
-		const pdfOut = await extractPDFPayload(decodedPayload.value)
+		const pdfOut = await extractPDFPayload(decodedPayload)
 		if (!pdfOut.ok) {
 			return {
 				ok: false,
@@ -1710,10 +1685,10 @@ export async function extractRawInputContent(
 	}
 
 	if (targetFmt === 'msg') {
-		if (!(decodedPayload.value instanceof Uint8Array)) {
+		if (!(decodedPayload instanceof Uint8Array)) {
 			return { ok: false, stage: 'extract', reason: 'msg_requires_binary', format: 'msg' }
 		}
-		const msgRes = createMSG(decodedPayload.value)
+		const msgRes = createMSG(decodedPayload)
 		if (!isSuccess(msgRes) || msgRes.value.chain.messages.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'msg_parse_error', format: 'msg' }
 		}
@@ -1729,7 +1704,7 @@ export async function extractRawInputContent(
 	}
 
 	if (targetFmt === 'eml') {
-		const email = parseEML(decodedPayload.value)
+		const email = parseEML(decodedPayload)
 		if (email === undefined || email.messages.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'eml_parse_error', format: 'eml' }
 		}
@@ -1744,12 +1719,12 @@ export async function extractRawInputContent(
 		return { ok: true, format: 'eml', text: mdText, layout }
 	}
 
-	if (typeof decodedPayload.value !== 'string') {
+	if (typeof decodedPayload !== 'string') {
 		return { ok: false, stage: 'extract', reason: 'decode_expected_text', format: targetFmt }
 	}
 
 	if (targetFmt === 'html') {
-		const htmlDoc = parseDocument(decodedPayload.value)
+		const htmlDoc = parseDocument(decodedPayload)
 		const mdText = normalizeCanonicalText(
 			stripLatexPreamble(renderMarkdown(htmlToMarkdown(htmlDoc))),
 		)
@@ -1762,14 +1737,38 @@ export async function extractRawInputContent(
 
 	if (targetFmt === 'csv' || targetFmt === 'tsv') {
 		const sep = targetFmt === 'tsv' ? '\t' : ','
-		const parsed = parseCSVLayout(decodedPayload.value, { delimiter: sep })
+		const parsed = parseCSVLayout(decodedPayload, { delimiter: sep })
 		if (parsed === undefined) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 		}
-		const headerLine = `| ${parsed.table.header.map((cell) => cell.text).join(' | ')} |`
+		if (parsed.quarantined > 0 || parsed.faults > 0) {
+			return {
+				ok: false,
+				stage: 'extract',
+				reason: 'csv_malformed_rows',
+				detail: `quarantined=${String(parsed.quarantined)}, faults=${String(parsed.faults)}`,
+				format: targetFmt,
+			}
+		}
+		const headerLine = `| ${parsed.table.header
+			.map((cell) =>
+				cell.text
+					.replace(/\r?\n|\r/gu, ' ')
+					.replaceAll('|', '\\|')
+					.trim(),
+			)
+			.join(' | ')} |`
 		const delimLine = `| ${parsed.table.header.map(() => '---').join(' | ')} |`
 		const bodyLines = parsed.table.rows.map(
-			(row) => `| ${row.map((cell) => cell.text).join(' | ')} |`,
+			(row) =>
+				`| ${row
+					.map((cell) =>
+						cell.text
+							.replace(/\r?\n|\r/gu, ' ')
+							.replaceAll('|', '\\|')
+							.trim(),
+					)
+					.join(' | ')} |`,
 		)
 		const rendered = normalizeCanonicalText([headerLine, delimLine, ...bodyLines].join('\n'))
 		if (rendered.length === 0) {
@@ -1780,7 +1779,7 @@ export async function extractRawInputContent(
 	}
 
 	if (targetFmt === 'code') {
-		const cleaned = normalizeCanonicalText(decodedPayload.value)
+		const cleaned = normalizeCanonicalText(decodedPayload)
 		if (cleaned.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'code' }
 		}
@@ -1788,7 +1787,7 @@ export async function extractRawInputContent(
 		return { ok: true, format: 'code', text: cleaned, layout }
 	}
 
-	const cleaned = normalizeCanonicalText(stripLatexPreamble(decodedPayload.value))
+	const cleaned = normalizeCanonicalText(stripLatexPreamble(decodedPayload))
 	if (cleaned.length === 0) {
 		return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 	}
@@ -2288,7 +2287,7 @@ export function matchesZoneReleaseShardName(
 	release: string,
 ): boolean {
 	const escaped = release.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-	return new RegExp(`^${zone}-${escaped}-\\d{5}\\.jsonl(?:\\.zst)?$`, 'u').test(fileName)
+	return new RegExp(`^${zone}-${escaped}-\\d{5}\\.jsonl(?:\\.zst)?$`, 'iu').test(fileName)
 }
 
 /** Resolves physical zone directories and catalog file paths under `root` for `release`. */
@@ -2728,13 +2727,11 @@ export async function* iterateReleaseInputs(params: {
 	readonly shardReader: ShardStoreInterface
 	readonly catalog: CatalogStoreInterface
 	readonly scratch: RecleanScratchIndex
-	readonly tallies: { scanned: number; tokensBefore: number }
 }): AsyncGenerator<LakeRawInput> {
 	for (const shard of params.shards) {
 		const shardFile = resolveContainedReleasePath(params.sourceDir, shard.path)
 		for await (const row of params.shardReader.read(shardFile)) {
-			params.tallies.scanned += 1
-			params.tallies.tokensBefore += row.tokens
+			params.scratch.tally(1, row.tokens)
 			const prev = params.scratch.lookup(row.record)
 			if (prev === undefined) {
 				throw new FoundryError(`Source shard record "${row.record}" missing from source catalog.`, {

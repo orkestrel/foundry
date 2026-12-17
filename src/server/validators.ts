@@ -179,6 +179,7 @@ export function isDriveClientInterface(value: unknown): value is DriveClientInte
 			isFunction(Reflect.get(value, 'mkdir')) &&
 			isFunction(Reflect.get(value, 'upload')) &&
 			isFunction(Reflect.get(value, 'list')) &&
-			isFunction(Reflect.get(value, 'read')),
+			isFunction(Reflect.get(value, 'read')) &&
+			isFunction(Reflect.get(value, 'digest')),
 	)
 }

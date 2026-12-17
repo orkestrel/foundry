@@ -10,12 +10,12 @@
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [`src/core/`](src/core)                  | Host-independent contracts, licence classification, context-safe PII scrubbing, hygiene/token scorers, lineage admission, and deterministic chunk assembly (`@orkestrel/foundry`).                                                   |
 | [`src/server/`](src/server)              | Node streaming archive/shard stores, 4-DB isolated SQLite catalogs (`CatalogStore`), cryptographic `SealGuard`, `LakePipeline`, `LakeRecleaner`, `LakeExporter`, `DrivePublisher`, and `GdriveClient` (`@orkestrel/foundry/server`). |
-| [`src/bin/`](src/bin)                    | Strict CLI runner (`FoundryCLI`) and adversarial self-verification suite (`FoundryVerifier`) behind the `foundry` executable (`dist/bin/main.js`).                                                                                   |
+| [`src/bin/`](src/bin)                    | Strict CLI runner (`FoundryCLI`) and independent self-verification suite (`FoundryVerifier`) behind the `foundry` executable (`dist/bin/main.js`).                                                                                   |
 | [`guides/foundry.md`](guides/foundry.md) | Full reference for core and server APIs, 4-DB zone isolation, 4-gate Drive publishing, and CLI flags.                                                                                                                                |
 
 ## CLI Quickstart
 
-Build the package and run the built-in adversarial verification suite:
+Build the package and run the built-in independent verification suite:
 
 ```powershell
 npm run build

@@ -55,39 +55,53 @@ export class TarByteQueue implements TarByteQueueInterface {
 	}
 
 	#drainInto(out: Buffer, count: number): Buffer {
-		const maxSteps = this.#chunks.length
 		let written = 0
-		for (let steps = 0; written < count && steps < maxSteps; steps += 1) {
-			const current = this.#chunks[0]
+		let dropCount = 0
+		let endOffset = this.#offset
+		for (let idx = 0; written < count && idx < this.#chunks.length; idx += 1) {
+			const current = this.#chunks[idx]
 			if (current === undefined) break
-			const avail = current.length - this.#offset
+			const chunkStart = idx === 0 ? this.#offset : 0
+			const avail = current.length - chunkStart
 			const takeNow = Math.min(avail, count - written)
-			current.copy(out, written, this.#offset, this.#offset + takeNow)
+			current.copy(out, written, chunkStart, chunkStart + takeNow)
 			written += takeNow
-			this.#offset += takeNow
-			this.#total -= takeNow
-			if (this.#offset >= current.length) {
-				this.#chunks.shift()
-				this.#offset = 0
+			if (chunkStart + takeNow >= current.length) {
+				dropCount += 1
+				endOffset = 0
+			} else {
+				endOffset = chunkStart + takeNow
 			}
+		}
+		this.#offset = endOffset
+		this.#total -= written
+		if (dropCount > 0) {
+			this.#chunks.splice(0, dropCount)
 		}
 		return out
 	}
 
 	#discard(count: number): boolean {
-		const maxSteps = this.#chunks.length
 		let remaining = count
-		for (let steps = 0; remaining > 0 && steps < maxSteps; steps += 1) {
-			const current = this.#chunks[0]
+		let dropCount = 0
+		let endOffset = this.#offset
+		for (let idx = 0; remaining > 0 && idx < this.#chunks.length; idx += 1) {
+			const current = this.#chunks[idx]
 			if (current === undefined) break
-			const step = Math.min(current.length - this.#offset, remaining)
-			this.#offset += step
-			this.#total -= step
+			const chunkStart = idx === 0 ? this.#offset : 0
+			const step = Math.min(current.length - chunkStart, remaining)
 			remaining -= step
-			if (this.#offset >= current.length) {
-				this.#chunks.shift()
-				this.#offset = 0
+			if (chunkStart + step >= current.length) {
+				dropCount += 1
+				endOffset = 0
+			} else {
+				endOffset = chunkStart + step
 			}
+		}
+		this.#offset = endOffset
+		this.#total -= count - remaining
+		if (dropCount > 0) {
+			this.#chunks.splice(0, dropCount)
 		}
 		return true
 	}

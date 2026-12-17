@@ -1,8 +1,12 @@
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, SealGuard } from '@src/server'
-import { buildRawLakeInputFixture, createServerScratchDir } from '../../../setupServer.js'
+import {
+	buildRawLakeInputFixture,
+	createServerScratchDir,
+	generateLedgerDriftStream,
+} from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -130,7 +134,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(res.counts.adapter).toBe(1)
 		expect(res.counts.stress).toBe(1)
 		expect(res.counts.seal).toBe(2)
-		expect(res.counts.quarantined).toBe(4)
+		expect(res.counts.quarantined).toBe(2)
 
 		const sovCatalog = new CatalogStore({
 			zone: 'sovereign',
@@ -326,5 +330,153 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(v2Res.counts.sovereign).toBe(80)
 		expect(v2Res.counts.quarantined).toBe(2)
 		expect(v2Res.sovereign?.shards.length ?? 0).toBeGreaterThanOrEqual(3)
+	})
+
+	it('isolates dedup per zone, shields dedup from rejected rows, quarantines bad file URLs or empty metadata, avoids adapter orphan shards, and preserves zones on ledger drift', async () => {
+		const tmp = createServerScratchDir('foundry-pipe-r4-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		const ledgerPath = join(tmp.path, 'looks.json')
+		writeFileSync(
+			sealedPath,
+			'Confidential benchmark phrase spanning over eight words here.',
+			'utf8',
+		)
+		writeFileSync(ledgerPath, '[]', 'utf8')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
+
+		const sharedProse =
+			'Deterministic experimental observation comparing matrix preconditioners across sparse linear systems cleanly.'
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const lakeRoot = join(tmp.path, 'lake')
+
+		const zoneIso = await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'adapter-first',
+					identifier: 'GPL-3.0-only',
+					evidence: 'COPYING',
+					payload: sharedProse,
+				}),
+				buildRawLakeInputFixture({
+					key: 'provenance-rejected',
+					sourceName: 'Google Patents Extract',
+					locator: 'https://patents.google.com/patent/US1',
+					payload:
+						'Clean text inside a hosted patent source that must not poison later clean rows.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'sovereign-second',
+					locator: 'https://example.org/sov-2',
+					payload: sharedProse,
+				}),
+				buildRawLakeInputFixture({
+					key: 'clean-after-rejected',
+					locator: 'https://example.org/sov-3',
+					payload:
+						'Clean text inside a hosted patent source that must not poison later clean rows.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'bad-file-url',
+					locator: 'file:///data/x%2Fy.csv',
+					payload: 'Sovereign row with invalid encoded slash file locator must quarantine.',
+				}),
+				{
+					...buildRawLakeInputFixture({
+						key: 'empty-domain',
+						payload: 'Sovereign row with empty domain must quarantine safely.',
+					}),
+					domain: '  ',
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'empty-language',
+						payload: 'Sovereign row with empty language must quarantine safely.',
+					}),
+					language: '',
+				},
+				buildRawLakeInputFixture({
+					key: '',
+					payload: 'Sovereign row with blank key must quarantine cleanly without throwing.',
+				}),
+			],
+			seal,
+			compress: false,
+			ledgers: [ledgerPath],
+		})
+		expect(zoneIso.counts.adapter).toBe(1)
+		expect(zoneIso.counts.sovereign).toBe(2)
+		expect(zoneIso.counts.duplicate).toBe(0)
+		expect(zoneIso.counts.quarantined).toBe(5)
+
+		const stressDb = new CatalogStore({
+			zone: 'stress',
+			path: join(lakeRoot, 'zone1-parser-stress', 'parser-stress.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => stressDb.close())
+		stressDb.open()
+		const qReasons = stressDb.quarantines(20).map((q) => q.reason)
+		expect(qReasons).toContain('invalid_file_locator')
+
+		const adapterShardsBefore = readdirSync(join(lakeRoot, 'zone2b-adapter', 'shards'))
+		const v2AdapterDup = await pipeline.ingest({
+			release: 'v2',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'adapter-first-dup-release',
+					identifier: 'GPL-3.0-only',
+					evidence: 'COPYING',
+					payload: sharedProse,
+				}),
+			],
+			seal,
+			compress: false,
+			ledgers: [ledgerPath],
+		})
+		expect(v2AdapterDup.counts.adapter).toBe(0)
+		expect(v2AdapterDup.counts.duplicate).toBe(1)
+		expect(readdirSync(join(lakeRoot, 'zone2b-adapter', 'shards'))).toStrictEqual(
+			adapterShardsBefore,
+		)
+
+		const driftRoot = join(tmp.path, 'drift-lake')
+		await expect(
+			pipeline.ingest({
+				release: 'v1',
+				root: driftRoot,
+				inputs: generateLedgerDriftStream(ledgerPath),
+				seal,
+				compress: false,
+				ledgers: [ledgerPath],
+			}),
+		).rejects.toThrow(/mutated during run|drifted/i)
+		expect(existsSync(join(driftRoot, 'zone2a-sovereign', 'v1'))).toBe(false)
+		expect(existsSync(join(driftRoot, 'zone2b-adapter', 'catalog', 'adapter-lake.sqlite'))).toBe(
+			false,
+		)
+		expect(existsSync(join(driftRoot, 'zone1-parser-stress', 'parser-stress.sqlite'))).toBe(false)
+
+		writeFileSync(ledgerPath, '[]', 'utf8')
+		const retryRes = await pipeline.ingest({
+			release: 'v1',
+			root: driftRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'd-sov-retry',
+					payload: 'Sovereign retry entry after restoring look ledger cleanly.',
+				}),
+			],
+			seal,
+			compress: false,
+			ledgers: [ledgerPath],
+		})
+		expect(retryRes.counts.sovereign).toBe(1)
 	})
 })

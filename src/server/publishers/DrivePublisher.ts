@@ -189,9 +189,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 		const sumEntries = new Map<string, string>()
 		const localSumsContent = this.#runGate('digest', 'DIGEST', () => readFileSync(sumsFile, 'utf8'))
-		const localAttrContent = this.#runGate('digest', 'DIGEST', () =>
-			readFileSync(attributionFile, 'utf8'),
-		)
 		for (const rawLine of localSumsContent.split(/\r?\n/u)) {
 			if (rawLine.trim().length === 0) continue
 			const match = /^([0-9a-f]{64})  (.+)$/u.exec(rawLine)
@@ -259,6 +256,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			readonly localPath: string
 			readonly name: string
 			readonly bytes: number
+			readonly digest: string
 		}> = []
 
 		try {
@@ -307,6 +305,12 @@ export class DrivePublisher implements DrivePublisherInterface {
 			try {
 				this.#runGate('digest', 'CATALOG', () => {
 					rawCheckDb.connect()
+					if (rawCheckDb.prepare('PRAGMA database_list').all().length !== 1) {
+						throw new FoundryError(`Refused attached databases on catalog "${catalogPath}".`, {
+							code: 'CATALOG',
+							context: { gate: 'seal' },
+						})
+					}
 					const appId = readSQLiteNumber(
 						rawCheckDb.prepare('PRAGMA application_id').get(),
 						'application_id',
@@ -359,7 +363,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 				streamSealScanFile(attributionFile, input.seal)
 			})
 
-			const shardTotals = { rows: 0, rawBytes: 0, compressedBytes: 0 }
 			for (const shard of manifest.shards) {
 				if (shard.zone !== 'sovereign') {
 					throw new FoundryError(
@@ -367,20 +370,16 @@ export class DrivePublisher implements DrivePublisherInterface {
 						{ code: 'SEAL', context: { gate: 'argument' } },
 					)
 				}
-				shardTotals.rows += shard.rows
-				shardTotals.rawBytes += shard.bytes.raw
-				shardTotals.compressedBytes += shard.bytes.compressed
 				const shardPath = this.#runGate('seal', 'PUBLISH', () =>
 					resolveContainedReleasePath(releaseDir, shard.path),
 				)
 				this.#runGate('seal', 'SEAL', () => {
 					input.seal.guard(shardPath)
 				})
-				const streamedShard = { rows: 0 }
+				const rowsBefore = seenIndex.rows
 				await this.#runAsyncGate('digest', 'ARCHIVE', async () => {
 					for await (const row of this.#shards.read(shardPath)) {
-						streamedShard.rows += 1
-						if (!seenIndex.claim(row.record)) {
+						if (!seenIndex.claim(row.record, row.tokens)) {
 							throw new FoundryError(
 								`Duplicate shard record "${row.record}" encountered across shards.`,
 								{ code: 'PUBLISH', context: { gate: 'digest' } },
@@ -430,6 +429,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 							row.key,
 							row.generator,
 							row.domain,
+							row.language,
 							row.evidence,
 							...(row.attribution === undefined ? [] : [row.attribution]),
 							...(catalogDoc.taxonomy.subdomain.length === 0
@@ -446,9 +446,10 @@ export class DrivePublisher implements DrivePublisherInterface {
 						}
 					}
 				})
-				if (streamedShard.rows !== shard.rows) {
+				const shardRowCount = seenIndex.rows - rowsBefore
+				if (shardRowCount !== shard.rows) {
 					throw new FoundryError(
-						`Shard "${shard.id}" row count (${String(streamedShard.rows)}) mismatches manifest declaration (${String(shard.rows)}).`,
+						`Shard "${shard.id}" row count (${String(shardRowCount)}) mismatches manifest declaration (${String(shard.rows)}).`,
 						{ code: 'PUBLISH', context: { gate: 'digest' } },
 					)
 				}
@@ -457,23 +458,30 @@ export class DrivePublisher implements DrivePublisherInterface {
 						localPath: shardPath,
 						name: basename(shardPath),
 						bytes: statSync(shardPath).size,
+						digest: shard.digest.compressed ?? shard.digest.raw,
 					}),
 				)
 			}
 
+			const declaredShardRows = manifest.shards.reduce((sum, s) => sum + s.rows, 0)
+			const declaredRawBytes = manifest.shards.reduce((sum, s) => sum + s.bytes.raw, 0)
+			const declaredCompressedBytes = manifest.shards.reduce(
+				(sum, s) => sum + s.bytes.compressed,
+				0,
+			)
 			if (
-				shardTotals.rows !== manifest.totals.rows ||
-				shardTotals.rawBytes !== manifest.totals.raw ||
-				shardTotals.compressedBytes !== manifest.totals.compressed
+				declaredShardRows !== manifest.totals.rows ||
+				declaredRawBytes !== manifest.totals.raw ||
+				declaredCompressedBytes !== manifest.totals.compressed
 			) {
 				throw new FoundryError('Manifest row/byte totals mismatch summed shard sizes.', {
 					code: 'PUBLISH',
 					context: { gate: 'digest' },
 				})
 			}
-			if (seenIndex.count !== stats.rows) {
+			if (seenIndex.rows !== stats.rows || seenIndex.tokens !== stats.tokens) {
 				throw new FoundryError(
-					`Shard row parity failed: scanned ${String(seenIndex.count)}, catalog expects ${String(stats.rows)}.`,
+					`Shard row parity failed: scanned ${String(seenIndex.rows)} (${String(seenIndex.tokens)} tokens), catalog expects ${String(stats.rows)} (${String(stats.tokens)} tokens).`,
 					{ code: 'PUBLISH', context: { gate: 'digest' } },
 				)
 			}
@@ -547,9 +555,11 @@ export class DrivePublisher implements DrivePublisherInterface {
 					{ code: 'PUBLISH', context: { gate: 'publish' } },
 				)
 			}
-			const expectedShardBytes = new Map(shardUploads.map((item) => [item.name, item.bytes]))
+			// Phase 1: Metadata validation from already-fetched remote listings.
+			const expectedShardInfo = new Map(shardUploads.map((item) => [item.name, item] as const))
 			for (const entry of existingShards) {
-				if (expectedShardBytes.get(entry.name) !== entry.bytes) {
+				const expectedShard = expectedShardInfo.get(entry.name)
+				if (expectedShard === undefined || expectedShard.bytes !== entry.bytes) {
 					throw new FoundryError(
 						`Resume aborted: existing remote shard "${entry.name}" size (${String(entry.bytes)}) mismatches local artifact.`,
 						{ code: 'PUBLISH', context: { gate: 'publish' } },
@@ -576,6 +586,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 					)
 				}
 			}
+			// Phase 2: Remote SHA256SUMS ledger verification before any per-file digest lookups.
 			const existingSums = existingRootEntryByName.get(sumsName)
 			if (existingSums === undefined || existingSums.bytes !== sumsBytes) {
 				throw new FoundryError(
@@ -592,15 +603,45 @@ export class DrivePublisher implements DrivePublisherInterface {
 					{ code: 'PUBLISH', context: { gate: 'publish' } },
 				)
 			}
+			// Phase 3: Cryptographic digest parity for existing remote shards, catalog, and attribution.
+			for (const entry of existingShards) {
+				const expectedShard = expectedShardInfo.get(entry.name)
+				if (expectedShard === undefined) {
+					throw new FoundryError(
+						`Resume aborted: existing remote shard "${entry.name}" is unexpected.`,
+						{ code: 'PUBLISH', context: { gate: 'publish' } },
+					)
+				}
+				const remoteShardDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+					this.#client.digest(entry.id),
+				)
+				if (remoteShardDigest !== expectedShard.digest) {
+					throw new FoundryError(
+						`Resume aborted: existing remote shard "${entry.name}" SHA-256 digest mismatches local artifact.`,
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
+					)
+				}
+			}
+			for (const entry of existingCatalog) {
+				const remoteCatalogDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+					this.#client.digest(entry.id),
+				)
+				if (remoteCatalogDigest !== manifest.catalog.digest) {
+					throw new FoundryError(
+						`Resume aborted: existing remote catalog "${entry.name}" SHA-256 digest mismatches local artifact.`,
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
+					)
+				}
+			}
 			const existingAttr = existingRootEntryByName.get(attributionName)
 			if (existingAttr !== undefined) {
-				const remoteAttrContent = await this.#runAsyncGate('publish', 'PUBLISH', () =>
-					this.#client.read(existingAttr.id),
+				const remoteAttrDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+					this.#client.digest(existingAttr.id),
 				)
-				if (remoteAttrContent !== localAttrContent) {
+				if (remoteAttrDigest !== actualAttrDigest) {
 					throw new FoundryError(
-						'Resume aborted: remote attribution.csv content mismatches local release artifacts.',
-						{ code: 'PUBLISH', context: { gate: 'publish' } },
+						'Resume aborted: remote attribution.csv SHA-256 digest mismatches local release artifacts.',
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
 					)
 				}
 			}
@@ -663,6 +704,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			})
 		}
 		if (
+			preManifestRoot.length !== 2 ||
 			preRootMap.get(sumsName) !== sumsBytes ||
 			preRootMap.get(attributionName) !== attributionBytes
 		) {

@@ -114,7 +114,7 @@ export const DEFAULT_FORBIDDEN_EXPORT_PATTERNS: readonly RegExp[] = Object.freez
 ])
 
 /** Lists non-content metadata property keys excluded during recursive sealed record text extraction. */
-export const SEAL_IGNORED_METADATA_KEYS: ReadonlySet<string> = new Set([
+export const SEAL_IGNORED_METADATA_KEYS: readonly string[] = Object.freeze([
 	'id',
 	'task_id',
 	'sha256',

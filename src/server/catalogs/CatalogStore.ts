@@ -33,6 +33,7 @@ import {
 	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
 	isFoundryZone,
+	normalizeUSGovEvidence,
 } from '@src/core'
 import {
 	DEFAULT_CATALOG_BATCH_LIMIT,
@@ -65,7 +66,7 @@ export class CatalogStore implements CatalogStoreInterface {
 	readonly #readonly: boolean
 	readonly #timeout: number
 	readonly #db: SQLiteDatabaseInterface
-	readonly #state: { open: boolean } = { open: false }
+	#open = false
 
 	/** Creates a zone-isolated SQLite catalog connection enforcing schema and trust isolation. */
 	constructor(options: CatalogStoreOptions) {
@@ -101,7 +102,7 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Opens the SQLite database, enforces strict zone/schema/application identity, and initializes DDL if writable. */
 	open(): void {
-		if (this.#state.open) return
+		if (this.#open) return
 		if (!this.#readonly && this.path !== ':memory:') {
 			const parent = dirname(this.path)
 			if (!existsSync(parent)) mkdirSync(parent, { recursive: true })
@@ -208,7 +209,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					}
 				}
 			}
-			this.#state.open = true
+			this.#open = true
 		} catch (error) {
 			this.#db.close()
 			throw error
@@ -217,9 +218,9 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Closes the underlying SQLite database connection safely. */
 	close(): void {
-		if (!this.#state.open) return
+		if (!this.#open) return
 		this.#db.close()
-		this.#state.open = false
+		this.#open = false
 	}
 
 	/** Truncates WAL frames, refreshes query statistics, and vacuums the SQLite catalog into a clean snapshot. */
@@ -306,6 +307,15 @@ export class CatalogStore implements CatalogStoreInterface {
 		return row === undefined ? undefined : rowToLakeDocument(row)
 	}
 
+	/** Checks whether a record with matching digest or content digest already exists in the catalog. */
+	has(id: Digest, content: Digest): boolean {
+		this.#ensureOpen()
+		const row = this.#db
+			.prepare('SELECT 1 AS present FROM records WHERE id = ? OR content_sha256 = ? LIMIT 1')
+			.get([id, content])
+		return row !== undefined
+	}
+
 	/** Queries cataloged documents matching typed axis filters within the open zone. */
 	query(filter: CatalogQuery): readonly LakeDocument[] {
 		this.#ensureOpen()
@@ -332,7 +342,6 @@ export class CatalogStore implements CatalogStoreInterface {
 	 */
 	insert(batch: CatalogInsertBatch): CatalogInsertResult {
 		this.#ensureWritable()
-		const counts = { inserted: 0, skipped: 0 }
 		const insertedIds = new Set<string>()
 		const findSource = this.#db.prepare('SELECT 1 AS hit FROM sources WHERE id = ?')
 		const insertSource = this.#db.prepare(
@@ -351,7 +360,7 @@ export class CatalogStore implements CatalogStoreInterface {
 			'INSERT OR REPLACE INTO record_token_counts (record, tokenizer, tokens, date) VALUES (?, ?, ?, ?)',
 		)
 
-		this.#db.transact(() => {
+		const summary = this.#db.transact(() => {
 			for (const src of batch.sources) {
 				if (findSource.get([src.id]) !== undefined) continue
 				insertSource.execute([
@@ -362,7 +371,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					src.date,
 					src.publisher,
 					src.licence,
-					src.evidence,
+					normalizeUSGovEvidence(src.licence, src.evidence),
 					src.attribution ?? null,
 					src.compilation ?? null,
 					src.verified ? 1 : 0,
@@ -389,7 +398,11 @@ export class CatalogStore implements CatalogStoreInterface {
 					shard.created,
 				])
 			}
-			for (const doc of batch.documents) {
+			let inserted = 0
+			let skipped = 0
+			for (let idx = 0; idx < batch.documents.length; idx += 1) {
+				const doc = batch.documents[idx]
+				if (doc === undefined) continue
 				if (doc.zone !== this.zone) {
 					throw new FoundryError(
 						`Refused cross-zone document "${doc.id}" (${doc.zone}) into "${this.zone}" catalog.`,
@@ -397,7 +410,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					)
 				}
 				if (findRecord.get([doc.id, doc.digests.content]) !== undefined) {
-					counts.skipped += 1
+					skipped += 1
 					continue
 				}
 				insertDoc.execute([
@@ -407,7 +420,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					doc.key,
 					doc.cluster,
 					doc.licence,
-					doc.evidence,
+					normalizeUSGovEvidence(doc.licence, doc.evidence),
 					doc.proof,
 					doc.attribution ?? null,
 					doc.zone,
@@ -458,15 +471,16 @@ export class CatalogStore implements CatalogStoreInterface {
 					doc.sample,
 				])
 				insertedIds.add(doc.id)
-				counts.inserted += 1
+				inserted += 1
 			}
 			for (const entry of batch.counts ?? []) {
 				if (!insertedIds.has(entry.record)) continue
 				insertTokenCount.execute([entry.record, entry.tokenizer, entry.tokens, entry.date])
 			}
+			return Object.freeze({ inserted, skipped })
 		})
 
-		return Object.freeze(counts)
+		return summary
 	}
 
 	/** Reads recorded quarantine failure events from the catalog up to `limit`. */
@@ -577,7 +591,7 @@ export class CatalogStore implements CatalogStoreInterface {
 	}
 
 	#ensureOpen(): void {
-		if (!this.#state.open) {
+		if (!this.#open) {
 			this.open()
 		}
 	}

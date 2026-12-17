@@ -1,11 +1,13 @@
 import type { Digest } from '@orkestrel/infer'
-import type { LakeLicenceProof } from '@src/core'
+import type { LakeLicenceProof, LakeReleaseManifest } from '@src/core'
 import type {
 	CatalogQuarantine,
+	LakeIngestResult,
 	LakeRecleanerInterface,
 	LakeRecleanerOptions,
 	LakeRecleanInput,
 	LakeRecleanResult,
+	RecleanScratchIndex,
 } from '../types.js'
 import {
 	defaultOption,
@@ -125,25 +127,134 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			path: sourceCatalogPath,
 			readonly: true,
 		})
-		const sourceState = { open: false }
 		const nowIso = new Date().toISOString()
-		const tallies = {
-			scanned: 0,
-			tokensBefore: 0,
-			piiChanges: 0,
-		}
 
 		try {
-			sourceCatalog.open()
-			sourceState.open = true
-			if (
-				computeFileDigestSync(sourceCatalogPath) !== sourceManifest.catalog.digest &&
-				sourceCatalog.stats().revoked === 0
-			) {
+			const ingestResult = await this.#runRecleanIngest(
+				sourceCatalog,
+				sourceCatalogPath,
+				sourceManifest,
+				sourcePaths.sovereignDir,
+				input,
+				scratch,
+				nowIso,
+			)
+
+			if (ingestResult.sovereign === undefined) {
 				throw new FoundryError(
-					`Source catalog SHA-256 mismatch for "${input.source}" with zero revocations.`,
-					{ code: 'DIGEST' },
+					`Reclean of release "${input.source}" produced zero surviving sovereign rows.`,
+					{ code: 'ARCHIVE' },
 				)
+			}
+
+			input.seal.ledgers(input.ledgers, beforeLedgers)
+
+			if (scratch.revoked > 0) {
+				const stressCatalog = new CatalogStore({
+					zone: 'stress',
+					path: targetPaths.stressCatalogPath,
+				})
+				try {
+					stressCatalog.open()
+					for (const revBatch of scratch.quarantines(this.#batch)) {
+						stressCatalog.quarantine(revBatch)
+					}
+					stressCatalog.compact()
+				} finally {
+					stressCatalog.close()
+				}
+			}
+
+			const targetCatalog = new CatalogStore({
+				zone: 'sovereign',
+				path: targetPaths.sovereignCatalogPath,
+				readonly: true,
+			})
+			try {
+				targetCatalog.open()
+				for (const doc of targetCatalog.iterate({})) {
+					scratch.compare({
+						id: doc.id,
+						content: doc.digests.content,
+						tables: doc.metrics.tables,
+						pii: doc.pii.replacements,
+					})
+				}
+			} finally {
+				targetCatalog.close()
+			}
+
+			const versionedManifest = ingestResult.sovereign
+			input.seal.ledgers(input.ledgers, beforeLedgers)
+			const comparison = scratch.summary()
+			const diff = buildLakeRecleanDiff({
+				scanned: scratch.scanned,
+				retained: comparison.retained,
+				promoted: comparison.promoted,
+				updated: comparison.updated,
+				quarantined: ingestResult.counts.quarantined,
+				sealDropped: ingestResult.counts.seal,
+				duplicateDropped: ingestResult.counts.duplicate,
+				revokedDropped: scratch.revoked,
+				piiChanges: comparison.changes.pii,
+				tableChanges: comparison.changes.tables,
+				tokensBefore: scratch.tokens,
+				tokensAfter: versionedManifest.totals.tokens,
+			})
+
+			return Object.freeze({
+				release: input.release,
+				manifest: versionedManifest,
+				diff,
+			})
+		} finally {
+			scratch.close()
+			rmSync(tmpDir, { recursive: true, force: true })
+		}
+	}
+
+	async #runRecleanIngest(
+		sourceCatalog: CatalogStore,
+		sourceCatalogPath: string,
+		sourceManifest: LakeReleaseManifest,
+		sourceSovereignDir: string,
+		input: LakeRecleanInput,
+		scratch: RecleanScratchIndex,
+		nowIso: string,
+	): Promise<LakeIngestResult> {
+		sourceCatalog.open()
+		try {
+			const stats = sourceCatalog.stats()
+			if (computeFileDigestSync(sourceCatalogPath) !== sourceManifest.catalog.digest) {
+				if (stats.revoked === 0) {
+					throw new FoundryError(
+						`Source catalog SHA-256 mismatch for "${input.source}" with zero revocations.`,
+						{ code: 'DIGEST' },
+					)
+				}
+				const meta = sourceCatalog.meta()
+				const storedShards = sourceCatalog.shards()
+				const shardsMatch =
+					storedShards.length === sourceManifest.shards.length &&
+					sourceManifest.shards.every((declared, idx) => {
+						const stored = storedShards[idx]
+						return (
+							stored !== undefined &&
+							stored.id === declared.id &&
+							(stored.digest.compressed ?? stored.digest.raw) ===
+								(declared.digest.compressed ?? declared.digest.raw)
+						)
+					})
+				if (
+					meta?.zone !== 'sovereign' ||
+					stats.rows !== sourceManifest.totals.rows ||
+					!shardsMatch
+				) {
+					throw new FoundryError(
+						`Revoked source catalog integrity mismatch for "${input.source}".`,
+						{ code: 'DIGEST' },
+					)
+				}
 			}
 			const batchBuffer: Array<{
 				readonly id: Digest
@@ -193,109 +304,24 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				scratch.quarantine(revocationBuffer.splice(0, revocationBuffer.length))
 			}
 
-			const ingestResult = await this.#pipeline.ingest({
+			return await this.#pipeline.ingest({
 				release: input.release,
 				root: input.root,
 				version: sourceManifest.version + 1,
 				inputs: iterateReleaseInputs({
 					shards: sourceManifest.shards,
-					sourceDir: sourcePaths.sovereignDir,
+					sourceDir: sourceSovereignDir,
 					shardReader: this.#shards,
 					catalog: sourceCatalog,
 					scratch,
-					tallies,
 				}),
 				seal: input.seal,
 				...(input.tokenizer === undefined ? {} : { tokenizer: input.tokenizer }),
 				...(input.compress === undefined ? {} : { compress: input.compress }),
 				...(input.ledgers === undefined ? {} : { ledgers: input.ledgers }),
 			})
-			sourceCatalog.close()
-			sourceState.open = false
-
-			if (ingestResult.sovereign === undefined) {
-				throw new FoundryError(
-					`Reclean of release "${input.source}" produced zero surviving sovereign rows.`,
-					{ code: 'ARCHIVE' },
-				)
-			}
-
-			if (scratch.revoked > 0) {
-				const stressCatalog = new CatalogStore({
-					zone: 'stress',
-					path: targetPaths.stressCatalogPath,
-				})
-				try {
-					stressCatalog.open()
-					for (const revBatch of scratch.quarantines(this.#batch)) {
-						stressCatalog.quarantine(revBatch)
-					}
-					stressCatalog.compact()
-				} finally {
-					stressCatalog.close()
-				}
-			}
-
-			const targetCatalog = new CatalogStore({
-				zone: 'sovereign',
-				path: targetPaths.sovereignCatalogPath,
-				readonly: true,
-			})
-			const compare = { retained: 0, updated: 0, promoted: 0, tableChanges: 0 }
-			try {
-				targetCatalog.open()
-				for (const doc of targetCatalog.iterate({})) {
-					const prev = scratch.lookup(doc.id)
-					if (prev === undefined || prev.revoked) {
-						compare.promoted += 1
-					} else {
-						scratch.mark(doc.id)
-						if (prev.content === doc.digests.content) {
-							compare.retained += 1
-						} else {
-							compare.updated += 1
-						}
-						if (prev.tables !== doc.metrics.tables) {
-							compare.tableChanges += 1
-						}
-					}
-					if (doc.pii.replacements > 0) {
-						tallies.piiChanges += doc.pii.replacements
-					}
-				}
-			} finally {
-				targetCatalog.close()
-			}
-
-			const versionedManifest = ingestResult.sovereign
-			input.seal.ledgers(input.ledgers, beforeLedgers)
-			const diff = buildLakeRecleanDiff({
-				scanned: tallies.scanned,
-				retained: compare.retained,
-				promoted: compare.promoted,
-				updated: compare.updated,
-				quarantined: ingestResult.counts.quarantined,
-				sealDropped: ingestResult.counts.seal,
-				duplicateDropped: ingestResult.counts.duplicate,
-				revokedDropped: scratch.revoked,
-				piiChanges: tallies.piiChanges,
-				tableChanges: compare.tableChanges,
-				tokensBefore: tallies.tokensBefore,
-				tokensAfter: versionedManifest.totals.tokens,
-			})
-
-			return Object.freeze({
-				release: input.release,
-				manifest: versionedManifest,
-				diff,
-			})
 		} finally {
-			if (sourceState.open) {
-				sourceCatalog.close()
-				sourceState.open = false
-			}
-			scratch.close()
-			rmSync(tmpDir, { recursive: true, force: true })
+			sourceCatalog.close()
 		}
 	}
 }

@@ -10,8 +10,8 @@ import {
 } from '../../../src/bin/constants.js'
 import { FoundryCLI } from '../../../src/bin/FoundryCLI.js'
 import {
-	createFakeDriveClient,
 	createServerScratchDir,
+	createStubDriveClient,
 	executeRawSQLite,
 	writeSyntheticZip,
 } from '../../setupServer.js'
@@ -65,7 +65,7 @@ describe('FoundryCLI', () => {
 		try {
 			const out: string[] = []
 			const diag: string[] = []
-			const drive = createFakeDriveClient()
+			const drive = createStubDriveClient()
 			const cli = new FoundryCLI({
 				cwd: scratch.path,
 				drive,
@@ -357,6 +357,103 @@ describe('FoundryCLI', () => {
 			reopenGuard.close()
 		} finally {
 			scratch.dispose()
+		}
+	})
+
+	it('rejects invalid UTF-8 bytes in direct .ndjson streams and isolates default ledgers to configured cwd', async () => {
+		const scratch = createServerScratchDir('foundry-cli-r4-')
+		const hostCwdScratch = createServerScratchDir('foundry-cli-hostcwd-')
+		const prevCwd = process.cwd()
+		try {
+			const out: string[] = []
+			const diag: string[] = []
+			const drive = createStubDriveClient()
+			const cli = new FoundryCLI({
+				cwd: scratch.path,
+				drive,
+				output: (line) => out.push(line),
+				diagnostic: (line) => diag.push(line),
+			})
+
+			const sealedFile = join(scratch.path, 'sealed.txt')
+			writeFileSync(
+				sealedFile,
+				'Sealed benchmark passage spanning at least eight words total cleanly.',
+				'utf8',
+			)
+			expect(
+				await cli.execute([
+					'seal',
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--sealed',
+					'sealed.txt',
+				]),
+			).toBe(FOUNDRY_EXIT_CLEAN)
+
+			const badUtf8Ndjson = join(scratch.path, 'corrupt.ndjson')
+			writeFileSync(badUtf8Ndjson, Buffer.from([0x7b, 0x22, 0xff, 0xfe, 0x7d, 0x0a]))
+			const badUtf8Exit = await cli.execute([
+				'ingest',
+				'--root',
+				'lake',
+				'--release',
+				'v-bad-utf8',
+				'--database',
+				'seal/seal.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--inputs',
+				'corrupt.ndjson',
+			])
+			expect(badUtf8Exit).toBe(FOUNDRY_EXIT_REFUSAL)
+
+			mkdirSync(join(hostCwdScratch.path, 'tmp', 'foundry'), { recursive: true })
+			writeFileSync(
+				join(hostCwdScratch.path, 'tmp', 'foundry', 'looks.json'),
+				'{malformed host ledger',
+				'utf8',
+			)
+			const validNdjson = join(scratch.path, 'valid.ndjson')
+			writeFileSync(
+				validNdjson,
+				`${JSON.stringify({
+					key: 'iso-cwd-1',
+					source: { name: 'iso-src', locator: 'local://iso-1', date: '2026-12-16' },
+					format: 'text',
+					origin: 'human',
+					licence: {
+						identifier: 'CC0-1.0',
+						evidence: 'Public domain notice',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: 'Independent technical paragraph verified under isolated cwd ledgers.',
+				})}\n`,
+				'utf8',
+			)
+			process.chdir(hostCwdScratch.path)
+			const isolatedExit = await cli.execute([
+				'ingest',
+				'--root',
+				'lake',
+				'--release',
+				'v-iso',
+				'--database',
+				'seal/seal.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--inputs',
+				'valid.ndjson',
+				'--json',
+			])
+			expect(isolatedExit).toBe(FOUNDRY_EXIT_CLEAN)
+		} finally {
+			process.chdir(prevCwd)
+			scratch.dispose()
+			hostCwdScratch.dispose()
 		}
 	})
 })

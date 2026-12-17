@@ -132,5 +132,5 @@ export const FOUNDRY_USAGE_LINES: readonly string[] = Object.freeze([
 	'  audit     Verify manifest checksums, catalog stats, and seal index parity',
 	'  export    Sample a deterministic seeded kiln JSONL slice from sovereign-lake.sqlite',
 	'  publish   Run the 4-gate zero-leak check and mirror a sovereign release to Drive (--timeout, --resume)',
-	'  verify    Execute adversarial self-checks over SQLite, seals, PII, and release gates',
+	'  verify    Execute independent self-checks over SQLite, seals, PII, and release gates',
 ])

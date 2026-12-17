@@ -74,37 +74,42 @@ export class InterpretScorer implements FoundryScorerInterface {
 		}
 		const { numbers, declarations } = scanned.value
 		const declSpans = new Set(declarations.map((d) => `${d.reading.start}:${d.reading.end}`))
-		const counts = { foreign: 0, expected: 0, unexplained: 0, eligible: 0, bound: 0 }
-		for (const reading of numbers) {
+		let foreign = 0
+		let expected = 0
+		let unexplained = 0
+		let eligible = 0
+		let bound = 0
+		for (let idx = 0; idx < numbers.length; idx += 1) {
+			const reading = numbers[idx]
+			if (reading === undefined) continue
 			if (reading.foreign !== undefined) {
-				counts.foreign += 1
+				foreign += 1
 				continue
 			}
 			if (reading.unreadable !== undefined) {
 				if (FOUNDRY_INTERPRET_EXPECTED_UNREADABLE.includes(reading.unreadable)) {
-					counts.expected += 1
+					expected += 1
 				} else {
-					counts.unexplained += 1
+					unexplained += 1
 				}
 				continue
 			}
 			if (isFiniteNumber(reading.value)) {
-				counts.eligible += 1
+				eligible += 1
 				if (declSpans.has(`${reading.start}:${reading.end}`)) {
-					counts.bound += 1
+					bound += 1
 				}
 			}
 		}
-		const coverage = counts.eligible === 0 ? 0 : counts.bound / counts.eligible
-		const high =
-			counts.eligible > 0 && coverage >= this.#coverage && counts.unexplained === 0 ? 1 : 0
+		const coverage = eligible === 0 ? 0 : bound / eligible
+		const high = eligible > 0 && coverage >= this.#coverage && unexplained === 0 ? 1 : 0
 		const metrics: Readonly<Record<string, number>> = Object.freeze({
-			'interpret.numbers': counts.eligible,
+			'interpret.numbers': eligible,
 			'interpret.declarations': declarations.length,
 			'interpret.coverage': coverage,
-			'interpret.expected': counts.expected,
-			'interpret.unexplained': counts.unexplained,
-			'interpret.foreign': counts.foreign,
+			'interpret.expected': expected,
+			'interpret.unexplained': unexplained,
+			'interpret.foreign': foreign,
 			'interpret.refused': 0,
 			'interpret.high': high,
 		})

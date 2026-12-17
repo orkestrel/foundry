@@ -1,3 +1,4 @@
+import type { Digest } from '@orkestrel/infer'
 import type { DriveRemoteEntry } from '@src/server'
 import type {
 	FoundryCLIInterface,
@@ -10,6 +11,7 @@ import type {
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { computeFileDigestSync, resolveContainedReleasePath } from '@src/server'
 import { FoundryCLI } from './FoundryCLI.js'
 import { FoundryVerifier } from './FoundryVerifier.js'
 
@@ -18,7 +20,7 @@ export function createFoundryCLI(options?: FoundryCLIOptions): FoundryCLIInterfa
 	return new FoundryCLI(options)
 }
 
-/** Creates an adversarial verification suite implementing `FoundryVerifierInterface`. */
+/** Creates an independent verification suite implementing `FoundryVerifierInterface`. */
 export function createFoundryVerifier(options?: FoundryVerifierOptions): FoundryVerifierInterface {
 	return new FoundryVerifier(options)
 }
@@ -38,17 +40,22 @@ export function createLocalDriveClient(rootDir: string): LocalDriveClientInterfa
 			return new Map(folders)
 		},
 		async mkdir(folderPath: string): Promise<string> {
-			const cleanSegments = folderPath
-				.replaceAll('\\', '/')
-				.split('/')
-				.filter((seg) => seg.length > 0)
-			if (cleanSegments.length === 0 || cleanSegments.some((seg) => seg === '.' || seg === '..')) {
+			if (!isFoundryNonEmptyText(folderPath)) {
 				throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
 					code: 'PUBLISH',
 				})
 			}
+			const cleanSegments = folderPath
+				.replaceAll('\\', '/')
+				.split('/')
+				.filter((seg) => seg.length > 0)
 			const relPath = cleanSegments.join('/')
-			const targetDir = resolve(base, ...cleanSegments)
+			if (cleanSegments.some((seg) => seg === '.' || seg === '..' || seg.includes(':'))) {
+				throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			const targetDir = resolveContainedReleasePath(base, relPath)
 			mkdirSync(targetDir, { recursive: true })
 			folders.set(folderPath, relPath)
 			return relPath
@@ -58,13 +65,15 @@ export function createLocalDriveClient(rootDir: string): LocalDriveClientInterfa
 				!isFoundryNonEmptyText(name) ||
 				name.includes('/') ||
 				name.includes('\\') ||
-				name === '..'
+				name === '.' ||
+				name === '..' ||
+				name.includes(':')
 			) {
 				throw new FoundryError(`Invalid upload artifact name "${name}".`, { code: 'PUBLISH' })
 			}
-			const targetDir = resolve(base, ...folderId.split('/'))
+			const targetDir = resolveContainedReleasePath(base, folderId)
 			mkdirSync(targetDir, { recursive: true })
-			const targetFile = join(targetDir, name)
+			const targetFile = resolveContainedReleasePath(targetDir, name)
 			cpSync(resolve(localPath), targetFile, { force: true })
 			const bytes = statSync(targetFile).size
 			const id = `${folderId}/${name}`
@@ -72,7 +81,7 @@ export function createLocalDriveClient(rootDir: string): LocalDriveClientInterfa
 			return Object.freeze({ id, name, bytes })
 		},
 		async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
-			const targetDir = resolve(base, ...folderId.split('/'))
+			const targetDir = resolveContainedReleasePath(base, folderId)
 			if (!existsSync(targetDir)) return Object.freeze([])
 			const entries = readdirSync(targetDir, { withFileTypes: true })
 				.filter((entry) => entry.isFile())
@@ -88,11 +97,18 @@ export function createLocalDriveClient(rootDir: string): LocalDriveClientInterfa
 			return Object.freeze(entries)
 		},
 		async read(fileId: string): Promise<string> {
-			const targetFile = resolve(base, ...fileId.split('/'))
+			const targetFile = resolveContainedReleasePath(base, fileId)
 			if (!existsSync(targetFile)) {
 				throw new FoundryError(`Missing mirrored Drive file "${fileId}".`, { code: 'PUBLISH' })
 			}
 			return readFileSync(targetFile, 'utf8')
+		},
+		async digest(fileId: string): Promise<Digest> {
+			const targetFile = resolveContainedReleasePath(base, fileId)
+			if (!existsSync(targetFile)) {
+				throw new FoundryError(`Missing mirrored Drive file "${fileId}".`, { code: 'PUBLISH' })
+			}
+			return computeFileDigestSync(targetFile)
 		},
 	}
 }

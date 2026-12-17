@@ -1,15 +1,18 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseCSV } from '@orkestrel/csv'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
 import {
+	ArchiveReader,
 	assembleChunkRecords,
 	attachSpoolEntryLocation,
 	buildCatalogQuerySQL,
 	buildEmptySealBloom,
 	buildExportProjectionSQL,
+	buildFoundryIntake,
 	buildZoneCatalogDDL,
 	collectSealedFileTexts,
 	computeFileDigestSync,
@@ -17,6 +20,7 @@ import {
 	deriveSealBloomSeeds,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
+	extractRawInputContent,
 	extractSealedRecordStrings,
 	extractSealEntityCandidates,
 	iterateSpoolBatches,
@@ -32,6 +36,7 @@ import {
 } from '@src/server'
 import {
 	buildRawLakeInputFixture,
+	buildTarFrame,
 	collectAsyncItems,
 	createServerScratchDir,
 	verifySymlinkContainmentIfSupported,
@@ -342,5 +347,78 @@ describe('server helper utilities', () => {
 			'utf8',
 		)
 		expect(() => streamSealScanFile(splitFile, seal)).toThrow(/Sealed exclusion matched/i)
+	})
+
+	it('rejects malformed raw CSV/TSV rows, escapes delimiters, refuses deep pretty JSON, rejects truncated TARs, and matches release shards case-insensitively', async () => {
+		const tmp = createServerScratchDir('foundry-hlp-r4-')
+		disposers.push(() => tmp.dispose())
+
+		const intake = buildFoundryIntake()
+		const escapedCsv = await extractRawInputContent(
+			{
+				...buildRawLakeInputFixture({
+					key: 'csv-escape',
+					payload: 'name,note\nalpha,"x|y"\ngamma,"line1\nline2"',
+				}),
+				format: 'csv',
+				canonical: false,
+			},
+			intake,
+		)
+		expect(escapedCsv.ok).toBe(true)
+		if (!escapedCsv.ok) {
+			throw new Error('Expected extracted CSV payload.')
+		}
+		expect(escapedCsv.text).toContain('x\\|y')
+		expect(escapedCsv.text).toContain('line1 line2')
+
+		const raggedCsv = await extractRawInputContent(
+			{
+				...buildRawLakeInputFixture({
+					key: 'csv-ragged',
+					payload: 'name,note\nalpha,ok\nbeta,1,2\n',
+				}),
+				format: 'csv',
+				canonical: false,
+			},
+			intake,
+		)
+		expect(raggedCsv).toMatchObject({ ok: false, reason: 'csv_malformed_rows' })
+
+		const raggedTsv = await extractRawInputContent(
+			{
+				...buildRawLakeInputFixture({
+					key: 'tsv-ragged',
+					payload: 'col1\tcol2\na\tb\nc\td\te\n',
+				}),
+				format: 'tsv',
+				canonical: false,
+			},
+			intake,
+		)
+		expect(raggedTsv).toMatchObject({ ok: false, reason: 'csv_malformed_rows' })
+
+		const deepPretty = Array.from({ length: 35 }).reduce<Record<string, unknown>>(
+			(acc) => ({ nested: acc }),
+			{ text: 'secret leaf' },
+		)
+		const prettyJsonPath = join(tmp.path, 'deep-pretty.json')
+		writeFileSync(prettyJsonPath, JSON.stringify(deepPretty, undefined, '\t'), 'utf8')
+		expect(() => collectSealedFileTexts(prettyJsonPath)).toThrow(/exceeded maximum depth/i)
+
+		const tarFrame = buildTarFrame('docs/a.txt', Buffer.from('abc', 'utf8'), '0', false)
+		const truncatedPadTar = join(tmp.path, 'trunc-pad.tar.gz')
+		writeFileSync(truncatedPadTar, gzipSync(tarFrame.subarray(0, 700)))
+		await expect(collectAsyncItems(new ArchiveReader().extract(truncatedPadTar))).rejects.toThrow(
+			/Truncated TAR/i,
+		)
+
+		const trailingHeaderTar = join(tmp.path, 'trunc-hdr.tar.gz')
+		writeFileSync(trailingHeaderTar, gzipSync(Buffer.concat([tarFrame, Buffer.alloc(128, 0x41)])))
+		await expect(collectAsyncItems(new ArchiveReader().extract(trailingHeaderTar))).rejects.toThrow(
+			/Truncated TAR/i,
+		)
+
+		expect(matchesZoneReleaseShardName('adapter-V1-00000.jsonl.zst', 'adapter', 'v1')).toBe(true)
 	})
 })

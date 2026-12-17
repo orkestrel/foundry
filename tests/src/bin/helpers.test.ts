@@ -3,8 +3,18 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { FoundryError } from '@src/core'
-import { FOUNDRY_EXIT_REFUSAL, FOUNDRY_EXIT_USAGE } from '../../../src/bin/constants.js'
-import { UsageError } from '../../../src/bin/errors.js'
+import {
+	FOUNDRY_CLI_VERBS,
+	FOUNDRY_COMMAND_OPTIONS,
+	FOUNDRY_EXECUTABLE_NAME,
+	FOUNDRY_EXIT_CLEAN,
+	FOUNDRY_EXIT_REFUSAL,
+	FOUNDRY_EXIT_USAGE,
+	FOUNDRY_USAGE_ERROR_BRAND,
+	FOUNDRY_USAGE_LINES,
+	FOUNDRY_VERB_OPTIONS,
+} from '../../../src/bin/constants.js'
+import { isUsageError, UsageError } from '../../../src/bin/errors.js'
 import { createLocalDriveClient } from '../../../src/bin/factories.js'
 import {
 	collectSealedInputFiles,
@@ -23,6 +33,7 @@ import {
 	validateOptionalStringFlag,
 	validateReleaseFlag,
 	validateRepeatedStringFlag,
+	verifyIsolationCheck,
 } from '../../../src/bin/helpers.js'
 import {
 	createServerScratchDir,
@@ -287,5 +298,81 @@ describe('CLI and verifier helpers', () => {
 
 	it('exports audit helper signature without tampering regressions', () => {
 		expect(typeof runFoundryAudit).toBe('function')
+	})
+
+	it('defines closed CLI verb and option constants and brands UsageError cleanly', () => {
+		expect(FOUNDRY_EXECUTABLE_NAME).toBe('foundry')
+		expect(FOUNDRY_EXIT_CLEAN).toBe(0)
+		expect(FOUNDRY_EXIT_REFUSAL).toBe(1)
+		expect(FOUNDRY_EXIT_USAGE).toBe(2)
+		expect(typeof FOUNDRY_USAGE_ERROR_BRAND).toBe('symbol')
+		expect(FOUNDRY_CLI_VERBS).toStrictEqual([
+			'seal',
+			'ingest',
+			'reclean',
+			'audit',
+			'export',
+			'publish',
+			'verify',
+		])
+		expect(Object.isFrozen(FOUNDRY_COMMAND_OPTIONS)).toBe(true)
+		expect(Object.isFrozen(FOUNDRY_VERB_OPTIONS)).toBe(true)
+		expect(Object.isFrozen(FOUNDRY_USAGE_LINES)).toBe(true)
+		expect(FOUNDRY_COMMAND_OPTIONS.inputs).toStrictEqual({ type: 'string', multiple: true })
+		expect(FOUNDRY_COMMAND_OPTIONS.sealed).toStrictEqual({ type: 'string', multiple: true })
+		expect(FOUNDRY_COMMAND_OPTIONS.ledger).toStrictEqual({ type: 'string', multiple: true })
+		expect(FOUNDRY_COMMAND_OPTIONS.tickers).toStrictEqual({ type: 'string', multiple: true })
+		expect(FOUNDRY_USAGE_LINES[0]).toBe('Usage: foundry <verb> [options]')
+		expect(Object.keys(FOUNDRY_VERB_OPTIONS)).toStrictEqual([...FOUNDRY_CLI_VERBS])
+
+		const error = new UsageError('Unknown subcommand.')
+		expect(error).toBeInstanceOf(Error)
+		expect(error.name).toBe('UsageError')
+		expect(error.message).toBe('Unknown subcommand.')
+		expect(Reflect.get(error, FOUNDRY_USAGE_ERROR_BRAND)).toBe(error)
+		expect(isUsageError(error)).toBe(true)
+		expect(isUsageError(new Error('plain'))).toBe(false)
+		expect(isUsageError({ name: 'UsageError', message: 'stub' })).toBe(false)
+		expect(isUsageError(null)).toBe(false)
+		expect(isUsageError('usage')).toBe(false)
+	})
+
+	it('enforces local Drive traversal refusals across every method and runs verifyIsolationCheck cleanly', async () => {
+		const scratch = createServerScratchDir('foundry-bin-sec-')
+		try {
+			const client = createLocalDriveClient(join(scratch.path, 'mirror'))
+			const safeFile = join(scratch.path, 'safe.txt')
+			writeFileSync(safeFile, 'ok', 'utf8')
+			const validFolder = await client.mkdir('foundry/v1/sovereign/v1')
+
+			for (const badPath of ['../escape', 'C:\\abs\\path', 'sub/../up', '.']) {
+				await expect(client.mkdir(badPath)).rejects.toThrow(
+					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+				)
+				await expect(client.list(badPath)).rejects.toThrow(
+					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+				)
+				await expect(client.read(badPath)).rejects.toThrow(
+					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+				)
+				await expect(client.digest(badPath)).rejects.toThrow(
+					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+				)
+			}
+			await expect(client.upload(safeFile, validFolder, '../escape.txt')).rejects.toThrow(
+				/Invalid upload artifact name|Refused unsafe relative|Invalid local Drive mirror/i,
+			)
+			await expect(client.upload(safeFile, '../escape', 'ok.txt')).rejects.toThrow(
+				/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
+			)
+
+			const uploaded = await client.upload(safeFile, validFolder, 'safe.txt')
+			expect(await client.digest(uploaded.id)).toHaveLength(64)
+
+			const isolationSummary = verifyIsolationCheck(join(scratch.path, 'iso-verify'), true)
+			expect(isolationSummary).toContain('MIT attribution & US-Gov-PD statute checks')
+		} finally {
+			scratch.dispose()
+		}
 	})
 })

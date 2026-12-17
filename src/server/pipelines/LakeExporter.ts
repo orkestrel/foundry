@@ -250,9 +250,26 @@ export class LakeExporter implements LakeExporterInterface {
 					rawDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
 					'cnt',
 				)
-				if (quarantineCount !== 0) {
+				const tombstoneCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM tombstones').get(),
+					'cnt',
+				)
+				const sourceCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources').get(),
+					'cnt',
+				)
+				const invalidSourceCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources WHERE verified != 1').get(),
+					'cnt',
+				)
+				if (
+					quarantineCount !== 0 ||
+					tombstoneCount !== 0 ||
+					sourceCount === 0 ||
+					invalidSourceCount !== 0
+				) {
 					throw new FoundryError(
-						`Refusing export from catalog carrying ${String(quarantineCount)} quarantine events.`,
+						`Refusing export from catalog failing quarantine (${String(quarantineCount)}), tombstone (${String(tombstoneCount)}), or source verification checks.`,
 						{ code: 'SEAL' },
 					)
 				}

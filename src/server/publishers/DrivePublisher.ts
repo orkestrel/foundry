@@ -134,10 +134,15 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const normalizedPrefix = (input.prefix ?? DEFAULT_DRIVE_RELEASE_PREFIX).replace(/\/+$/u, '')
 		if (
 			!isSafeRelativeManifestPath(normalizedPrefix) ||
-			normalizedPrefix.split('/').some((segment) => segment.startsWith('-'))
+			normalizedPrefix
+				.split('/')
+				.some(
+					(segment) =>
+						segment.startsWith('-') || segment.trim() !== segment || segment.includes(':'),
+				)
 		) {
 			throw new FoundryError(
-				`Invalid Drive release prefix "${String(input.prefix)}": must be a safe relative path without leading-hyphen segments.`,
+				`Invalid Drive release prefix "${String(input.prefix)}": must be a safe relative path without control characters, colons, or leading-hyphen segments.`,
 				{ code: 'ARGUMENT', context: { gate: 'argument' } },
 			)
 		}

@@ -70,7 +70,13 @@ export function isFoundryDateString(value: unknown): value is string {
 
 /** Checks whether a value is a safe relative manifest path without traversal segments, leading slashes, backslashes, or drive letters. */
 export function isSafeRelativeManifestPath(value: unknown): value is string {
-	if (!isString(value) || value.length === 0 || value.includes('\0')) return false
+	if (
+		!isString(value) ||
+		value.length === 0 ||
+		[...value].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
+	) {
+		return false
+	}
 	if (value.startsWith('/') || value.includes('\\') || /[A-Za-z]:/u.test(value)) return false
 	return value
 		.split('/')

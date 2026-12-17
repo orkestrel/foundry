@@ -19,7 +19,7 @@ import {
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
-import { createReadStream, statSync } from 'node:fs'
+import { createReadStream, lstatSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -33,6 +33,7 @@ import {
 	DEFAULT_TAR_METADATA_BYTES,
 	TAR_BLOCK_BYTES,
 } from '../constants.js'
+import { assertNoSymlinkPath } from '../helpers.js'
 import { parsePAXHeaderRecords, parseTarHeaderBlock } from '../parsers.js'
 import {
 	isArchiveLimitCount,
@@ -157,14 +158,21 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 			})
 		}
 		this.#started = true
-		const statOutcome = attempt(() => statSync(this.#path).size)
-		if (!statOutcome.success) {
+		const symOutcome = attempt(() => assertNoSymlinkPath(this.#path))
+		if (!symOutcome.success) {
+			throw new FoundryError(`Refused symlinked tar archive path "${this.#path}".`, {
+				code: 'ARCHIVE',
+				cause: symOutcome.error,
+			})
+		}
+		const statOutcome = attempt(() => lstatSync(this.#path))
+		if (!statOutcome.success || statOutcome.value.isSymbolicLink() || !statOutcome.value.isFile()) {
 			throw new FoundryError(
-				`Failed opening tar archive "${this.#path}": ${statOutcome.error instanceof Error ? statOutcome.error.message : String(statOutcome.error)}`,
-				{ code: 'ARCHIVE', cause: statOutcome.error },
+				`Failed opening tar archive "${this.#path}": ${!statOutcome.success && statOutcome.error instanceof Error ? statOutcome.error.message : 'missing or non-regular file'}`,
+				{ code: 'ARCHIVE', ...(statOutcome.success ? {} : { cause: statOutcome.error }) },
 			)
 		}
-		const compressedSize = statOutcome.value
+		const compressedSize = statOutcome.value.size
 		const ioChunk = Math.max(1024, chunkSize)
 		const readStream = createReadStream(this.#path, { highWaterMark: ioChunk })
 		const gunzip = createGunzip({ chunkSize: ioChunk })

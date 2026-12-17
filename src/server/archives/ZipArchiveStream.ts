@@ -30,7 +30,7 @@ import {
 	DEFAULT_ARCHIVE_STREAM_CHUNK,
 	ZIP_LOCAL_SIGNATURE,
 } from '../constants.js'
-import { readZipCentralDirectory } from '../helpers.js'
+import { assertNoSymlinkPath, readZipCentralDirectory } from '../helpers.js'
 import { isArchiveLimitCount, isArchiveRatioLimit } from '../validators.js'
 
 /**
@@ -213,6 +213,13 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 	}
 
 	#openArchive(): { readonly fd: number; readonly size: number } {
+		const symOutcome = attempt(() => assertNoSymlinkPath(this.#path))
+		if (!symOutcome.success) {
+			throw new FoundryError(`Refused symlinked ZIP archive path "${this.#path}".`, {
+				code: 'ARCHIVE',
+				cause: symOutcome.error,
+			})
+		}
 		const fdOutcome = attempt(() => openSync(this.#path, 'r'))
 		if (!fdOutcome.success) {
 			throw new FoundryError(

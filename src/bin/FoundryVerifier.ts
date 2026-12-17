@@ -13,7 +13,6 @@ import {
 	isNonEmptyString,
 	isRecord,
 	optionalOption,
-	parseJSON,
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
@@ -39,6 +38,7 @@ import {
 	FOUNDRY_APPLICATION_IDS,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
+	parseFoundryValue,
 	scrubFoundryPII,
 } from '@src/core'
 import {
@@ -535,7 +535,10 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			const tamperedRelease = join(tamperedRoot, 'zone2a-sovereign', 'v2')
 			mkdirSync(dirname(tamperedRelease), { recursive: true })
 			cpSync(join(root, 'zone2a-sovereign', 'v2'), tamperedRelease, { recursive: true })
-			const rawManifest = parseJSON(readFileSync(join(tamperedRelease, 'manifest.json'), 'utf8'))
+			const rawManifest = parseFoundryValue(
+				readFileSync(join(tamperedRelease, 'manifest.json'), 'utf8'),
+				isRecord,
+			)
 			if (
 				!isRecord(rawManifest) ||
 				!isArray(rawManifest.shards) ||

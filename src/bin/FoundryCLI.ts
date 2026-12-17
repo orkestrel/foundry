@@ -422,7 +422,14 @@ export class FoundryCLI implements FoundryCLIInterface {
 		const catalog = createCatalogStore({ zone: input.zone, path: catalogPath, readonly: true })
 		try {
 			catalog.open()
+			const stats = catalog.stats()
 			if (input.zone === 'sovereign') {
+				if (stats.revoked !== 0) {
+					throw new FoundryError(
+						`Refusing sovereign release catalog containing ${String(stats.revoked)} revoked records.`,
+						{ code: 'SEAL' },
+					)
+				}
 				const rawDB = createSQLiteDatabase({ path: catalogPath, readonly: true })
 				try {
 					rawDB.connect()
@@ -430,9 +437,26 @@ export class FoundryCLI implements FoundryCLIInterface {
 						rawDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
 						'cnt',
 					)
-					if (quarantineCount !== 0) {
+					const tombstoneCount = readSQLiteNumber(
+						rawDB.prepare('SELECT COUNT(*) AS cnt FROM tombstones').get(),
+						'cnt',
+					)
+					const sourceCount = readSQLiteNumber(
+						rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources').get(),
+						'cnt',
+					)
+					const invalidSourceCount = readSQLiteNumber(
+						rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources WHERE verified != 1').get(),
+						'cnt',
+					)
+					if (
+						quarantineCount !== 0 ||
+						tombstoneCount !== 0 ||
+						sourceCount === 0 ||
+						invalidSourceCount !== 0
+					) {
 						throw new FoundryError(
-							`Refusing sovereign release catalog carrying ${String(quarantineCount)} quarantine events.`,
+							`Refusing sovereign release catalog failing quarantine (${String(quarantineCount)}), tombstone (${String(tombstoneCount)}), or source verification checks.`,
 							{ code: 'SEAL' },
 						)
 					}
@@ -440,7 +464,6 @@ export class FoundryCLI implements FoundryCLIInterface {
 					attempt(() => rawDB.close())
 				}
 			}
-			const stats = catalog.stats()
 			if (stats.zone !== input.zone) {
 				throw new FoundryError(`Catalog zone "${stats.zone}" does not match "${input.zone}".`, {
 					code: 'CATALOG',

@@ -69,7 +69,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			folderPath.trim().length === 0 ||
 			folderPath.trim() !== folderPath ||
 			folderPath.includes('\\') ||
-			folderPath.includes('\0')
+			[...folderPath].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
 		) {
 			throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
 				code: 'PUBLISH',
@@ -87,7 +87,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 					seg === '.' ||
 					seg === '..' ||
 					seg.includes(':') ||
-					seg.includes('\0'),
+					[...seg].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127),
 			)
 		) {
 			throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
@@ -107,7 +107,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			!isString(localPath) ||
 			localPath.trim().length === 0 ||
 			localPath.trim() !== localPath ||
-			localPath.includes('\0')
+			[...localPath].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
 		) {
 			throw new FoundryError(`Invalid local upload file path "${localPath}".`, { code: 'PUBLISH' })
 		}
@@ -137,7 +137,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			name.includes('/') ||
 			name.includes('\\') ||
 			name.includes(':') ||
-			name.includes('\0') ||
+			[...name].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
 			name === '.' ||
 			name === '..'
 		) {

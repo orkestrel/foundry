@@ -10,7 +10,12 @@ import {
 	FOUNDRY_EXIT_USAGE,
 } from '../../../src/bin/constants.js'
 import { FoundryCLI } from '../../../src/bin/FoundryCLI.js'
-import { createStubDriveClient, executeRawSQLite, writeSyntheticZip } from '../../setupServer.js'
+import {
+	createStubDriveClient,
+	executeRawSQLite,
+	resignReleaseFixtures,
+	writeSyntheticZip,
+} from '../../setupServer.js'
 
 describe('FoundryCLI', () => {
 	it('refuses invalid constructor options through resolveOptions', () => {
@@ -457,6 +462,26 @@ describe('FoundryCLI', () => {
 			writeFileSync(attrFile, origAttr, 'utf8')
 			expect(await cli.execute(['audit', '--root', 'lake', '--release', 'v-iso'])).toBe(
 				FOUNDRY_EXIT_CLEAN,
+			)
+
+			// Stage 3 R15 regression: CLI audit refuses tombstones on sovereign zone
+			const isoCatalogPath = join(
+				scratch.path,
+				'lake',
+				'zone2a-sovereign',
+				'v-iso',
+				'catalog',
+				'sovereign-lake.sqlite',
+			)
+			const isoRelDir = join(scratch.path, 'lake', 'zone2a-sovereign', 'v-iso')
+			executeRawSQLite(
+				isoCatalogPath,
+				`INSERT INTO tombstones (record, revocation, evidence, date)
+				 SELECT id, 'defect', 'revoked in test', '2026-12-17' FROM records LIMIT 1;`,
+			)
+			resignReleaseFixtures(isoRelDir)
+			expect(await cli.execute(['audit', '--root', 'lake', '--release', 'v-iso'])).toBe(
+				FOUNDRY_EXIT_REFUSAL,
 			)
 		} finally {
 			process.chdir(prevCwd)

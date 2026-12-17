@@ -772,4 +772,98 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => dupGuard.build({ sealed: [dupJson], ledgers: [] })).toThrow(FoundryError)
 		expect(() => dupGuard.build({ sealed: [dupNdjson], ledgers: [] })).toThrow(FoundryError)
 	})
+
+	it('refuses symlinked ancestor directories on vault database, HMAC key, sealed inputs, and live vault swapping', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-r15-' })
+		disposers.push(() => tmp.destroy())
+
+		const realDir = join(tmp.path, 'real-dir')
+		const realInputDir = join(tmp.path, 'real-inputs')
+		mkdirSync(realDir, { recursive: true })
+		mkdirSync(realInputDir, { recursive: true })
+
+		const symVaultDir = join(tmp.path, 'sym-vault-dir')
+		symlinkSync(realDir, symVaultDir, SYMLINK_DIR_TYPE)
+
+		const sealedTextFile = join(realInputDir, 'sealed.txt')
+		writeFileSync(
+			sealedTextFile,
+			'Confidential proprietary quarterly covenant compliance record exceeding eight words.',
+			'utf8',
+		)
+		const symInputDir = join(tmp.path, 'sym-input-dir')
+		symlinkSync(realInputDir, symInputDir, SYMLINK_DIR_TYPE)
+
+		const symDbGuard = new SealGuard({
+			database: join(symVaultDir, 'seal.sqlite'),
+			key: join(tmp.path, 'direct-key.key'),
+			windows: [8],
+		})
+		disposers.push(() => symDbGuard.close())
+		expect(() => symDbGuard.build({ sealed: [sealedTextFile], ledgers: [] })).toThrow(
+			/Refused symlinked seal vault database path/i,
+		)
+		expect(() => symDbGuard.snapshot()).toThrow(/Refused symlinked seal vault database path/i)
+
+		const symKeyGuard = new SealGuard({
+			database: join(tmp.path, 'direct-db.sqlite'),
+			key: join(symVaultDir, 'seal.key'),
+			windows: [8],
+		})
+		disposers.push(() => symKeyGuard.close())
+		expect(() => symKeyGuard.build({ sealed: [sealedTextFile], ledgers: [] })).toThrow(
+			/Refused symlinked seal HMAC key path/i,
+		)
+
+		const symInputGuard = new SealGuard({
+			database: join(tmp.path, 'input-test.sqlite'),
+			key: join(tmp.path, 'input-test.key'),
+			windows: [8],
+		})
+		disposers.push(() => symInputGuard.close())
+		expect(() =>
+			symInputGuard.build({ sealed: [join(symInputDir, 'sealed.txt')], ledgers: [] }),
+		).toThrow(/Refused symlinked sealed input file/i)
+
+		// Live key ancestor replacement on warmed guard fails closed
+		const liveKeyParent = join(tmp.path, 'live-key-parent')
+		mkdirSync(liveKeyParent, { recursive: true })
+		const warmedDb = join(tmp.path, 'warm.sqlite')
+		const warmedKey = join(liveKeyParent, 'warm.key')
+		const warmedBuilder = new SealGuard({ database: warmedDb, key: warmedKey, windows: [8] })
+		disposers.push(() => warmedBuilder.close())
+		const builtSnap = warmedBuilder.build({ sealed: [sealedTextFile], ledgers: [] })
+
+		const directWarmed = new SealGuard({ database: warmedDb, key: warmedKey, windows: [8] })
+		disposers.push(() => directWarmed.close())
+		expect(directWarmed.snapshot().digest).toBe(builtSnap.digest)
+
+		const swapTarget = join(tmp.path, 'swapped-vault-dir')
+		mkdirSync(swapTarget, { recursive: true })
+		const aliasGuard = new SealGuard({
+			database: join(symVaultDir, 'alias.sqlite'),
+			key: warmedKey,
+			windows: [8],
+		})
+		disposers.push(() => aliasGuard.close())
+		expect(() => aliasGuard.scan('Any benign financial sentence.')).toThrow(
+			/Refused symlinked seal vault database path/i,
+		)
+		expect(() => aliasGuard.guard(join(realInputDir, 'benign.txt'))).toThrow(
+			/Refused symlinked seal vault database path/i,
+		)
+		expect(() => aliasGuard.ledgers([join(symVaultDir, 'looks.json')])).toThrow(
+			/Refused symlinked sealed look ledger/i,
+		)
+		expect(() => aliasGuard.digest).toThrow(/Refused symlinked seal vault database path/i)
+
+		// Replace liveKeyParent with a symlink on an actively warmed guard; #refreshIfVaultStale closes & refuses
+		rmSync(liveKeyParent, { recursive: true, force: true })
+		symlinkSync(swapTarget, liveKeyParent, SYMLINK_DIR_TYPE)
+		expect(() => directWarmed.snapshot()).toThrow(/Refused symlinked seal HMAC key path/i)
+		expect(() => directWarmed.scan('Any benign financial sentence.')).toThrow(
+			/Refused symlinked seal HMAC key path/i,
+		)
+		expect(() => directWarmed.digest).toThrow(/Refused symlinked seal HMAC key path/i)
+	})
 })

@@ -274,23 +274,35 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 		)
 
 		const docFolderClient = new GDriveClient({
-			async runner() {
-				return {
-					stdout: JSON.stringify([
-						{
-							id: 'doc-1',
-							name: 'sub',
-							mimeType: 'application/vnd.google-apps.document',
-							size: 10,
-						},
-					]),
-					stderr: '',
+			async runner(_cmd, args) {
+				if (args[1] === 'ls') {
+					return {
+						stdout: JSON.stringify([
+							{
+								id: 'doc-1',
+								name: 'sub',
+								mimeType: 'application/vnd.google-apps.document',
+								size: 10,
+							},
+						]),
+						stderr: '',
+					}
 				}
+				return { stdout: JSON.stringify({ id: 'fld-new' }), stderr: '' }
 			},
 		})
 		await expect(docFolderClient.mkdir('sub')).rejects.toThrow(
-			/Failed to parse created Drive folder id/i,
+			/Refused non-folder Google Workspace entry/i,
 		)
+		await expect(docFolderClient.mkdir(`foundry/bad${String.fromCharCode(7)}dir`)).rejects.toThrow(
+			/Invalid remote Drive folder path/i,
+		)
+		await expect(docFolderClient.mkdir('foundry/bad\ndir')).rejects.toThrow(
+			/Invalid remote Drive folder path/i,
+		)
+		await expect(
+			docFolderClient.mkdir(`foundry/bad${String.fromCharCode(127)}dir`),
+		).rejects.toThrow(/Invalid remote Drive folder path/i)
 
 		const missingNameUploadClient = new GDriveClient({
 			async runner() {

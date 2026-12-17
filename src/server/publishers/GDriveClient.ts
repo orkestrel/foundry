@@ -65,7 +65,7 @@ export class GDriveClient implements DriveClientInterface {
 			path.trim().length === 0 ||
 			path.trim() !== path ||
 			path.includes('\\') ||
-			path.includes('\0')
+			[...path].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
 		) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
 		}
@@ -81,7 +81,7 @@ export class GDriveClient implements DriveClientInterface {
 					seg.startsWith('-') ||
 					seg.includes(':') ||
 					seg.includes('\\') ||
-					seg.includes('\0'),
+					[...seg].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127),
 			)
 		) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
@@ -96,7 +96,7 @@ export class GDriveClient implements DriveClientInterface {
 			!isString(localPath) ||
 			localPath.trim().length === 0 ||
 			localPath.trim() !== localPath ||
-			localPath.includes('\0')
+			[...localPath].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
 		) {
 			throw new FoundryError(`Invalid local upload file path "${localPath}".`, { code: 'PUBLISH' })
 		}
@@ -378,6 +378,11 @@ export class GDriveClient implements DriveClientInterface {
 					})
 				}
 				matches.push(this.#requireSafeDriveId(entry['id'], 'folder'))
+			} else if (entry['mimeType'].startsWith('application/vnd.google-apps.')) {
+				throw new FoundryError(
+					`Refused non-folder Google Workspace entry "${name}" (${entry['mimeType']}) in folder lookup.`,
+					{ code: 'PUBLISH' },
+				)
 			}
 		}
 		if (matches.length > 1) {

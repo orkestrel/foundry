@@ -702,13 +702,29 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(dupExportErr instanceof FoundryError && dupExportErr.code).toBe('ARCHIVE')
+	}, 45_000)
 
-		// Stage 3 R14 regressions: symlinked releaseDir and non-empty quarantine_events refuse export
+	it('refuses symlinked releaseDir, quarantine_events, and tombstones on sovereign export', async () => {
+		const tmp = createScratch({ prefix: 'foundry-exp-r15-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential proprietary sentence exceeding eight words cleanly.',
+			'utf8',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const exporter = new LakeExporter({ batch: 500 })
 		const r14Root = join(tmp.path, 'lake-r14')
 		await pipeline.ingest({
 			release: 'v1-real',
 			root: r14Root,
-			seal: dupSeal,
+			seal,
 			inputs: [buildRawLakeInputFixture({ key: 'exp-r14-1' })],
 		})
 		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
@@ -720,7 +736,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 				root: r14Root,
 				release: 'v1-linked',
 				out: join(tmp.path, 'out', 'sym-export.jsonl'),
-				seal: dupSeal,
+				seal,
 				budget: 100_000,
 			})
 			.catch((err: unknown) => err)
@@ -738,10 +754,34 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 				root: r14Root,
 				release: 'v1-real',
 				out: join(tmp.path, 'out', 'quar-export.jsonl'),
-				seal: dupSeal,
+				seal,
 				budget: 100_000,
 			})
 			.catch((err: unknown) => err)
 		expect(quarExportErr instanceof FoundryError && quarExportErr.code).toBe('SEAL')
+
+		await pipeline.ingest({
+			release: 'v1-tomb',
+			root: r14Root,
+			seal,
+			inputs: [buildRawLakeInputFixture({ key: 'exp-r15-tomb' })],
+		})
+		const tombDir = join(r14Root, 'zone2a-sovereign', 'v1-tomb')
+		executeRawSQLite(
+			join(tombDir, 'catalog', 'sovereign-lake.sqlite'),
+			`INSERT INTO tombstones (record, revocation, evidence, date)
+			 SELECT id, 'defect', 'manual revocation', '2026-12-17' FROM records LIMIT 1;`,
+		)
+		resignReleaseFixtures(tombDir)
+		const tombExportErr = await exporter
+			.export({
+				root: r14Root,
+				release: 'v1-tomb',
+				out: join(tmp.path, 'out', 'tomb-export.jsonl'),
+				seal,
+				budget: 100_000,
+			})
+			.catch((err: unknown) => err)
+		expect(tombExportErr instanceof FoundryError && tombExportErr.code).toBe('SEAL')
 	}, 30_000)
 })

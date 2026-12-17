@@ -130,5 +130,28 @@ describe('LocalDriveClient contained filesystem Drive mirror', () => {
 		await expect(client.digest('foundry/v1/sovereign/v1/rogue')).rejects.toThrow(
 			/Symlink|Refused symlinked (?:upload or mirrored )?path/i,
 		)
+
+		// Stage 3 R15 regressions: non-NUL ASCII control characters rejected in mkdir and upload
+		await expect(client.mkdir(`foundry/bad${String.fromCharCode(7)}dir`)).rejects.toThrow(
+			/Invalid local Drive mirror folder path/i,
+		)
+		await expect(client.mkdir('foundry/bad\ndir')).rejects.toThrow(
+			/Invalid local Drive mirror folder path/i,
+		)
+		await expect(client.mkdir(`foundry/bad${String.fromCharCode(127)}dir`)).rejects.toThrow(
+			/Invalid local Drive mirror folder path/i,
+		)
+		await expect(
+			client.upload(safeFile, validFolder, `bad${String.fromCharCode(7)}.txt`),
+		).rejects.toThrow(/Invalid upload artifact name/i)
+		await expect(client.upload(safeFile, validFolder, 'bad\n.txt')).rejects.toThrow(
+			/Invalid upload artifact name/i,
+		)
+		await expect(
+			client.upload(safeFile, validFolder, `bad${String.fromCharCode(127)}.txt`),
+		).rejects.toThrow(/Invalid upload artifact name/i)
+		await expect(
+			client.upload(`${safeFile}${String.fromCharCode(7)}`, validFolder, 'ok.txt'),
+		).rejects.toThrow(/Invalid local upload file path/i)
 	})
 })

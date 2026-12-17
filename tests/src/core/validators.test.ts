@@ -219,5 +219,11 @@ describe('foundry core validators', () => {
 				reasons: [buildFoundryThrowingProxy()],
 			}),
 		).toBe(false)
+
+		expect(isSafeRelativeManifestPath('shards/part-000.jsonl')).toBe(true)
+		expect(isSafeRelativeManifestPath(`shards/bad${String.fromCharCode(1)}.jsonl`)).toBe(false)
+		expect(isSafeRelativeManifestPath(`shards/bad${String.fromCharCode(7)}.jsonl`)).toBe(false)
+		expect(isSafeRelativeManifestPath('shards/bad\nline.jsonl')).toBe(false)
+		expect(isSafeRelativeManifestPath(`shards/bad${String.fromCharCode(127)}.jsonl`)).toBe(false)
 	})
 })

@@ -7,6 +7,7 @@ import type {
 	ArchiveStreamOptions,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	groupOption,
 	isSafeInteger,
@@ -23,6 +24,7 @@ import {
 	DEFAULT_ARCHIVE_STREAM_CHUNK,
 } from '../constants.js'
 import { createTarByteQueue } from '../factories.js'
+import { assertNoSymlinkPath } from '../helpers.js'
 import { isArchiveLimitCount, isArchiveRatioLimit } from '../validators.js'
 import { TarArchiveStream } from './TarArchiveStream.js'
 import { ZipArchiveStream } from './ZipArchiveStream.js'
@@ -145,6 +147,14 @@ export class ArchiveReader implements ArchiveReaderInterface {
 				code: 'ARCHIVE',
 			})
 		}
-		return resolve(archivePath)
+		const full = resolve(archivePath)
+		const symOutcome = attempt(() => assertNoSymlinkPath(full))
+		if (!symOutcome.success) {
+			throw new FoundryError(`Refused symlinked archive path "${full}".`, {
+				code: 'ARCHIVE',
+				cause: symOutcome.error,
+			})
+		}
+		return full
 	}
 }

@@ -1,10 +1,10 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { isFoundryError } from '@src/core'
-import { ArchiveReader, ZipArchiveStream } from '@src/server'
+import { ArchiveReader, TarArchiveStream, ZipArchiveStream } from '@src/server'
 import { writeSyntheticTarGz, writeSyntheticZip } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -226,6 +226,40 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 				const readerErr = await op.catch((error: unknown) => error)
 				expect(isFoundryError(readerErr) && readerErr.code).toBe('ARCHIVE')
 			}
+		}
+
+		// Stage 3 R15 regressions: symlinked archive ancestor refuses ArchiveReader, ZipArchiveStream, and TarArchiveStream
+		const realArchDir = join(tmp.path, 'real-arch')
+		const symArchDir = join(tmp.path, 'sym-arch')
+		mkdirSync(realArchDir, { recursive: true })
+		symlinkSync(realArchDir, symArchDir, process.platform === 'win32' ? 'junction' : 'dir')
+
+		const realZip = join(realArchDir, 'sample.zip')
+		writeSyntheticZip(realZip, [['docs/a.txt', 'hello zip']])
+		const realTar = join(realArchDir, 'sample.tar.gz')
+		writeSyntheticTarGz(realTar, [['docs/b.txt', 'hello tar']])
+
+		const symZip = join(symArchDir, 'sample.zip')
+		const symTar = join(symArchDir, 'sample.tar.gz')
+		const symReader = new ArchiveReader()
+		const symZipStream = new ZipArchiveStream(symZip)
+		const symTarStream = new TarArchiveStream(symTar)
+		for (const op of [
+			symReader.list(symZip),
+			collect(symReader.extract(symZip)),
+			collect(symReader.stream(symZip)),
+			symReader.list(symTar),
+			collect(symReader.extract(symTar)),
+			collect(symReader.stream(symTar)),
+			collect(symZipStream.entries()),
+			collect(symZipStream.iterate()),
+			collect(symZipStream.stream()),
+			collect(symTarStream.entries()),
+			collect(symTarStream.iterate()),
+			collect(symTarStream.stream()),
+		]) {
+			const symErr = await op.catch((error: unknown) => error)
+			expect(isFoundryError(symErr) && symErr.code).toBe('ARCHIVE')
 		}
 	})
 })

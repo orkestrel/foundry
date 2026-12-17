@@ -980,5 +980,17 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.publish({ root: lakeRoot, release: 'v1-linked', seal, dry: true })
 			.catch((err: unknown) => err)
 		expect(isFoundryError(symPubErr) && symPubErr.code).toBe('PUBLISH')
+
+		// Stage 3 R15 regression: control-char Drive prefix rejected as ARGUMENT
+		const ctrlPrefixErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+				dry: true,
+				prefix: `foundry/bad${String.fromCharCode(7)}dir`,
+			})
+			.catch((err: unknown) => err)
+		expect(isFoundryError(ctrlPrefixErr) && ctrlPrefixErr.code).toBe('ARGUMENT')
 	})
 })

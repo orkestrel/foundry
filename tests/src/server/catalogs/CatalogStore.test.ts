@@ -1,5 +1,5 @@
 import { createScratch } from '@orkestrel/test/server'
-import { mkdirSync, symlinkSync } from 'node:fs'
+import { mkdirSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
@@ -440,5 +440,17 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			path: join(symCatLink, 'sovereign-lake.sqlite'),
 		})
 		expect(() => symCat.open()).toThrow(/Refused symlinked catalog path/i)
+
+		// Stage 3 R18 P2-3 regression: direct -wal and -shm leaf symlinks refused cleanly
+		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+		const sidecarTarget = join(tmp.path, 'cat-sidecar-target')
+		mkdirSync(sidecarTarget, { recursive: true })
+		for (const suffix of ['-wal', '-shm']) {
+			const sidecarDb = join(tmp.path, `cat-sidecar${suffix}.sqlite`)
+			symlinkSync(sidecarTarget, `${sidecarDb}${suffix}`, symlinkType)
+			const sidecarCat = new CatalogStore({ zone: 'sovereign', path: sidecarDb })
+			expect(() => sidecarCat.open()).toThrow(/Refused symlinked catalog path/i)
+			rmSync(`${sidecarDb}${suffix}`, { recursive: true, force: true })
+		}
 	})
 })

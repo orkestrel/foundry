@@ -105,12 +105,16 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		}
 
 		const beforeLedgers = input.seal.ledgers(input.ledgers)
-		assertNoSymlinkPath(resolve(input.root))
+		const rootDir = resolve(input.root)
+		assertNoSymlinkPath(rootDir)
 		const sourcePaths = resolveZonePaths(input.root, input.source)
 		const targetPaths = resolveZonePaths(input.root, input.release)
-		assertNoSymlinkPath(sourcePaths.sovereign.directory, resolve(input.root))
-		assertNoSymlinkPath(targetPaths.sovereign.directory, resolve(input.root))
-		assertNoSymlinkPath(targetPaths.stress.shards, resolve(input.root))
+		assertNoSymlinkPath(sourcePaths.sovereign.directory, rootDir)
+		assertNoSymlinkPath(targetPaths.sovereign.directory, rootDir)
+		assertNoSymlinkPath(targetPaths.stress.shards, rootDir)
+		for (const suffix of ['', '-wal', '-shm']) {
+			assertNoSymlinkPath(`${targetPaths.stress.catalog}${suffix}`, rootDir)
+		}
 		const releaseLock = acquireLakeWriteLock(input.root, `reclean:${input.release}`)
 		try {
 			recoverLakeZoneSwapJournal(input.root)
@@ -152,17 +156,15 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				readonly: true,
 			})
 			const nowIso = new Date().toISOString()
-			if (existsSync(targetPaths.stress.catalog)) {
-				mkdirSync(dirname(stagePaths.stress.catalog), { recursive: true })
-				for (const suffix of ['', '-wal', '-shm']) {
-					const liveFile = `${targetPaths.stress.catalog}${suffix}`
-					if (existsSync(liveFile)) {
-						assertNoSymlinkPath(liveFile, resolve(input.root))
-						cpSync(liveFile, `${stagePaths.stress.catalog}${suffix}`, {
-							force: true,
-							dereference: false,
-						})
-					}
+			for (const suffix of ['', '-wal', '-shm']) {
+				const liveFile = `${targetPaths.stress.catalog}${suffix}`
+				assertNoSymlinkPath(liveFile, rootDir)
+				if (existsSync(liveFile)) {
+					mkdirSync(dirname(stagePaths.stress.catalog), { recursive: true })
+					cpSync(liveFile, `${stagePaths.stress.catalog}${suffix}`, {
+						force: true,
+						dereference: false,
+					})
 				}
 			}
 

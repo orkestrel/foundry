@@ -1,7 +1,14 @@
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard, ShardStore } from '@src/server'
@@ -788,5 +795,18 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(splitV3Docs.map((doc) => doc.digests.parent)).toStrictEqual(
 			splitV2Docs.map((doc) => doc.digests.parent),
 		)
+
+		// Stage 3 R18 P2-1 regression: stress catalog -wal leaf symlink refused unconditionally even when parser-stress.sqlite is absent
+		const stressLeafTarget = join(tmp.path, 'stress-leaf-target')
+		mkdirSync(stressLeafTarget, { recursive: true })
+		mkdirSync(join(splitRoot, 'zone1-parser-stress'), { recursive: true })
+		symlinkSync(
+			stressLeafTarget,
+			join(splitRoot, 'zone1-parser-stress', 'parser-stress.sqlite-wal'),
+			process.platform === 'win32' ? 'junction' : 'dir',
+		)
+		await expect(
+			recleaner.reclean({ root: splitRoot, source: 'v3', release: 'v4', seal }),
+		).rejects.toThrow(/Refused symlinked path/i)
 	})
 })

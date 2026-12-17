@@ -899,5 +899,43 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => dirGuard.build({ sealed: [dirAsSealed], ledgers: [] })).toThrow(
 			/Refused symlinked or non-file sealed input/i,
 		)
+
+		// Stage 3 R18 regression: live and dangling SQLite -wal / -shm leaf symlinks fail closed across build, read, and warmed guards
+		const sidecarDir = join(tmp.path, 'sidecar-dir')
+		const sidecarTarget = join(tmp.path, 'sidecar-target')
+		mkdirSync(sidecarDir, { recursive: true })
+		mkdirSync(sidecarTarget, { recursive: true })
+		for (const suffix of ['-wal', '-shm']) {
+			const sideDb = join(sidecarDir, `vault${suffix}.sqlite`)
+			const sideKey = join(sidecarDir, `vault${suffix}.key`)
+			const sideGuard = new SealGuard({ database: sideDb, key: sideKey, windows: [8] })
+			disposers.push(() => sideGuard.close())
+			sideGuard.build({ sealed: [sealedTextFile], ledgers: [] })
+
+			const readerGuard = new SealGuard({ database: sideDb, key: sideKey, windows: [8] })
+			disposers.push(() => readerGuard.close())
+			expect(readerGuard.snapshot().records).toBeGreaterThan(0)
+			readerGuard.close()
+
+			rmSync(`${sideDb}${suffix}`, { recursive: true, force: true })
+			symlinkSync(sidecarTarget, `${sideDb}${suffix}`, SYMLINK_DIR_TYPE)
+			expect(() => readerGuard.snapshot()).toThrow(/Refused symlinked/i)
+			expect(() => readerGuard.scan('benign phrase')).toThrow(/Refused symlinked/i)
+			expect(() => readerGuard.guard(join(realInputDir, 'benign.txt'))).toThrow(
+				/Refused symlinked/i,
+			)
+			expect(() => readerGuard.digest).toThrow(/Refused symlinked/i)
+			expect(() => sideGuard.build({ sealed: [sealedTextFile], ledgers: [] })).toThrow(
+				/Refused symlinked/i,
+			)
+
+			// Dangling leaf sidecar symlink when target directory is removed
+			rmSync(sidecarTarget, { recursive: true, force: true })
+			expect(() => readerGuard.snapshot()).toThrow(/Refused symlinked/i)
+			expect(() => sideGuard.build({ sealed: [sealedTextFile], ledgers: [] })).toThrow(
+				/Refused symlinked/i,
+			)
+			mkdirSync(sidecarTarget, { recursive: true })
+		}
 	})
 })

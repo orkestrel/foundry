@@ -1,10 +1,16 @@
 import type { ShardSegmentInterface, ShardSegmentOptions } from '../types.js'
-import { isString, optionFaultToError, requiredOption, resolveOptions } from '@orkestrel/contract'
+import {
+	attempt,
+	isString,
+	optionFaultToError,
+	requiredOption,
+	resolveOptions,
+} from '@orkestrel/contract'
 import { createHash } from 'node:crypto'
 import { closeSync, openSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { FoundryError } from '@src/core'
-import { writeAllSync } from '../helpers.js'
+import { assertNoSymlinkPath, writeAllSync } from '../helpers.js'
 import { isSafeReleaseName, isShardIndex } from '../validators.js'
 
 /**
@@ -37,7 +43,7 @@ export class ShardSegment implements ShardSegmentInterface {
 			{
 				directory: requiredOption(
 					(value): value is string =>
-						isString(value) && value.trim().length > 0 && !value.includes('\0'),
+						isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value),
 				),
 				prefix: requiredOption(
 					(value): value is string =>
@@ -59,6 +65,13 @@ export class ShardSegment implements ShardSegmentInterface {
 		this.#id = `${resolved.prefix}-${padded}`
 		this.#filename = `${this.#id}.jsonl`
 		this.#staging = resolve(resolve(resolved.directory), `.${this.#filename}.tmp`)
+		const symOutcome = attempt(() => assertNoSymlinkPath(this.#staging))
+		if (!symOutcome.success) {
+			throw new FoundryError(`Refused symlinked shard staging path "${this.#staging}".`, {
+				code: 'ARCHIVE',
+				cause: symOutcome.error,
+			})
+		}
 		this.#fd = openSync(this.#staging, 'w')
 	}
 

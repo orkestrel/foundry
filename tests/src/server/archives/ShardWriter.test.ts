@@ -121,5 +121,24 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 				zone: 'sovereign',
 			}),
 		).toThrow(/Refused symlinked shard directory/i)
+
+		// Stage 3 R18 P2-2 regression: planted symlink at staging leaf filename refused cleanly
+		const sharedShardDir = join(tmp.path, 'shared-shard-dir')
+		mkdirSync(sharedShardDir, { recursive: true })
+		symlinkSync(
+			realShardTarget,
+			join(sharedShardDir, '.sovereign-v5-00000.jsonl.tmp'),
+			process.platform === 'win32' ? 'junction' : 'dir',
+		)
+		const leafWriter = createShardWriter({
+			directory: sharedShardDir,
+			release: 'v5',
+			prefix: 'sovereign-v5',
+			zone: 'sovereign',
+			compress: false,
+		})
+		await expect(
+			leafWriter.write(buildLakeShardRowFixture('6'.repeat(64), 'Refused staging leaf symlink.')),
+		).rejects.toThrow(/Refused symlinked shard staging path/i)
 	})
 })

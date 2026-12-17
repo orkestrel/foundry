@@ -151,12 +151,24 @@ export class SealGuard implements SealGuardInterface {
 
 	#refreshIfVaultStale(): void {
 		if (this.#cache === undefined) return
-		if (
-			!attempt(() => assertNoSymlinkPath(this.#dbPath)).success ||
-			!attempt(() => assertNoSymlinkPath(this.#keyPath)).success
-		) {
+		if (!attempt(() => assertNoSymlinkPath(this.#keyPath)).success) {
 			this.close()
 			return
+		}
+		for (const suffix of ['', '-wal', '-shm']) {
+			const sidecarPath = `${this.#dbPath}${suffix}`
+			if (!attempt(() => assertNoSymlinkPath(sidecarPath)).success) {
+				this.close()
+				return
+			}
+			const sidecarStat = attempt(() => lstatSync(sidecarPath))
+			if (
+				sidecarStat.success &&
+				(sidecarStat.value.isSymbolicLink() || !sidecarStat.value.isFile())
+			) {
+				this.close()
+				return
+			}
 		}
 		if (!existsSync(this.#dbPath)) {
 			this.close()
@@ -218,7 +230,7 @@ export class SealGuard implements SealGuardInterface {
 				code: 'SEAL',
 			})
 		}
-		this.#assertVaultPathSafe(this.#dbPath, 'seal vault database path')
+		this.#assertVaultDatabaseSafe()
 		this.#assertVaultPathSafe(this.#keyPath, 'seal HMAC key path')
 		const existingKeyStat = attempt(() => lstatSync(this.#keyPath))
 		if (
@@ -226,15 +238,6 @@ export class SealGuard implements SealGuardInterface {
 			(existingKeyStat.value.isSymbolicLink() || !existingKeyStat.value.isFile())
 		) {
 			throw new FoundryError(`Refused symlinked or non-file seal HMAC key "${this.#keyPath}".`, {
-				code: 'SEAL',
-			})
-		}
-		const existingDbStat = attempt(() => lstatSync(this.#dbPath))
-		if (
-			existingDbStat.success &&
-			(existingDbStat.value.isSymbolicLink() || !existingDbStat.value.isFile())
-		) {
-			throw new FoundryError(`Refused symlinked or non-file seal vault "${this.#dbPath}".`, {
 				code: 'SEAL',
 			})
 		}
@@ -771,15 +774,9 @@ export class SealGuard implements SealGuardInterface {
 
 	#ensureReadDB(): SQLiteDatabaseInterface {
 		if (this.#db !== undefined) return this.#db
-		this.#assertVaultPathSafe(this.#dbPath, 'seal vault database path')
+		this.#assertVaultDatabaseSafe()
 		if (!existsSync(this.#dbPath)) {
 			throw new FoundryError(`Seal vault not found at "${this.#dbPath}".`, { code: 'SEAL' })
-		}
-		const dbStat = attempt(() => lstatSync(this.#dbPath))
-		if (!dbStat.success || dbStat.value.isSymbolicLink() || !dbStat.value.isFile()) {
-			throw new FoundryError(`Refused symlinked or non-file seal vault "${this.#dbPath}".`, {
-				code: 'SEAL',
-			})
 		}
 		const db = createSQLiteDatabase({ path: this.#dbPath, readonly: true, timeout: 5000 })
 		try {
@@ -1136,6 +1133,19 @@ export class SealGuard implements SealGuardInterface {
 					detail: 'sealed entity match',
 				})
 			: undefined
+	}
+
+	#assertVaultDatabaseSafe(): void {
+		for (const suffix of ['', '-wal', '-shm']) {
+			const filePath = `${this.#dbPath}${suffix}`
+			this.#assertVaultPathSafe(filePath, 'seal vault database path')
+			const stat = attempt(() => lstatSync(filePath))
+			if (stat.success && (stat.value.isSymbolicLink() || !stat.value.isFile())) {
+				throw new FoundryError(`Refused symlinked or non-file seal vault "${filePath}".`, {
+					code: 'SEAL',
+				})
+			}
+		}
 	}
 
 	#assertVaultPathSafe(targetPath: string, label: string): void {

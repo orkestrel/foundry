@@ -76,7 +76,7 @@ export class ShardWriter implements ShardWriterInterface {
 			{
 				directory: requiredOption(
 					(value): value is string =>
-						isString(value) && value.trim().length > 0 && !value.includes('\0'),
+						isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value),
 				),
 				release: requiredOption(isSafeReleaseName),
 				zone: requiredOption(isFoundryZone),
@@ -199,6 +199,7 @@ export class ShardWriter implements ShardWriterInterface {
 
 		if (!this.#compress) {
 			const finalPath = resolve(this.#directory, segment.filename)
+			this.#assertShardPathSafe(finalPath)
 			renameSync(segment.staging, finalPath)
 			return Object.freeze({
 				id: segment.id,
@@ -216,6 +217,8 @@ export class ShardWriter implements ShardWriterInterface {
 		const zstName = `${segment.id}.jsonl.zst`
 		const zstPath = resolve(this.#directory, zstName)
 		const tmpZstPath = resolve(this.#directory, `.${zstName}.tmp`)
+		this.#assertShardPathSafe(tmpZstPath)
+		this.#assertShardPathSafe(zstPath)
 		const compressedHash = createHash('sha256')
 		const hasher = new Transform({
 			transform(chunk, _encoding, callback) {
@@ -250,6 +253,16 @@ export class ShardWriter implements ShardWriterInterface {
 			rmSync(tmpZstPath, { force: true })
 			rmSync(segment.staging, { force: true })
 			throw error
+		}
+	}
+
+	#assertShardPathSafe(targetPath: string): void {
+		const symOutcome = attempt(() => assertNoSymlinkPath(targetPath))
+		if (!symOutcome.success) {
+			throw new FoundryError(`Refused symlinked shard staging path "${targetPath}".`, {
+				code: 'ARCHIVE',
+				cause: symOutcome.error,
+			})
 		}
 	}
 }

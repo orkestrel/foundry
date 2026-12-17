@@ -15,6 +15,7 @@ import {
 	isArray,
 	isRecord,
 	isRegExp,
+	isSafeInteger,
 	isString,
 	isSuccess,
 	optionalOption,
@@ -80,19 +81,27 @@ import { isSealWindowWidth } from '../validators.js'
  * ```
  */
 export class SealGuard implements SealGuardInterface {
+	readonly #entityWidths: readonly number[] = Object.freeze(
+		Array.from({ length: DEFAULT_SEAL_MAX_ENTITY_WORDS - 1 }, (_, idx) => idx + 2),
+	)
 	readonly #dbPath: string
 	readonly #keyPath: string
 	readonly #patterns: readonly RegExp[]
 	readonly #windows: readonly number[]
-	readonly #entityWidths: readonly number[] = Object.freeze(
-		Array.from({ length: DEFAULT_SEAL_MAX_ENTITY_WORDS - 1 }, (_, idx) => idx + 2),
-	)
+	readonly #recheck: number
 	#db: SQLiteDatabaseInterface | undefined = undefined
 	#key: Uint8Array | undefined = undefined
 	#digest: Digest = FOUNDRY_ZERO_DIGEST
 	#cache: SealGuardCache | undefined = undefined
+	#lastChecked = 0
+	#ent1PrefixH1 = 0
+	#ent1PrefixH2 = 0
 	#ent2PrefixH1 = 0
 	#ent2PrefixH2 = 0
+	#hasEntity4 = false
+	#hasShortWindow = false
+	#hasSingleEntity = false
+	#hasMultiTicker = false
 	#vaultState:
 		| {
 				readonly mtimeMs: number
@@ -122,6 +131,7 @@ export class SealGuard implements SealGuardInterface {
 				),
 				patterns: defaultOption(arrayOf(isRegExp), DEFAULT_FORBIDDEN_EXPORT_PATTERNS),
 				windows: defaultOption(arrayOf(isSealWindowWidth), [8, 13]),
+				recheck: defaultOption((value): value is number => isSafeInteger(value) && value >= 0, 0),
 			},
 			{
 				door: 'SealGuard',
@@ -148,6 +158,7 @@ export class SealGuard implements SealGuardInterface {
 			),
 		)
 		this.#windows = Object.freeze([...new Set(resolved.windows)].sort((a, b) => a - b))
+		this.#recheck = resolved.recheck
 	}
 
 	/** Exposes the active cryptographic seal index digest computed over suites, entities, and ledgers. */
@@ -157,8 +168,9 @@ export class SealGuard implements SealGuardInterface {
 		return snap.digest || this.#digest
 	}
 
-	#refreshIfVaultStale(): void {
+	#refreshIfVaultStale(throttle = false): void {
 		if (this.#cache === undefined) return
+		if (throttle && this.#recheck > 0 && Date.now() - this.#lastChecked < this.#recheck) return
 		const dbDir = dirname(this.#dbPath)
 		const keyDir = dirname(this.#keyPath)
 		if (!attempt(() => assertNoSymlinkPath(dbDir)).success) {
@@ -231,8 +243,10 @@ export class SealGuard implements SealGuardInterface {
 			})
 			if (!keyDigestOutcome.success || keyDigestOutcome.value !== this.#vaultState.keyDigest) {
 				this.close()
+				return
 			}
 		}
+		this.#lastChecked = Date.now()
 	}
 
 	/** Hashes sealed suites, word windows, entities, and look ledgers into the SQLite exclusion vault. */
@@ -642,7 +656,7 @@ export class SealGuard implements SealGuardInterface {
 
 	/** Scans candidate text using the keyed Bloom prefilter, exact/shingle HMAC sets, and normalized entities. */
 	scan(candidate: string): SealCheckResult {
-		const cache = this.#ensureCache()
+		const cache = this.#ensureCache(true)
 		const normalizedCandidate = foldSealTypography(candidate)
 		const words = extractNormalizedWords(normalizedCandidate)
 		if (words.length > 0) {
@@ -655,15 +669,8 @@ export class SealGuard implements SealGuardInterface {
 				})
 			}
 
-			const hasEntity4 =
-				cache.entities.size > 0 &&
-				matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, '__mode__', 'entity4')
-			const hasShortWindow = matchesSealBloomBit(
-				cache.bloom.bytes,
-				cache.bloom.seeds,
-				'__mode__',
-				'short_window',
-			)
+			const hasEntity4 = this.#hasEntity4
+			const hasShortWindow = this.#hasShortWindow
 			if (words.length >= 4) {
 				const [wordH1, wordH2] = this.#hashWords(words, cache.bloom.seeds)
 				for (let offset = 0; offset <= words.length - 4; offset += 1) {
@@ -749,18 +756,8 @@ export class SealGuard implements SealGuardInterface {
 		}
 
 		if (cache.entities.size > 0) {
-			const hasSingleEntity = matchesSealBloomBit(
-				cache.bloom.bytes,
-				cache.bloom.seeds,
-				'__mode__',
-				'single_entity',
-			)
-			const hasMultiTicker = matchesSealBloomBit(
-				cache.bloom.bytes,
-				cache.bloom.seeds,
-				'__mode__',
-				'multi_ticker',
-			)
+			const hasSingleEntity = this.#hasSingleEntity
+			const hasMultiTicker = this.#hasMultiTicker
 			if (hasSingleEntity || hasMultiTicker) {
 				const entityHit = this.#scanEntities(
 					normalizedCandidate,
@@ -822,8 +819,15 @@ export class SealGuard implements SealGuardInterface {
 			this.#key = undefined
 		}
 		this.#cache = undefined
+		this.#lastChecked = 0
+		this.#ent1PrefixH1 = 0
+		this.#ent1PrefixH2 = 0
 		this.#ent2PrefixH1 = 0
 		this.#ent2PrefixH2 = 0
+		this.#hasEntity4 = false
+		this.#hasShortWindow = false
+		this.#hasSingleEntity = false
+		this.#hasMultiTicker = false
 		this.#vaultState = undefined
 		this.#digest = FOUNDRY_ZERO_DIGEST
 	}
@@ -925,8 +929,8 @@ export class SealGuard implements SealGuardInterface {
 		return key
 	}
 
-	#ensureCache(): SealGuardCache {
-		this.#refreshIfVaultStale()
+	#ensureCache(throttle = false): SealGuardCache {
+		this.#refreshIfVaultStale(throttle)
 		if (this.#cache !== undefined) return this.#cache
 		try {
 			const db = this.#ensureReadDB()
@@ -1111,6 +1115,16 @@ export class SealGuard implements SealGuardInterface {
 			})
 			const minWindow = Math.min(...this.#windows)
 			const bloomSeeds = deriveSealBloomSeeds(key)
+			let e1 = bloomSeeds[0] ^ 0x9e3779b9
+			let e2 = bloomSeeds[1] ^ 0x85ebca6b
+			const entPfx = '__ent__'
+			for (let idx = 0; idx < entPfx.length; idx += 1) {
+				const code = entPfx.charCodeAt(idx)
+				e1 = Math.imul(e1 ^ code, 0x01000193) >>> 0
+				e2 = Math.imul(e2 ^ (code + bloomSeeds[2]), 0x85ebca6b) >>> 0
+			}
+			this.#ent1PrefixH1 = Math.imul(e1 ^ 0xff, 0x01000193) >>> 0
+			this.#ent1PrefixH2 = Math.imul(e2 ^ 0x55, 0xc2b2ae35) >>> 0
 			let p1 = bloomSeeds[0] ^ 0x9e3779b9
 			let p2 = bloomSeeds[1] ^ 0x85ebca6b
 			const pfx = '__ent2__:'
@@ -1121,6 +1135,15 @@ export class SealGuard implements SealGuardInterface {
 			}
 			this.#ent2PrefixH1 = p1
 			this.#ent2PrefixH2 = p2
+			this.#hasEntity4 =
+				entityHMACs.size > 0 && matchesSealBloomBit(bloomRaw, bloomSeeds, '__mode__', 'entity4')
+			this.#hasShortWindow = matchesSealBloomBit(bloomRaw, bloomSeeds, '__mode__', 'short_window')
+			this.#hasSingleEntity =
+				entityHMACs.size > 0 &&
+				matchesSealBloomBit(bloomRaw, bloomSeeds, '__mode__', 'single_entity')
+			this.#hasMultiTicker =
+				entityHMACs.size > 0 &&
+				matchesSealBloomBit(bloomRaw, bloomSeeds, '__mode__', 'multi_ticker')
 			const cache: SealGuardCache = Object.freeze({
 				key,
 				bloom: Object.freeze({
@@ -1165,6 +1188,7 @@ export class SealGuard implements SealGuardInterface {
 			)
 			this.#cache = cache
 			this.#digest = storedDigest
+			this.#lastChecked = Date.now()
 			this.#vaultState = Object.freeze({
 				mtimeMs: dbStat.mtimeMs,
 				size: dbStat.size,
@@ -1218,10 +1242,27 @@ export class SealGuard implements SealGuardInterface {
 	}
 
 	#matchesSingleEntity(token: string, cache: SealGuardCache): boolean {
-		if (!matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, '__ent__', token)) {
+		if (!this.#matchesEnt1BloomBit(cache, token)) {
 			return false
 		}
 		return cache.entities.has(computeKeyedHMAC(cache.key, `entity:${token}`))
+	}
+
+	#matchesEnt1BloomBit(cache: SealGuardCache, token: string): boolean {
+		const bloom = cache.bloom.bytes
+		const s3 = cache.bloom.seeds[3]
+		let rawH1 = this.#ent1PrefixH1
+		let rawH2 = this.#ent1PrefixH2
+		for (let idx = 0; idx < token.length; idx += 1) {
+			const code = token.charCodeAt(idx)
+			rawH1 = Math.imul(rawH1 ^ (code + s3), 0x01000193) >>> 0
+			rawH2 = Math.imul(rawH2 ^ code, 0x27d4eb2f) >>> 0
+		}
+		const bitCount = bloom.length * 8
+		const h1 = ((rawH1 ^ (rawH1 >>> 16)) >>> 0) % bitCount
+		if (((bloom[h1 >>> 3] ?? 0) & (1 << (h1 & 7))) === 0) return false
+		const h2 = ((rawH2 ^ (rawH2 >>> 15)) >>> 0) % bitCount
+		return ((bloom[h2 >>> 3] ?? 0) & (1 << (h2 & 7))) !== 0
 	}
 
 	#scanEntities(

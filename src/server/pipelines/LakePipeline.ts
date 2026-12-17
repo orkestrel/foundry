@@ -39,9 +39,7 @@ import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, rmSync
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-	chunkFoundryText,
 	classifyFoundryLicence,
-	computeCanonicalDigest,
 	computeSampleKey,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
@@ -70,7 +68,9 @@ import {
 	buildFoundryIntake,
 	buildLakeFeedRow,
 	buildQuarantineRecord,
+	chunkFoundryTextSync,
 	commitLakeZoneSwap,
+	computeCanonicalDigestSync,
 	computeFileDigestSync,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
@@ -395,6 +395,7 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 				existingAdpCatalog?.open()
 				existingStrCatalog?.open()
+				const sourceIdCache = new Map<string, Digest>()
 				for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
 					if (!isString(raw.key) || raw.key.trim().length === 0) {
 						this.#stageQuarantine(
@@ -568,7 +569,7 @@ export class LakePipeline implements LakePipelineInterface {
 						}
 					}
 
-					const extracted = await extractRawInputContent(raw, intake)
+					const extracted = await extractRawInputContent(raw, intake, { layout: false })
 					if (!extracted.ok) {
 						this.#stageQuarantine(
 							metricsDB,
@@ -657,18 +658,26 @@ export class LakePipeline implements LakePipelineInterface {
 						this.#bumpMetric(metricsDB, 'pii', totalPIIReplacements)
 					}
 
-					const sourceDigest = await computeCanonicalDigest({
+					const sourceDigest = computeCanonicalDigestSync({
 						locator: scrubbedRaw.source.locator,
 						key: scrubbedRaw.key,
 						text: piiResult.text,
 					})
-					const sourceId = await computeCanonicalDigest({
-						name: scrubbedRaw.source.name,
-						locator: scrubbedRaw.source.locator,
-						licence: scrubbedRaw.licence.identifier.trim(),
-						evidence: scrubbedRaw.licence.evidence,
-						attribution: scrubbedRaw.licence.attribution ?? '',
-					})
+					const sourceIdKey = `${scrubbedRaw.source.name}\0${scrubbedRaw.source.locator}\0${scrubbedRaw.licence.identifier.trim()}\0${scrubbedRaw.licence.evidence}\0${scrubbedRaw.licence.attribution ?? ''}`
+					const cachedSourceId = sourceIdCache.get(sourceIdKey)
+					const sourceId =
+						cachedSourceId ??
+						computeCanonicalDigestSync({
+							name: scrubbedRaw.source.name,
+							locator: scrubbedRaw.source.locator,
+							licence: scrubbedRaw.licence.identifier.trim(),
+							evidence: scrubbedRaw.licence.evidence,
+							attribution: scrubbedRaw.licence.attribution ?? '',
+						})
+					if (cachedSourceId === undefined) {
+						if (sourceIdCache.size >= 4096) sourceIdCache.clear()
+						sourceIdCache.set(sourceIdKey, sourceId)
+					}
 					const sourceTemplate: LakeSource = Object.freeze({
 						id: sourceId,
 						name: scrubbedRaw.source.name,
@@ -687,7 +696,7 @@ export class LakePipeline implements LakePipelineInterface {
 						verified: scrubbedRaw.licence.verified === true,
 					})
 
-					const chunks = await chunkFoundryText(piiResult.text)
+					const chunks = chunkFoundryTextSync(piiResult.text)
 					if (chunks.length === 0) {
 						this.#stageQuarantine(
 							metricsDB,
@@ -720,22 +729,24 @@ export class LakePipeline implements LakePipelineInterface {
 					}
 
 					for (const chunk of chunks) {
-						const sealScan = input.seal.scan(chunk.text)
-						if (!sealScan.clean) {
-							this.#bumpMetric(metricsDB, 'seal', 1)
-							this.#stageQuarantine(
-								metricsDB,
-								buildQuarantineRecord(
-									scrubbedRaw,
-									'seal',
-									sealScan.match ?? 'seal_match',
-									nowIso,
-									sealScan.detail,
-									extracted.format,
-								),
-								false,
-							)
-							continue
+						if (!(chunks.length === 1 && chunk.text === initialNormalized)) {
+							const sealScan = input.seal.scan(chunk.text)
+							if (!sealScan.clean) {
+								this.#bumpMetric(metricsDB, 'seal', 1)
+								this.#stageQuarantine(
+									metricsDB,
+									buildQuarantineRecord(
+										scrubbedRaw,
+										'seal',
+										sealScan.match ?? 'seal_match',
+										nowIso,
+										sealScan.detail,
+										extracted.format,
+									),
+									false,
+								)
+								continue
+							}
 						}
 
 						const hygiene = evaluateChunkHygiene(chunk.text, extracted.format)
@@ -1327,7 +1338,7 @@ export class LakePipeline implements LakePipelineInterface {
 							const chunkKey = readSQLiteString(chunkRow, 'doc_key')
 							const contentDigest = readSQLiteString(chunkRow, 'content_digest')
 							const chunkIdx = state.count
-							const finalRecordId = await computeCanonicalDigest({
+							const finalRecordId = computeCanonicalDigestSync({
 								source: sourceId,
 								key: chunkKey,
 								chunkIndex: chunkIdx,

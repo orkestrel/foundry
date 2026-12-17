@@ -1,4 +1,5 @@
 import type { NumberUnreadable } from '@orkestrel/interpret'
+import type { LayoutDocument } from '@orkestrel/markdown'
 
 /** Holds the default maximum character length accepted before `InterpretScorer` fails closed. */
 export const FOUNDRY_INTERPRET_LENGTH = 32_768
@@ -184,6 +185,12 @@ export const DEFAULT_GROUND_CONSTANTS: readonly number[] = Object.freeze([
 
 /** Holds the default relative numeric comparison tolerance for `checkFoundryGround`. */
 export const DEFAULT_GROUND_RELATIVE_TOLERANCE = 1e-3
+
+/** Holds an immutable empty `LayoutDocument` sentinel reused when layout extraction is skipped. */
+export const EMPTY_LAYOUT_DOCUMENT: LayoutDocument = Object.freeze({
+	structure: 'document',
+	children: Object.freeze([]),
+})
 
 /** Holds the default absolute numeric comparison tolerance for `checkFoundryGround`. */
 export const DEFAULT_GROUND_ABSOLUTE_TOLERANCE = 1e-4

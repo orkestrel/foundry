@@ -1236,20 +1236,11 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 	})
 }
 
-/**
- * Splits oversized documents along paragraph/line boundaries and computes per-chunk SHA-256 digests.
- */
-export async function chunkFoundryText(
+/** Splits oversized documents along paragraph/line boundaries and filters empty chunks. */
+export function splitFoundryTextChunks(
 	text: string,
 	limit = FOUNDRY_CHUNK_CHAR_LIMIT,
-): Promise<
-	ReadonlyArray<{
-		readonly text: string
-		readonly index: number
-		readonly count: number
-		readonly digest: Digest
-	}>
-> {
+): readonly string[] {
 	if (!isSafeInteger(limit) || limit < 128) {
 		throw new FoundryError('Chunk character limit must be an integer >= 128.', {
 			code: 'ARGUMENT',
@@ -1298,8 +1289,24 @@ export async function chunkFoundryText(
 			})
 		}
 	}
-	const pieces = steps.map((step) => step.text)
-	const filtered = pieces.filter((piece) => piece.length > 0)
+	return Object.freeze(steps.map((step) => step.text).filter((piece) => piece.length > 0))
+}
+
+/**
+ * Splits oversized documents along paragraph/line boundaries and computes per-chunk SHA-256 digests.
+ */
+export async function chunkFoundryText(
+	text: string,
+	limit = FOUNDRY_CHUNK_CHAR_LIMIT,
+): Promise<
+	ReadonlyArray<{
+		readonly text: string
+		readonly index: number
+		readonly count: number
+		readonly digest: Digest
+	}>
+> {
+	const filtered = splitFoundryTextChunks(text, limit)
 	const count = filtered.length
 	const out = await Promise.all(
 		filtered.map(async (chunkText, index) =>

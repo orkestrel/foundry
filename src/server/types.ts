@@ -170,6 +170,7 @@ export interface SealGuardOptions {
 	readonly key?: string
 	readonly patterns?: readonly RegExp[]
 	readonly windows?: readonly number[]
+	readonly recheck?: number
 }
 
 /** Specifies local sealed suite files, ledger files, and FinQA tickers hashed into `seal-exclusions.sqlite`. */

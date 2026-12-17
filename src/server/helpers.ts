@@ -48,6 +48,7 @@ import type {
 } from './types.js'
 import {
 	attempt,
+	canonicalStringify,
 	isArray,
 	isFiniteNumber,
 	isObject,
@@ -114,7 +115,6 @@ import {
 } from 'node:path'
 import {
 	classifyTokenBucket,
-	computeCanonicalDigest,
 	computeSampleKey,
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_APPLICATION_IDS,
@@ -130,6 +130,7 @@ import {
 	parseFoundryValue,
 	scanHygiene,
 	scrubFoundryPII,
+	splitFoundryTextChunks,
 	stripLatexPreamble,
 } from '@src/core'
 import {
@@ -143,6 +144,7 @@ import {
 	DEFAULT_SEAL_BLOOM_BYTES,
 	DEFAULT_SEAL_BLOOM_SEED_LABEL,
 	DEFAULT_SEAL_MAX_ENTITY_WORDS,
+	EMPTY_LAYOUT_DOCUMENT,
 	PDF_MAGIC_PREFIX,
 	SEAL_IGNORED_METADATA_KEYS,
 	SEAL_PRIMARY_TEXT_KEYS,
@@ -927,14 +929,27 @@ export function matchesSealEntityText(
 ): boolean {
 	if (!options.singles && !options.phrases) return false
 	const lowerText = normalizedText.toLowerCase()
+	const isAscii = !/[^\u0020-\u007e\r\n\t]/u.test(lowerText)
 	const hasApostrophe = lowerText.includes("'")
 	const hasSplitPunct = /[/._-]/u.test(lowerText)
 	const hasTokenPunct = hasApostrophe || hasSplitPunct || lowerText.includes('&')
-	const collectMultiTokens = options.phrases && hasTokenPunct
-	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
+	const collectMultiTokens = options.phrases && options.phrase !== undefined && hasTokenPunct
+	const activeTokenPattern = isAscii
+		? /\$?[a-z0-9]+(?:[&'/._-][a-z0-9]+)*'?|&/g
+		: /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
+
+	const tokenWords: string[] = []
+	const tokenDiffIdx: number[] = []
+	const baseTokenWords: string[] = []
+	const baseDiffIdx: number[] = []
+	const punctSplitBaseWords: string[] = []
+	const splitDiffIdx: number[] = []
+	const collectedTokensInPass1 = Boolean(
+		options.singles && options.single !== undefined && collectMultiTokens,
+	)
 
 	if (options.singles && options.single !== undefined) {
-		for (const match of lowerText.matchAll(tokenPattern)) {
+		for (const match of lowerText.matchAll(activeTokenPattern)) {
 			const rawToken = match[0]
 			const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
 			if (token.length === 0) continue
@@ -945,9 +960,40 @@ export function matchesSealEntityText(
 					: token.endsWith("'") && token.length > 1
 						? token.slice(0, -1)
 						: token
+			if (collectMultiTokens) {
+				const tokIdx = tokenWords.length
+				tokenWords.push(token)
+				if (/[&'/._-]/u.test(token)) {
+					tokenDiffIdx.push(tokIdx)
+				}
+				if (hasApostrophe) {
+					const baseIdx = baseTokenWords.length
+					baseTokenWords.push(baseToken)
+					if (baseToken !== token) {
+						baseDiffIdx.push(baseIdx)
+					}
+				}
+				if (hasSplitPunct) {
+					for (const seg of baseToken.split(/[/._-]+/u)) {
+						if (seg.length === 0) continue
+						const baseSeg =
+							seg.endsWith("'s") && seg.length > 2
+								? seg.slice(0, -2)
+								: seg.endsWith("'") && seg.length > 1
+									? seg.slice(0, -1)
+									: seg
+						const splitIdx = punctSplitBaseWords.length
+						punctSplitBaseWords.push(baseSeg)
+						if (baseSeg !== seg || baseSeg.includes('&') || baseSeg.includes("'")) {
+							splitDiffIdx.push(splitIdx)
+						}
+					}
+				}
+			}
 			for (const variant of baseToken === token ? [token] : [token, baseToken]) {
 				if (options.single(variant)) return true
 				if (/[&/._-]/u.test(variant)) {
+					const hasAmp = variant.includes('&')
 					if (/[/._-]/u.test(variant)) {
 						const dotted = variant.replace(/[/._-]+/gu, '.')
 						if (dotted !== variant && options.single(dotted)) return true
@@ -962,27 +1008,39 @@ export function matchesSealEntityText(
 							if (options.single(seg) || (baseSeg !== seg && options.single(baseSeg))) {
 								return true
 							}
+							if (!hasAmp) {
+								const firstCode = seg.charCodeAt(0)
+								if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(seg)) {
+									const digits = seg.replace(/^0+/u, '')
+									if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) {
+										return true
+									}
+								}
+							}
 						}
 					}
-					for (const part of variant.split(/[&/._-]+/u)) {
-						if (part.length === 0) continue
-						const basePart =
-							part.endsWith("'s") && part.length > 2
-								? part.slice(0, -2)
-								: part.endsWith("'") && part.length > 1
-									? part.slice(0, -1)
-									: part
-						const firstCode = part.charCodeAt(0)
-						const digits =
-							firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
-								? part.replace(/^0+/u, '')
-								: undefined
-						if (
-							options.single(part) ||
-							(basePart !== part && options.single(basePart)) ||
-							(digits !== undefined && options.single(`cik:${digits.length === 0 ? '0' : digits}`))
-						) {
-							return true
+					if (hasAmp) {
+						for (const part of variant.split(/[&/._-]+/u)) {
+							if (part.length === 0) continue
+							const basePart =
+								part.endsWith("'s") && part.length > 2
+									? part.slice(0, -2)
+									: part.endsWith("'") && part.length > 1
+										? part.slice(0, -1)
+										: part
+							const firstCode = part.charCodeAt(0)
+							const digits =
+								firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
+									? part.replace(/^0+/u, '')
+									: undefined
+							if (
+								options.single(part) ||
+								(basePart !== part && options.single(basePart)) ||
+								(digits !== undefined &&
+									options.single(`cik:${digits.length === 0 ? '0' : digits}`))
+							) {
+								return true
+							}
 						}
 					}
 				} else {
@@ -1021,51 +1079,44 @@ export function matchesSealEntityText(
 		}
 
 		if (collectMultiTokens) {
-			const phraseTokenPattern = !/[^\u0020-\u007e\r\n\t]/u.test(lowerText)
-				? /\$?[a-z0-9]+(?:[&'/._-][a-z0-9]+)*'?|&/g
-				: tokenPattern
-			const tokenWords: string[] = []
-			const tokenDiffIdx: number[] = []
-			const baseTokenWords: string[] = []
-			const baseDiffIdx: number[] = []
-			const punctSplitBaseWords: string[] = []
-			const splitDiffIdx: number[] = []
-			for (const match of lowerText.matchAll(phraseTokenPattern)) {
-				const rawToken = match[0]
-				const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
-				if (token.length === 0) continue
-				const tokIdx = tokenWords.length
-				tokenWords.push(token)
-				if (/[&'/._-]/u.test(token)) {
-					tokenDiffIdx.push(tokIdx)
-				}
-				const baseToken = !token.includes("'")
-					? token
-					: token.endsWith("'s") && token.length > 2
-						? token.slice(0, -2)
-						: token.endsWith("'") && token.length > 1
-							? token.slice(0, -1)
-							: token
-				if (hasApostrophe) {
-					const baseIdx = baseTokenWords.length
-					baseTokenWords.push(baseToken)
-					if (baseToken !== token) {
-						baseDiffIdx.push(baseIdx)
+			if (!collectedTokensInPass1) {
+				for (const match of lowerText.matchAll(activeTokenPattern)) {
+					const rawToken = match[0]
+					const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
+					if (token.length === 0) continue
+					const tokIdx = tokenWords.length
+					tokenWords.push(token)
+					if (/[&'/._-]/u.test(token)) {
+						tokenDiffIdx.push(tokIdx)
 					}
-				}
-				if (hasSplitPunct) {
-					for (const seg of baseToken.split(/[/._-]+/u)) {
-						if (seg.length === 0) continue
-						const baseSeg =
-							seg.endsWith("'s") && seg.length > 2
-								? seg.slice(0, -2)
-								: seg.endsWith("'") && seg.length > 1
-									? seg.slice(0, -1)
-									: seg
-						const splitIdx = punctSplitBaseWords.length
-						punctSplitBaseWords.push(baseSeg)
-						if (baseSeg !== seg || baseSeg.includes('&') || baseSeg.includes("'")) {
-							splitDiffIdx.push(splitIdx)
+					const baseToken = !token.includes("'")
+						? token
+						: token.endsWith("'s") && token.length > 2
+							? token.slice(0, -2)
+							: token.endsWith("'") && token.length > 1
+								? token.slice(0, -1)
+								: token
+					if (hasApostrophe) {
+						const baseIdx = baseTokenWords.length
+						baseTokenWords.push(baseToken)
+						if (baseToken !== token) {
+							baseDiffIdx.push(baseIdx)
+						}
+					}
+					if (hasSplitPunct) {
+						for (const seg of baseToken.split(/[/._-]+/u)) {
+							if (seg.length === 0) continue
+							const baseSeg =
+								seg.endsWith("'s") && seg.length > 2
+									? seg.slice(0, -2)
+									: seg.endsWith("'") && seg.length > 1
+										? seg.slice(0, -1)
+										: seg
+							const splitIdx = punctSplitBaseWords.length
+							punctSplitBaseWords.push(baseSeg)
+							if (baseSeg !== seg || baseSeg.includes('&') || baseSeg.includes("'")) {
+								splitDiffIdx.push(splitIdx)
+							}
 						}
 					}
 				}
@@ -1937,6 +1988,7 @@ export async function extractPDFPayload(
 export async function extractRawInputContent(
 	raw: LakeRawInput,
 	intake: IntakeInterface,
+	options?: { readonly layout?: boolean },
 ): Promise<
 	| {
 			readonly ok: true
@@ -1952,6 +2004,7 @@ export async function extractRawInputContent(
 			readonly format?: LakeSourceFormat
 	  }
 > {
+	const parseLayout = options?.layout !== false
 	const fmt = raw.format
 	if (raw.canonical === true) {
 		const rawText = typeof raw.payload === 'string' ? raw.payload : decodeStrictUTF8(raw.payload)
@@ -1971,7 +2024,9 @@ export async function extractRawInputContent(
 		if (cleaned.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 		}
-		const [layout] = parseLayoutProvenance(targetFmt === 'code' ? cleaned.slice(0, 8192) : cleaned)
+		const [layout] = parseLayout
+			? parseLayoutProvenance(targetFmt === 'code' ? cleaned.slice(0, 8192) : cleaned)
+			: [EMPTY_LAYOUT_DOCUMENT]
 		return { ok: true, format: targetFmt, text: cleaned, layout }
 	}
 
@@ -2060,7 +2115,7 @@ export async function extractRawInputContent(
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'msg' }
 		}
-		const [layout] = parseLayoutProvenance(mdText)
+		const [layout] = parseLayout ? parseLayoutProvenance(mdText) : [EMPTY_LAYOUT_DOCUMENT]
 		return { ok: true, format: 'msg', text: mdText, layout }
 	}
 
@@ -2078,7 +2133,7 @@ export async function extractRawInputContent(
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'eml' }
 		}
-		const [layout] = parseLayoutProvenance(mdText)
+		const [layout] = parseLayout ? parseLayoutProvenance(mdText) : [EMPTY_LAYOUT_DOCUMENT]
 		return { ok: true, format: 'eml', text: mdText, layout }
 	}
 
@@ -2097,7 +2152,7 @@ export async function extractRawInputContent(
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'html' }
 		}
-		const [layout] = parseLayoutProvenance(mdText)
+		const [layout] = parseLayout ? parseLayoutProvenance(mdText) : [EMPTY_LAYOUT_DOCUMENT]
 		return { ok: true, format: 'html', text: mdText, layout }
 	}
 
@@ -2152,7 +2207,7 @@ export async function extractRawInputContent(
 		if (rendered.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 		}
-		const [layout] = parseLayoutProvenance(rendered)
+		const [layout] = parseLayout ? parseLayoutProvenance(rendered) : [EMPTY_LAYOUT_DOCUMENT]
 		return { ok: true, format: targetFmt, text: rendered, layout }
 	}
 
@@ -2161,7 +2216,9 @@ export async function extractRawInputContent(
 		if (cleaned.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'code' }
 		}
-		const [layout] = parseLayoutProvenance(cleaned.slice(0, 8192))
+		const [layout] = parseLayout
+			? parseLayoutProvenance(cleaned.slice(0, 8192))
+			: [EMPTY_LAYOUT_DOCUMENT]
 		return { ok: true, format: 'code', text: cleaned, layout }
 	}
 
@@ -2169,8 +2226,43 @@ export async function extractRawInputContent(
 	if (cleaned.length === 0) {
 		return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 	}
-	const [layout] = parseLayoutProvenance(cleaned)
+	const [layout] = parseLayout ? parseLayoutProvenance(cleaned) : [EMPTY_LAYOUT_DOCUMENT]
 	return { ok: true, format: targetFmt, text: cleaned, layout }
+}
+
+/** Computes the canonical SHA-256 hex digest of any JSON-canonicalizable payload synchronously in Node. */
+export function computeCanonicalDigestSync(payload: unknown): Digest {
+	const encoded = canonicalStringify(payload)
+	if (encoded === undefined) {
+		throw new FoundryError('Payload could not be canonically serialized.', {
+			code: 'ARGUMENT',
+		})
+	}
+	return createHash('sha256').update(encoded, 'utf8').digest('hex')
+}
+
+/** Splits oversized documents along paragraph/line boundaries and hashes each chunk synchronously in Node. */
+export function chunkFoundryTextSync(
+	text: string,
+	limit = FOUNDRY_CHUNK_CHAR_LIMIT,
+): ReadonlyArray<{
+	readonly text: string
+	readonly index: number
+	readonly count: number
+	readonly digest: Digest
+}> {
+	const filtered = splitFoundryTextChunks(text, limit)
+	const count = filtered.length
+	return Object.freeze(
+		filtered.map((chunkText, index) =>
+			Object.freeze({
+				text: chunkText,
+				index,
+				count,
+				digest: createHash('sha256').update(chunkText, 'utf8').digest('hex'),
+			}),
+		),
+	)
 }
 
 /** Measures interpret metrics, table density, unreadable counts, and structural signals for a chunk. */
@@ -2209,7 +2301,7 @@ export function evaluateChunkSignals(
 			: []
 	const declarations: readonly DocumentDeclaration[] =
 		!isCode && numbers.length > 0 && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
-			? scanDeclarations(chunkText, { signed: true, interrupted: true })
+			? scanDeclarations(layout, { signed: true, interrupted: true })
 			: []
 	const declSpans = new Set(declarations.map((d) => `${d.reading.start}:${d.reading.end}`))
 	let eligible = 0
@@ -2654,7 +2746,7 @@ export async function assembleChunkRecords(params: {
 			? params.raw.parent
 			: params.parentDigest
 
-	const recordId = await computeCanonicalDigest({
+	const recordId = computeCanonicalDigestSync({
 		source: params.sourceRecord.id,
 		key: params.raw.key,
 		chunkIndex: effectiveChunkIndex,

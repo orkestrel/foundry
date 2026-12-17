@@ -1066,5 +1066,19 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(defaultWinGuard.scan('completely disjoint fiscal prose without matches').clean).toBe(
 			true,
 		)
+
+		// Throttled recheck skips per-scan stat churn while snapshot/guard still verify immediately
+		expect(
+			() => new SealGuard({ database: join(tmp.path, 'bad-recheck.sqlite'), recheck: -1 }),
+		).toThrow(/resolveOptions:.*recheck/i)
+		const cachedGuard = new SealGuard({
+			database: join(tmp.path, 'default-win.sqlite'),
+			key: join(tmp.path, 'default-win.key'),
+			recheck: 60_000,
+		})
+		disposers.push(() => cachedGuard.close())
+		expect(cachedGuard.snapshot().records).toBeGreaterThan(0)
+		expect(cachedGuard.scan('prefix short four word phrase suffix').match).toBe('entity_hmac')
+		expect(cachedGuard.scan('completely disjoint fiscal prose without matches').clean).toBe(true)
 	})
 })

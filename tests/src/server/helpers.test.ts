@@ -36,10 +36,12 @@ import {
 	buildFoundryIntake,
 	buildZoneCatalogDDL,
 	checkFoundryGround,
+	chunkFoundryTextSync,
 	collectLayoutTables,
 	collectSealedFileGroups,
 	collectSealedFileTexts,
 	commitLakeZoneSwap,
+	computeCanonicalDigestSync,
 	drainByteQueueLines,
 	computeFileDigestSync,
 	createAsyncRowChannel,
@@ -1524,5 +1526,38 @@ describe('server helper utilities', () => {
 				operands: [0.5],
 			}).percent,
 		).toBe('none')
+
+		// Sync digest, sync chunker, skip-layout extraction, and ASCII/punctuation entity match parity
+		expect(computeCanonicalDigestSync({ b: 2, a: 1 })).toHaveLength(64)
+		const syncChunks = chunkFoundryTextSync('Alpha paragraph.\n\nBeta paragraph.', 128)
+		expect(syncChunks).toHaveLength(1)
+		expect(syncChunks[0]?.digest).toHaveLength(64)
+
+		const skippedLayout = await extractRawInputContent(
+			buildRawLakeInputFixture({
+				key: 'skip-layout-1',
+				payload: '| Metric | Value |\n| --- | --- |\n| Cash | 42 |',
+				format: 'markdown',
+			}),
+			buildFoundryIntake(),
+			{ layout: false },
+		)
+		expect(skippedLayout.ok).toBe(true)
+		expect(skippedLayout.ok ? skippedLayout.layout.children : undefined).toHaveLength(0)
+
+		expect(
+			matchesSealEntityText('Checking brk/0000320193 and AT&T filings', {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 'cik:320193',
+			}),
+		).toBe(true)
+		expect(
+			matchesSealEntityText('AT&T/0000320193 filing note', {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 'at' || tok === 'cik:320193',
+			}),
+		).toBe(true)
 	})
 })

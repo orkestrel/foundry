@@ -1299,6 +1299,13 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				},
 				{
 					...buildRawLakeInputFixture({
+						key: 'hyg-dup-csv-digit',
+						payload: '1,1\n2,3\n',
+					}),
+					format: 'csv',
+				},
+				{
+					...buildRawLakeInputFixture({
 						key: 'hyg-dup-md-table',
 						payload: '| Metric | Metric |\n| --- | --- |\n| 10 | 20 |',
 					}),
@@ -1307,7 +1314,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			],
 		})
 		expect(hygieneRes.counts.sovereign).toBe(1)
-		expect(hygieneRes.counts.quarantined).toBe(2)
+		expect(hygieneRes.counts.quarantined).toBe(3)
 		expect(hygieneRes.counts.stress).toBe(1)
 
 		const hygSovShard = join(

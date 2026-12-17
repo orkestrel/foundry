@@ -56,9 +56,11 @@ import {
 	matchesZoneReleaseShardName,
 	measureExportTokens,
 	normalizeSealEntity,
+	readReleaseManifestFile,
 	readZip64ExtraField,
 	recoverLakeZoneSwapJournal,
 	resolveContainedReleasePath,
+	resolveSovereignCatalogPath,
 	resolveSymlinkChain,
 	resolveZonePaths,
 	SealGuard,
@@ -959,7 +961,7 @@ describe('server helper utilities', () => {
 		)
 	})
 
-	it('refuses live and dangling symlinks on lock, reclaim, journal, sidecar recovery, and workspace stability', () => {
+	it('refuses live and dangling symlinks on lock, reclaim, journal, sidecar recovery, and workspace stability', async () => {
 		const tmp = createScratch({ prefix: 'foundry-helpers-r19-' })
 		disposers.push(() => tmp.destroy())
 
@@ -1057,7 +1059,38 @@ describe('server helper utilities', () => {
 					backup: 'backup',
 				}),
 			).toThrow(/non-empty paths without control characters/i)
+			expect(() => resolveContainedReleasePath(invalidRoot, 'manifest.json')).toThrow(
+				/non-empty base directory without control characters/i,
+			)
+			expect(() => readReleaseManifestFile(invalidRoot)).toThrow(
+				/non-empty base directory without control characters/i,
+			)
+			expect(() => resolveZonePaths(invalidRoot, 'v1')).toThrow(
+				/non-empty root directory without control characters/i,
+			)
+			expect(() => resolveSovereignCatalogPath(invalidRoot)).toThrow(
+				/non-empty release directory without control characters/i,
+			)
+			expect(() => computeFileDigestSync(invalidRoot)).toThrow(
+				/non-empty file path without control characters/i,
+			)
+			expect(() => collectSealedFileGroups(invalidRoot)).toThrow(
+				/non-empty file path without control characters/i,
+			)
+			expect(() => findNearestExistingAncestor(invalidRoot, tmp.path)).toThrow(
+				/non-empty paths without control characters/i,
+			)
+			expect(() => resolveSymlinkChain(invalidRoot)).toThrow(
+				/non-empty path without control characters/i,
+			)
+			expect(() => Reflect.apply(streamSealScanFile, undefined, [invalidRoot, {}])).toThrow(
+				/non-empty file path without control characters/i,
+			)
+			await expect(collect(iterateSpoolBatches(invalidRoot, 10))).rejects.toThrow(
+				/non-empty path without control characters/i,
+			)
 		}
+		expect(() => resolveZonePaths(tmp.path, '../evil')).toThrow(/Invalid release identifier/i)
 
 		// checkFoundryGround: strict source/question vs note absorption & 4-digit year scale exclusion
 		const directGround = checkFoundryGround({
@@ -1117,10 +1150,11 @@ describe('server helper utilities', () => {
 			origins: ['source'],
 		})
 
-		// Authorized structural constant (2 alongside year 2000) never sets year: true
+		// Authorized structural constant (2 alongside year 2000) never sets year: true even when echoed in notes
 		const constantBesideYear = checkFoundryGround({
 			source: 'In 2000 revenue was $50 million.',
 			question: 'What was half of 2000 revenue?',
+			notes: ['Divided by 2'],
 			operands: [50, 2],
 		})
 		expect(constantBesideYear).toStrictEqual({
@@ -1151,7 +1185,7 @@ describe('server helper utilities', () => {
 		expect(dupHeaderAudit.clean).toBe(false)
 		expect(dupHeaderAudit.defects).toContain('header')
 
-		// Single-character duplicate headers are detected too
+		// Single-character letter and digit duplicate headers are detected too
 		expect(
 			auditFoundryNumericSample({
 				source: '| A | A |\n| --- | --- |\n| 10 | 20 |',
@@ -1160,6 +1194,31 @@ describe('server helper utilities', () => {
 				operands: [20, 10],
 			}).defects,
 		).toContain('header')
+		expect(
+			auditFoundryNumericSample({
+				source: '| 1 | 1 |\n| --- | --- |\n| 2 | 3 |',
+				question: 'Compare numeric header columns?',
+				operation: 'minus',
+				operands: [3, 2],
+			}).defects,
+		).toContain('header')
+
+		// Prefixed/suffixed year headers (FY2019/FY2020) are extracted for year and direction checks
+		const prefixedYearMismatch = auditFoundryNumericSample({
+			source: '| Metric | FY2019 | FY2020 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
+			question: 'Revenue decrease in FY2019 vs FY2020?',
+			operation: 'minus',
+			operands: [150, 100],
+		})
+		expect(prefixedYearMismatch.defects).toContain('direction')
+		const prefixedSingleYearWrongCol = auditFoundryNumericSample({
+			source:
+				'| Metric | FY2019 | FY2020 |\n| --- | --- | --- |\n| Operating | 100 | 150 |\n| Tax | 20 | 30 |',
+			question: 'Difference between operating and tax in FY2019?',
+			operation: 'minus',
+			operands: [150, 20],
+		})
+		expect(prefixedSingleYearWrongCol.defects).toContain('year')
 
 		const yearMismatchAudit = auditFoundryNumericSample({
 			source:

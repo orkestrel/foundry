@@ -947,7 +947,7 @@ export function scanHygiene(
 					.map(([col]) => col)
 				if (
 					repeatedCols.length > 0 &&
-					(isMarkdownHeaderDelim || repeatedCols.some((col) => /[a-z]|(?:19|20)\d{2}/u.test(col)))
+					(isMarkdownHeaderDelim || repeatedCols.some((col) => /[\p{L}\p{N}]/u.test(col)))
 				) {
 					const startOffset = lineOffsets[lineIdx] ?? 0
 					lineRepeatAndHeaderFindings.push(
@@ -1082,7 +1082,7 @@ export function normalizeFoundryText(
 			.join('\n')
 			.replace(/\n{3,}/gu, '\n\n')
 			.replace(/^\n+|\n+$/gu, '')
-		return codeNormalized.trim().length === 0 ? '' : codeNormalized
+		return codeNormalized.replace(/[ \t\n\r]/gu, '').length === 0 ? '' : codeNormalized
 	}
 	const repaired = text
 		.replace(/\u00c2\u00a0/gu, ' ')
@@ -1114,7 +1114,7 @@ export function normalizeFoundryText(
 	return normalizedLines
 		.join('\n')
 		.replace(/\n{3,}/gu, '\n\n')
-		.trim()
+		.replace(/^[ \t\n\r]+|[ \t\n\r]+$/gu, '')
 }
 
 /**

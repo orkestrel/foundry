@@ -172,7 +172,7 @@ import {
 	parseTarHeaderBlock,
 	parseTokenModeValue,
 } from './parsers.js'
-import { isSafeArchiveMember } from './validators.js'
+import { isSafeArchiveMember, isSafeReleaseName } from './validators.js'
 
 /** Formats string literals into an SQLite `IN (...)` clause list. */
 export function buildSQLStringList(values: readonly string[]): string {
@@ -748,6 +748,12 @@ export function computeKeyedBufferHMAC(key: Uint8Array, data: Uint8Array): strin
 
 /** Streams a local file in fixed 1 MiB chunks to compute its SHA-256 digest without 2 GiB caps. */
 export function computeFileDigestSync(filePath: string): string {
+	if (!isString(filePath) || filePath.trim().length === 0 || /\p{Cc}/u.test(filePath)) {
+		throw new FoundryError(
+			'Foundry file digest requires a non-empty file path without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const hash = createHash('sha256')
 	const fd = openSync(filePath, 'r')
 	try {
@@ -1213,6 +1219,12 @@ export function extractSealedRecordStrings(
 
 /** Collects candidate text payloads grouped per record from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
 export function collectSealedFileGroups(filePath: string): ReadonlyArray<readonly string[]> {
+	if (!isString(filePath) || filePath.trim().length === 0 || /\p{Cc}/u.test(filePath)) {
+		throw new FoundryError(
+			'Foundry seal collection requires a non-empty file path without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const rawBytes = readFileSync(filePath)
 	if (rawBytes.includes(0)) {
 		throw new FoundryError(`Sealed file "${filePath}" contains NUL bytes and cannot be screened.`, {
@@ -2246,6 +2258,19 @@ export function evaluateChunkHygiene(
 
 /** Walks up the directory chain using `lstatSync` until finding an existing entry or symlink at `stopDir`. */
 export function findNearestExistingAncestor(targetPath: string, stopDir: string): string {
+	if (
+		!isString(targetPath) ||
+		targetPath.trim().length === 0 ||
+		/\p{Cc}/u.test(targetPath) ||
+		!isString(stopDir) ||
+		stopDir.trim().length === 0 ||
+		/\p{Cc}/u.test(stopDir)
+	) {
+		throw new FoundryError(
+			'Foundry ancestor lookup requires non-empty paths without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	if (isSuccess(attempt(() => lstatSync(targetPath)))) return targetPath
 	const parent = dirname(targetPath)
 	if (parent === targetPath || targetPath === stopDir) return stopDir
@@ -2258,6 +2283,12 @@ export function resolveSymlinkChain(
 	maxHops = 40,
 	visited: readonly string[] = [],
 ): SymlinkResolution {
+	if (!isString(targetPath) || targetPath.trim().length === 0 || /\p{Cc}/u.test(targetPath)) {
+		throw new FoundryError(
+			'Foundry symlink resolution requires a non-empty path without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const current = resolve(targetPath)
 	if (visited.includes(current)) {
 		throw new FoundryError(`Symlink loop detected resolving "${targetPath}".`, {
@@ -2293,7 +2324,13 @@ export function resolveSymlinkChain(
 
 /** Resolves a safe relative path strictly within `baseDir` and verifies physical containment against symlinks. */
 export function resolveContainedReleasePath(baseDir: string, relativePath: string): string {
-	if (!isSafeRelativeManifestPath(relativePath)) {
+	if (!isString(baseDir) || baseDir.trim().length === 0 || /\p{Cc}/u.test(baseDir)) {
+		throw new FoundryError(
+			'Foundry contained path resolution requires a non-empty base directory without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	if (!isSafeRelativeManifestPath(relativePath) || /\p{Cc}/u.test(relativePath)) {
 		throw new FoundryError(`Refused unsafe relative release path "${relativePath}".`, {
 			code: 'PUBLISH',
 			context: { path: relativePath },
@@ -2485,6 +2522,12 @@ export function trimValidUTF8Window(
 
 /** Streams a local metadata/attribution text file in overlapping UTF-8 windows to check `SealGuard` exclusions. */
 export function streamSealScanFile(filePath: string, seal: SealGuardInterface): void {
+	if (!isString(filePath) || filePath.trim().length === 0 || /\p{Cc}/u.test(filePath)) {
+		throw new FoundryError(
+			'Foundry seal file scan requires a non-empty file path without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const full = resolve(filePath)
 	const fd = openSync(full, 'r')
 	const windowBytes = 64 * 1024
@@ -2748,6 +2791,18 @@ export function matchesZoneReleaseShardName(
 
 /** Resolves physical zone directories and catalog file paths under `root` for `release`. */
 export function resolveZonePaths(root: string, release: string): ZoneWorkspace {
+	if (!isString(root) || root.trim().length === 0 || /\p{Cc}/u.test(root)) {
+		throw new FoundryError(
+			'Foundry zone path resolution requires a non-empty root directory without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+	if (!isSafeReleaseName(release)) {
+		throw new FoundryError(`Invalid release identifier "${String(release)}".`, {
+			code: 'ARGUMENT',
+			context: { release },
+		})
+	}
 	const rootDir = resolve(root)
 	const sovereignDir = resolve(rootDir, 'zone2a-sovereign', release)
 	const adapterDir = resolve(rootDir, 'zone2b-adapter')
@@ -2773,6 +2828,12 @@ export function resolveZonePaths(root: string, release: string): ZoneWorkspace {
 
 /** Locates the sovereign SQLite catalog path inside a release directory. */
 export function resolveSovereignCatalogPath(releaseDir: string): string {
+	if (!isString(releaseDir) || releaseDir.trim().length === 0 || /\p{Cc}/u.test(releaseDir)) {
+		throw new FoundryError(
+			'Foundry sovereign catalog lookup requires a non-empty release directory without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const nested = resolve(releaseDir, 'catalog', 'sovereign-lake.sqlite')
 	assertNoSymlinkPath(nested, releaseDir)
 	if (existsSync(nested)) return nested
@@ -3027,6 +3088,12 @@ export async function* iterateSpoolBatches(
 	spoolPath: string,
 	batchSize: number,
 ): AsyncGenerator<ReadonlyArray<Readonly<Record<string, unknown>>>> {
+	if (!isString(spoolPath) || spoolPath.trim().length === 0 || /\p{Cc}/u.test(spoolPath)) {
+		throw new FoundryError(
+			'Foundry spool streaming requires a non-empty path without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	if (!existsSync(spoolPath)) return
 	const limit = Math.max(1, Math.floor(batchSize))
 	const stream = createReadStream(spoolPath, { encoding: 'utf8' })
@@ -3428,6 +3495,12 @@ export async function* iterateLocationBatches(
 	locPath: string,
 	batchSize: number,
 ): AsyncGenerator<readonly ShardRowLocation[]> {
+	if (!isString(locPath) || locPath.trim().length === 0 || /\p{Cc}/u.test(locPath)) {
+		throw new FoundryError(
+			'Foundry location streaming requires a non-empty path without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	for await (const rawBatch of iterateSpoolBatches(locPath, batchSize)) {
 		yield rawBatch.map((entry) => requireSpoolLocation(entry, locPath))
 	}
@@ -4399,13 +4472,12 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 					.map((entry) => entry.value)
 					.filter(isFiniteNumber)
 	const allPromptNums = [...sourceNums, ...questionNums, ...noteNums]
-	const originBuckets: ReadonlyArray<{
+	const bodyBuckets: ReadonlyArray<{
 		readonly name: FoundryOperandOrigin
 		readonly nums: readonly number[]
 	}> = [
 		{ name: 'source', nums: sourceNums },
 		{ name: 'question', nums: questionNums },
-		{ name: 'note', nums: noteNums },
 	]
 
 	const yearState = { flagged: false }
@@ -4413,7 +4485,7 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 		input.operands.map((operand): FoundryOperandOrigin => {
 			const absOperand = Math.abs(operand)
 			const originState: { value: FoundryOperandOrigin } = { value: 'none' }
-			for (const bucket of originBuckets) {
+			for (const bucket of bodyBuckets) {
 				const hit = bucket.nums.some((src) => {
 					const isYear = Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
 					const effectiveScales = isYear ? [1] : scales
@@ -4441,6 +4513,22 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 				})
 			) {
 				originState.value = 'constant'
+			}
+			if (
+				originState.value === 'none' &&
+				noteNums.some((src) => {
+					const isYear = Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+					const effectiveScales = isYear ? [1] : scales
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(absOperand - scaled) <=
+							Math.max(absTol, relTol * Math.max(absOperand, scaled))
+						)
+					})
+				})
+			) {
+				originState.value = 'note'
 			}
 			if (originState.value === 'none' || originState.value === 'note') {
 				const yearCandidates =
@@ -4560,10 +4648,14 @@ export function auditFoundryNumericSample(
 
 	const opLower = input.operation.toLowerCase().trim()
 	const isMinusOp = (opLower === 'minus' || opLower === 'subtract') && input.operands.length === 2
-	const qYears = [...new Set(input.question.match(/\b(?:19|20)\d{2}\b/gu) ?? [])]
+	const qYears = [...new Set(input.question.match(/(?<!\d)(?:19|20)\d{2}(?!\d)/gu) ?? [])]
 	const headerYears =
 		parsedTableRows.length > 0
-			? [...new Set((parsedTableRows[0] ?? []).join(' ').match(/\b(?:19|20)\d{2}\b/gu) ?? [])]
+			? [
+					...new Set(
+						(parsedTableRows[0] ?? []).join(' ').match(/(?<!\d)(?:19|20)\d{2}(?!\d)/gu) ?? [],
+					),
+				]
 			: []
 	const colValuesByYear = new Map<string, readonly number[]>()
 	const headerRow = parsedTableRows[0]

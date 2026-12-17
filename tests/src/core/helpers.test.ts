@@ -786,10 +786,13 @@ describe('foundry core helpers', () => {
 		expect(leadingIndentProse).toBe('Line one.\n  Indented line two.')
 		expect(scanHygiene(leadingIndentProse)).toStrictEqual([])
 
-		// Preserves raw U+FFFD, C0 controls, and visible HTML tags so hygiene checks can catch them
+		// Preserves raw U+FFFD, C0 controls (including boundary \x0B/\x0C), and visible HTML tags so hygiene checks can catch them
 		expect(normalizeFoundryText('Bad \uFFFD\x07 <div>markup</div>')).toBe(
 			'Bad \uFFFD\x07 <div>markup</div>',
 		)
+		expect(normalizeFoundryText('Bad\x0b')).toBe('Bad\x0b')
+		expect(normalizeFoundryText('\x0cBad')).toBe('\x0cBad')
+		expect(scanHygiene(normalizeFoundryText('Bad\x0b')).map((f) => f.code)).toContain('control')
 		expect(() => Reflect.apply(normalizeFoundryText, undefined, [42])).toThrow(
 			'Foundry text normalization input must be a string.',
 		)
@@ -814,8 +817,11 @@ describe('foundry core helpers', () => {
 			['Repeat line\nRepeat line\nRepeat line\nRepeat line', 'repetition'],
 			['| Revenue | Revenue |\n| --- | --- |\n| 10 | 20 |', 'table'],
 			['| A | A |\n| --- | --- |\n| 1 | 2 |', 'table'],
+			['| 1 | 1 |\n| --- | --- |\n| 2 | 3 |', 'table'],
 			['Metric | Metric\n1 | 2', 'table'],
 			['A | A\n1 | 2', 'table'],
+			['1 | 1\n2 | 3', 'table'],
+			['\u00c9 | \u00c9\n1 | 2', 'table'],
 		] as const
 		for (const [sample, expectedCode] of dirtyHits) {
 			const codes = scanHygiene(sample).map((finding) => finding.code)

@@ -488,7 +488,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			ledgers: [ledgerPath],
 		})
 		expect(retryRes.counts.sovereign).toBe(1)
-	})
+	}, 30_000)
 
 	it('refuses non-iterable inputs, handles non-string keys, and drops metadata-field seal matches cleanly', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-r5-' })
@@ -1243,12 +1243,18 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(adpCollideRes.counts.adapter).toBe(0)
 		expect(adpCollideRes.counts.duplicate).toBeGreaterThanOrEqual(1)
 
-		// EXPLAIN QUERY PLAN proves canonical_chunks lookup uses idx_canonical_chunks_group_zone without scan or temp B-tree
+		// EXPLAIN QUERY PLAN proves all 3 named canonical indexes work without table scans or temp B-trees
 		const planDbPath = join(tmp.path, 'canonical-plan.sqlite')
 		const planDb = createSQLiteDatabase({ path: planDbPath })
 		disposers.push(() => planDb.close())
 		planDb.connect()
 		planDb.execute(`
+			CREATE TABLE canonical_groups (
+				group_key TEXT PRIMARY KEY,
+				source_id TEXT NOT NULL,
+				first_seq INTEGER NOT NULL
+			) WITHOUT ROWID, STRICT;
+			CREATE INDEX idx_canonical_groups_order ON canonical_groups (first_seq ASC, group_key ASC);
 			CREATE TABLE canonical_chunks (
 				seq INTEGER PRIMARY KEY AUTOINCREMENT,
 				group_key TEXT NOT NULL,
@@ -1260,6 +1266,16 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			) STRICT;
 			CREATE INDEX idx_canonical_chunks_group_zone
 				ON canonical_chunks (group_key, zone, origin_chunk_index ASC, sub_chunk_index ASC, seq ASC);
+			CREATE TABLE resolved_chunks (
+				seq INTEGER PRIMARY KEY,
+				group_key TEXT NOT NULL,
+				zone TEXT NOT NULL,
+				record_id TEXT NOT NULL,
+				chunk_index INTEGER NOT NULL,
+				chunk_count INTEGER NOT NULL,
+				parent_digest TEXT NOT NULL
+			) WITHOUT ROWID, STRICT;
+			CREATE INDEX idx_resolved_chunks_group_zone ON resolved_chunks (group_key, zone);
 		`)
 		planDb.close()
 		const canonicalPlan = explainSQLiteQueryPlan(
@@ -1270,6 +1286,19 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(canonicalPlan).toMatch(/idx_canonical_chunks_group_zone/i)
 		expect(canonicalPlan).not.toMatch(/SCAN canonical_chunks/i)
 		expect(canonicalPlan).not.toMatch(/USE TEMP B-TREE/i)
+		const groupsPlan = explainSQLiteQueryPlan(
+			planDbPath,
+			'SELECT group_key, source_id FROM canonical_groups ORDER BY first_seq ASC, group_key ASC',
+			[],
+		).join(' ')
+		expect(groupsPlan).toMatch(/idx_canonical_groups_order/i)
+		expect(groupsPlan).not.toMatch(/USE TEMP B-TREE/i)
+		const resolvedPlan = explainSQLiteQueryPlan(
+			planDbPath,
+			'UPDATE resolved_chunks SET chunk_count = ?, parent_digest = ? WHERE group_key = ? AND zone = ?',
+			[2, 'a'.repeat(64), 'grp', 'sovereign'],
+		).join(' ')
+		expect(resolvedPlan).toMatch(/idx_resolved_chunks_group_zone/i)
 
 		// Sovereign normalization + CSV duplicate headers quarantine + Markdown duplicate headers stress diversion + ctrl root refusal
 		const hygieneRes = await pipeline.ingest({

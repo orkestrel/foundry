@@ -928,15 +928,19 @@ export function scanHygiene(
 				/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/u.test(nextLine)
 			const isCompactHeader =
 				!isMarkdownHeaderDelim &&
+				!trimmedLine.startsWith('|') &&
 				rawLine.includes(' | ') &&
-				!prevLine.includes(' | ') &&
+				!prevLine.includes('|') &&
 				nextLine.includes(' | ') &&
 				!/^[|\s:-]+$/u.test(trimmedLine)
 			if (isMarkdownHeaderDelim || isCompactHeader) {
-				const stripped = rawLine.trim().replace(/^\|/u, '').replace(/\|$/u, '')
+				const stripped = rawLine
+					.trim()
+					.replace(/^\|/u, '')
+					.replace(/(?<!\\)\|$/u, '')
 				const cols = stripped
-					.split('|')
-					.map((col) => col.replace(/\s+/gu, ' ').trim().toLowerCase())
+					.split(/(?<!\\)\|/u)
+					.map((col) => col.replaceAll('\\|', '|').replace(/\s+/gu, ' ').trim().toLowerCase())
 					.filter((col) => /[\p{L}\p{N}]/u.test(col))
 				const seenCols = new Map<string, number>()
 				for (const col of cols) {

@@ -1165,6 +1165,50 @@ describe('server helper utilities', () => {
 			origins: ['source', 'constant'],
 		})
 
+		// Formatted monetary / comma quantities in 1900..2099 scale cleanly; bare adjacent years do not match at 0.001 tolerance; >65536 char inputs wrap cleanly
+		expect(
+			checkFoundryGround({
+				source: 'Revenue (in thousands): $1,950',
+				operands: [1_950_000],
+			}),
+		).toStrictEqual({
+			grounded: true,
+			inclusive: true,
+			absorbed: false,
+			year: false,
+			origins: ['source'],
+		})
+		expect(
+			checkFoundryGround({
+				source: 'In 2000, units were 2,000.',
+				operands: [2_000_000],
+			}),
+		).toStrictEqual({
+			grounded: true,
+			inclusive: true,
+			absorbed: false,
+			year: false,
+			origins: ['source'],
+		})
+		expect(
+			checkFoundryGround({
+				source: 'Baseline year 2018 recorded.',
+				operands: [2019],
+			}),
+		).toStrictEqual({
+			grounded: false,
+			inclusive: false,
+			absorbed: false,
+			year: false,
+			origins: ['none'],
+		})
+		expect(() =>
+			checkFoundryGround({
+				source: `${'1 '.repeat(35_000)}end`,
+				operands: [1],
+			}),
+		).toThrow(/exceeded supported input length/i)
+
 		// auditFoundryNumericSample: clean, duplicate header, single-year mismatch + prose negative, direction, and percent conventions
 		const cleanAudit = auditFoundryNumericSample({
 			source: '| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
@@ -1247,6 +1291,49 @@ describe('server helper utilities', () => {
 			operands: [200, 100],
 		})
 		expect(substringIdHeaderAudit.defects).not.toContain('direction')
+
+		// Valid same-row historical YoY comparison in single-year question is clean; future pull still flags 'year'; escaped pipes and repeated-across-years direction avoid false positives
+		expect(
+			auditFoundryNumericSample({
+				source: '| Metric | 2018 | 2019 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
+				question: 'What was the increase in revenue in 2019?',
+				operation: 'minus',
+				operands: [150, 100],
+			}),
+		).toMatchObject({ clean: true, defects: [] })
+		expect(
+			auditFoundryNumericSample({
+				source: '| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
+				question: 'What was the increase in revenue in 2019?',
+				operation: 'minus',
+				operands: [150, 100],
+			}).defects,
+		).toContain('year')
+		expect(
+			auditFoundryNumericSample({
+				source: '| USD\\|Q1 | USD\\|Q2 |\n| --- | --- |\n| 10 | 20 |',
+				question: 'Difference between columns?',
+				operation: 'minus',
+				operands: [20, 10],
+			}).defects,
+		).not.toContain('header')
+		expect(
+			auditFoundryNumericSample({
+				source:
+					'| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Cash | 100 | 100 |\n| Revenue | 100 | 200 |',
+				question: 'Revenue increase from 2019 to 2020?',
+				operation: 'minus',
+				operands: [200, 100],
+			}).defects,
+		).not.toContain('direction')
+		expect(() =>
+			auditFoundryNumericSample({
+				source: `${'1 '.repeat(35_000)}end`,
+				question: 'Sum?',
+				operation: 'add',
+				operands: [1],
+			}),
+		).toThrow(/exceeded supported input length/i)
 
 		// Prose negative proof: operand in prose alongside table does not falsely fire year defect
 		const proseValidAudit = auditFoundryNumericSample({

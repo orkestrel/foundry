@@ -1305,7 +1305,7 @@ export class LakePipeline implements LakePipelineInterface {
 		const pendingSkipped: number[] = []
 		const pendingClaimed = new Set<string>()
 		while (true) {
-			const groupBatch = takeIteratorBatch(groupsIter, this.#batch)
+			const groupBatch = takeIteratorBatch(groupsIter, Math.min(this.#batch, 256))
 			if (groupBatch.length === 0) break
 			for (const groupRow of groupBatch) {
 				const groupKey = readSQLiteString(groupRow, 'group_key')

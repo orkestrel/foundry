@@ -4452,29 +4452,45 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 	const relTol = input.tolerance?.relative ?? DEFAULT_GROUND_RELATIVE_TOLERANCE
 	const absTol = input.tolerance?.absolute ?? DEFAULT_GROUND_ABSOLUTE_TOLERANCE
 
-	const sourceNums =
-		input.source.trim().length === 0
-			? []
-			: scanNumbers(input.source, { signed: true })
-					.map((entry) => entry.value)
-					.filter(isFiniteNumber)
-	const questionNums =
-		input.question === undefined || input.question.trim().length === 0
-			? []
-			: scanNumbers(input.question, { signed: true })
-					.map((entry) => entry.value)
-					.filter(isFiniteNumber)
-	const notesText = input.notes?.join('\n') ?? ''
-	const noteNums =
-		notesText.trim().length === 0
-			? []
-			: scanNumbers(notesText, { signed: true })
-					.map((entry) => entry.value)
-					.filter(isFiniteNumber)
+	const scannedBuckets: Array<ReadonlyArray<{ readonly value: number; readonly isYear: boolean }>> =
+		[]
+	for (const rawText of [input.source, input.question ?? '', input.notes?.join('\n') ?? '']) {
+		if (rawText.trim().length === 0) {
+			scannedBuckets.push([])
+			continue
+		}
+		const scanOutcome = attempt(() => scanNumbers(rawText, { signed: true }))
+		if (!scanOutcome.success) {
+			throw new FoundryError('Numeric scan exceeded supported input length.', {
+				code: 'ARGUMENT',
+				cause: scanOutcome.error,
+			})
+		}
+		const parsedBucket: Array<{ readonly value: number; readonly isYear: boolean }> = []
+		for (const entry of scanOutcome.value) {
+			if (!isFiniteNumber(entry.value)) continue
+			parsedBucket.push(
+				Object.freeze({
+					value: entry.value,
+					isYear:
+						entry.money !== true &&
+						entry.percent !== true &&
+						Number.isInteger(entry.value) &&
+						entry.value >= 1900 &&
+						entry.value <= 2099 &&
+						/^(?:19|20)\d{2}$/u.test(entry.raw.trim()),
+				}),
+			)
+		}
+		scannedBuckets.push(parsedBucket)
+	}
+	const sourceNums = scannedBuckets[0] ?? []
+	const questionNums = scannedBuckets[1] ?? []
+	const noteNums = scannedBuckets[2] ?? []
 	const allPromptNums = [...sourceNums, ...questionNums, ...noteNums]
 	const bodyBuckets: ReadonlyArray<{
 		readonly name: FoundryOperandOrigin
-		readonly nums: readonly number[]
+		readonly nums: ReadonlyArray<{ readonly value: number; readonly isYear: boolean }>
 	}> = [
 		{ name: 'source', nums: sourceNums },
 		{ name: 'question', nums: questionNums },
@@ -4487,10 +4503,11 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 			const originState: { value: FoundryOperandOrigin } = { value: 'none' }
 			for (const bucket of bodyBuckets) {
 				const hit = bucket.nums.some((src) => {
-					const isYear = Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-					const effectiveScales = isYear ? [1] : scales
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
+					if (src.isYear) {
+						return Math.abs(absOperand - Math.abs(src.value)) <= absTol
+					}
+					return scales.some((scale) => {
+						const scaled = Math.abs(src.value) * scale
 						return (
 							Math.abs(absOperand - scaled) <=
 							Math.max(absTol, relTol * Math.max(absOperand, scaled))
@@ -4517,10 +4534,11 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 			if (
 				originState.value === 'none' &&
 				noteNums.some((src) => {
-					const isYear = Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-					const effectiveScales = isYear ? [1] : scales
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
+					if (src.isYear) {
+						return Math.abs(absOperand - Math.abs(src.value)) <= absTol
+					}
+					return scales.some((scale) => {
+						const scaled = Math.abs(src.value) * scale
 						return (
 							Math.abs(absOperand - scaled) <=
 							Math.max(absTol, relTol * Math.max(absOperand, scaled))
@@ -4533,28 +4551,23 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 			if (originState.value === 'none' || originState.value === 'note') {
 				const yearCandidates =
 					originState.value === 'none' ? allPromptNums : [...sourceNums, ...questionNums]
-				const matchesAtUnit = yearCandidates.some((src) => {
-					if (!Number.isInteger(src) || Math.abs(src) < 1900 || Math.abs(src) > 2099) return false
-					const absSrc = Math.abs(src)
-					return (
-						Math.abs(absOperand - absSrc) <= Math.max(absTol, relTol * Math.max(absOperand, absSrc))
-					)
-				})
+				const matchesAtUnit = yearCandidates.some(
+					(src) => src.isYear && Math.abs(absOperand - Math.abs(src.value)) <= absTol,
+				)
 				if (
 					!matchesAtUnit &&
-					yearCandidates.some((src) => {
-						if (!Number.isInteger(src) || Math.abs(src) < 1900 || Math.abs(src) > 2099) {
-							return false
-						}
-						return scales.some((scale) => {
-							if (scale === 1) return false
-							const scaled = Math.abs(src) * scale
-							return (
-								Math.abs(absOperand - scaled) <=
-								Math.max(absTol, relTol * Math.max(absOperand, scaled))
-							)
-						})
-					})
+					yearCandidates.some(
+						(src) =>
+							src.isYear &&
+							scales.some((scale) => {
+								if (scale === 1) return false
+								const scaled = Math.abs(src.value) * scale
+								return (
+									Math.abs(absOperand - scaled) <=
+									Math.max(absTol, relTol * Math.max(absOperand, scaled))
+								)
+							}),
+					)
 				) {
 					yearState.flagged = true
 				}
@@ -4631,10 +4644,10 @@ export function auditFoundryNumericSample(
 			blockState.started = true
 			const trimmed = line.trim()
 			if (/^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/u.test(trimmed)) continue
-			const stripped = trimmed.replace(/^\|/u, '').replace(/\|$/u, '')
+			const stripped = trimmed.replace(/^\|/u, '').replace(/(?<!\\)\|$/u, '')
 			const cells = stripped
-				.split('|')
-				.map((cell) => normalizeFoundryText(cell, { format: 'text' }))
+				.split(/(?<!\\)\|/u)
+				.map((cell) => normalizeFoundryText(cell.replaceAll('\\|', '|'), { format: 'text' }))
 			if (cells.some((cell) => cell.length > 0)) {
 				parsedTableRows.push(cells)
 			}
@@ -4657,7 +4670,14 @@ export function auditFoundryNumericSample(
 					),
 				]
 			: []
-	const colValuesByYear = new Map<string, readonly number[]>()
+	const colValuesByYear = new Map<
+		string,
+		ReadonlyArray<{ readonly value: number; readonly isYear: boolean }>
+	>()
+	const colRowValuesByYear = new Map<
+		string,
+		ReadonlyArray<ReadonlyArray<{ readonly value: number; readonly isYear: boolean }>>
+	>()
 	const headerRow = parsedTableRows[0]
 	if (headerRow !== undefined) {
 		for (const yr of [...new Set([...headerYears, ...qYears])]) {
@@ -4665,17 +4685,45 @@ export function auditFoundryNumericSample(
 			const colIdx = headerRow.findIndex((cell) => yrPattern.test(cell))
 			if (colIdx < 0) {
 				colValuesByYear.set(yr, [])
+				colRowValuesByYear.set(yr, [])
 				continue
 			}
-			const vals: number[] = []
+			const vals: Array<{ readonly value: number; readonly isYear: boolean }> = []
+			const rowsForCol: Array<ReadonlyArray<{ readonly value: number; readonly isYear: boolean }>> =
+				[]
 			for (const row of parsedTableRows.slice(1)) {
 				const cell = row[colIdx]
-				if (cell === undefined || cell.trim().length === 0) continue
-				for (const entry of scanNumbers(cell, { signed: true })) {
-					if (isFiniteNumber(entry.value)) vals.push(entry.value)
+				if (cell === undefined || cell.trim().length === 0) {
+					rowsForCol.push([])
+					continue
 				}
+				const cellOutcome = attempt(() => scanNumbers(cell, { signed: true }))
+				if (!cellOutcome.success) {
+					throw new FoundryError('Numeric scan exceeded supported input length.', {
+						code: 'ARGUMENT',
+						cause: cellOutcome.error,
+					})
+				}
+				const cellParsed: Array<{ readonly value: number; readonly isYear: boolean }> = []
+				for (const entry of cellOutcome.value) {
+					if (!isFiniteNumber(entry.value)) continue
+					const parsedEntry = Object.freeze({
+						value: entry.value,
+						isYear:
+							entry.money !== true &&
+							entry.percent !== true &&
+							Number.isInteger(entry.value) &&
+							entry.value >= 1900 &&
+							entry.value <= 2099 &&
+							/^(?:19|20)\d{2}$/u.test(entry.raw.trim()),
+					})
+					cellParsed.push(parsedEntry)
+					vals.push(parsedEntry)
+				}
+				rowsForCol.push(cellParsed)
 			}
 			colValuesByYear.set(yr, vals)
+			colRowValuesByYear.set(yr, rowsForCol)
 		}
 	}
 
@@ -4683,12 +4731,31 @@ export function auditFoundryNumericSample(
 		input.prose !== undefined
 			? input.prose
 			: sourceLines.filter((line) => !line.includes('|')).join('\n')
-	const proseNums =
-		proseText.trim().length === 0
-			? []
-			: scanNumbers(proseText, { signed: true })
-					.map((entry) => entry.value)
-					.filter(isFiniteNumber)
+	const proseNums: Array<{ readonly value: number; readonly isYear: boolean }> = []
+	if (proseText.trim().length > 0) {
+		const proseOutcome = attempt(() => scanNumbers(proseText, { signed: true }))
+		if (!proseOutcome.success) {
+			throw new FoundryError('Numeric scan exceeded supported input length.', {
+				code: 'ARGUMENT',
+				cause: proseOutcome.error,
+			})
+		}
+		for (const entry of proseOutcome.value) {
+			if (!isFiniteNumber(entry.value)) continue
+			proseNums.push(
+				Object.freeze({
+					value: entry.value,
+					isYear:
+						entry.money !== true &&
+						entry.percent !== true &&
+						Number.isInteger(entry.value) &&
+						entry.value >= 1900 &&
+						entry.value <= 2099 &&
+						/^(?:19|20)\d{2}$/u.test(entry.raw.trim()),
+				}),
+			)
+		}
+	}
 
 	const auditState: { yearDefect: boolean; direction: boolean; percent: FoundryPercentScale } = {
 		yearDefect: false,
@@ -4703,12 +4770,13 @@ export function auditFoundryNumericSample(
 			const onlyYear = qYears[0]
 			if (onlyYear !== undefined) {
 				const op0InProse = proseNums.some((src) => {
-					const effectiveScales =
-						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-							? [1]
-							: DEFAULT_GROUND_SCALES
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
+					if (src.isYear) {
+						return (
+							Math.abs(Math.abs(op0) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+						)
+					}
+					return DEFAULT_GROUND_SCALES.some((scale) => {
+						const scaled = Math.abs(src.value) * scale
 						return (
 							Math.abs(Math.abs(op0) - scaled) <=
 							Math.max(
@@ -4719,12 +4787,13 @@ export function auditFoundryNumericSample(
 					})
 				})
 				const op1InProse = proseNums.some((src) => {
-					const effectiveScales =
-						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-							? [1]
-							: DEFAULT_GROUND_SCALES
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
+					if (src.isYear) {
+						return (
+							Math.abs(Math.abs(op1) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+						)
+					}
+					return DEFAULT_GROUND_SCALES.some((scale) => {
+						const scaled = Math.abs(src.value) * scale
 						return (
 							Math.abs(Math.abs(op1) - scaled) <=
 							Math.max(
@@ -4736,12 +4805,13 @@ export function auditFoundryNumericSample(
 				})
 				const askedVals = colValuesByYear.get(onlyYear) ?? []
 				const op0InAsked = askedVals.some((src) => {
-					const effectiveScales =
-						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-							? [1]
-							: DEFAULT_GROUND_SCALES
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
+					if (src.isYear) {
+						return (
+							Math.abs(Math.abs(op0) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+						)
+					}
+					return DEFAULT_GROUND_SCALES.some((scale) => {
+						const scaled = Math.abs(src.value) * scale
 						return (
 							Math.abs(Math.abs(op0) - scaled) <=
 							Math.max(
@@ -4752,12 +4822,13 @@ export function auditFoundryNumericSample(
 					})
 				})
 				const op1InAsked = askedVals.some((src) => {
-					const effectiveScales =
-						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-							? [1]
-							: DEFAULT_GROUND_SCALES
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
+					if (src.isYear) {
+						return (
+							Math.abs(Math.abs(op1) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+						)
+					}
+					return DEFAULT_GROUND_SCALES.some((scale) => {
+						const scaled = Math.abs(src.value) * scale
 						return (
 							Math.abs(Math.abs(op1) - scaled) <=
 							Math.max(
@@ -4767,6 +4838,83 @@ export function auditFoundryNumericSample(
 						)
 					})
 				})
+				const asksChangeVerb =
+					/\b(?:increase|increased|decrease|decreased|change|changed|growth|grew|decline|declined|drop|dropped|gain|rise|higher|lower|reduction|yoy|year[- ]over[- ]year)\b/iu.test(
+						input.question,
+					)
+				const askedRows = colRowValuesByYear.get(onlyYear) ?? []
+				const isValidSameRowYoY =
+					asksChangeVerb &&
+					headerYears
+						.filter((yr) => Number(yr) < Number(onlyYear))
+						.some((earlierYr) => {
+							const earlierRows = colRowValuesByYear.get(earlierYr) ?? []
+							return askedRows.some((askedCells, rowIdx) => {
+								const earlierCells = earlierRows[rowIdx] ?? []
+								const op0AtAsked = askedCells.some((src) =>
+									src.isYear
+										? Math.abs(Math.abs(op0) - Math.abs(src.value)) <=
+											DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+										: DEFAULT_GROUND_SCALES.some((scale) => {
+												const scaled = Math.abs(src.value) * scale
+												return (
+													Math.abs(Math.abs(op0) - scaled) <=
+													Math.max(
+														DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+														DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
+													)
+												)
+											}),
+								)
+								const op1AtEarlier = earlierCells.some((src) =>
+									src.isYear
+										? Math.abs(Math.abs(op1) - Math.abs(src.value)) <=
+											DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+										: DEFAULT_GROUND_SCALES.some((scale) => {
+												const scaled = Math.abs(src.value) * scale
+												return (
+													Math.abs(Math.abs(op1) - scaled) <=
+													Math.max(
+														DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+														DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
+													)
+												)
+											}),
+								)
+								if (op0AtAsked && op1AtEarlier) return true
+								const op1AtAsked = askedCells.some((src) =>
+									src.isYear
+										? Math.abs(Math.abs(op1) - Math.abs(src.value)) <=
+											DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+										: DEFAULT_GROUND_SCALES.some((scale) => {
+												const scaled = Math.abs(src.value) * scale
+												return (
+													Math.abs(Math.abs(op1) - scaled) <=
+													Math.max(
+														DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+														DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
+													)
+												)
+											}),
+								)
+								const op0AtEarlier = earlierCells.some((src) =>
+									src.isYear
+										? Math.abs(Math.abs(op0) - Math.abs(src.value)) <=
+											DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+										: DEFAULT_GROUND_SCALES.some((scale) => {
+												const scaled = Math.abs(src.value) * scale
+												return (
+													Math.abs(Math.abs(op0) - scaled) <=
+													Math.max(
+														DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+														DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
+													)
+												)
+											}),
+								)
+								return op1AtAsked && op0AtEarlier
+							})
+						})
 				const otherYears = [...new Set([...headerYears, ...qYears])].filter((yr) => yr !== onlyYear)
 				const op0WrongYear =
 					!op0InAsked &&
@@ -4774,12 +4922,13 @@ export function auditFoundryNumericSample(
 					otherYears.some((yr) => {
 						const otherVals = colValuesByYear.get(yr) ?? []
 						return otherVals.some((src) => {
-							const effectiveScales =
-								Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-									? [1]
-									: DEFAULT_GROUND_SCALES
-							return effectiveScales.some((scale) => {
-								const scaled = Math.abs(src) * scale
+							if (src.isYear) {
+								return (
+									Math.abs(Math.abs(op0) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+								)
+							}
+							return DEFAULT_GROUND_SCALES.some((scale) => {
+								const scaled = Math.abs(src.value) * scale
 								return (
 									Math.abs(Math.abs(op0) - scaled) <=
 									Math.max(
@@ -4796,12 +4945,13 @@ export function auditFoundryNumericSample(
 					otherYears.some((yr) => {
 						const otherVals = colValuesByYear.get(yr) ?? []
 						return otherVals.some((src) => {
-							const effectiveScales =
-								Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-									? [1]
-									: DEFAULT_GROUND_SCALES
-							return effectiveScales.some((scale) => {
-								const scaled = Math.abs(src) * scale
+							if (src.isYear) {
+								return (
+									Math.abs(Math.abs(op1) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+								)
+							}
+							return DEFAULT_GROUND_SCALES.some((scale) => {
+								const scaled = Math.abs(src.value) * scale
 								return (
 									Math.abs(Math.abs(op1) - scaled) <=
 									Math.max(
@@ -4812,63 +4962,49 @@ export function auditFoundryNumericSample(
 							})
 						})
 					})
-				auditState.yearDefect = op0WrongYear || op1WrongYear
+				auditState.yearDefect = !isValidSameRowYoY && (op0WrongYear || op1WrongYear)
 			}
 		}
 
-		const operandYears: { y0?: string; y1?: string } = {}
-		for (const yr of headerYears) {
+		const y0Years = headerYears.filter((yr) => {
 			const yrVals = colValuesByYear.get(yr) ?? []
-			if (
-				operandYears.y0 === undefined &&
-				yrVals.some((src) => {
-					const effectiveScales =
-						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-							? [1]
-							: DEFAULT_GROUND_SCALES
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
-						return (
-							Math.abs(Math.abs(op0) - scaled) <=
-							Math.max(
-								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
-								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
-							)
+			return yrVals.some((src) => {
+				if (src.isYear) {
+					return Math.abs(Math.abs(op0) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+				}
+				return DEFAULT_GROUND_SCALES.some((scale) => {
+					const scaled = Math.abs(src.value) * scale
+					return (
+						Math.abs(Math.abs(op0) - scaled) <=
+						Math.max(
+							DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+							DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
 						)
-					})
+					)
 				})
-			) {
-				operandYears.y0 = yr
-			}
-			if (
-				operandYears.y1 === undefined &&
-				yrVals.some((src) => {
-					const effectiveScales =
-						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-							? [1]
-							: DEFAULT_GROUND_SCALES
-					return effectiveScales.some((scale) => {
-						const scaled = Math.abs(src) * scale
-						return (
-							Math.abs(Math.abs(op1) - scaled) <=
-							Math.max(
-								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
-								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
-							)
+			})
+		})
+		const y1Years = headerYears.filter((yr) => {
+			const yrVals = colValuesByYear.get(yr) ?? []
+			return yrVals.some((src) => {
+				if (src.isYear) {
+					return Math.abs(Math.abs(op1) - Math.abs(src.value)) <= DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+				}
+				return DEFAULT_GROUND_SCALES.some((scale) => {
+					const scaled = Math.abs(src.value) * scale
+					return (
+						Math.abs(Math.abs(op1) - scaled) <=
+						Math.max(
+							DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+							DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
 						)
-					})
+					)
 				})
-			) {
-				operandYears.y1 = yr
-			}
-		}
-		if (
-			operandYears.y0 !== undefined &&
-			operandYears.y1 !== undefined &&
-			operandYears.y0 !== operandYears.y1
-		) {
-			const vEarlier = Number(operandYears.y0) < Number(operandYears.y1) ? op0 : op1
-			const vLater = Number(operandYears.y0) > Number(operandYears.y1) ? op0 : op1
+			})
+		})
+		if (y0Years.length === 1 && y1Years.length === 1 && y0Years[0] !== y1Years[0]) {
+			const vEarlier = Number(y0Years[0]) < Number(y1Years[0]) ? op0 : op1
+			const vLater = Number(y0Years[0]) > Number(y1Years[0]) ? op0 : op1
 			const qLower = input.question.toLowerCase()
 			const asksInc = /\b(?:increase|increased|growth|grew|gain|rise|higher)\b/u.test(qLower)
 			const asksDec =
@@ -4879,12 +5015,17 @@ export function auditFoundryNumericSample(
 
 	const bodyText = `${input.source}\n${input.question}`
 	if (bodyText.includes('%')) {
+		const bodyOutcome = attempt(() => scanNumbers(bodyText, { signed: true }))
+		if (!bodyOutcome.success) {
+			throw new FoundryError('Numeric scan exceeded supported input length.', {
+				code: 'ARGUMENT',
+				cause: bodyOutcome.error,
+			})
+		}
 		const bodyNums =
 			bodyText.trim().length === 0
 				? []
-				: scanNumbers(bodyText, { signed: true })
-						.map((entry) => entry.value)
-						.filter(isFiniteNumber)
+				: bodyOutcome.value.map((entry) => entry.value).filter(isFiniteNumber)
 		const percentNums = [...bodyText.matchAll(/(?:^|[^0-9.,])([-+]?\d[\d,]*(?:\.\d+)?)\s*%/gu)]
 			.map((match) => Number((match[1] ?? '').replace(/,/gu, '')))
 			.filter(isFiniteNumber)

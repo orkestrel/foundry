@@ -828,9 +828,20 @@ describe('foundry core helpers', () => {
 			expect(codes).toContain(expectedCode)
 		}
 
-		// Unique headers and punctuation-only cells must not trigger 'table'
+		// Unique headers, unspaced delimiter body rows, mid-table split chunks, escaped pipes, and punctuation-only cells must not trigger 'table'
 		expect(
 			scanHygiene('| Revenue 2023 | Revenue 2024 |\n| --- | --- |\n| 10 | 20 |').map((f) => f.code),
+		).not.toContain('table')
+		expect(
+			scanHygiene(
+				'| Metric | 2023 | 2024 |\n|---|---|---|\n| Cash | 100 | 100 |\n| Debt | 5 | 6 |',
+			).map((f) => f.code),
+		).not.toContain('table')
+		expect(scanHygiene('| Cash | 100 | 100 |\n| Debt | 5 | 6 |').map((f) => f.code)).not.toContain(
+			'table',
+		)
+		expect(
+			scanHygiene('| USD\\|Q1 | USD\\|Q2 |\n| --- | --- |\n| 10 | 20 |').map((f) => f.code),
 		).not.toContain('table')
 		expect(scanHygiene('| - | - |\n| --- | --- |\n| 1 | 2 |').map((f) => f.code)).not.toContain(
 			'table',

@@ -368,32 +368,26 @@ export class SealGuard implements SealGuardInterface {
 				const wordLists = groupWordLists.flat()
 				for (const words of wordLists) {
 					recordHMACSet.add(computeKeyedHMAC(keyBytes, words.join(' ')))
+					const [wordH1, wordH2] =
+						words.length >= 4
+							? this.#hashWords(words, bloomSeeds)
+							: ([new Uint32Array(0), new Uint32Array(0)] as const)
 					if (
 						words.length >= 4 &&
 						words.length < minWindow &&
 						words.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS
 					) {
-						setSealBloomBit(
-							bloom,
-							bloomSeeds,
-							`__e4__:${words[0] ?? ''}\0${words[1] ?? ''}`,
-							`${words[2] ?? ''}\0${words[3] ?? ''}`,
-						)
+						this.#setQuadBit(bloom, 0x45344534, wordH1, wordH2, 0)
 						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'entity4')
 						entityHMACSet.add(computeKeyedHMAC(keyBytes, `entity:${words.join(' ')}`))
 					} else if (words.length > DEFAULT_SEAL_MAX_ENTITY_WORDS && words.length < minWindow) {
+						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'entity4')
 						for (
 							let offset = 0;
 							offset <= words.length - DEFAULT_SEAL_MAX_ENTITY_WORDS;
 							offset += 1
 						) {
-							setSealBloomBit(
-								bloom,
-								bloomSeeds,
-								`__e4__:${words[offset] ?? ''}\0${words[offset + 1] ?? ''}`,
-								`${words[offset + 2] ?? ''}\0${words[offset + 3] ?? ''}`,
-							)
-							setSealBloomBit(bloom, bloomSeeds, '__mode__', 'entity4')
+							this.#setQuadBit(bloom, 0x45344534, wordH1, wordH2, offset)
 							entityHMACSet.add(
 								computeKeyedHMAC(
 									keyBytes,
@@ -417,12 +411,7 @@ export class SealGuard implements SealGuardInterface {
 							const first = words[offset] ?? ''
 							const second = words[offset + 1] ?? ''
 							if (width >= 4) {
-								setSealBloomBit(
-									bloom,
-									bloomSeeds,
-									`__s4__:${first}\0${second}`,
-									`${words[offset + 2] ?? ''}\0${words[offset + 3] ?? ''}`,
-								)
+								this.#setQuadBit(bloom, 0x53345334, wordH1, wordH2, offset)
 							} else if (width >= 2) {
 								setSealBloomBit(bloom, bloomSeeds, `__s2__:${first}`, second)
 								setSealBloomBit(bloom, bloomSeeds, '__mode__', 'short_window')
@@ -671,48 +660,49 @@ export class SealGuard implements SealGuardInterface {
 				'__mode__',
 				'short_window',
 			)
-			for (let offset = 0; offset <= words.length - 4; offset += 1) {
-				const p1 = `${words[offset] ?? ''}\0${words[offset + 1] ?? ''}`
-				const p2 = `${words[offset + 2] ?? ''}\0${words[offset + 3] ?? ''}`
-				if (matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, `__s4__:${p1}`, p2)) {
-					for (const width of this.#windows) {
-						if (width < 4 || offset + width > words.length) continue
-						const widthSet = cache.shingles.get(width)
-						if (widthSet === undefined || widthSet.size === 0) continue
-						const windowHMAC = computeKeyedHMAC(
-							cache.key,
-							words.slice(offset, offset + width).join(' '),
-						)
-						if (widthSet.has(windowHMAC)) {
-							return Object.freeze({
-								clean: false,
-								match: 'shingle_hmac',
-								detail: `${String(width)}-word window match`,
-							})
+			if (words.length >= 4) {
+				const [wordH1, wordH2] = this.#hashWords(words, cache.bloom.seeds)
+				for (let offset = 0; offset <= words.length - 4; offset += 1) {
+					if (this.#matchesQuadBit(cache.bloom.bytes, 0x53345334, wordH1, wordH2, offset)) {
+						for (const width of this.#windows) {
+							if (width < 4 || offset + width > words.length) continue
+							const widthSet = cache.shingles.get(width)
+							if (widthSet === undefined || widthSet.size === 0) continue
+							const windowHMAC = computeKeyedHMAC(
+								cache.key,
+								words.slice(offset, offset + width).join(' '),
+							)
+							if (widthSet.has(windowHMAC)) {
+								return Object.freeze({
+									clean: false,
+									match: 'shingle_hmac',
+									detail: `${String(width)}-word window match`,
+								})
+							}
 						}
 					}
-				}
-				if (
-					hasEntity4 &&
-					matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, `__e4__:${p1}`, p2)
-				) {
-					const shortMax = Math.min(
-						cache.minimum - 1,
-						DEFAULT_SEAL_MAX_ENTITY_WORDS,
-						words.length - offset,
-					)
-					for (const width of this.#entityWidths) {
-						if (width > shortMax) break
-						const phraseHMAC = computeKeyedHMAC(
-							cache.key,
-							`entity:${words.slice(offset, offset + width).join(' ')}`,
+					if (
+						hasEntity4 &&
+						this.#matchesQuadBit(cache.bloom.bytes, 0x45344534, wordH1, wordH2, offset)
+					) {
+						const shortMax = Math.min(
+							cache.minimum - 1,
+							DEFAULT_SEAL_MAX_ENTITY_WORDS,
+							words.length - offset,
 						)
-						if (cache.entities.has(phraseHMAC)) {
-							return Object.freeze({
-								clean: false,
-								match: 'entity_hmac',
-								detail: 'sealed entity match',
-							})
+						for (const width of this.#entityWidths) {
+							if (width > shortMax) break
+							const phraseHMAC = computeKeyedHMAC(
+								cache.key,
+								`entity:${words.slice(offset, offset + width).join(' ')}`,
+							)
+							if (cache.entities.has(phraseHMAC)) {
+								return Object.freeze({
+									clean: false,
+									match: 'entity_hmac',
+									detail: 'sealed entity match',
+								})
+							}
 						}
 					}
 				}
@@ -1270,5 +1260,100 @@ export class SealGuard implements SealGuardInterface {
 				cause: outcome.error,
 			})
 		}
+	}
+
+	#hashWords(
+		words: readonly string[],
+		seeds: readonly [number, number, number, number],
+	): readonly [Uint32Array, Uint32Array] {
+		const h1 = new Uint32Array(words.length)
+		const h2 = new Uint32Array(words.length)
+		const s2 = seeds[2]
+		const s3 = seeds[3]
+		for (let idx = 0; idx < words.length; idx += 1) {
+			const word = words[idx] ?? ''
+			let w1 = (seeds[0] ^ 0x9e3779b9) >>> 0
+			let w2 = (seeds[1] ^ 0x85ebca6b) >>> 0
+			for (let c = 0; c < word.length; c += 1) {
+				const code = word.charCodeAt(c)
+				w1 = Math.imul(w1 ^ code, 0x01000193) >>> 0
+				w2 = Math.imul(w2 ^ (code + s2), 0x85ebca6b) >>> 0
+			}
+			h1[idx] = (w1 ^ s3) >>> 0
+			h2[idx] = w2
+		}
+		return [h1, h2]
+	}
+
+	#setQuadBit(
+		bloom: Uint8Array,
+		tag: number,
+		h1Arr: Uint32Array,
+		h2Arr: Uint32Array,
+		offset: number,
+	): void {
+		const bitCount = bloom.length * 8
+		const raw1 =
+			(Math.imul(
+				Math.imul(
+					Math.imul((tag ^ (h1Arr[offset] ?? 0)) >>> 0, 0x01000193) ^ (h1Arr[offset + 1] ?? 0),
+					0x85ebca6b,
+				) ^ (h1Arr[offset + 2] ?? 0),
+				0xc2b2ae35,
+			) ^
+				(h1Arr[offset + 3] ?? 0)) >>>
+			0
+		const raw2 =
+			(Math.imul(
+				Math.imul(
+					Math.imul((tag ^ 0x55aa55aa ^ (h2Arr[offset] ?? 0)) >>> 0, 0x27d4eb2f) ^
+						(h2Arr[offset + 1] ?? 0),
+					0x165667b1,
+				) ^ (h2Arr[offset + 2] ?? 0),
+				0x9e3779b1,
+			) ^
+				(h2Arr[offset + 3] ?? 0)) >>>
+			0
+		const b1 = ((raw1 ^ (raw1 >>> 16)) >>> 0) % bitCount
+		const b2 = ((raw2 ^ (raw2 >>> 15)) >>> 0) % bitCount
+		bloom[b1 >>> 3] = (bloom[b1 >>> 3] ?? 0) | (1 << (b1 & 7))
+		bloom[b2 >>> 3] = (bloom[b2 >>> 3] ?? 0) | (1 << (b2 & 7))
+	}
+
+	#matchesQuadBit(
+		bloom: Uint8Array,
+		tag: number,
+		h1Arr: Uint32Array,
+		h2Arr: Uint32Array,
+		offset: number,
+	): boolean {
+		const bitCount = bloom.length * 8
+		const raw1 =
+			(Math.imul(
+				Math.imul(
+					Math.imul((tag ^ (h1Arr[offset] ?? 0)) >>> 0, 0x01000193) ^ (h1Arr[offset + 1] ?? 0),
+					0x85ebca6b,
+				) ^ (h1Arr[offset + 2] ?? 0),
+				0xc2b2ae35,
+			) ^
+				(h1Arr[offset + 3] ?? 0)) >>>
+			0
+		const raw2 =
+			(Math.imul(
+				Math.imul(
+					Math.imul((tag ^ 0x55aa55aa ^ (h2Arr[offset] ?? 0)) >>> 0, 0x27d4eb2f) ^
+						(h2Arr[offset + 1] ?? 0),
+					0x165667b1,
+				) ^ (h2Arr[offset + 2] ?? 0),
+				0x9e3779b1,
+			) ^
+				(h2Arr[offset + 3] ?? 0)) >>>
+			0
+		const b1 = ((raw1 ^ (raw1 >>> 16)) >>> 0) % bitCount
+		const b2 = ((raw2 ^ (raw2 >>> 15)) >>> 0) % bitCount
+		return (
+			((bloom[b1 >>> 3] ?? 0) & (1 << (b1 & 7))) !== 0 &&
+			((bloom[b2 >>> 3] ?? 0) & (1 << (b2 & 7))) !== 0
+		)
 	}
 }

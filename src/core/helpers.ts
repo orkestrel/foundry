@@ -855,10 +855,8 @@ export function scanHygiene(
 			Object.freeze({ code: 'empty', span: Object.freeze([0, text.length] as const) }),
 		])
 	}
-	const controlFindings: readonly FoundryFinding[] = Array.from(
-		{ length: text.length },
-		(_, index) => index,
-	).flatMap((index) => {
+	const controlFindings: FoundryFinding[] = []
+	for (let index = 0; index < text.length; index += 1) {
 		const code = text.charCodeAt(index)
 		if (
 			code === 0x7f ||
@@ -874,15 +872,14 @@ export function scanHygiene(
 			(code >= 0x2066 && code <= 0x2069) ||
 			code === 0xfeff
 		) {
-			return [
+			controlFindings.push(
 				Object.freeze({
 					code: 'control' as const,
 					span: Object.freeze([index, index + 1] as const),
 				}),
-			]
+			)
 		}
-		return []
-	})
+	}
 	const lineRepeatAndHeaderFindings: FoundryFinding[] = []
 	if (!isCode) {
 		const parts = text.split(/(\r\n|\n|\r)/gu)
@@ -971,11 +968,14 @@ export function scanHygiene(
 		const sourcePattern =
 			isCode && rule.code === 'spacing' ? FOUNDRY_CODE_SPACING_PATTERN : rule.pattern
 		const cloned = new RegExp(sourcePattern.source, sourcePattern.flags)
-		return [...text.matchAll(cloned)].map((match) => {
+		return [...text.matchAll(cloned)].flatMap((match) => {
 			const start = match.index
 			const matched = match[0] ?? ''
+			if (isCode && rule.code === 'boilerplate' && /^all rights reserved$/iu.test(matched)) {
+				return []
+			}
 			const end = start + Math.max(1, matched.length)
-			return Object.freeze({ code: rule.code, span: Object.freeze([start, end] as const) })
+			return [Object.freeze({ code: rule.code, span: Object.freeze([start, end] as const) })]
 		})
 	})
 	return Object.freeze(

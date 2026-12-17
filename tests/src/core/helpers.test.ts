@@ -857,6 +857,17 @@ describe('foundry core helpers', () => {
 		expect(scanHygiene('| - | - |\n| --- | --- |\n| 1 | 2 |').map((f) => f.code)).not.toContain(
 			'table',
 		)
+		expect(
+			scanHygiene('/* Copyright 2026 Foo. All rights reserved. */\nexport const x = 1\n', {
+				format: 'code',
+			}).map((f) => f.code),
+		).not.toContain('boilerplate')
+		expect(scanHygiene('All rights reserved.').map((f) => f.code)).toContain('boilerplate')
+		expect(
+			scanHygiene('// Confidential notice\nexport const x = 1', { format: 'code' }).map(
+				(f) => f.code,
+			),
+		).toContain('boilerplate')
 
 		// CRLF lineOffsets stay exact without off-by-one shift
 		const crlfRepeat = 'Header\r\nRepeat line\r\nRepeat line\r\nRepeat line\r\nRepeat line'

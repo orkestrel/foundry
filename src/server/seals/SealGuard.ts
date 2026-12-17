@@ -19,7 +19,6 @@ import {
 	isSuccess,
 	optionalOption,
 	optionFaultToError,
-	parseJSON,
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
@@ -37,7 +36,7 @@ import {
 	writeFileSync,
 } from 'node:fs'
 import { basename, dirname, parse, relative, resolve } from 'node:path'
-import { FOUNDRY_LOOK_LIMIT, FOUNDRY_ZERO_DIGEST, FoundryError } from '@src/core'
+import { FOUNDRY_LOOK_LIMIT, FOUNDRY_ZERO_DIGEST, FoundryError, parseFoundryValue } from '@src/core'
 import {
 	DEFAULT_FORBIDDEN_EXPORT_PATTERNS,
 	DEFAULT_SEAL_BLOOM_BYTES,
@@ -97,6 +96,11 @@ export class SealGuard implements SealGuardInterface {
 				readonly size: number
 				readonly ino: number
 				readonly dataVersion: number
+				readonly keyMtimeMs: number
+				readonly keySize: number
+				readonly keyIno: number
+				readonly keyMode: number
+				readonly keyDigest: Digest
 		  }
 		| undefined = undefined
 
@@ -165,6 +169,28 @@ export class SealGuard implements SealGuardInterface {
 			dbStatOutcome.value.size !== this.#vaultState.size ||
 			dbStatOutcome.value.ino !== this.#vaultState.ino ||
 			dataVersion !== this.#vaultState.dataVersion
+		) {
+			this.close()
+			return
+		}
+		const keyStatOutcome = attempt(() => lstatSync(this.#keyPath))
+		if (
+			!keyStatOutcome.success ||
+			keyStatOutcome.value.isSymbolicLink() ||
+			!keyStatOutcome.value.isFile() ||
+			(process.platform !== 'win32' && (keyStatOutcome.value.mode & 0o077) !== 0)
+		) {
+			this.close()
+			return
+		}
+		const keyDigestOutcome = attempt(() => computeFileDigestSync(this.#keyPath))
+		if (
+			!keyDigestOutcome.success ||
+			keyStatOutcome.value.mtimeMs !== this.#vaultState.keyMtimeMs ||
+			keyStatOutcome.value.size !== this.#vaultState.keySize ||
+			keyStatOutcome.value.ino !== this.#vaultState.keyIno ||
+			keyStatOutcome.value.mode !== this.#vaultState.keyMode ||
+			keyDigestOutcome.value !== this.#vaultState.keyDigest
 		) {
 			this.close()
 		}
@@ -657,6 +683,7 @@ export class SealGuard implements SealGuardInterface {
 		}
 		this.#cache = undefined
 		this.#vaultState = undefined
+		this.#digest = FOUNDRY_ZERO_DIGEST
 	}
 
 	#hashLedgers(
@@ -682,8 +709,8 @@ export class SealGuard implements SealGuardInterface {
 				return [itemPath, undefined]
 			}
 			const raw = readFileSync(full, 'utf8')
-			const parsed = parseJSON(raw)
-			if (!isArray(parsed) || parsed.length > FOUNDRY_LOOK_LIMIT) {
+			const parsed = parseFoundryValue(raw, isArray)
+			if (parsed === undefined || parsed.length > FOUNDRY_LOOK_LIMIT) {
 				throw new FoundryError(
 					`Sealed look ledger exceeded limit ${FOUNDRY_LOOK_LIMIT} or is malformed at "${itemPath}".`,
 					{ code: 'LOOK', context: { ledger: itemPath, limit: FOUNDRY_LOOK_LIMIT } },
@@ -721,10 +748,16 @@ export class SealGuard implements SealGuardInterface {
 
 	#ensureKey(): Uint8Array {
 		if (this.#key !== undefined) return this.#key
-		if (!existsSync(this.#keyPath)) {
+		const keyStatOutcome = attempt(() => lstatSync(this.#keyPath))
+		if (!keyStatOutcome.success) {
 			throw new FoundryError(`Seal HMAC key missing at "${this.#keyPath}".`, { code: 'SEAL' })
 		}
-		if (process.platform !== 'win32' && (statSync(this.#keyPath).mode & 0o077) !== 0) {
+		if (keyStatOutcome.value.isSymbolicLink() || !keyStatOutcome.value.isFile()) {
+			throw new FoundryError(`Refused symlinked or non-file seal HMAC key "${this.#keyPath}".`, {
+				code: 'SEAL',
+			})
+		}
+		if (process.platform !== 'win32' && (keyStatOutcome.value.mode & 0o077) !== 0) {
 			throw new FoundryError(
 				`Seal HMAC key "${this.#keyPath}" has overly permissive mode; expected 0600.`,
 				{ code: 'SEAL' },
@@ -772,9 +805,9 @@ export class SealGuard implements SealGuardInterface {
 				})
 			}
 
-			const windowsParsed = parseJSON(readSQLiteString(snapRow, 'windows_json'))
+			const windowsParsed = parseFoundryValue(readSQLiteString(snapRow, 'windows_json'), isArray)
 			if (
-				!isArray(windowsParsed) ||
+				windowsParsed === undefined ||
 				windowsParsed.length !== this.#windows.length ||
 				windowsParsed.some((val, idx) => val !== this.#windows[idx])
 			) {
@@ -814,8 +847,8 @@ export class SealGuard implements SealGuardInterface {
 			const expectedRecords = readSQLiteNumber(snapRow, 'records', -1)
 			const expectedEntities = readSQLiteNumber(snapRow, 'entities', -1)
 			const storedDigest = readSQLiteString(snapRow, 'digest')
-			const ledgersParsed = parseJSON(readSQLiteString(snapRow, 'ledgers_json'))
-			if (!isRecord(ledgersParsed)) {
+			const ledgersParsed = parseFoundryValue(readSQLiteString(snapRow, 'ledgers_json'), isRecord)
+			if (ledgersParsed === undefined) {
 				throw new FoundryError('Seal vault snapshot contains corrupt ledgers metadata.', {
 					code: 'SEAL',
 				})
@@ -941,6 +974,8 @@ export class SealGuard implements SealGuardInterface {
 				snapshot,
 			})
 			const dbStat = statSync(this.#dbPath)
+			const keyStat = lstatSync(this.#keyPath)
+			const keyDigest = createHash('sha256').update(key).digest('hex')
 			const dataVersion = readSQLiteNumber(
 				db.prepare('PRAGMA data_version').get(),
 				'data_version',
@@ -953,6 +988,11 @@ export class SealGuard implements SealGuardInterface {
 				size: dbStat.size,
 				ino: dbStat.ino,
 				dataVersion,
+				keyMtimeMs: keyStat.mtimeMs,
+				keySize: keyStat.size,
+				keyIno: keyStat.ino,
+				keyMode: keyStat.mode,
+				keyDigest,
 			})
 			return cache
 		} catch (error) {

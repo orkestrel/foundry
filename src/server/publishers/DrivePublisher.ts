@@ -14,13 +14,10 @@ import {
 	attempt,
 	isArray,
 	isBoolean,
-	isObject,
 	isRecord,
-	isSafeInteger,
 	isString,
 	lazyOption,
 	optionFaultToError,
-	parseJSON,
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
@@ -53,8 +50,9 @@ import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_TIMEOUT, DEFAULT_DRIVE_RELEASE_PREFIX } from '../constants.js'
 import { createPublishSeenIndex } from '../factories.js'
 import {
+	assertLakeWorkspaceStable,
+	assertNoSymlinkPath,
 	buildLakeFeedRow,
-	buildZoneCatalogDDL,
 	computeFileDigestSync,
 	readSQLiteNumber,
 	readSQLiteString,
@@ -150,12 +148,13 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const sealDigest = snap.digest
 		const paths = resolveZonePaths(input.root, input.release)
 		const releaseDir = paths.sovereign.directory
+		assertNoSymlinkPath(releaseDir, resolve(input.root))
 		this.#executeGate('seal', 'SEAL', () => {
 			input.seal.guard(releaseDir)
 		})
 
 		// Gate 2: Manifest, sovereign zone, licence allowlist, SHA256SUMS, and catalog consistency
-		this.#assertLakeStable(input.root)
+		assertLakeWorkspaceStable(input.root, 'publish')
 		const manifestOutcome = attempt(() => this.#readManifestAtomic(releaseDir, input.seal))
 		if (!manifestOutcome.success) {
 			if (isFoundryError(manifestOutcome.error)) {
@@ -329,7 +328,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 							context: { gate: 'seal' },
 						})
 					}
-					this.#verifyCatalogSchemaObjects(rawCheckDB)
 					const quarantineCount = readSQLiteNumber(
 						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
 						'cnt',
@@ -924,7 +922,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		this.#executeGate('seal', 'SEAL', () =>
 			this.#assertSealUnchanged(input.seal, input.ledgers, beforeLedgers, sealDigest),
 		)
-		this.#assertLakeStable(input.root)
+		assertLakeWorkspaceStable(input.root, 'publish')
 		this.#assertLocalArtifactDigest(manifestFile, expectedManifestDigest, 'manifest.json')
 
 		await this.#executeAsyncGate('publish', 'PUBLISH', () =>
@@ -1056,48 +1054,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 	}
 
-	#assertLakeStable(root: string): void {
-		const rootDir = resolve(root)
-		if (existsSync(resolve(rootDir, '.foundry-swap-journal.json'))) {
-			throw new FoundryError(
-				`Interrupted lake zone swap journal present under "${rootDir}"; recover before publishing.`,
-				{ code: 'CATALOG', context: { gate: 'digest' } },
-			)
-		}
-		const lockPath = resolve(rootDir, '.foundry-write.lock')
-		if (!existsSync(lockPath)) return
-		const rawOutcome = attempt(() => readFileSync(lockPath, 'utf8'))
-		const parsedOutcome = rawOutcome.success
-			? attempt(() => parseJSON(rawOutcome.value))
-			: undefined
-		const existingPid =
-			parsedOutcome?.success === true &&
-			isRecord(parsedOutcome.value) &&
-			isSafeInteger(parsedOutcome.value['pid']) &&
-			parsedOutcome.value['pid'] > 0
-				? parsedOutcome.value['pid']
-				: undefined
-		if (existingPid !== undefined) {
-			const ping = attempt(() => process.kill(existingPid, 0))
-			const errCode =
-				!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
-			if (ping.success || errCode !== 'ESRCH') {
-				throw new FoundryError(
-					`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before publishing.`,
-					{ code: 'CATALOG', context: { gate: 'digest' } },
-				)
-			}
-			return
-		}
-		const statOutcome = attempt(() => statSync(lockPath))
-		if (!statOutcome.success || Date.now() - statOutcome.value.mtimeMs <= 5000) {
-			throw new FoundryError(
-				`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before publishing.`,
-				{ code: 'CATALOG', context: { gate: 'digest' } },
-			)
-		}
-	}
-
 	#verifyCatalogSourcesAndAttribution(
 		rawCheckDB: SQLiteDatabaseInterface,
 		seal: SealGuardInterface,
@@ -1189,74 +1145,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 				code: 'PUBLISH',
 				context: { gate: 'digest' },
 			})
-		}
-	}
-
-	#verifyCatalogSchemaObjects(rawCheckDB: SQLiteDatabaseInterface): void {
-		const expectedRows = this.#readCanonicalCatalogSchema()
-		const actualRows = rawCheckDB
-			.prepare(
-				"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
-			)
-			.all()
-			.map((row) =>
-				Object.freeze({
-					type: readSQLiteString(row, 'type'),
-					name: readSQLiteString(row, 'name'),
-					tbl: readSQLiteString(row, 'tbl_name'),
-					sql: readSQLiteString(row, 'sql'),
-				}),
-			)
-		if (actualRows.length !== expectedRows.length) {
-			throw new FoundryError(
-				`Sovereign release catalog schema object count mismatch: expected ${String(expectedRows.length)}, found ${String(actualRows.length)}.`,
-				{ code: 'SEAL', context: { gate: 'provenance' } },
-			)
-		}
-		for (let idx = 0; idx < expectedRows.length; idx += 1) {
-			const expected = expectedRows[idx]
-			const actual = actualRows[idx]
-			if (
-				expected === undefined ||
-				actual === undefined ||
-				actual.type !== expected.type ||
-				actual.name !== expected.name ||
-				actual.tbl !== expected.tbl ||
-				actual.sql !== expected.sql
-			) {
-				throw new FoundryError(
-					`Unexpected SQLite schema object or definition mismatch on "${actual?.name ?? expected?.name ?? 'unknown'}" inside sovereign release catalog.`,
-					{ code: 'SEAL', context: { gate: 'provenance', object: actual?.name ?? expected?.name } },
-				)
-			}
-		}
-	}
-
-	#readCanonicalCatalogSchema(): ReadonlyArray<{
-		readonly type: string
-		readonly name: string
-		readonly tbl: string
-		readonly sql: string
-	}> {
-		const refDB = createSQLiteDatabase({ path: ':memory:' })
-		refDB.connect()
-		try {
-			refDB.execute(buildZoneCatalogDDL('sovereign'))
-			return refDB
-				.prepare(
-					"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
-				)
-				.all()
-				.map((row) =>
-					Object.freeze({
-						type: readSQLiteString(row, 'type'),
-						name: readSQLiteString(row, 'name'),
-						tbl: readSQLiteString(row, 'tbl_name'),
-						sql: readSQLiteString(row, 'sql'),
-					}),
-				)
-		} finally {
-			refDB.close()
 		}
 	}
 

@@ -235,12 +235,19 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 	if (rawList === undefined) return undefined
 	const parsedEntries = rawList.map((entry): DriveRemoteEntry | 'skip' | 'invalid' => {
 		if (!isRecord(entry)) return 'invalid'
+		const mimeType = entry['mimeType']
+		if (mimeType === 'application/vnd.google-apps.shortcut' || entry['type'] === 'shortcut') {
+			return 'invalid'
+		}
 		if (
-			entry['mimeType'] === 'application/vnd.google-apps.folder' ||
+			mimeType === 'application/vnd.google-apps.folder' ||
 			entry['type'] === 'folder' ||
 			entry['dir'] === true
 		) {
 			return 'skip'
+		}
+		if (isString(mimeType) && mimeType.startsWith('application/vnd.google-apps.')) {
+			return 'invalid'
 		}
 		const id = entry['id']
 		const name = entry['name']
@@ -255,14 +262,15 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 			id === '.' ||
 			id === '..' ||
 			id.includes('..') ||
-			/[\s/\\:\0]/u.test(id) ||
+			/[\s/\\:]/u.test(id) ||
+			[...id].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
 			!isNonEmptyString(name) ||
 			name.trim() !== name ||
 			name.startsWith('-') ||
 			name.includes('/') ||
 			name.includes('\\') ||
 			name.includes(':') ||
-			name.includes('\0') ||
+			[...name].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
 			name === '.' ||
 			name === '..' ||
 			!isSafeInteger(parsedBytes) ||

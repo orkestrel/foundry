@@ -9,13 +9,15 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
-	realpathSync,
 	statSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { join, resolve } from 'node:path'
 import { FoundryError } from '@src/core'
-import { computeFileDigestSync, resolveContainedReleasePath } from '@src/server'
+import {
+	assertNoSymlinkPath,
+	computeFileDigestSync,
+	resolveContainedReleasePath,
+} from '@src/server'
 
 /**
  * Mirrors Google Drive folder creation, artifact upload, listing, reading, and hashing onto a local directory.
@@ -40,7 +42,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			})
 		}
 		this.#base = resolve(rootDir)
-		this.#assertNoSymlinkAncestors(this.#base)
+		assertNoSymlinkPath(this.#base)
 		const baseStat = attempt(() => lstatSync(this.#base))
 		if (baseStat.success && !baseStat.value.isDirectory()) {
 			throw new FoundryError(`Invalid local Drive mirror root path "${this.#base}".`, {
@@ -93,7 +95,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			})
 		}
 		const targetDir = resolveContainedReleasePath(this.#base, relPath)
-		this.#assertNoSymlinkAncestors(targetDir, this.#base)
+		assertNoSymlinkPath(targetDir, this.#base)
 		mkdirSync(targetDir, { recursive: true })
 		this.#folders.set(folderPath, relPath)
 		return relPath
@@ -121,7 +123,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 				code: 'PUBLISH',
 			})
 		}
-		this.#assertNoSymlinkAncestors(resolvedLocal)
+		assertNoSymlinkPath(resolvedLocal)
 		if (!localStat.value.isFile()) {
 			throw new FoundryError(`Cannot upload missing or non-file "${resolvedLocal}".`, {
 				code: 'PUBLISH',
@@ -142,10 +144,10 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			throw new FoundryError(`Invalid upload artifact name "${name}".`, { code: 'PUBLISH' })
 		}
 		const targetDir = resolveContainedReleasePath(this.#base, folderId)
-		this.#assertNoSymlinkAncestors(targetDir, this.#base)
+		assertNoSymlinkPath(targetDir, this.#base)
 		mkdirSync(targetDir, { recursive: true })
 		const targetFile = resolveContainedReleasePath(targetDir, name)
-		this.#assertNoSymlinkAncestors(targetFile, this.#base)
+		assertNoSymlinkPath(targetFile, this.#base)
 		cpSync(resolvedLocal, targetFile, { force: true, dereference: false })
 		const bytes = statSync(targetFile).size
 		const id = `${folderId}/${name}`
@@ -159,7 +161,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 	/** Lists files stored inside one mirrored folder sorted by filename. */
 	async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
 		const targetDir = resolveContainedReleasePath(this.#base, folderId)
-		this.#assertNoSymlinkAncestors(targetDir, this.#base)
+		assertNoSymlinkPath(targetDir, this.#base)
 		if (!existsSync(targetDir)) return Object.freeze([])
 		if (!lstatSync(targetDir).isDirectory()) {
 			throw new FoundryError(`Mirrored Drive folder "${folderId}" is not a directory.`, {
@@ -206,7 +208,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 
 	#resolveMirroredFile(fileId: string, action: string): string {
 		const targetFile = resolveContainedReleasePath(this.#base, fileId)
-		this.#assertNoSymlinkAncestors(targetFile, this.#base)
+		assertNoSymlinkPath(targetFile, this.#base)
 		const targetStat = attempt(() => lstatSync(targetFile))
 		if (!targetStat.success) {
 			throw new FoundryError(`Missing mirrored Drive file "${fileId}".`, { code: 'PUBLISH' })
@@ -217,40 +219,5 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			})
 		}
 		return targetFile
-	}
-
-	#assertNoSymlinkAncestors(targetPath: string, rootBoundary?: string): void {
-		const resolvedTarget = resolve(targetPath)
-		const boundary = rootBoundary === undefined ? undefined : resolve(rootBoundary)
-		if (boundary !== undefined) {
-			const boundaryStat = attempt(() => lstatSync(boundary))
-			if (boundaryStat.success && boundaryStat.value.isSymbolicLink()) {
-				throw new FoundryError(`Refused symlinked upload or mirrored path "${targetPath}".`, {
-					code: 'PUBLISH',
-				})
-			}
-		}
-		const tmpResolved = resolve(tmpdir())
-		const tmpRealOutcome = attempt(() => realpathSync(tmpResolved))
-		const tmpRoots = [tmpResolved, ...(tmpRealOutcome.success ? [tmpRealOutcome.value] : [])]
-		const insideTmpRoot =
-			boundary !== undefined
-				? boundary
-				: tmpRoots.find(
-						(root) => resolvedTarget === root || resolvedTarget.startsWith(`${root}${sep}`),
-					)
-		for (
-			let current = resolvedTarget, prev = '';
-			current !== prev;
-			prev = current, current = dirname(current)
-		) {
-			if (insideTmpRoot !== undefined && current === insideTmpRoot) break
-			const stat = attempt(() => lstatSync(current))
-			if (stat.success && stat.value.isSymbolicLink()) {
-				throw new FoundryError(`Refused symlinked upload or mirrored path "${targetPath}".`, {
-					code: 'PUBLISH',
-				})
-			}
-		}
 	}
 }

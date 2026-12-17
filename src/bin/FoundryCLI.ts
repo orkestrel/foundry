@@ -6,6 +6,7 @@ import type {
 	FoundryCLIOptions,
 	FoundryOutputHandler,
 } from './types.js'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
@@ -29,6 +30,7 @@ import {
 	DEFAULT_SEAL_LEDGERS,
 	isDriveClientInterface,
 	readReleaseManifestFile,
+	readSQLiteNumber,
 	resolveContainedReleasePath,
 	resolveZonePaths,
 	verifyReleaseManifestChecksums,
@@ -420,6 +422,24 @@ export class FoundryCLI implements FoundryCLIInterface {
 		const catalog = createCatalogStore({ zone: input.zone, path: catalogPath, readonly: true })
 		try {
 			catalog.open()
+			if (input.zone === 'sovereign') {
+				const rawDB = createSQLiteDatabase({ path: catalogPath, readonly: true })
+				try {
+					rawDB.connect()
+					const quarantineCount = readSQLiteNumber(
+						rawDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
+						'cnt',
+					)
+					if (quarantineCount !== 0) {
+						throw new FoundryError(
+							`Refusing sovereign release catalog carrying ${String(quarantineCount)} quarantine events.`,
+							{ code: 'SEAL' },
+						)
+					}
+				} finally {
+					attempt(() => rawDB.close())
+				}
+			}
 			const stats = catalog.stats()
 			if (stats.zone !== input.zone) {
 				throw new FoundryError(`Catalog zone "${stats.zone}" does not match "${input.zone}".`, {

@@ -1,7 +1,7 @@
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FoundryError, isFoundryError } from '@src/core'
@@ -971,5 +971,14 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.catch((err: unknown) => err)
 		expect(isFoundryError(midPubErr) && midPubErr.code).toBe('SEAL')
 		expect(baseClient.uploads.some((entry) => entry.name === 'manifest.json')).toBe(false)
+
+		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+		const linkedReleaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1-linked')
+		mkdirSync(join(lakeRoot, 'zone2a-sovereign'), { recursive: true })
+		symlinkSync(join(lakeRoot, 'zone2a-sovereign', 'v1'), linkedReleaseDir, symlinkType)
+		const symPubErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1-linked', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(symPubErr) && symPubErr.code).toBe('PUBLISH')
 	})
 })

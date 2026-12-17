@@ -82,8 +82,6 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 		this.#stmtCountLSH = this.#db.prepare('SELECT COUNT(*) AS cnt FROM lsh_sigs')
 	}
 
-	/** Returns the count of exact content digests recorded in the scratch table. */
-
 	/** Returns the count of distinct exact content digests recorded in the scratch index. */
 	get exact(): number {
 		return readSQLiteNumber(this.#stmtCountExact.get(), 'cnt')

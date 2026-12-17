@@ -359,6 +359,7 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			'17 U.S.C.\u00a7105',
 			'17  U.S.C.\t\u00a7 105',
 			'Note:\u00a017 U.S.C. s. 105',
+			`17${' '.repeat(64)}U.S.C. 105`,
 		].entries()) {
 			const hexPrefix = `f${String(idx)}`
 			executeRawSQLite(
@@ -371,6 +372,8 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			'\u00e117 U.S.C. \u00a7 105',
 			'\u03b117 U.S.C. \u00a7 105',
 			'17\u2003U.S.C. \u00a7 105',
+			'17 U.S.C. \u017f. 105',
+			`17${' '.repeat(65)}U.S.C. 105`,
 		]) {
 			expect(() =>
 				executeRawSQLite(
@@ -379,6 +382,21 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 				),
 			).toThrow(/CHECK constraint failed/i)
 		}
+
+		// Stage 3 R14: CatalogStore.open() refuses tampered view, rogue index, or dropped trigger
+		const tamperedSchemaDb = join(tmp.path, 'tampered-schema.sqlite')
+		const baseCat = new CatalogStore({ zone: 'sovereign', path: tamperedSchemaDb })
+		baseCat.open()
+		baseCat.close()
+		executeRawSQLite(tamperedSchemaDb, 'CREATE INDEX idx_tamper_key ON records (key);')
+		const tamperedOpen = new CatalogStore({
+			zone: 'sovereign',
+			path: tamperedSchemaDb,
+			readonly: true,
+		})
+		expect(() => tamperedOpen.open()).toThrow(
+			/Unexpected SQLite schema|Catalog schema object count mismatch/i,
+		)
 
 		const planDbPath = join(tmp.path, 'export-plan-310.sqlite')
 		const planCatalog = new CatalogStore({ zone: 'sovereign', path: planDbPath })

@@ -111,7 +111,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				}),
 				buildRawLakeInputFixture({
 					key: 'missing-proof',
-					payload: 'Should fail without explicit proof basis.',
+					payload: 'Must fail without explicit proof basis.',
 					proof: undefined,
 				}),
 				buildRawLakeInputFixture({
@@ -121,12 +121,12 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				buildRawLakeInputFixture({
 					key: 'bad-local-locator',
 					locator: join(tmp.path, 'holdout', 'secret.txt'),
-					payload: 'Local holdout path should be rejected by seal locator guard.',
+					payload: 'Local holdout path gets rejected by seal locator guard.',
 				}),
 				buildRawLakeInputFixture({
 					key: 'unverified-wrapper',
 					verified: false,
-					payload: 'Unverified licence wrapper should be quarantined cleanly.',
+					payload: 'Unverified licence wrapper gets quarantined cleanly.',
 				}),
 			],
 			seal,
@@ -1002,5 +1002,46 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(collideDocs).toHaveLength(2)
 		expect(collideDocs[0]?.digests.parent).not.toBe(collidingParent)
 		expect(collideDocs[0]?.digests.parent).toBe(collideDocs[1]?.digests.parent)
+
+		// Stage 3 R14 regression: distinct single-chunk canonical records with zero parent stay separate
+		const zeroParent = '0'.repeat(64)
+		await pipeline.ingest({
+			release: 'v1-zero-parent',
+			root: r12Root,
+			seal,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({
+						key: 'zero-parent-alpha',
+						payload: 'First single-chunk canonical filing narrative discussing treasury yields.',
+					}),
+					canonical: true,
+					parent: zeroParent,
+					chunk: { index: 0, count: 1 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'zero-parent-beta',
+						payload: 'Second single-chunk canonical filing narrative discussing municipal debt.',
+					}),
+					canonical: true,
+					parent: zeroParent,
+					chunk: { index: 0, count: 1 },
+				},
+			],
+		})
+		const zeroParentCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(r12Root, 'zone2a-sovereign', 'v1-zero-parent', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => zeroParentCat.close())
+		zeroParentCat.open()
+		const zeroDocs = zeroParentCat.query({})
+		expect(zeroDocs).toHaveLength(2)
+		expect(zeroDocs[0]?.id).not.toBe(zeroDocs[1]?.id)
+		expect(zeroDocs[0]?.digests.parent).not.toBe(zeroParent)
+		expect(zeroDocs[1]?.digests.parent).not.toBe(zeroParent)
+		expect(zeroDocs[0]?.digests.parent).not.toBe(zeroDocs[1]?.digests.parent)
 	})
 })

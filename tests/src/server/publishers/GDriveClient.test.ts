@@ -242,4 +242,69 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 			)
 		}
 	})
+
+	it('refuses Drive shortcuts, non-folder targets, control characters, colon names, and missing upload response names', async () => {
+		const tmp = createScratch({ prefix: 'foundry-gd-r14-' })
+		disposers.push(() => tmp.destroy())
+
+		const payloadFile = join(tmp.path, 'payload.txt')
+		writeFileSync(payloadFile, 'hello', 'utf8')
+
+		const shortcutClient = new GDriveClient({
+			async runner(_cmd, args) {
+				if (args[1] === 'ls') {
+					return {
+						stdout: JSON.stringify([
+							{
+								id: 'sh-1',
+								name: 'sub',
+								mimeType: 'application/vnd.google-apps.shortcut',
+								type: 'shortcut',
+							},
+						]),
+						stderr: '',
+					}
+				}
+				return { stdout: '{}', stderr: '' }
+			},
+		})
+		await expect(shortcutClient.list('fld-ok')).rejects.toThrow(/Drive CLI listing entry/i)
+		await expect(shortcutClient.mkdir('sub')).rejects.toThrow(
+			/Refused remote Drive shortcut entry/i,
+		)
+
+		const docFolderClient = new GDriveClient({
+			async runner() {
+				return {
+					stdout: JSON.stringify([
+						{
+							id: 'doc-1',
+							name: 'sub',
+							mimeType: 'application/vnd.google-apps.document',
+							size: 10,
+						},
+					]),
+					stderr: '',
+				}
+			},
+		})
+		await expect(docFolderClient.mkdir('sub')).rejects.toThrow(
+			/Failed to parse created Drive folder id/i,
+		)
+
+		const missingNameUploadClient = new GDriveClient({
+			async runner() {
+				return { stdout: JSON.stringify({ id: 'fil-1', size: 5 }), stderr: '' }
+			},
+		})
+		await expect(
+			missingNameUploadClient.upload(payloadFile, 'fld-ok', 'small.txt'),
+		).rejects.toThrow(/Unexpected gdrive upload response/i)
+		await expect(
+			missingNameUploadClient.upload(payloadFile, 'fld-ok', 'bad:name.txt'),
+		).rejects.toThrow(/Invalid remote upload file name/i)
+		await expect(
+			missingNameUploadClient.upload(payloadFile, 'fld-ok', `bad${String.fromCharCode(7)}.txt`),
+		).rejects.toThrow(/Invalid remote upload file name/i)
+	})
 })

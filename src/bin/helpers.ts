@@ -14,7 +14,6 @@ import {
 	isRecord,
 	isSafeInteger,
 	isString,
-	parseJSON,
 	pickDefined,
 	settle,
 } from '@orkestrel/contract'
@@ -32,6 +31,7 @@ import {
 	isLakeSourceFormat,
 	isLakeStructure,
 	isLakeTokenBucket,
+	parseFoundryValue,
 } from '@src/core'
 import { isLakeLicenceProof, isSafeReleaseName, parseLakeLicenceProof } from '@src/server'
 import {
@@ -772,7 +772,7 @@ export function requireLakeRawInputLine(
 	sourceLabel: string,
 	lineNumber: number,
 ): LakeRawInput {
-	const decoded = parseJSON(line)
+	const decoded = parseFoundryValue(line, isRecord)
 	if (decoded === undefined) {
 		throw new FoundryError(`Invalid JSON line at ${sourceLabel}:${String(lineNumber)}.`, {
 			code: 'ARGUMENT',

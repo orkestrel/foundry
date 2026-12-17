@@ -18,6 +18,7 @@ import {
 	settle,
 } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
+import { createHash } from 'node:crypto'
 import {
 	cpSync,
 	existsSync,
@@ -36,10 +37,12 @@ import {
 	classifyFoundryLicence,
 	computeCanonicalDigest,
 	FOUNDRY_APPLICATION_IDS,
+	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
 	scrubFoundryPII,
 } from '@src/core'
 import {
+	assertNoSymlinkPath,
 	createCatalogStore,
 	createDrivePublisher,
 	createLakeExporter,
@@ -50,6 +53,7 @@ import {
 	readSQLiteNumber,
 	readSQLiteString,
 	resolveContainedReleasePath,
+	ShardStore,
 	verifyReleaseManifestChecksums,
 	verifyReleaseSumsLedger,
 } from '@src/server'
@@ -592,7 +596,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			: 'release check passed'
 	}
 
-	#checkWorkspaceRoot(rootPath: string, verbose: boolean): string {
+	async #checkWorkspaceRoot(rootPath: string, verbose: boolean): Promise<string> {
 		const resolved = resolve(rootPath)
 		if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
 			throw new FoundryError(`Verification root "${rootPath}" does not exist as a directory.`, {
@@ -600,6 +604,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 				context: { root: rootPath },
 			})
 		}
+		assertNoSymlinkPath(resolved)
 		const sovereignRoot = join(resolved, 'zone2a-sovereign')
 		if (
 			!existsSync(sovereignRoot) ||
@@ -614,7 +619,10 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 		const entries = readdirSync(sovereignRoot, { withFileTypes: true }).toSorted((a, b) =>
 			a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
 		)
-		const checkedReleases = entries.map((entry) => {
+		const sovereignSet = new Set<string>(FOUNDRY_SOVEREIGN_LICENCES)
+		const shardReader = new ShardStore()
+		const checkedReleases: string[] = []
+		for (const entry of entries) {
 			if (entry.isSymbolicLink()) {
 				throw new FoundryError(
 					`Refused symlinked release entry "${entry.name}" inside zone2a-sovereign.`,
@@ -628,10 +636,17 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 				)
 			}
 			const relDir = join(sovereignRoot, entry.name)
+			assertNoSymlinkPath(relDir, resolved)
 			const manifest = readReleaseManifestFile(relDir)
-			if (manifest.release !== entry.name || manifest.zone !== 'sovereign' || !manifest.eligible) {
+			if (
+				manifest.release !== entry.name ||
+				manifest.zone !== 'sovereign' ||
+				!manifest.eligible ||
+				manifest.shards.length === 0 ||
+				manifest.totals.rows <= 0
+			) {
 				throw new FoundryError(
-					`Release directory "${entry.name}" manifest mismatches sovereign release metadata.`,
+					`Release directory "${entry.name}" manifest mismatches sovereign release metadata or is empty.`,
 					{ code: 'PUBLISH', context: { release: entry.name } },
 				)
 			}
@@ -672,6 +687,33 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 						{ code: 'SEAL', context: { release: entry.name } },
 					)
 				}
+				const quarantineCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
+					'cnt',
+				)
+				const tombstoneCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM tombstones').get(),
+					'cnt',
+				)
+				const sourceCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources').get(),
+					'cnt',
+				)
+				const invalidSourceCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources WHERE verified != 1').get(),
+					'cnt',
+				)
+				if (
+					quarantineCount !== 0 ||
+					tombstoneCount !== 0 ||
+					sourceCount === 0 ||
+					invalidSourceCount !== 0
+				) {
+					throw new FoundryError(
+						`Release "${entry.name}" catalog failed quarantine, tombstone, or source integrity checks.`,
+						{ code: 'SEAL', context: { release: entry.name } },
+					)
+				}
 				const violation = rawDB
 					.prepare(
 						"SELECT COUNT(*) AS cnt FROM records WHERE zone != 'sovereign' OR eligible != 1 OR revoked != 0 OR seal_verified != 1 OR seal_digest != ?",
@@ -683,12 +725,57 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 						{ code: 'SEAL', context: { release: entry.name } },
 					)
 				}
+				const shardCounts: number[] = []
+				for (const shard of manifest.shards) {
+					const shardPath = resolveContainedReleasePath(relDir, shard.path)
+					assertNoSymlinkPath(shardPath, relDir)
+					const rowIds: string[] = []
+					for await (const row of shardReader.read(shardPath)) {
+						const contentDigest = createHash('sha256').update(row.text, 'utf8').digest('hex')
+						const licenceClass = classifyFoundryLicence({
+							identifier: row.licence,
+							evidence: row.evidence,
+							...(row.attribution === undefined ? {} : { attribution: row.attribution }),
+							verified: true,
+						})
+						const catalogRecord = catalog.record(row.record)
+						if (
+							row.seal !== manifest.seal ||
+							!sovereignSet.has(row.licence) ||
+							licenceClass.zone !== 'sovereign' ||
+							contentDigest !== row.content ||
+							catalogRecord === undefined ||
+							catalogRecord.digests.content !== row.content ||
+							catalogRecord.digests.parent !== row.parent ||
+							catalogRecord.licence !== row.licence
+						) {
+							throw new FoundryError(
+								`Release "${entry.name}" shard row "${row.record}" failed sovereign or catalog parity.`,
+								{ code: 'SEAL', context: { release: entry.name, record: row.record } },
+							)
+						}
+						rowIds.push(row.record)
+					}
+					if (rowIds.length !== shard.rows) {
+						throw new FoundryError(
+							`Release "${entry.name}" shard "${shard.id}" row count mismatches manifest declaration.`,
+							{ code: 'PUBLISH', context: { release: entry.name, shard: shard.id } },
+						)
+					}
+					shardCounts.push(rowIds.length)
+				}
+				if (shardCounts.reduce((sum, count) => sum + count, 0) !== manifest.totals.rows) {
+					throw new FoundryError(
+						`Release "${entry.name}" streamed shard row total mismatches manifest totals.`,
+						{ code: 'PUBLISH', context: { release: entry.name } },
+					)
+				}
 			} finally {
 				attempt(() => rawDB.close())
 				attempt(() => catalog.close())
 			}
-			return manifest.release
-		})
+			checkedReleases.push(manifest.release)
+		}
 		if (checkedReleases.length === 0) {
 			throw new FoundryError(
 				`Verification root "${rootPath}" contains zero sovereign releases under zone2a-sovereign.`,

@@ -9,10 +9,15 @@ import {
 	resolveOptions,
 } from '@orkestrel/contract'
 import { createNDJSONParser } from '@orkestrel/ndjson'
-import { createReadStream, existsSync } from 'node:fs'
+import { createReadStream, existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { FoundryError, parseFoundryValue } from '@src/core'
-import { createArchiveReader, TarByteQueue } from '@src/server'
+import { FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
+import {
+	assertNoSymlinkPath,
+	createArchiveReader,
+	drainByteQueueLines,
+	TarByteQueue,
+} from '@src/server'
 import { requireLakeRawInputRecord } from './helpers.js'
 import { isStreamChunkBytes } from './validators.js'
 
@@ -77,6 +82,23 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 				context: { path: this.#rawPath },
 			})
 		}
+		const checkOutcome = attempt(() => {
+			assertNoSymlinkPath(this.#fullPath)
+			if (!statSync(this.#fullPath).isFile()) {
+				throw new FoundryError(`Input file "${this.#rawPath}" is not a regular file.`, {
+					code: 'ARCHIVE',
+					context: { path: this.#rawPath },
+				})
+			}
+		})
+		if (!checkOutcome.success) {
+			throw new FoundryError(
+				checkOutcome.error instanceof Error
+					? checkOutcome.error.message
+					: String(checkOutcome.error),
+				{ code: 'ARCHIVE', cause: checkOutcome.error, context: { path: this.#rawPath } },
+			)
+		}
 
 		const lower = this.#fullPath.toLowerCase()
 		if (lower.endsWith('.zip') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
@@ -105,7 +127,7 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 				}
 				if (item.bytes.byteLength > 0) {
 					const chunkBuf = Buffer.isBuffer(item.bytes) ? item.bytes : Buffer.from(item.bytes)
-					for (const lineBuf of this.#drainChunkLines(state.pendingBytes, chunkBuf)) {
+					for (const lineBuf of drainByteQueueLines(state.pendingBytes, chunkBuf)) {
 						const decodedLine = attempt(() => state.decoder.decode(lineBuf))
 						if (!decodedLine.success) {
 							throw new FoundryError(
@@ -192,7 +214,7 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 				const buf = Buffer.isBuffer(rawChunk)
 					? rawChunk
 					: Buffer.from(rawChunk instanceof Uint8Array ? rawChunk : String(rawChunk))
-				for (const lineBuf of this.#drainChunkLines(pendingBytes, buf)) {
+				for (const lineBuf of drainByteQueueLines(pendingBytes, buf)) {
 					const decodedOutcome = attempt(() => decoder.decode(lineBuf))
 					if (!decodedOutcome.success) {
 						throw new FoundryError(`Input file "${this.#rawPath}" contains invalid UTF-8 bytes.`, {
@@ -255,20 +277,14 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 				this.#line += 1
 				yield requireLakeRawInputRecord(entry, this.#rawPath, this.#line)
 			}
+		} catch (error) {
+			if (isFoundryError(error)) throw error
+			throw new FoundryError(
+				`Failed streaming input file "${this.#rawPath}": ${error instanceof Error ? error.message : String(error)}`,
+				{ code: 'ARCHIVE', cause: error, context: { path: this.#rawPath } },
+			)
 		} finally {
 			stream.destroy()
 		}
-	}
-
-	#drainChunkLines(pendingBytes: TarByteQueue, buf: Buffer): readonly Buffer[] {
-		const lines: Buffer[] = []
-		pendingBytes.push(buf)
-		for (let index = 0; index < buf.length; index += 1) {
-			if (buf[index] !== 0x0a) continue
-			const takeLength = pendingBytes.length - (buf.length - index)
-			lines.push(pendingBytes.take(takeLength) ?? Buffer.alloc(0))
-			pendingBytes.skip(1)
-		}
-		return lines
 	}
 }

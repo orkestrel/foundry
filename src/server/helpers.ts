@@ -34,6 +34,7 @@ import type {
 	ShardRowLocation,
 	ShardStoreInterface,
 	SymlinkResolution,
+	TarByteQueueInterface,
 	TarEntryHeader,
 	ZipCentralEntry,
 	ZoneWorkspace,
@@ -70,6 +71,7 @@ import {
 } from '@orkestrel/pdf'
 import { extractNormalizedWords } from '@orkestrel/train'
 import { execute } from '@orkestrel/process/server'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
 import {
 	closeSync,
@@ -93,7 +95,15 @@ import {
 	writeFileSync,
 	writeSync,
 } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve, sep as pathSep } from 'node:path'
+import { tmpdir } from 'node:os'
+import {
+	dirname,
+	isAbsolute,
+	parse as parsePath,
+	relative,
+	resolve,
+	sep as pathSep,
+} from 'node:path'
 import {
 	classifyTokenBucket,
 	computeCanonicalDigest,
@@ -1207,65 +1217,76 @@ export function collectSealedFileGroups(filePath: string): ReadonlyArray<readonl
 	if (raw.length === 0) return Object.freeze([])
 	if (raw.startsWith('[') || raw.startsWith('{')) {
 		const docOutcome = attempt(() => parseJSON(raw))
-		if (docOutcome.success && isArray(docOutcome.value)) {
-			const groups = docOutcome.value
-				.map((entry) => extractSealedRecordStrings(entry))
-				.filter((group) => group.length > 0)
-			if (groups.length > 0) return Object.freeze(groups)
-		} else if (docOutcome.success && isRecord(docOutcome.value)) {
-			const doc = docOutcome.value
-			const hasPrimary = SEAL_PRIMARY_TEXT_KEYS.some(
-				(key) => isString(doc[key]) && doc[key].trim().length > 0,
+		if (docOutcome.success && (isArray(docOutcome.value) || isRecord(docOutcome.value))) {
+			const strictDoc = parseFoundryValue(
+				raw,
+				(candidate): candidate is unknown => isArray(candidate) || isRecord(candidate),
 			)
-			if (hasPrimary) {
-				const extracted = extractSealedRecordStrings(doc)
-				if (extracted.length > 0) return Object.freeze([extracted])
-			} else {
-				const rootEntries = Object.entries(doc).map(
-					([key, value]): {
-						readonly groups: ReadonlyArray<readonly string[]>
-						readonly rootLeaf?: string
-					} => {
-						if (isArray(value)) {
-							return {
-								groups: value
-									.map((element) => extractSealedRecordStrings(element))
-									.filter((extracted) => extracted.length > 0),
-							}
-						}
-						if (isRecord(value)) {
-							const extracted = extractSealedRecordStrings(value)
-							return { groups: extracted.length > 0 ? [extracted] : [] }
-						}
-						if (
-							isString(value) &&
-							value.trim().length >= 3 &&
-							!SEAL_IGNORED_METADATA_KEYS.includes(key)
-						) {
-							return { groups: [], rootLeaf: value }
-						}
-						return { groups: [] }
-					},
-				)
-				const rootLeafs = rootEntries.flatMap((entry) =>
-					entry.rootLeaf === undefined ? [] : [entry.rootLeaf],
-				)
-				const groups: ReadonlyArray<readonly string[]> = [
-					...(rootLeafs.length > 0
-						? [
-								Object.freeze([
-									...rootLeafs,
-									...(rootLeafs.length > 1 ? [rootLeafs.join('\n')] : []),
-								]),
-							]
-						: []),
-					...rootEntries.flatMap((entry) => entry.groups),
-				]
+			if (strictDoc === undefined) {
+				throw new FoundryError(`Sealed file "${filePath}" contains duplicate JSON object keys.`, {
+					code: 'SEAL',
+					context: { path: filePath },
+				})
+			}
+			if (isArray(strictDoc)) {
+				const groups = strictDoc
+					.map((entry) => extractSealedRecordStrings(entry))
+					.filter((group) => group.length > 0)
 				if (groups.length > 0) return Object.freeze(groups)
+			} else if (isRecord(strictDoc)) {
+				const doc = strictDoc
+				const hasPrimary = SEAL_PRIMARY_TEXT_KEYS.some(
+					(key) => isString(doc[key]) && doc[key].trim().length > 0,
+				)
+				if (hasPrimary) {
+					const extracted = extractSealedRecordStrings(doc)
+					if (extracted.length > 0) return Object.freeze([extracted])
+				} else {
+					const rootEntries = Object.entries(doc).map(
+						([key, value]): {
+							readonly groups: ReadonlyArray<readonly string[]>
+							readonly rootLeaf?: string
+						} => {
+							if (isArray(value)) {
+								return {
+									groups: value
+										.map((element) => extractSealedRecordStrings(element))
+										.filter((extracted) => extracted.length > 0),
+								}
+							}
+							if (isRecord(value)) {
+								const extracted = extractSealedRecordStrings(value)
+								return { groups: extracted.length > 0 ? [extracted] : [] }
+							}
+							if (
+								isString(value) &&
+								value.trim().length >= 3 &&
+								!SEAL_IGNORED_METADATA_KEYS.includes(key)
+							) {
+								return { groups: [], rootLeaf: value }
+							}
+							return { groups: [] }
+						},
+					)
+					const rootLeafs = rootEntries.flatMap((entry) =>
+						entry.rootLeaf === undefined ? [] : [entry.rootLeaf],
+					)
+					const groups: ReadonlyArray<readonly string[]> = [
+						...(rootLeafs.length > 0
+							? [
+									Object.freeze([
+										...rootLeafs,
+										...(rootLeafs.length > 1 ? [rootLeafs.join('\n')] : []),
+									]),
+								]
+							: []),
+						...rootEntries.flatMap((entry) => entry.groups),
+					]
+					if (groups.length > 0) return Object.freeze(groups)
+				}
 			}
 		}
 	}
-	const parser = createNDJSONParser({ strict: false })
 	const lineOutcomes = raw
 		.split(/\r?\n/u)
 		.map((line) => line.trim())
@@ -1274,16 +1295,21 @@ export function collectSealedFileGroups(filePath: string): ReadonlyArray<readonl
 			(trimmed): { readonly groups: ReadonlyArray<readonly string[]>; readonly plain?: string } => {
 				if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
 					const lineOutcome = attempt(() => parseJSON(trimmed))
-					if (lineOutcome.success) {
-						const extracted = extractSealedRecordStrings(lineOutcome.value)
+					if (lineOutcome.success && (isArray(lineOutcome.value) || isRecord(lineOutcome.value))) {
+						const strictLine = parseFoundryValue(
+							trimmed,
+							(candidate): candidate is unknown => isArray(candidate) || isRecord(candidate),
+						)
+						if (strictLine === undefined) {
+							throw new FoundryError(
+								`Sealed file "${filePath}" contains duplicate JSON object keys.`,
+								{ code: 'SEAL', context: { path: filePath } },
+							)
+						}
+						const extracted = extractSealedRecordStrings(strictLine)
 						return { groups: [extracted.length > 0 ? extracted : Object.freeze([trimmed])] }
 					}
-					const parsedLines = parser.parse(`${trimmed}\n`)
-					return {
-						groups: parsedLines
-							.map((entry) => extractSealedRecordStrings(entry))
-							.filter((extracted) => extracted.length > 0),
-					}
+					return { groups: [Object.freeze([trimmed])] }
 				}
 				return { groups: [], plain: trimmed }
 			},
@@ -1468,8 +1494,14 @@ export function readZipCentralDirectory(
 		})
 	}
 	const tail = Buffer.allocUnsafe(tailLength)
-	const tailRead = readSync(fd, tail, 0, tailLength, fileSize - tailLength)
-	if (tailRead !== tailLength) {
+	const tailRead = attempt(() => readSync(fd, tail, 0, tailLength, fileSize - tailLength))
+	if (!tailRead.success) {
+		throw new FoundryError(
+			`Failed reading ZIP end-of-central-directory: ${tailRead.error instanceof Error ? tailRead.error.message : String(tailRead.error)}`,
+			{ code: 'ARCHIVE', cause: tailRead.error },
+		)
+	}
+	if (tailRead.value !== tailLength) {
 		throw new FoundryError('Truncated ZIP tail read.', { code: 'ARCHIVE' })
 	}
 	const eocdOffset = findZipEndOffset(tail)
@@ -1500,7 +1532,14 @@ export function readZipCentralDirectory(
 				code: 'ARCHIVE',
 			})
 		}
-		if (readSync(fd, zip64Buf, 0, 56, zip64EocdOffset) !== 56) {
+		const zip64Read = attempt(() => readSync(fd, zip64Buf, 0, 56, zip64EocdOffset))
+		if (!zip64Read.success) {
+			throw new FoundryError(
+				`Failed reading ZIP64 end-of-central-directory: ${zip64Read.error instanceof Error ? zip64Read.error.message : String(zip64Read.error)}`,
+				{ code: 'ARCHIVE', cause: zip64Read.error },
+			)
+		}
+		if (zip64Read.value !== 56) {
 			throw new FoundryError('Truncated ZIP64 end-of-central-directory read.', { code: 'ARCHIVE' })
 		}
 		if (zip64Buf.readUInt32LE(0) !== ZIP64_EOCD_SIGNATURE) {
@@ -1530,8 +1569,14 @@ export function readZipCentralDirectory(
 	}
 
 	const cd = Buffer.allocUnsafe(cdSize)
-	const cdRead = readSync(fd, cd, 0, cdSize, cdOffset)
-	if (cdRead !== cdSize) {
+	const cdRead = attempt(() => readSync(fd, cd, 0, cdSize, cdOffset))
+	if (!cdRead.success) {
+		throw new FoundryError(
+			`Failed reading ZIP central directory: ${cdRead.error instanceof Error ? cdRead.error.message : String(cdRead.error)}`,
+			{ code: 'ARCHIVE', cause: cdRead.error },
+		)
+	}
+	if (cdRead.value !== cdSize) {
 		throw new FoundryError('Truncated ZIP central directory read.', { code: 'ARCHIVE' })
 	}
 
@@ -2221,6 +2266,7 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 		})
 	}
 	const resolvedBase = resolve(baseDir)
+	assertNoSymlinkPath(resolvedBase)
 	const candidate = resolve(resolvedBase, relativePath)
 	const lexRel = relative(resolvedBase, candidate)
 	if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
@@ -3480,8 +3526,8 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		if (openOutcome.success) {
 			return () => {
 				if (!existsSync(lockPath)) return
-				const parsed = attempt(() => parseJSON(readFileSync(lockPath, 'utf8')))
-				if (parsed.success && isRecord(parsed.value) && parsed.value['token'] === token) {
+				const parsed = parseFoundryValue(readFileSync(lockPath, 'utf8'), isRecord)
+				if (parsed !== undefined && parsed['token'] === token) {
 					rmSync(lockPath, { force: true })
 				}
 			}
@@ -3496,13 +3542,10 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		// Pre-check lock staleness before creating a mutually exclusive .reclaim guard
 		if (existsSync(lockPath)) {
 			const preRaw = attempt(() => readFileSync(lockPath, 'utf8'))
-			const preParsed = preRaw.success ? attempt(() => parseJSON(preRaw.value)) : undefined
+			const preParsed = preRaw.success ? parseFoundryValue(preRaw.value, isRecord) : undefined
 			const prePid =
-				preParsed?.success === true &&
-				isRecord(preParsed.value) &&
-				isSafeInteger(preParsed.value['pid']) &&
-				preParsed.value['pid'] > 0
-					? preParsed.value['pid']
+				preParsed !== undefined && isSafeInteger(preParsed['pid']) && preParsed['pid'] > 0
+					? preParsed['pid']
 					: undefined
 			if (prePid !== undefined) {
 				const ping = attempt(() => process.kill(prePid, 0))
@@ -3540,13 +3583,10 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 			const recRaw = existsSync(reclaimPath)
 				? attempt(() => readFileSync(reclaimPath, 'utf8'))
 				: undefined
-			const recParsed = recRaw?.success ? attempt(() => parseJSON(recRaw.value)) : undefined
+			const recParsed = recRaw?.success ? parseFoundryValue(recRaw.value, isRecord) : undefined
 			const recPid =
-				recParsed?.success === true &&
-				isRecord(recParsed.value) &&
-				isSafeInteger(recParsed.value['pid']) &&
-				recParsed.value['pid'] > 0
-					? recParsed.value['pid']
+				recParsed !== undefined && isSafeInteger(recParsed['pid']) && recParsed['pid'] > 0
+					? recParsed['pid']
 					: undefined
 			if (recPid !== undefined) {
 				const ping = attempt(() => process.kill(recPid, 0))
@@ -3602,13 +3642,10 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 				)
 			}
 			const movedRaw = attempt(() => readFileSync(stalePath, 'utf8'))
-			const movedParsed = movedRaw.success ? attempt(() => parseJSON(movedRaw.value)) : undefined
+			const movedParsed = movedRaw.success ? parseFoundryValue(movedRaw.value, isRecord) : undefined
 			const movedPid =
-				movedParsed?.success === true &&
-				isRecord(movedParsed.value) &&
-				isSafeInteger(movedParsed.value['pid']) &&
-				movedParsed.value['pid'] > 0
-					? movedParsed.value['pid']
+				movedParsed !== undefined && isSafeInteger(movedParsed['pid']) && movedParsed['pid'] > 0
+					? movedParsed['pid']
 					: undefined
 			const movedPing =
 				movedPid === undefined ? undefined : attempt(() => process.kill(movedPid, 0))
@@ -3662,9 +3699,9 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 	const journalPath = resolve(rootDir, '.foundry-swap-journal.json')
 	if (!existsSync(journalPath)) return false
 	try {
-		const parsed = parseJSON(readFileSync(journalPath, 'utf8'))
+		const parsed = parseFoundryValue(readFileSync(journalPath, 'utf8'), isRecord)
 		if (
-			!isRecord(parsed) ||
+			parsed === undefined ||
 			!isString(parsed['staging']) ||
 			!isString(parsed['backup']) ||
 			!isArray(parsed['shards']) ||
@@ -3977,5 +4014,210 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 		}
 		rmSync(journalPath, { force: true })
 		throw swapError
+	}
+}
+
+/** Verifies that `targetPath` and its ancestor segments (up to `rootBoundary` or OS temp root) contain no symlinks or junctions. */
+export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): void {
+	const resolvedTarget = resolve(targetPath)
+	if (rootBoundary !== undefined) {
+		assertNoSymlinkPath(rootBoundary)
+		const resolvedBase = resolve(rootBoundary)
+		const baseStat = attempt(() => lstatSync(resolvedBase))
+		if (baseStat.success && baseStat.value.isSymbolicLink()) {
+			throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
+				code: 'PUBLISH',
+				context: { path: targetPath },
+			})
+		}
+		const relPath = relative(resolvedBase, resolvedTarget)
+		if (relPath.startsWith('..') || isAbsolute(relPath)) {
+			throw new FoundryError(`Path "${targetPath}" escapes boundary "${rootBoundary}".`, {
+				code: 'PUBLISH',
+				context: { path: targetPath, boundary: rootBoundary },
+			})
+		}
+		const segments = relPath
+			.replaceAll('\\', '/')
+			.split('/')
+			.filter((seg) => seg.length > 0 && seg !== '.')
+		for (let idx = 0; idx < segments.length; idx += 1) {
+			const prefixPath = resolve(resolvedBase, ...segments.slice(0, idx + 1))
+			const segStat = attempt(() => lstatSync(prefixPath))
+			if (segStat.success && segStat.value.isSymbolicLink()) {
+				throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
+					code: 'PUBLISH',
+					context: { path: targetPath },
+				})
+			}
+		}
+		return
+	}
+	const tmpResolved = resolve(tmpdir())
+	const tmpRealOutcome = attempt(() => realpathSync(tmpResolved))
+	const tmpRoots = [tmpResolved, ...(tmpRealOutcome.success ? [tmpRealOutcome.value] : [])]
+	const stopRoot =
+		tmpRoots.find(
+			(root) => resolvedTarget === root || resolvedTarget.startsWith(`${root}${pathSep}`),
+		) ?? parsePath(resolvedTarget).root
+	if (stopRoot === resolvedTarget) {
+		const leafStat = attempt(() => lstatSync(resolvedTarget))
+		if (leafStat.success && leafStat.value.isSymbolicLink()) {
+			throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
+				code: 'PUBLISH',
+				context: { path: targetPath },
+			})
+		}
+		return
+	}
+	const segments = relative(stopRoot, resolvedTarget)
+		.replaceAll('\\', '/')
+		.split('/')
+		.filter((seg) => seg.length > 0 && seg !== '.')
+	for (let idx = 0; idx < segments.length; idx += 1) {
+		const prefixPath = resolve(stopRoot, ...segments.slice(0, idx + 1))
+		const segStat = attempt(() => lstatSync(prefixPath))
+		if (segStat.success && segStat.value.isSymbolicLink()) {
+			throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
+				code: 'PUBLISH',
+				context: { path: targetPath },
+			})
+		}
+	}
+}
+
+/** Verifies that workspace `root` contains no symlinks, swap journals, or active write locks before `operation`. */
+export function assertLakeWorkspaceStable(root: string, operation: 'publish' | 'export'): void {
+	const rootDir = resolve(root)
+	assertNoSymlinkPath(rootDir)
+	const actionVerb = operation === 'publish' ? 'publishing' : 'exporting'
+	const gateContext = operation === 'publish' ? { gate: 'digest' } : undefined
+	if (existsSync(resolve(rootDir, '.foundry-swap-journal.json'))) {
+		throw new FoundryError(
+			`Interrupted lake zone swap journal present under "${rootDir}"; recover before ${actionVerb}.`,
+			{ code: 'CATALOG', ...(gateContext === undefined ? {} : { context: gateContext }) },
+		)
+	}
+	const lockPath = resolve(rootDir, '.foundry-write.lock')
+	if (!existsSync(lockPath)) return
+	const rawOutcome = attempt(() => readFileSync(lockPath, 'utf8'))
+	const parsed = rawOutcome.success ? parseFoundryValue(rawOutcome.value, isRecord) : undefined
+	const existingPid =
+		parsed !== undefined && isSafeInteger(parsed['pid']) && parsed['pid'] > 0
+			? parsed['pid']
+			: undefined
+	if (existingPid !== undefined) {
+		const ping = attempt(() => process.kill(existingPid, 0))
+		const errCode =
+			!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
+		if (ping.success || errCode !== 'ESRCH') {
+			throw new FoundryError(
+				`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before ${actionVerb}.`,
+				{ code: 'CATALOG', ...(gateContext === undefined ? {} : { context: gateContext }) },
+			)
+		}
+		return
+	}
+	const statOutcome = attempt(() => statSync(lockPath))
+	if (!statOutcome.success || Date.now() - statOutcome.value.mtimeMs <= 5000) {
+		throw new FoundryError(
+			`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before ${actionVerb}.`,
+			{ code: 'CATALOG', ...(gateContext === undefined ? {} : { context: gateContext }) },
+		)
+	}
+}
+
+/** Pulls up to `limit` values sequentially from an active synchronous `Iterator` without closing it. */
+export function takeIteratorBatch<T>(iterator: Iterator<T>, limit: number): readonly T[] {
+	const batch: T[] = []
+	while (batch.length < limit) {
+		const step = iterator.next()
+		if (step.done) break
+		batch.push(step.value)
+	}
+	return batch
+}
+
+/** Pushes `chunk` into `queue` and drains complete `0x0a`-delimited line buffers, preserving U+2028 and U+2029. */
+export function drainByteQueueLines(
+	queue: TarByteQueueInterface,
+	chunk: Buffer,
+): readonly Buffer[] {
+	const lines: Buffer[] = []
+	queue.push(chunk)
+	for (let index = 0; index < chunk.length; index += 1) {
+		if (chunk[index] !== 0x0a) continue
+		const takeLength = queue.length - (chunk.length - index)
+		lines.push(queue.take(takeLength) ?? Buffer.alloc(0))
+		queue.skip(1)
+	}
+	return lines
+}
+
+/** Verifies every table, view, trigger, index, and `CHECK`/DDL string in `db` matches canonical `buildZoneCatalogDDL(zone)`. */
+export function verifyZoneCatalogSchema(db: SQLiteDatabaseInterface, zone: FoundryZone): void {
+	const refDB = createSQLiteDatabase({ path: ':memory:' })
+	refDB.connect()
+	try {
+		refDB.execute(buildZoneCatalogDDL(zone))
+		const expectedRows = refDB
+			.prepare(
+				"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
+			)
+			.all()
+			.map((row) =>
+				Object.freeze({
+					type: readSQLiteString(row, 'type'),
+					name: readSQLiteString(row, 'name'),
+					tbl: readSQLiteString(row, 'tbl_name'),
+					sql: readSQLiteString(row, 'sql'),
+				}),
+			)
+		const actualRows = db
+			.prepare(
+				"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
+			)
+			.all()
+			.map((row) =>
+				Object.freeze({
+					type: readSQLiteString(row, 'type'),
+					name: readSQLiteString(row, 'name'),
+					tbl: readSQLiteString(row, 'tbl_name'),
+					sql: readSQLiteString(row, 'sql'),
+				}),
+			)
+		if (actualRows.length !== expectedRows.length) {
+			throw new FoundryError(
+				`Catalog schema object count mismatch for zone "${zone}": expected ${String(expectedRows.length)}, found ${String(actualRows.length)}.`,
+				{ code: 'CATALOG', context: { zone, gate: 'provenance', reason: 'schema' } },
+			)
+		}
+		for (let idx = 0; idx < expectedRows.length; idx += 1) {
+			const expected = expectedRows[idx]
+			const actual = actualRows[idx]
+			if (
+				expected === undefined ||
+				actual === undefined ||
+				actual.type !== expected.type ||
+				actual.name !== expected.name ||
+				actual.tbl !== expected.tbl ||
+				actual.sql !== expected.sql
+			) {
+				throw new FoundryError(
+					`Unexpected SQLite schema object or definition mismatch on "${actual?.name ?? expected?.name ?? 'unknown'}" inside "${zone}" catalog.`,
+					{
+						code: 'CATALOG',
+						context: {
+							zone,
+							gate: 'provenance',
+							reason: 'schema',
+							object: actual?.name ?? expected?.name,
+						},
+					},
+				)
+			}
+		}
+	} finally {
+		refDB.close()
 	}
 }

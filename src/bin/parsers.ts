@@ -4,7 +4,6 @@ import {
 	isRecord,
 	isSafeInteger,
 	isString,
-	parseJSON,
 	pickDefined,
 } from '@orkestrel/contract'
 import {
@@ -12,6 +11,7 @@ import {
 	isFoundryDigestString,
 	isLakeSourceFormat,
 	isLakeStructure,
+	parseFoundryValue,
 } from '@src/core'
 import { parseLakeLicenceProof } from '@src/server'
 
@@ -141,7 +141,7 @@ export function parseLakeRawInputRecord(value: unknown): LakeRawInput | undefine
 /** Parses one complete NDJSON line into a validated `LakeRawInput` record, or returns `undefined`. */
 export function parseLakeRawInputLine(line: string): LakeRawInput | undefined {
 	if (!isString(line)) return undefined
-	const decoded = parseJSON(line)
+	const decoded = parseFoundryValue(line, isRecord)
 	if (decoded === undefined) return undefined
 	return parseLakeRawInputRecord(decoded)
 }

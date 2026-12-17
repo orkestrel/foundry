@@ -18,10 +18,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { LakeReleaseManifest } from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import {
 	ArchiveReader,
 	acquireLakeWriteLock,
 	assembleChunkRecords,
+	assertLakeWorkspaceStable,
+	assertNoSymlinkPath,
 	attachSpoolEntryLocation,
 	buildCatalogQuerySQL,
 	buildCatalogWhereClause,
@@ -33,6 +36,7 @@ import {
 	collectSealedFileGroups,
 	collectSealedFileTexts,
 	commitLakeZoneSwap,
+	drainByteQueueLines,
 	computeFileDigestSync,
 	createAsyncRowChannel,
 	deriveSealBloomSeeds,
@@ -60,7 +64,10 @@ import {
 	splitLakeFeedRow,
 	splitTextWithinTokenLimit,
 	streamSealScanFile,
+	takeIteratorBatch,
+	TarByteQueue,
 	verifyReleaseSumsLedger,
+	verifyZoneCatalogSchema,
 	writeAllSync,
 	writeReleaseArtifacts,
 } from '@src/server'
@@ -880,5 +887,73 @@ describe('server helper utilities', () => {
 		expect(existsSync(preserveLockPath)).toBe(true)
 		expect(readFileSync(preserveLockPath, 'utf8')).toBe(freshMalformed)
 		expect(readdirSync(preserveRoot)).toStrictEqual(['.foundry-write.lock'])
+	})
+
+	it('enforces symlink containment, workspace stability, bounded batches, line framing, and catalog schema parity', () => {
+		const tmp = createScratch({ prefix: 'foundry-helpers-r14-' })
+		disposers.push(() => tmp.destroy())
+
+		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+		const boundaryDir = join(tmp.path, 'boundary')
+		const realSub = join(boundaryDir, 'real')
+		const linkSub = join(boundaryDir, 'linked')
+		const outsideDir = join(tmp.path, 'outside')
+		mkdirSync(realSub, { recursive: true })
+		mkdirSync(outsideDir, { recursive: true })
+		writeFileSync(join(realSub, 'nested.txt'), 'ok\n', 'utf8')
+		symlinkSync(realSub, linkSub, symlinkType)
+
+		expect(() => assertNoSymlinkPath(join(realSub, 'nested.txt'), boundaryDir)).not.toThrow()
+		expect(() => assertNoSymlinkPath(linkSub, boundaryDir)).toThrow(/Refused symlinked path/i)
+		expect(() => assertNoSymlinkPath(join(linkSub, 'nested.txt'), boundaryDir)).toThrow(
+			/Refused symlinked path/i,
+		)
+		expect(() => assertNoSymlinkPath(outsideDir, boundaryDir)).toThrow(/escapes boundary/i)
+		expect(() => resolveContainedReleasePath(linkSub, 'nested.txt')).toThrow(
+			/Refused symlinked path/i,
+		)
+
+		const workspaceDir = join(tmp.path, 'workspace')
+		mkdirSync(workspaceDir, { recursive: true })
+		expect(() => assertLakeWorkspaceStable(workspaceDir, 'publish')).not.toThrow()
+
+		const journalPath = join(workspaceDir, '.foundry-swap-journal.json')
+		writeFileSync(journalPath, '{}', 'utf8')
+		expect(() => assertLakeWorkspaceStable(workspaceDir, 'export')).toThrow(/swap journal/i)
+		rmSync(journalPath, { force: true })
+
+		const activeLockPath = join(workspaceDir, '.foundry-write.lock')
+		writeFileSync(activeLockPath, JSON.stringify({ pid: process.pid }), 'utf8')
+		expect(() => assertLakeWorkspaceStable(workspaceDir, 'publish')).toThrow(/write lock/i)
+		rmSync(activeLockPath, { force: true })
+
+		const values = [1, 2, 3, 4, 5].values()
+		expect(takeIteratorBatch(values, 2)).toStrictEqual([1, 2])
+		expect(takeIteratorBatch(values, 2)).toStrictEqual([3, 4])
+		expect(takeIteratorBatch(values, 2)).toStrictEqual([5])
+		expect(takeIteratorBatch(values, 2)).toStrictEqual([])
+		expect(takeIteratorBatch([9, 10].values(), 0)).toStrictEqual([])
+
+		const queue = new TarByteQueue()
+		const framed = Buffer.from('{"a":1}\n{"b":"hi\u2028there"}\n{"c":', 'utf8')
+		const firstHalf = framed.subarray(0, 18)
+		const secondHalf = framed.subarray(18)
+		const drainedFirst = drainByteQueueLines(queue, firstHalf).map((line) => line.toString('utf8'))
+		const drainedSecond = drainByteQueueLines(queue, secondHalf).map((line) =>
+			line.toString('utf8'),
+		)
+		expect(drainedFirst).toStrictEqual(['{"a":1}'])
+		expect(drainedSecond).toStrictEqual(['{"b":"hi\u2028there"}'])
+		expect(queue.length).toBe(Buffer.byteLength('{"c":', 'utf8'))
+
+		const schemaDB = createSQLiteDatabase({ path: ':memory:' })
+		disposers.push(() => schemaDB.close())
+		schemaDB.connect()
+		schemaDB.execute(buildZoneCatalogDDL('sovereign'))
+		expect(() => verifyZoneCatalogSchema(schemaDB, 'sovereign')).not.toThrow()
+		schemaDB.execute('CREATE TABLE bogus (id INTEGER PRIMARY KEY) STRICT')
+		expect(() => verifyZoneCatalogSchema(schemaDB, 'sovereign')).toThrow(
+			/Catalog schema object count mismatch/i,
+		)
 	})
 })

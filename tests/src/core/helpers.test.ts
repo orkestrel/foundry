@@ -740,5 +740,11 @@ describe('foundry core helpers', () => {
 		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test('\u300c17 U.S.C. \u00a7 105\u300d')).toBe(true)
 		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test('a\u030117 U.S.C. \u00a7 105')).toBe(false)
 		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test('17\u2003U.S.C. \u00a7 105')).toBe(false)
+		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test('17 U.S.C. \u017f. 105')).toBe(false)
+		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test(`17${' '.repeat(64)}U.S.C. 105`)).toBe(true)
+		expect(FOUNDRY_US_GOV_STATUTE_PATTERN.test(`17${' '.repeat(65)}U.S.C. 105`)).toBe(false)
+		expect(normalizeUSGovEvidence(' LicenseRef-US-Gov-PD ', '17 U.S.C. s. 105')).toBe(
+			'17 U.S.C. \u00a7 105',
+		)
 	})
 })

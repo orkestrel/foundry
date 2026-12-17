@@ -25,6 +25,7 @@ import { DEFAULT_CATALOG_BATCH } from '../constants.js'
 import { createRecleanScratchIndex } from '../factories.js'
 import {
 	acquireLakeWriteLock,
+	assertNoSymlinkPath,
 	buildLakeRecleanDiff,
 	commitLakeZoneSwap,
 	computeFileDigestSync,
@@ -34,6 +35,7 @@ import {
 	recoverLakeZoneSwapJournal,
 	resolveContainedReleasePath,
 	resolveZonePaths,
+	takeIteratorBatch,
 	verifyReleaseManifestChecksums,
 } from '../helpers.js'
 import {
@@ -103,8 +105,12 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		}
 
 		const beforeLedgers = input.seal.ledgers(input.ledgers)
+		assertNoSymlinkPath(resolve(input.root))
 		const sourcePaths = resolveZonePaths(input.root, input.source)
 		const targetPaths = resolveZonePaths(input.root, input.release)
+		assertNoSymlinkPath(sourcePaths.sovereign.directory, resolve(input.root))
+		assertNoSymlinkPath(targetPaths.sovereign.directory, resolve(input.root))
+		assertNoSymlinkPath(targetPaths.stress.shards, resolve(input.root))
 		const releaseLock = acquireLakeWriteLock(input.root, `reclean:${input.release}`)
 		try {
 			recoverLakeZoneSwapJournal(input.root)
@@ -151,7 +157,11 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				for (const suffix of ['', '-wal', '-shm']) {
 					const liveFile = `${targetPaths.stress.catalog}${suffix}`
 					if (existsSync(liveFile)) {
-						cpSync(liveFile, `${stagePaths.stress.catalog}${suffix}`, { force: true })
+						assertNoSymlinkPath(liveFile, resolve(input.root))
+						cpSync(liveFile, `${stagePaths.stress.catalog}${suffix}`, {
+							force: true,
+							dereference: false,
+						})
 					}
 				}
 			}
@@ -346,7 +356,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			}
 			const revokedIter = sourceCatalog.iterate({ revoked: true })
 			while (true) {
-				const records = this.#takeNextRecleanBatch(revokedIter, this.#batch)
+				const records = takeIteratorBatch(revokedIter, this.#batch)
 				if (records.length === 0) break
 				scratch.add(
 					records.map((record) => ({
@@ -398,15 +408,5 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		} finally {
 			sourceCatalog.close()
 		}
-	}
-
-	#takeNextRecleanBatch<T>(iterator: Iterator<T>, limit: number): readonly T[] {
-		const batch: T[] = []
-		while (batch.length < limit) {
-			const step = iterator.next()
-			if (step.done) break
-			batch.push(step.value)
-		}
-		return batch
 	}
 }

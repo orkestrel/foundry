@@ -213,5 +213,19 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 			const dirErr = await op.catch((error: unknown) => error)
 			expect(isFoundryError(dirErr) && dirErr.code).toBe('ARCHIVE')
 		}
+
+		for (const invalidPath of ['', '   ', `bad${String.fromCharCode(0)}path.zip`]) {
+			expect(() => new ZipArchiveStream(invalidPath)).toThrow(/non-empty archive path/i)
+
+			const invalidReader = new ArchiveReader()
+			for (const op of [
+				invalidReader.list(invalidPath),
+				collect(invalidReader.extract(invalidPath)),
+				collect(invalidReader.stream(invalidPath)),
+			]) {
+				const readerErr = await op.catch((error: unknown) => error)
+				expect(isFoundryError(readerErr) && readerErr.code).toBe('ARCHIVE')
+			}
+		}
 	})
 })

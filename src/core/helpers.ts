@@ -357,7 +357,7 @@ export function matchesFoundryScope(recordScope: FoundryScope, policyScope: Foun
 
 /** Normalizes matched `17 U.S.C. § 105` citations for `LicenseRef-US-Gov-PD` to canonical spacing. */
 export function normalizeUSGovEvidence(identifier: string, evidence: string): string {
-	if (identifier !== 'LicenseRef-US-Gov-PD') return evidence
+	if (identifier.trim() !== 'LicenseRef-US-Gov-PD') return evidence
 	const matched = FOUNDRY_US_GOV_STATUTE_PATTERN.exec(evidence)
 	if (matched === null) return evidence
 	const prefix = evidence.slice(0, matched.index)

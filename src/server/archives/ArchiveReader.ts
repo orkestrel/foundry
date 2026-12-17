@@ -10,6 +10,7 @@ import {
 	defaultOption,
 	groupOption,
 	isSafeInteger,
+	isString,
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
@@ -64,7 +65,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 
 	/** Lists validated non-directory member entries inside a `.zip` or `.tar.gz`/`.tgz` archive in `O(1)` memory. */
 	async list(archivePath: string): Promise<readonly ArchiveEntry[]> {
-		const full = resolve(archivePath)
+		const full = this.#resolveArchivePath(archivePath)
 		const lower = full.toLowerCase()
 		const limits = {
 			entries: this.#maxEntries,
@@ -89,7 +90,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 
 	/** Materializes validated archive member payloads one entry at a time under `limits.entry`. */
 	async *extract(archivePath: string): AsyncGenerator<ArchivePayload> {
-		const full = resolve(archivePath)
+		const full = this.#resolveArchivePath(archivePath)
 		const lower = full.toLowerCase()
 		const limits = {
 			entries: this.#maxEntries,
@@ -121,7 +122,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 				code: 'ARCHIVE',
 			})
 		}
-		const full = resolve(archivePath)
+		const full = this.#resolveArchivePath(archivePath)
 		const lower = full.toLowerCase()
 		const limits = {
 			entries: this.#maxEntries,
@@ -136,5 +137,14 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		}
 		const zipStream = new ZipArchiveStream(full, { limits })
 		yield* zipStream.stream({ chunk: chunkSize })
+	}
+
+	#resolveArchivePath(archivePath: string): string {
+		if (!isString(archivePath) || archivePath.trim().length === 0 || archivePath.includes('\0')) {
+			throw new FoundryError('ArchiveReader requires a non-empty archive path.', {
+				code: 'ARCHIVE',
+			})
+		}
+		return resolve(archivePath)
 	}
 }

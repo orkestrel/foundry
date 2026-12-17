@@ -6,6 +6,7 @@ import type {
 	ShardWriteResult,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isBoolean,
 	isRecord,
@@ -14,14 +15,14 @@ import {
 	settle,
 } from '@orkestrel/contract'
 import { createNDJSONParser } from '@orkestrel/ndjson'
-import { createReadStream } from 'node:fs'
+import { createReadStream, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createZstdDecompress } from 'node:zlib'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
-import { requireShardRow } from '../helpers.js'
+import { assertNoSymlinkPath, drainByteQueueLines, requireShardRow } from '../helpers.js'
 import { isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardWriter } from './ShardWriter.js'
 import { TarByteQueue } from './TarByteQueue.js'
@@ -63,6 +64,8 @@ export class ShardStore implements ShardStoreInterface {
 		rows: AsyncIterable<LakeShardRow> | Iterable<LakeShardRow>,
 		options: ShardWriteOptions,
 	): Promise<ShardWriteResult> {
+		const resolvedDir = resolve(directory)
+		assertNoSymlinkPath(resolvedDir)
 		const writer = new ShardWriter({
 			directory,
 			release: options.release,
@@ -87,6 +90,18 @@ export class ShardStore implements ShardStoreInterface {
 	/** Lazily iterates strictly `\n`-delimited `LakeShardRow` entries from `.jsonl` or `.jsonl.zst`. */
 	async *read(shardPath: string): AsyncGenerator<LakeShardRow> {
 		const full = resolve(shardPath)
+		const symOutcome = attempt(() => {
+			assertNoSymlinkPath(full)
+			if (!statSync(full).isFile()) {
+				throw new FoundryError(`Shard path "${full}" is not a regular file.`, { code: 'ARCHIVE' })
+			}
+		})
+		if (!symOutcome.success) {
+			throw new FoundryError(
+				symOutcome.error instanceof Error ? symOutcome.error.message : String(symOutcome.error),
+				{ code: 'ARCHIVE', cause: symOutcome.error },
+			)
+		}
 		const isCompressed = full.toLowerCase().endsWith('.zst')
 		const rawStream = createReadStream(full)
 		const decompress = isCompressed ? createZstdDecompress() : undefined
@@ -107,7 +122,7 @@ export class ShardStore implements ShardStoreInterface {
 				const bytes = Buffer.isBuffer(chunk)
 					? chunk
 					: Buffer.from(chunk instanceof Uint8Array ? chunk : String(chunk))
-				for (const lineBuf of this.#drainChunkLines(pendingBytes, bytes)) {
+				for (const lineBuf of drainByteQueueLines(pendingBytes, bytes)) {
 					const lineText = decoder.decode(lineBuf)
 					for (const entry of parser.parse(`${lineText}\n`)) {
 						if (!isRecord(entry) || parseFoundryValue(lineText.trim(), isRecord) === undefined) {
@@ -158,17 +173,5 @@ export class ShardStore implements ShardStoreInterface {
 			pass?.destroy()
 			await pipeResultPromise
 		}
-	}
-
-	#drainChunkLines(pendingBytes: TarByteQueue, buf: Buffer): readonly Buffer[] {
-		const lines: Buffer[] = []
-		pendingBytes.push(buf)
-		for (let index = 0; index < buf.length; index += 1) {
-			if (buf[index] !== 0x0a) continue
-			const takeLength = pendingBytes.length - (buf.length - index)
-			lines.push(pendingBytes.take(takeLength) ?? Buffer.alloc(0))
-			pendingBytes.skip(1)
-		}
-		return lines
 	}
 }

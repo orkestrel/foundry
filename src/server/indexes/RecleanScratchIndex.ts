@@ -1,9 +1,5 @@
 import type { Digest } from '@orkestrel/infer'
-import type {
-	SQLiteDatabaseInterface,
-	SQLiteRow,
-	SQLiteStatementInterface,
-} from '@orkestrel/sqlite'
+import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { LakeLicenceProof } from '@src/core'
 import type {
 	CatalogQuarantine,
@@ -14,7 +10,12 @@ import type {
 import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { FoundryError } from '@src/core'
-import { readSQLiteNumber, readSQLiteString, requireCatalogField } from '../helpers.js'
+import {
+	readSQLiteNumber,
+	readSQLiteString,
+	requireCatalogField,
+	takeIteratorBatch,
+} from '../helpers.js'
 import { parseLakeLicenceProof, parseLakeSourceFormatValue } from '../parsers.js'
 
 /**
@@ -252,7 +253,7 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 		const size = Math.max(1, Math.floor(batchSize))
 		const iter = this.#stmtIterQuarantine.iterate()[Symbol.iterator]()
 		while (true) {
-			const rows = this.#takeNextQuarantineRows(iter, size)
+			const rows = takeIteratorBatch(iter, size)
 			if (rows.length === 0) break
 			yield rows.map((row) => {
 				const rawFormat = row['format']
@@ -277,15 +278,5 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 	/** Releases the temporary reclean scratch SQLite database. */
 	close(): void {
 		this.#db.close()
-	}
-
-	#takeNextQuarantineRows(iterator: Iterator<SQLiteRow>, limit: number): readonly SQLiteRow[] {
-		const batch: SQLiteRow[] = []
-		while (batch.length < limit) {
-			const step = iterator.next()
-			if (step.done) break
-			batch.push(step.value)
-		}
-		return batch
 	}
 }

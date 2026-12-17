@@ -44,6 +44,8 @@ describe('CLI parsers', () => {
 		expect(parseLakeRawInputLine('{bad')).toBeUndefined()
 		expect(parseLakeRawInputLine('null')).toBeUndefined()
 		expect(parseLakeRawInputLine('{"key":"x"}')).toBeUndefined()
+		const validJsonLine = JSON.stringify(VALID_BASE)
+		expect(parseLakeRawInputLine(`{"key":"stale",${validJsonLine.slice(1)}`)).toBeUndefined()
 	})
 
 	it('throws contextual errors via require helpers when domain, language, or syntax fails', () => {
@@ -78,7 +80,7 @@ describe('CLI parsers', () => {
 			/Invalid empty language/u,
 		)
 		expect(() => requireLakeRawInputLine('{bad', 'bad.jsonl', 1)).toThrow(/Invalid JSON line/u)
-		expect(() => requireLakeRawInputLine('null', 'bad.jsonl', 1)).toThrow(/Expected JSON object/u)
+		expect(() => requireLakeRawInputLine('null', 'bad.jsonl', 1)).toThrow(/Invalid JSON line/u)
 		expect(() => requireLakeRawInputLine('{"key":"x"}', 'bad.jsonl', 2)).toThrow(
 			/Malformed LakeRawInput fields/u,
 		)
@@ -116,5 +118,12 @@ describe('CLI parsers', () => {
 				9,
 			),
 		).toThrow(/Invalid licence\.proof/u)
+	})
+
+	it('refuses duplicate JSON keys cleanly across parseLakeRawInputLine and requireLakeRawInputLine', () => {
+		const dupLine =
+			'{"key":"doc-1","key":"doc-2","source":{"name":"corpus-a","locator":"https://example.org/a"},"payload":"Clean sovereign prose.","licence":{"identifier":"CC0-1.0","evidence":"Public domain dedication","proof":"repository_file","verified":true}}'
+		expect(parseLakeRawInputLine(dupLine)).toBeUndefined()
+		expect(() => requireLakeRawInputLine(dupLine, 'in.jsonl', 1)).toThrow(/Invalid JSON line/u)
 	})
 })

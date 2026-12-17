@@ -702,5 +702,46 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(dupExportErr instanceof FoundryError && dupExportErr.code).toBe('ARCHIVE')
+
+		// Stage 3 R14 regressions: symlinked releaseDir and non-empty quarantine_events refuse export
+		const r14Root = join(tmp.path, 'lake-r14')
+		await pipeline.ingest({
+			release: 'v1-real',
+			root: r14Root,
+			seal: dupSeal,
+			inputs: [buildRawLakeInputFixture({ key: 'exp-r14-1' })],
+		})
+		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+		const realReleaseDir = join(r14Root, 'zone2a-sovereign', 'v1-real')
+		const linkedReleaseDir = join(r14Root, 'zone2a-sovereign', 'v1-linked')
+		symlinkSync(realReleaseDir, linkedReleaseDir, symlinkType)
+		const symExportErr = await exporter
+			.export({
+				root: r14Root,
+				release: 'v1-linked',
+				out: join(tmp.path, 'out', 'sym-export.jsonl'),
+				seal: dupSeal,
+				budget: 100_000,
+			})
+			.catch((err: unknown) => err)
+		expect(symExportErr instanceof FoundryError && symExportErr.code).toBe('PUBLISH')
+
+		rmSync(linkedReleaseDir, { force: true, recursive: true })
+		executeRawSQLite(
+			join(realReleaseDir, 'catalog', 'sovereign-lake.sqlite'),
+			`INSERT INTO quarantine_events (item_key, source, format, stage, reason, detail, date)
+			 VALUES ('q-1', 'corpus-a', 'text', 'seal', 'exact_hmac', 'injected', '2026-12-17')`,
+		)
+		resignReleaseFixtures(realReleaseDir)
+		const quarExportErr = await exporter
+			.export({
+				root: r14Root,
+				release: 'v1-real',
+				out: join(tmp.path, 'out', 'quar-export.jsonl'),
+				seal: dupSeal,
+				budget: 100_000,
+			})
+			.catch((err: unknown) => err)
+		expect(quarExportErr instanceof FoundryError && quarExportErr.code).toBe('SEAL')
 	}, 30_000)
 })

@@ -156,6 +156,26 @@ describe('strict server parsers', () => {
 		expect(
 			parseGDriveEntryList('{"files":[{"id":"f-1","name":"manifest.json","size":12}],"files":[]}'),
 		).toBeUndefined()
+		expect(
+			parseGDriveEntryList(
+				JSON.stringify([
+					{ id: 'sh-1', name: 'manifest.json', mimeType: 'application/vnd.google-apps.shortcut' },
+				]),
+			),
+		).toBeUndefined()
+		expect(
+			parseGDriveEntryList(
+				JSON.stringify([{ id: 'sh-1', name: 'manifest.json', type: 'shortcut' }]),
+			),
+		).toBeUndefined()
+		expect(
+			parseGDriveEntryList(
+				JSON.stringify([{ id: 'f-1', name: `bad${String.fromCharCode(7)}.json`, size: 12 }]),
+			),
+		).toBeUndefined()
+		expect(
+			parseGDriveEntryList(JSON.stringify([{ id: 'f-1', name: 'bad:name.json', size: 12 }])),
+		).toBeUndefined()
 	})
 
 	it('validates tar header checksums, strings, octal sizes, and PAX extended headers', () => {

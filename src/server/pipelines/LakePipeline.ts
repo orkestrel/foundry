@@ -29,7 +29,6 @@ import {
 	isString,
 	optionalOption,
 	optionFaultToError,
-	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
@@ -43,13 +42,16 @@ import {
 	chunkFoundryText,
 	classifyFoundryLicence,
 	computeCanonicalDigest,
+	computeSampleKey,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
+	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
 	isFoundryDateString,
 	isFoundryError,
 	normalizeCanonicalText,
 	normalizeUSGovEvidence,
+	parseFoundryValue,
 	scrubFoundryPII,
 } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
@@ -63,6 +65,7 @@ import {
 import {
 	acquireLakeWriteLock,
 	assembleChunkRecords,
+	assertNoSymlinkPath,
 	attachSpoolEntryLocation,
 	buildFoundryIntake,
 	buildLakeFeedRow,
@@ -81,6 +84,7 @@ import {
 	recoverLakeZoneSwapJournal,
 	requireCatalogField,
 	resolveZonePaths,
+	takeIteratorBatch,
 	writeJSONLineSync,
 	writeReleaseArtifacts,
 } from '../helpers.js'
@@ -177,7 +181,13 @@ export class LakePipeline implements LakePipelineInterface {
 			)
 		}
 		const releaseVersion = input.version ?? 1
+		const rootDir = resolve(input.root)
+		assertNoSymlinkPath(rootDir)
 		const paths = resolveZonePaths(input.root, input.release)
+		assertNoSymlinkPath(dirname(paths.sovereign.directory), rootDir)
+		assertNoSymlinkPath(paths.sovereign.directory, rootDir)
+		assertNoSymlinkPath(paths.adapter.shards, rootDir)
+		assertNoSymlinkPath(paths.stress.shards, rootDir)
 		const releaseLock = acquireLakeWriteLock(input.root, `ingest:${input.release}`)
 		try {
 			recoverLakeZoneSwapJournal(input.root)
@@ -665,11 +675,15 @@ export class LakePipeline implements LakePipelineInterface {
 					}
 
 					const isCanonical = raw.canonical === true
+					const isMultiChunkGroup =
+						raw.chunk !== undefined &&
+						raw.chunk.count > 1 &&
+						raw.parent !== undefined &&
+						raw.parent !== FOUNDRY_ZERO_DIGEST
 					const canonicalGroupKey = isCanonical
-						? JSON.stringify([
-								sourceId,
-								raw.parent !== undefined ? `p:${raw.parent}` : `k:${scrubbedRaw.key}`,
-							])
+						? JSON.stringify(
+								isMultiChunkGroup ? ['p', sourceId, raw.parent] : ['k', sourceId, scrubbedRaw.key],
+							)
 						: undefined
 					if (isCanonical && canonicalGroupKey !== undefined) {
 						metricsDB
@@ -826,19 +840,25 @@ export class LakePipeline implements LakePipelineInterface {
 							metricsDB
 								.prepare('INSERT OR IGNORE INTO canonical_sources (id, payload) VALUES (?, ?)')
 								.execute([sourceTemplate.id, JSON.stringify(sourceTemplate)])
+							const originChunkIndex = raw.chunk !== undefined ? raw.chunk.index : 0
 							metricsDB
 								.prepare(
-									'INSERT OR IGNORE INTO canonical_chunks (group_key, zone, chunk_index, record_id, doc_key, content_digest) VALUES (?, ?, ?, ?, ?, ?)',
+									'INSERT INTO canonical_chunks (group_key, zone, origin_chunk_index, sub_chunk_index, doc_key, content_digest) VALUES (?, ?, ?, ?, ?, ?)',
 								)
 								.execute([
 									canonicalGroupKey,
 									targetZone,
-									assembled.document.chunk.index,
-									assembled.document.id,
+									originChunkIndex,
+									chunk.index,
 									scrubbedRaw.key,
 									chunk.digest,
 								])
+							const seq = readSQLiteNumber(
+								metricsDB.prepare('SELECT last_insert_rowid() AS seq').get(),
+								'seq',
+							)
 							writeJSONLineSync(canonicalSpoolFd, {
+								seq,
 								zone: targetZone,
 								groupKey: canonicalGroupKey,
 								sourceId: sourceTemplate.id,
@@ -1123,23 +1143,24 @@ export class LakePipeline implements LakePipelineInterface {
 				source_id TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
 			CREATE TABLE IF NOT EXISTS canonical_chunks (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT,
 				group_key TEXT NOT NULL,
 				zone TEXT NOT NULL,
-				chunk_index INTEGER NOT NULL,
-				record_id TEXT NOT NULL,
+				origin_chunk_index INTEGER NOT NULL,
+				sub_chunk_index INTEGER NOT NULL,
 				doc_key TEXT NOT NULL,
-				content_digest TEXT NOT NULL,
-				PRIMARY KEY (group_key, zone, chunk_index, record_id)
-			) WITHOUT ROWID, STRICT;
+				content_digest TEXT NOT NULL
+			) STRICT;
 			CREATE TABLE IF NOT EXISTS canonical_sources (
 				id TEXT PRIMARY KEY,
 				payload TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
-			CREATE TABLE IF NOT EXISTS resolved_parents (
-				group_key TEXT NOT NULL,
-				zone TEXT NOT NULL,
-				parent_digest TEXT NOT NULL,
-				PRIMARY KEY (group_key, zone)
+			CREATE TABLE IF NOT EXISTS resolved_chunks (
+				seq INTEGER PRIMARY KEY,
+				record_id TEXT NOT NULL,
+				chunk_index INTEGER NOT NULL,
+				chunk_count INTEGER NOT NULL,
+				parent_digest TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
 		`)
 		return db
@@ -1161,9 +1182,9 @@ export class LakePipeline implements LakePipelineInterface {
 	}
 
 	#parseCanonicalSourceJSON(sourcePayload: string): LakeSource {
-		const parsed = parseJSON(sourcePayload)
+		const parsed = parseFoundryValue(sourcePayload, isRecord)
 		if (
-			!isRecord(parsed) ||
+			parsed === undefined ||
 			!isString(parsed['id']) ||
 			!isString(parsed['name']) ||
 			!isString(parsed['locator']) ||
@@ -1195,32 +1216,47 @@ export class LakePipeline implements LakePipelineInterface {
 		})
 	}
 
-	#resolveCanonicalParents(metricsDB: SQLiteDatabaseInterface): void {
+	async #resolveCanonicalParents(metricsDB: SQLiteDatabaseInterface): Promise<void> {
 		const stmtInsert = metricsDB.prepare(
-			'INSERT OR REPLACE INTO resolved_parents (group_key, zone, parent_digest) VALUES (?, ?, ?)',
+			'INSERT OR REPLACE INTO resolved_chunks (seq, record_id, chunk_index, chunk_count, parent_digest) VALUES (?, ?, ?, ?, ?)',
 		)
 		const stmtChunks = metricsDB.prepare(
-			'SELECT chunk_index, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? AND zone = ? ORDER BY chunk_index ASC, record_id ASC',
+			'SELECT seq, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? AND zone = ? ORDER BY origin_chunk_index ASC, sub_chunk_index ASC, seq ASC',
 		)
 		const stmtZones = metricsDB.prepare(
 			'SELECT DISTINCT zone FROM canonical_chunks WHERE group_key = ?',
 		)
 		for (const groupRow of metricsDB
 			.prepare('SELECT group_key, source_id FROM canonical_groups')
-			.iterate()) {
+			.all()) {
 			const groupKey = readSQLiteString(groupRow, 'group_key')
 			const sourceId = readSQLiteString(groupRow, 'source_id')
-			for (const zoneRow of stmtZones.iterate([groupKey])) {
+			for (const zoneRow of stmtZones.all([groupKey])) {
 				const zoneName = readSQLiteString(zoneRow, 'zone')
+				const groupChunks = stmtChunks.all([groupKey, zoneName])
+				const finalCount = groupChunks.length
 				const hasher = createHash('sha256')
 				hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
-				for (const chunkRow of stmtChunks.iterate([groupKey, zoneName])) {
-					const chunkIndex = readSQLiteNumber(chunkRow, 'chunk_index')
+				for (let idx = 0; idx < finalCount; idx += 1) {
+					const chunkRow = groupChunks[idx]
+					if (chunkRow === undefined) continue
 					const chunkKey = readSQLiteString(chunkRow, 'doc_key')
 					const contentDigest = readSQLiteString(chunkRow, 'content_digest')
-					hasher.update(`${String(chunkIndex)}:${chunkKey}:${contentDigest}\n`, 'utf8')
+					hasher.update(`${String(idx)}:${chunkKey}:${contentDigest}\n`, 'utf8')
 				}
-				stmtInsert.execute([groupKey, zoneName, hasher.digest('hex')])
+				const parentDigest = hasher.digest('hex')
+				for (let idx = 0; idx < finalCount; idx += 1) {
+					const chunkRow = groupChunks[idx]
+					if (chunkRow === undefined) continue
+					const seq = readSQLiteNumber(chunkRow, 'seq')
+					const chunkKey = readSQLiteString(chunkRow, 'doc_key')
+					const finalRecordId = await computeCanonicalDigest({
+						source: sourceId,
+						key: chunkKey,
+						chunkIndex: idx,
+					})
+					stmtInsert.execute([seq, finalRecordId, idx, finalCount, parentDigest])
+				}
 			}
 		}
 	}
@@ -1244,9 +1280,9 @@ export class LakePipeline implements LakePipelineInterface {
 			readonly stress: SourceAccumulatorInterface
 		}
 	}): Promise<void> {
-		this.#resolveCanonicalParents(params.metricsDB)
-		const stmtParent = params.metricsDB.prepare(
-			'SELECT parent_digest FROM resolved_parents WHERE group_key = ? AND zone = ?',
+		await this.#resolveCanonicalParents(params.metricsDB)
+		const stmtResolved = params.metricsDB.prepare(
+			'SELECT record_id, chunk_index, chunk_count, parent_digest FROM resolved_chunks WHERE seq = ?',
 		)
 		const stmtSource = params.metricsDB.prepare(
 			'SELECT payload FROM canonical_sources WHERE id = ?',
@@ -1254,6 +1290,7 @@ export class LakePipeline implements LakePipelineInterface {
 		const sourceCache = new Map<string, LakeSource>()
 		for await (const rawBatch of iterateSpoolBatches(params.canonicalSpoolPath, this.#batch)) {
 			for (const entry of rawBatch) {
+				const seq = entry['seq']
 				const zone = parseFoundryZoneValue(entry['zone'])
 				const groupKey = entry['groupKey']
 				const sourceId = entry['sourceId']
@@ -1262,6 +1299,7 @@ export class LakePipeline implements LakePipelineInterface {
 				const docRaw = isRecord(spoolRaw) ? spoolRaw['document'] : undefined
 				const digestsRaw = isRecord(docRaw) ? docRaw['digests'] : undefined
 				if (
+					!isSafeInteger(seq) ||
 					zone === undefined ||
 					!isString(groupKey) ||
 					!isString(sourceId) ||
@@ -1272,27 +1310,46 @@ export class LakePipeline implements LakePipelineInterface {
 				) {
 					throw new FoundryError('Invalid entry in canonical reclean spool.', { code: 'ARCHIVE' })
 				}
-				const parentRow = stmtParent.get([groupKey, zone])
-				const resolvedParent = readSQLiteString(parentRow, 'parent_digest')
-				if (resolvedParent.length !== 64) {
-					throw new FoundryError(`Missing resolved canonical parent digest for "${groupKey}".`, {
+				const resolvedRow = stmtResolved.get([seq])
+				const finalRecordId = readSQLiteString(resolvedRow, 'record_id')
+				const resolvedIndex = readSQLiteNumber(resolvedRow, 'chunk_index', -1)
+				const resolvedCount = readSQLiteNumber(resolvedRow, 'chunk_count', 0)
+				const resolvedParent = readSQLiteString(resolvedRow, 'parent_digest')
+				if (
+					finalRecordId.length !== 64 ||
+					resolvedIndex < 0 ||
+					resolvedCount < 1 ||
+					resolvedParent.length !== 64
+				) {
+					throw new FoundryError(`Missing resolved canonical chunk state for "${groupKey}".`, {
 						code: 'ARCHIVE',
 					})
 				}
 				const sourceTemplate = this.#loadCanonicalSource(sourceId, stmtSource, sourceCache)
 				const updatedShardRow: LakeShardRow = Object.freeze({
 					...parsedShardRow,
+					record: finalRecordId,
 					parent: resolvedParent,
+					chunk: Object.freeze({ index: resolvedIndex, count: resolvedCount }),
 				})
+				const tokenCountRaw = spoolRaw['tokenCount']
+				const updatedTokenCount = isRecord(tokenCountRaw)
+					? { ...tokenCountRaw, record: finalRecordId }
+					: undefined
 				const updatedSpoolPayload = {
 					...spoolRaw,
 					document: {
 						...docRaw,
+						id: finalRecordId,
+						cluster: finalRecordId.slice(0, 16),
+						sample: computeSampleKey(parsedShardRow.domain, parsedShardRow.category, finalRecordId),
+						chunk: Object.freeze({ index: resolvedIndex, count: resolvedCount }),
 						digests: {
 							...digestsRaw,
 							parent: resolvedParent,
 						},
 					},
+					...(updatedTokenCount === undefined ? {} : { tokenCount: updatedTokenCount }),
 				}
 				if (zone === 'sovereign') {
 					params.sources.sovereign.record(
@@ -1363,7 +1420,7 @@ export class LakePipeline implements LakePipelineInterface {
 			)
 			.iterate()
 		while (true) {
-			const rows = this.#takeNextBatchItems(iter, this.#batch)
+			const rows = takeIteratorBatch(iter, this.#batch)
 			if (rows.length === 0) break
 			stressCatalog.quarantine(
 				rows.map((row) => {
@@ -1428,7 +1485,7 @@ export class LakePipeline implements LakePipelineInterface {
 		})
 		const sourceIter = sources.iterate()
 		while (true) {
-			const chunk = this.#takeNextBatchItems(sourceIter, this.#batch)
+			const chunk = takeIteratorBatch(sourceIter, this.#batch)
 			if (chunk.length === 0) break
 			catalog.insert({
 				sources: chunk,
@@ -1622,15 +1679,5 @@ export class LakePipeline implements LakePipelineInterface {
 			}
 		}
 		return undefined
-	}
-
-	#takeNextBatchItems<T>(iterator: Iterator<T>, limit: number): readonly T[] {
-		const batch: T[] = []
-		while (batch.length < limit) {
-			const step = iterator.next()
-			if (step.done) break
-			batch.push(step.value)
-		}
-		return batch
 	}
 }

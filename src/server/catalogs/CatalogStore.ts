@@ -49,6 +49,7 @@ import {
 	rowToLakeDocument,
 	rowToLakeShard,
 	rowToLakeSource,
+	verifyZoneCatalogSchema,
 } from '../helpers.js'
 import {
 	parseFoundryRevocationValue,
@@ -134,27 +135,7 @@ export class CatalogStore implements CatalogStoreInterface {
 						{ code: 'CATALOG', context: { zone: this.zone, expectedAppId, currentAppId } },
 					)
 				}
-				const objects = db
-					.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
-					.all()
-					.map((entry) => readSQLiteString(entry, 'name'))
-				for (const requiredObj of [
-					'catalog_meta',
-					'sources',
-					'shards',
-					'records',
-					'record_token_counts',
-					'tombstones',
-					'quarantine_events',
-					'trainable',
-				]) {
-					if (!objects.includes(requiredObj)) {
-						throw new FoundryError(
-							`Readonly catalog "${this.path}" missing schema object "${requiredObj}".`,
-							{ code: 'CATALOG', context: { zone: this.zone, missing: requiredObj } },
-						)
-					}
-				}
+				verifyZoneCatalogSchema(db, this.zone)
 				const metaRow = db
 					.prepare('SELECT schema_version, zone FROM catalog_meta WHERE id = 1')
 					.get()
@@ -190,6 +171,7 @@ export class CatalogStore implements CatalogStoreInterface {
 				db.pragma('journal_mode', 'WAL')
 				db.pragma('synchronous', 'NORMAL')
 				db.execute(buildZoneCatalogDDL(this.zone))
+				verifyZoneCatalogSchema(db, this.zone)
 				const existingMeta = db
 					.prepare('SELECT schema_version, zone, seal_index_digest FROM catalog_meta WHERE id = 1')
 					.get()

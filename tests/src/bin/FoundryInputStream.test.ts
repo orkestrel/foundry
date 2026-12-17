@@ -1,6 +1,6 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createFoundryInputStream } from '../../../src/bin/factories.js'
@@ -147,6 +147,13 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 		writeSyntheticZip(dupZipPath, [['part-01.jsonl', `{"key":"first",${validLine.slice(1)}\n`]])
 		await expect(collect(createFoundryInputStream(dupZipPath).iterate())).rejects.toThrow(
 			/malformed NDJSON/i,
+		)
+
+		// Stage 3 R14 regressions: .ndjson directory (EISDIR) wraps cleanly in FoundryError ARCHIVE
+		const dirAsNdjson = join(tmp.path, 'dir-as-input.ndjson')
+		mkdirSync(dirAsNdjson, { recursive: true })
+		await expect(collect(createFoundryInputStream(dirAsNdjson).iterate())).rejects.toThrow(
+			/not a regular file/i,
 		)
 	})
 })

@@ -15,12 +15,13 @@ import {
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
 import { FoundryError, parseFoundryValue } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
 import {
+	assertNoSymlinkPath,
 	computeFileDigestSync,
 	executeExternalCommand,
 	requireGDriveEntries,
@@ -107,7 +108,13 @@ export class GDriveClient implements DriveClientInterface {
 		if (statOutcome.value.isSymbolicLink()) {
 			throw new FoundryError(`Refusing to upload symlinked file "${full}".`, { code: 'PUBLISH' })
 		}
-		this.#assertNoSymlinkPath(full)
+		const symOutcome = attempt(() => assertNoSymlinkPath(full))
+		if (!symOutcome.success) {
+			throw new FoundryError(`Refusing to upload symlinked file "${full}".`, {
+				code: 'PUBLISH',
+				cause: symOutcome.error,
+			})
+		}
 		if (!statOutcome.value.isFile()) {
 			throw new FoundryError(`Cannot upload missing or non-file "${full}".`, { code: 'PUBLISH' })
 		}
@@ -118,7 +125,8 @@ export class GDriveClient implements DriveClientInterface {
 			name.startsWith('-') ||
 			name.includes('/') ||
 			name.includes('\\') ||
-			name.includes('\0') ||
+			name.includes(':') ||
+			[...name].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
 			name === '.' ||
 			name === '..'
 		) {
@@ -138,15 +146,12 @@ export class GDriveClient implements DriveClientInterface {
 			})
 		}
 		const fileId = this.#requireSafeDriveId(parsed['id'], 'file')
-		if (
-			parsed['name'] !== undefined &&
-			(!isString(parsed['name']) || parsed['name'].trim().length === 0)
-		) {
+		if (!isString(parsed['name']) || parsed['name'].trim().length === 0) {
 			throw new FoundryError(`Unexpected gdrive upload response name for "${full}".`, {
 				code: 'PUBLISH',
 			})
 		}
-		const uploadedName = isString(parsed['name']) ? parsed['name'] : basename(full)
+		const uploadedName = parsed['name']
 		if (uploadedName !== name) {
 			const renameRes = await this.#runner('gdrive', ['mutate', 'rename', fileId, name, '--json'], {
 				timeout: this.#timeout,
@@ -284,23 +289,6 @@ export class GDriveClient implements DriveClientInterface {
 		return await this.#ensureSegments(segments, index + 1, id)
 	}
 
-	#assertNoSymlinkPath(full: string): void {
-		const tmpResolved = resolve(tmpdir())
-		const tmpRealOutcome = attempt(() => realpathSync(tmpResolved))
-		const tmpRoots = [tmpResolved, ...(tmpRealOutcome.success ? [tmpRealOutcome.value] : [])]
-		const insideTmpRoot = tmpRoots.find((root) => full === root || full.startsWith(`${root}${sep}`))
-		for (
-			let current = dirname(full), prev = '';
-			current !== prev && current !== insideTmpRoot;
-			prev = current, current = dirname(current)
-		) {
-			const stat = attempt(() => lstatSync(current))
-			if (stat.success && stat.value.isSymbolicLink()) {
-				throw new FoundryError(`Refusing to upload symlinked file "${full}".`, { code: 'PUBLISH' })
-			}
-		}
-	}
-
 	#requireSafeDriveId(id: unknown, label: string): string {
 		if (
 			!isString(id) ||
@@ -310,7 +298,8 @@ export class GDriveClient implements DriveClientInterface {
 			id === '.' ||
 			id === '..' ||
 			id.includes('..') ||
-			/[\s/\\:\0]/u.test(id)
+			/[\s/\\:]/u.test(id) ||
+			[...id].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
 		) {
 			throw new FoundryError(`Invalid remote Drive ${label} identifier.`, { code: 'PUBLISH' })
 		}
@@ -373,6 +362,14 @@ export class GDriveClient implements DriveClientInterface {
 					`Malformed remote Drive entry "${name}" missing mimeType in folder lookup.`,
 					{ code: 'PUBLISH' },
 				)
+			}
+			if (
+				entry['mimeType'] === 'application/vnd.google-apps.shortcut' ||
+				entry['type'] === 'shortcut'
+			) {
+				throw new FoundryError(`Refused remote Drive shortcut entry "${name}" in folder lookup.`, {
+					code: 'PUBLISH',
+				})
 			}
 			if (entry['mimeType'] === 'application/vnd.google-apps.folder') {
 				if (!isString(entry['id']) || entry['id'].trim().length === 0) {

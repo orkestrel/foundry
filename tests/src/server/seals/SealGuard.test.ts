@@ -609,7 +609,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		// Frozen global custom guard patterns refuse without mutating caller regex objects
 		const frozenPattern = Object.freeze(/secret-export/gu)
 		const frozenGuard = new SealGuard({
-			database: wideGuard ? join(tmp.path, 'wide-seal.sqlite') : '',
+			database: join(tmp.path, 'wide-seal.sqlite'),
 			key: join(tmp.path, 'seal.key'),
 			windows: [16],
 			patterns: [frozenPattern],
@@ -697,5 +697,79 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => warmedGuardCall.guard(thirdSealedFile)).toThrow(/Refused sealed file/i)
 		expect(() => warmedLedgersGuard.ledgers([], { nonexistent: thirdDigest })).not.toThrow()
 		expect(warmedLedgersGuard.snapshot().digest).toBe(thirdDigest)
+	})
+
+	it('fails closed when a warmed guard loses or replaces its key, resets digest on close, and rejects duplicate sealed JSON keys', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-r14-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		const benignPath = join(tmp.path, 'benign.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential proprietary benchmark record exceeding eight normalized words cleanly.',
+			'utf8',
+		)
+		writeFileSync(
+			benignPath,
+			'Standard benign financial filing paragraph without sealed overlap.',
+			'utf8',
+		)
+
+		const dbPath = join(tmp.path, 'vault.sqlite')
+		const keyPath = join(tmp.path, 'vault.key')
+		const builder = new SealGuard({ database: dbPath, key: keyPath, windows: [8] })
+		disposers.push(() => builder.close())
+		const built = builder.build({ sealed: [sealedPath], ledgers: [] })
+
+		const warmed = new SealGuard({ database: dbPath, key: keyPath, windows: [8] })
+		disposers.push(() => warmed.close())
+		expect(warmed.snapshot().digest).toBe(built.digest)
+		expect(warmed.digest).toBe(built.digest)
+
+		rmSync(keyPath, { force: true })
+		expect(() => warmed.snapshot()).toThrow(/Seal HMAC key missing/i)
+		expect(() => warmed.scan('Standard benign phrase.')).toThrow(/Seal HMAC key missing/i)
+		expect(() => warmed.guard(benignPath)).toThrow(/Seal HMAC key missing/i)
+		expect(() => warmed.ledgers([])).toThrow(/Seal HMAC key missing/i)
+		expect(() => warmed.digest).toThrow(/Seal HMAC key missing/i)
+
+		writeFileSync(keyPath, randomBytes(32))
+		expect(() => warmed.snapshot()).toThrow(/key does not match snapshot/i)
+		expect(() => warmed.scan('Standard benign phrase.')).toThrow(/key does not match snapshot/i)
+		expect(() => warmed.guard(benignPath)).toThrow(/key does not match snapshot/i)
+		expect(() => warmed.ledgers([])).toThrow(/key does not match snapshot/i)
+		expect(() => warmed.digest).toThrow(/key does not match snapshot/i)
+
+		const closeDb = join(tmp.path, 'close.sqlite')
+		const closeKey = join(tmp.path, 'close.key')
+		const closingGuard = new SealGuard({ database: closeDb, key: closeKey, windows: [8] })
+		const closeBuilt = closingGuard.build({ sealed: [sealedPath], ledgers: [] })
+		expect(closingGuard.digest).toBe(closeBuilt.digest)
+		closingGuard.close()
+		rmSync(closeDb, { force: true })
+		rmSync(closeKey, { force: true })
+		expect(() => closingGuard.digest).toThrow(/Seal vault not found/i)
+
+		const dupJson = join(tmp.path, 'dup.json')
+		const dupNdjson = join(tmp.path, 'dup.ndjson')
+		writeFileSync(
+			dupJson,
+			'{"text":"Confidential alpha sealed record one two three four.","text":"Confidential beta sealed record five six seven eight."}',
+			'utf8',
+		)
+		writeFileSync(
+			dupNdjson,
+			'{"text":"Confidential alpha sealed record one two three four.","text":"Beta"}\n',
+			'utf8',
+		)
+		const dupGuard = new SealGuard({
+			database: join(tmp.path, 'dup.sqlite'),
+			key: join(tmp.path, 'dup.key'),
+			windows: [8],
+		})
+		disposers.push(() => dupGuard.close())
+		expect(() => dupGuard.build({ sealed: [dupJson], ledgers: [] })).toThrow(FoundryError)
+		expect(() => dupGuard.build({ sealed: [dupNdjson], ledgers: [] })).toThrow(FoundryError)
 	})
 })

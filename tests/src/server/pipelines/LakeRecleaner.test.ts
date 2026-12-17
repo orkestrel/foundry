@@ -1,3 +1,4 @@
+import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -697,5 +698,95 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(distinctV2Docs).toHaveLength(2)
 		expect(distinctV2Docs[0]?.digests.parent).toBe(distinctV2Docs[1]?.digests.parent)
 		expect(distinctV2Docs[0]?.digests.parent).not.toBe(legacyDistinctParent)
+
+		// Stage 3 R14 regression: multi-chunk v1 -> v2 -> v3 where PII growth pushes chunk 0 over FOUNDRY_CHUNK_CHAR_LIMIT
+		const splitRoot = join(tmp.path, 'lake-multisplit')
+		const longCanonicalText = Array.from(
+			{ length: 680 },
+			(_, idx) =>
+				`Paragraph ${String(idx).padStart(4, '0')} documents verified corporate governance controls and capital allocation zzz999.`,
+		).join('\n')
+		await pipeline.ingest({
+			release: 'v1',
+			root: splitRoot,
+			seal,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'multi-grow-doc',
+					payload: longCanonicalText,
+				}),
+			],
+		})
+		const splitV1Dir = join(splitRoot, 'zone2a-sovereign', 'v1')
+		const splitV1CatalogPath = join(splitV1Dir, 'catalog', 'sovereign-lake.sqlite')
+		const splitV1ShardName =
+			readdirSync(join(splitV1Dir, 'shards')).find((name) => name.endsWith('.jsonl')) ?? ''
+		const splitV1ShardPath = join(splitV1Dir, 'shards', splitV1ShardName)
+		const splitV1Lines = readFileSync(splitV1ShardPath, 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => parseJSON(line))
+		expect(splitV1Lines).toHaveLength(2)
+		const v1Updated = splitV1Lines.map((row) => {
+			const rowObjRaw = isRecord(row) ? row : {}
+			const chunkObj = rowObjRaw['chunk']
+			const idxVal = isRecord(chunkObj) ? chunkObj['index'] : -1
+			const rawText = String(rowObjRaw['text'] ?? '')
+			const scrubbedSeedText = idxVal === 0 ? rawText.replaceAll(' zzz999', ' u@v.io') : rawText
+			const contentDigest = createHash('sha256').update(scrubbedSeedText, 'utf8').digest('hex')
+			return {
+				rowObj: { ...rowObjRaw, text: scrubbedSeedText, content: contentDigest },
+				id: String(rowObjRaw['record'] ?? ''),
+				content: contentDigest,
+				isZero: idxVal === 0,
+			}
+		})
+		writeFileSync(
+			splitV1ShardPath,
+			`${v1Updated.map((item) => JSON.stringify(item.rowObj)).join('\n')}\n`,
+			'utf8',
+		)
+		const zeroItem = v1Updated.find((item) => item.isZero)
+		executeRawSQLite(
+			splitV1CatalogPath,
+			`UPDATE records SET content_sha256 = '${zeroItem?.content ?? ''}' WHERE id = '${zeroItem?.id ?? ''}'`,
+		)
+		resignReleaseFixtures(splitV1Dir)
+
+		await recleaner.reclean({ root: splitRoot, source: 'v1', release: 'v2', seal })
+		const splitV2Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(splitRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => splitV2Cat.close())
+		splitV2Cat.open()
+		const splitV2Docs = splitV2Cat
+			.query({})
+			.slice()
+			.sort((left, right) => left.chunk.index - right.chunk.index)
+		expect(splitV2Docs).toHaveLength(3)
+		expect(
+			splitV2Docs.map((doc) => `${String(doc.chunk.index)}/${String(doc.chunk.count)}`),
+		).toStrictEqual(['0/3', '1/3', '2/3'])
+		expect(new Set(splitV2Docs.map((doc) => doc.digests.parent)).size).toBe(1)
+
+		await recleaner.reclean({ root: splitRoot, source: 'v2', release: 'v3', seal })
+		const splitV3Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(splitRoot, 'zone2a-sovereign', 'v3', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => splitV3Cat.close())
+		splitV3Cat.open()
+		const splitV3Docs = splitV3Cat
+			.query({})
+			.slice()
+			.sort((left, right) => left.chunk.index - right.chunk.index)
+		expect(splitV3Docs).toHaveLength(3)
+		expect(splitV3Docs.map((doc) => doc.id)).toStrictEqual(splitV2Docs.map((doc) => doc.id))
+		expect(splitV3Docs.map((doc) => doc.digests.parent)).toStrictEqual(
+			splitV2Docs.map((doc) => doc.digests.parent),
+		)
 	})
 })

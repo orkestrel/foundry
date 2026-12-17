@@ -119,16 +119,16 @@ describe('LocalDriveClient contained filesystem Drive mirror', () => {
 		writeFileSync(nestedSafe, 'nested', 'utf8')
 		await expect(
 			client.upload(join(symAncestor, 'nested.txt'), validFolder, 'nested.txt'),
-		).rejects.toThrow(/Refused symlinked upload or mirrored path/i)
+		).rejects.toThrow(/Refused symlinked (?:upload or mirrored )?path/i)
 
 		const plantedLink = join(scratch.path, 'mirror', 'foundry', 'v1', 'sovereign', 'v1', 'rogue')
 		symlinkSync(subDir, plantedLink, process.platform === 'win32' ? 'junction' : 'dir')
 		await expect(client.list(validFolder)).rejects.toThrow(/Refusing symlinked or non-file/i)
 		await expect(client.read('foundry/v1/sovereign/v1/rogue')).rejects.toThrow(
-			/Symlink|Refused symlinked upload or mirrored path/i,
+			/Symlink|Refused symlinked (?:upload or mirrored )?path/i,
 		)
 		await expect(client.digest('foundry/v1/sovereign/v1/rogue')).rejects.toThrow(
-			/Symlink|Refused symlinked upload or mirrored path/i,
+			/Symlink|Refused symlinked (?:upload or mirrored )?path/i,
 		)
 	})
 })

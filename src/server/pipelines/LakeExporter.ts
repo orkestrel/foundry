@@ -7,14 +7,10 @@ import type {
 	LakeExportResult,
 } from '../types.js'
 import {
-	attempt,
 	defaultOption,
-	isObject,
-	isRecord,
 	isSafeInteger,
 	isString,
 	optionFaultToError,
-	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
@@ -25,11 +21,9 @@ import {
 	existsSync,
 	mkdirSync,
 	openSync,
-	readFileSync,
 	realpathSync,
 	renameSync,
 	rmSync,
-	statSync,
 } from 'node:fs'
 import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 import { classifyFoundryLicence, FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
@@ -38,6 +32,8 @@ import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH, DEFAULT_CATALOG_TIMEOUT } from '../constants.js'
 import { createExportScratchIndex } from '../factories.js'
 import {
+	assertLakeWorkspaceStable,
+	assertNoSymlinkPath,
 	buildExportProjectionSQL,
 	buildLakeFeedRow,
 	findNearestExistingAncestor,
@@ -50,6 +46,7 @@ import {
 	resolveZonePaths,
 	scoreExportSample,
 	splitLakeFeedRow,
+	takeIteratorBatch,
 	verifyReleaseManifestChecksums,
 	verifyReleaseSumsLedger,
 	writeAllSync,
@@ -134,12 +131,13 @@ export class LakeExporter implements LakeExporterInterface {
 		}
 
 		const paths = resolveZonePaths(input.root, input.release)
-		this.#assertLakeStable(input.root)
+		assertLakeWorkspaceStable(input.root, 'export')
 		const outPath = this.#guardExportOutputPath(input.root, paths.sovereign.directory, input.out)
 		input.seal.guard(outPath)
 		const beforeLedgers = input.seal.ledgers(input.ledgers)
 		const sealDigest = input.seal.digest
 
+		assertNoSymlinkPath(paths.sovereign.directory, resolve(input.root))
 		input.seal.guard(paths.sovereign.directory)
 		const manifest = readReleaseManifestFile(paths.sovereign.directory)
 		if (manifest.release !== input.release || manifest.zone !== 'sovereign' || !manifest.eligible) {
@@ -248,6 +246,16 @@ export class LakeExporter implements LakeExporterInterface {
 						code: 'CATALOG',
 					})
 				}
+				const quarantineCount = readSQLiteNumber(
+					rawDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
+					'cnt',
+				)
+				if (quarantineCount !== 0) {
+					throw new FoundryError(
+						`Refusing export from catalog carrying ${String(quarantineCount)} quarantine events.`,
+						{ code: 'SEAL' },
+					)
+				}
 				const built = buildExportProjectionSQL(input.query ?? {})
 				if (input.tokenizer !== undefined) {
 					await this.#populateTokenizedScratch({
@@ -266,7 +274,7 @@ export class LakeExporter implements LakeExporterInterface {
 				} else {
 					const rowIter = rawDB.prepare(built.sql).iterate(built.params)
 					while (true) {
-						const rows = this.#takeNextExportBatch(rowIter, this.#batch)
+						const rows = takeIteratorBatch(rowIter, this.#batch)
 						if (rows.length === 0) break
 						scratch.add(
 							rows.map((row) => {
@@ -413,7 +421,7 @@ export class LakeExporter implements LakeExporterInterface {
 				closeSync(exportFd)
 			}
 
-			this.#assertLakeStable(input.root)
+			assertLakeWorkspaceStable(input.root, 'export')
 			const finalWritten = scratch.written
 			renameSync(tmpOut, outPath)
 			return Object.freeze({
@@ -472,7 +480,7 @@ export class LakeExporter implements LakeExporterInterface {
 			const stmtUpdate = tokenDB.prepare('UPDATE raw_candidates SET exact_tokens = ? WHERE id = ?')
 			const rowIter = params.rawDB.prepare(params.sql).iterate(params.params)
 			while (true) {
-				const rows = this.#takeNextExportBatch(rowIter, this.#batch)
+				const rows = takeIteratorBatch(rowIter, this.#batch)
 				if (rows.length === 0) break
 				const items = rows.map((row) => {
 					const id = readSQLiteString(row, 'id')
@@ -545,7 +553,7 @@ export class LakeExporter implements LakeExporterInterface {
 				)
 				.iterate()
 			while (true) {
-				const rows = this.#takeNextExportBatch(forwardIter, this.#batch)
+				const rows = takeIteratorBatch(forwardIter, this.#batch)
 				if (rows.length === 0) break
 				params.scratch.add(
 					rows.map((row) => ({
@@ -622,58 +630,6 @@ export class LakeExporter implements LakeExporterInterface {
 			relative(terminalAncestor, chain.terminal),
 			relative(ancestor, outPath),
 		)
-	}
-
-	#assertLakeStable(root: string): void {
-		const rootDir = resolve(root)
-		if (existsSync(resolve(rootDir, '.foundry-swap-journal.json'))) {
-			throw new FoundryError(
-				`Interrupted lake zone swap journal present under "${rootDir}"; recover before exporting.`,
-				{ code: 'CATALOG' },
-			)
-		}
-		const lockPath = resolve(rootDir, '.foundry-write.lock')
-		if (!existsSync(lockPath)) return
-		const rawOutcome = attempt(() => readFileSync(lockPath, 'utf8'))
-		const parsedOutcome = rawOutcome.success
-			? attempt(() => parseJSON(rawOutcome.value))
-			: undefined
-		const existingPid =
-			parsedOutcome?.success === true &&
-			isRecord(parsedOutcome.value) &&
-			isSafeInteger(parsedOutcome.value['pid']) &&
-			parsedOutcome.value['pid'] > 0
-				? parsedOutcome.value['pid']
-				: undefined
-		if (existingPid !== undefined) {
-			const ping = attempt(() => process.kill(existingPid, 0))
-			const errCode =
-				!ping.success && isObject(ping.error) ? Reflect.get(ping.error, 'code') : undefined
-			if (ping.success || errCode !== 'ESRCH') {
-				throw new FoundryError(
-					`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before exporting.`,
-					{ code: 'CATALOG' },
-				)
-			}
-			return
-		}
-		const statOutcome = attempt(() => statSync(lockPath))
-		if (!statOutcome.success || Date.now() - statOutcome.value.mtimeMs <= 5000) {
-			throw new FoundryError(
-				`Concurrent Foundry write lock is active on "${rootDir}"; finish writes before exporting.`,
-				{ code: 'CATALOG' },
-			)
-		}
-	}
-
-	#takeNextExportBatch<T>(iterator: Iterator<T>, limit: number): readonly T[] {
-		const batch: T[] = []
-		while (batch.length < limit) {
-			const step = iterator.next()
-			if (step.done) break
-			batch.push(step.value)
-		}
-		return batch
 	}
 
 	async #takeNextAsyncExportBatch<T>(

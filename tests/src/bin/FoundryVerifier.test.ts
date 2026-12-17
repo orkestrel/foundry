@@ -1,6 +1,7 @@
+import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
-import { parseJSON } from '@orkestrel/contract'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createLakePipeline, createSealGuard } from '@src/server'
@@ -110,4 +111,130 @@ describe('FoundryVerifier', () => {
 			scratch.destroy()
 		}
 	})
+
+	it('verifies clean sovereign root and refuses symlink, empty, view, quarantine, or licence tampering', async () => {
+		const scratch = createScratch({ prefix: 'foundry-verify-r14-' })
+		try {
+			// Stage 3 R14 regressions: sovereign workspace verification passes clean root and fails symlink/empty/view/quarantine/shard-licence tampering
+			const r14Verifier = new FoundryVerifier({ verbose: false })
+			const sealFile = join(scratch.path, 'sealed.txt')
+			writeFileSync(
+				sealFile,
+				'Confidential benchmark question exceeding eight words verified here.',
+				'utf8',
+			)
+			const r14Seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+			r14Seal.build({ sealed: [sealFile], ledgers: [] })
+			const pipeline = createLakePipeline({ shards: { compress: false } })
+			try {
+				const cleanRoot = join(scratch.path, 'root-clean')
+				await pipeline.ingest({
+					release: 'v1',
+					root: cleanRoot,
+					seal: r14Seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-clean-1' })],
+				})
+				const cleanRes = await r14Verifier.execute({ root: cleanRoot })
+				expect(cleanRes.passed).toBe(true)
+				expect(cleanRes.checks.root).toBe(true)
+
+				const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+				const symRoot = join(scratch.path, 'root-symlink')
+				symlinkSync(cleanRoot, symRoot, symlinkType)
+				const symRes = await r14Verifier.execute({ root: symRoot })
+				expect(symRes.passed).toBe(false)
+				expect(symRes.checks.root).toBe(false)
+
+				const emptyRoot = join(scratch.path, 'root-empty')
+				await pipeline.ingest({
+					release: 'v1',
+					root: emptyRoot,
+					seal: r14Seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-empty-1' })],
+				})
+				const emptyRelDir = join(emptyRoot, 'zone2a-sovereign', 'v1')
+				executeRawSQLite(
+					join(emptyRelDir, 'catalog', 'sovereign-lake.sqlite'),
+					'DELETE FROM records; DELETE FROM shards;',
+				)
+				writeFileSync(
+					join(emptyRelDir, 'shards', readdirSync(join(emptyRelDir, 'shards'))[0] ?? ''),
+					'',
+					'utf8',
+				)
+				resignReleaseFixtures(emptyRelDir)
+				const emptyRes = await r14Verifier.execute({ root: emptyRoot })
+				expect(emptyRes.passed).toBe(false)
+				expect(emptyRes.checks.root).toBe(false)
+
+				const viewRoot = join(scratch.path, 'root-view')
+				await pipeline.ingest({
+					release: 'v1',
+					root: viewRoot,
+					seal: r14Seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-view-1' })],
+				})
+				const viewRelDir = join(viewRoot, 'zone2a-sovereign', 'v1')
+				executeRawSQLite(
+					join(viewRelDir, 'catalog', 'sovereign-lake.sqlite'),
+					'DROP VIEW trainable; CREATE VIEW trainable AS SELECT * FROM records;',
+				)
+				resignReleaseFixtures(viewRelDir)
+				const viewRes = await r14Verifier.execute({ root: viewRoot })
+				expect(viewRes.passed).toBe(false)
+				expect(viewRes.checks.root).toBe(false)
+
+				const quarRoot = join(scratch.path, 'root-quarantine')
+				await pipeline.ingest({
+					release: 'v1',
+					root: quarRoot,
+					seal: r14Seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-quar-1' })],
+				})
+				const quarRelDir = join(quarRoot, 'zone2a-sovereign', 'v1')
+				executeRawSQLite(
+					join(quarRelDir, 'catalog', 'sovereign-lake.sqlite'),
+					`INSERT INTO quarantine_events (item_key, source, format, stage, reason, detail, date)
+					 VALUES ('q-1', 'corpus-a', 'text', 'seal', 'exact_hmac', 'injected', '2026-12-17')`,
+				)
+				resignReleaseFixtures(quarRelDir)
+				const quarRes = await r14Verifier.execute({ root: quarRoot })
+				expect(quarRes.passed).toBe(false)
+				expect(quarRes.checks.root).toBe(false)
+
+				const licRoot = join(scratch.path, 'root-licence')
+				await pipeline.ingest({
+					release: 'v1',
+					root: licRoot,
+					seal: r14Seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-lic-1' })],
+				})
+				const licRelDir = join(licRoot, 'zone2a-sovereign', 'v1')
+				const licShardPath = join(
+					licRelDir,
+					'shards',
+					readdirSync(join(licRelDir, 'shards')).find((n) => n.endsWith('.jsonl')) ?? '',
+				)
+				const licRowRaw = parseJSON(readFileSync(licShardPath, 'utf8').trim())
+				const licObj = isRecord(licRowRaw) ? licRowRaw : {}
+				const licText = `${String(licObj['text'] ?? '')} tampered`
+				const licDigest = createHash('sha256').update(licText, 'utf8').digest('hex')
+				const tamperedRow = {
+					...licObj,
+					licence: 'GPL-3.0-only',
+					text: licText,
+					content: licDigest,
+				}
+				writeFileSync(licShardPath, `${JSON.stringify(tamperedRow)}\n`, 'utf8')
+				resignReleaseFixtures(licRelDir)
+				const licRes = await r14Verifier.execute({ root: licRoot })
+				expect(licRes.passed).toBe(false)
+				expect(licRes.checks.root).toBe(false)
+			} finally {
+				r14Seal.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	}, 30_000)
 })

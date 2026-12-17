@@ -101,7 +101,9 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 			zone: 'sovereign',
 			compress: false,
 		})
-		await abortedWriter.write(buildLakeShardRowFixture('5'.repeat(64), 'Should be rolled back.'))
+		await abortedWriter.write(
+			buildLakeShardRowFixture('5'.repeat(64), 'Aborted write rolls back cleanly.'),
+		)
 		abortedWriter.abort()
 		const afterAbort = await abortedWriter.finish()
 		expect(afterAbort.shards).toHaveLength(0)

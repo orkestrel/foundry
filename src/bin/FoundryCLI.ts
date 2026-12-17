@@ -20,6 +20,7 @@ import {
 } from '@orkestrel/contract'
 import { FoundryError } from '@src/core'
 import {
+	assertNoSymlinkPath,
 	createCatalogStore,
 	createDrivePublisher,
 	createGDriveClient,
@@ -419,6 +420,9 @@ export class FoundryCLI implements FoundryCLIInterface {
 				: input.zone === 'adapter'
 					? paths.adapter.catalog
 					: paths.stress.catalog
+		const resolvedRoot = resolve(input.root)
+		assertNoSymlinkPath(resolvedRoot)
+		assertNoSymlinkPath(catalogPath, resolvedRoot)
 		const catalog = createCatalogStore({ zone: input.zone, path: catalogPath, readonly: true })
 		try {
 			catalog.open()

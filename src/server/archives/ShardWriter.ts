@@ -7,6 +7,7 @@ import type {
 	ShardWriterOptions,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isBoolean,
 	isFunction,
@@ -33,6 +34,7 @@ import { pipeline } from 'node:stream/promises'
 import { constants as zlibConstants, createZstdCompress } from 'node:zlib'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryZone } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
+import { assertNoSymlinkPath } from '../helpers.js'
 import { isSafeReleaseName, isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardSegment } from './ShardSegment.js'
 
@@ -100,6 +102,13 @@ export class ShardWriter implements ShardWriterInterface {
 			},
 		)
 		const targetDir = resolve(resolved.directory)
+		const symOutcome = attempt(() => assertNoSymlinkPath(targetDir))
+		if (!symOutcome.success) {
+			throw new FoundryError(`Refused symlinked shard directory "${targetDir}".`, {
+				code: 'ARCHIVE',
+				cause: symOutcome.error,
+			})
+		}
 		if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true })
 		this.#directory = targetDir
 		this.#release = resolved.release

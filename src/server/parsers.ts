@@ -263,14 +263,14 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 			id === '..' ||
 			id.includes('..') ||
 			/[\s/\\:]/u.test(id) ||
-			[...id].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
+			/\p{Cc}/u.test(id) ||
 			!isNonEmptyString(name) ||
 			name.trim() !== name ||
 			name.startsWith('-') ||
 			name.includes('/') ||
 			name.includes('\\') ||
 			name.includes(':') ||
-			[...name].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
+			/\p{Cc}/u.test(name) ||
 			name === '.' ||
 			name === '..' ||
 			!isSafeInteger(parsedBytes) ||

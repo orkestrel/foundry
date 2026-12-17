@@ -3495,10 +3495,10 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 	if (
 		!isString(root) ||
 		root.trim().length === 0 ||
-		root.includes('\0') ||
+		/\p{Cc}/u.test(root) ||
 		!isString(owner) ||
 		owner.trim().length === 0 ||
-		owner.includes('\0')
+		/\p{Cc}/u.test(owner)
 	) {
 		throw new FoundryError('Foundry write lock requires non-empty root and owner labels.', {
 			code: 'ARGUMENT',
@@ -3785,9 +3785,12 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 				const liveFile = `${catEntry.liveBase}${suffix}`
 				const backupFile = `${catEntry.backupBase}${suffix}`
 				if (existsSync(backupFile)) {
+					assertNoSymlinkPath(backupFile, rootDir)
+					assertNoSymlinkPath(liveFile, rootDir)
 					mkdirSync(dirname(liveFile), { recursive: true })
-					cpSync(backupFile, liveFile, { force: true })
+					cpSync(backupFile, liveFile, { force: true, dereference: false })
 				} else if (!catEntry.existed && existsSync(liveFile)) {
+					assertNoSymlinkPath(liveFile, rootDir)
 					rmSync(liveFile, { force: true })
 				}
 			}

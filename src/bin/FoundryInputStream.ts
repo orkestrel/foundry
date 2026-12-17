@@ -41,7 +41,7 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 
 	/** Creates a single-use streaming file input decoder for `path` with optional `chunk` sizing. */
 	constructor(path: string, options?: FoundryInputStreamOptions) {
-		if (!isString(path) || path.trim().length === 0 || path.includes('\0')) {
+		if (!isString(path) || path.trim().length === 0 || /\p{Cc}/u.test(path)) {
 			throw new FoundryError('Foundry input stream requires a non-empty path.', {
 				code: 'ARCHIVE',
 			})

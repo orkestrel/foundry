@@ -196,6 +196,10 @@ export class LakePipeline implements LakePipelineInterface {
 		assertNoSymlinkPath(paths.sovereign.directory, rootDir)
 		assertNoSymlinkPath(paths.adapter.shards, rootDir)
 		assertNoSymlinkPath(paths.stress.shards, rootDir)
+		for (const suffix of ['', '-wal', '-shm']) {
+			assertNoSymlinkPath(`${paths.adapter.catalog}${suffix}`, rootDir)
+			assertNoSymlinkPath(`${paths.stress.catalog}${suffix}`, rootDir)
+		}
 		const releaseLock = acquireLakeWriteLock(input.root, `ingest:${input.release}`)
 		try {
 			recoverLakeZoneSwapJournal(input.root)
@@ -1108,8 +1112,12 @@ export class LakePipeline implements LakePipelineInterface {
 
 	#copySQLiteSnapshot(srcPath: string, destPath: string): void {
 		for (const suffix of ['', '-wal', '-shm']) {
-			if (existsSync(`${srcPath}${suffix}`)) {
-				cpSync(`${srcPath}${suffix}`, `${destPath}${suffix}`, { force: true })
+			const srcFile = `${srcPath}${suffix}`
+			const destFile = `${destPath}${suffix}`
+			assertNoSymlinkPath(srcFile)
+			assertNoSymlinkPath(destFile)
+			if (existsSync(srcFile)) {
+				cpSync(srcFile, destFile, { force: true, dereference: false })
 			}
 		}
 	}

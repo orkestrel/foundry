@@ -1,6 +1,6 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createShardWriter, ShardStore, ShardWriter } from '@src/server'
@@ -109,5 +109,17 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 		expect(afterAbort.shards).toHaveLength(0)
 		expect(afterAbort.locations).toHaveLength(0)
 		expect(existsSync(abortDir) ? readdirSync(abortDir) : []).toStrictEqual([])
+
+		const realShardTarget = join(tmp.path, 'real-shard-target')
+		const symShardDir = join(tmp.path, 'sym-shard-dir')
+		mkdirSync(realShardTarget, { recursive: true })
+		symlinkSync(realShardTarget, symShardDir, process.platform === 'win32' ? 'junction' : 'dir')
+		expect(() =>
+			createShardWriter({
+				directory: symShardDir,
+				release: 'v4',
+				zone: 'sovereign',
+			}),
+		).toThrow(/Refused symlinked shard directory/i)
 	})
 })

@@ -318,5 +318,27 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 		await expect(
 			missingNameUploadClient.upload(payloadFile, 'fld-ok', `bad${String.fromCharCode(7)}.txt`),
 		).rejects.toThrow(/Invalid remote upload file name/i)
+
+		// Stage 3 R17 regressions: C1 Unicode control characters (0x85, 0x9b) refused across all Drive API surfaces
+		for (const c1Char of [String.fromCharCode(0x85), String.fromCharCode(0x9b)]) {
+			await expect(docFolderClient.mkdir(`foundry/bad${c1Char}dir`)).rejects.toThrow(
+				/Invalid remote Drive folder path/i,
+			)
+			await expect(
+				missingNameUploadClient.upload(payloadFile, 'fld-ok', `bad${c1Char}.txt`),
+			).rejects.toThrow(/Invalid remote upload file name/i)
+			await expect(
+				missingNameUploadClient.upload(`${payloadFile}${c1Char}`, 'fld-ok', 'ok.txt'),
+			).rejects.toThrow(/Invalid local upload file path/i)
+			await expect(missingNameUploadClient.list(`id${c1Char}1`)).rejects.toThrow(
+				/Invalid remote Drive folder identifier/i,
+			)
+			await expect(missingNameUploadClient.read(`id${c1Char}1`)).rejects.toThrow(
+				/Invalid remote Drive file identifier/i,
+			)
+			await expect(missingNameUploadClient.digest(`id${c1Char}1`)).rejects.toThrow(
+				/Invalid remote Drive file identifier/i,
+			)
+		}
 	})
 })

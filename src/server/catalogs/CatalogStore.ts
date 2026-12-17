@@ -15,6 +15,7 @@ import type {
 	CatalogTombstone,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isBoolean,
 	isSafeInteger,
@@ -40,6 +41,7 @@ import {
 	DEFAULT_CATALOG_TIMEOUT,
 } from '../constants.js'
 import {
+	assertNoSymlinkPath,
 	buildCatalogQuerySQL,
 	buildZoneCatalogDDL,
 	readSQLiteNumber,
@@ -106,6 +108,18 @@ export class CatalogStore implements CatalogStoreInterface {
 	/** Opens the SQLite database, enforces strict zone/schema/application identity, and prepares cached queries. */
 	open(): void {
 		if (this.#session !== undefined) return
+		if (this.path !== ':memory:') {
+			for (const suffix of ['', '-wal', '-shm']) {
+				const filePath = `${this.path}${suffix}`
+				const symOutcome = attempt(() => assertNoSymlinkPath(filePath))
+				if (!symOutcome.success) {
+					throw new FoundryError(`Refused symlinked catalog path "${filePath}".`, {
+						code: 'CATALOG',
+						cause: symOutcome.error,
+					})
+				}
+			}
+		}
 		if (!this.#readonly && this.path !== ':memory:') {
 			const parent = dirname(this.path)
 			if (!existsSync(parent)) mkdirSync(parent, { recursive: true })

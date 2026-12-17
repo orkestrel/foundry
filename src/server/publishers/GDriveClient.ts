@@ -65,7 +65,7 @@ export class GDriveClient implements DriveClientInterface {
 			path.trim().length === 0 ||
 			path.trim() !== path ||
 			path.includes('\\') ||
-			[...path].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
+			/\p{Cc}/u.test(path)
 		) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
 		}
@@ -81,7 +81,7 @@ export class GDriveClient implements DriveClientInterface {
 					seg.startsWith('-') ||
 					seg.includes(':') ||
 					seg.includes('\\') ||
-					[...seg].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127),
+					/\p{Cc}/u.test(seg),
 			)
 		) {
 			throw new FoundryError(`Invalid remote Drive folder path "${path}".`, { code: 'PUBLISH' })
@@ -96,7 +96,7 @@ export class GDriveClient implements DriveClientInterface {
 			!isString(localPath) ||
 			localPath.trim().length === 0 ||
 			localPath.trim() !== localPath ||
-			[...localPath].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
+			/\p{Cc}/u.test(localPath)
 		) {
 			throw new FoundryError(`Invalid local upload file path "${localPath}".`, { code: 'PUBLISH' })
 		}
@@ -126,7 +126,7 @@ export class GDriveClient implements DriveClientInterface {
 			name.includes('/') ||
 			name.includes('\\') ||
 			name.includes(':') ||
-			[...name].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) ||
+			/\p{Cc}/u.test(name) ||
 			name === '.' ||
 			name === '..'
 		) {
@@ -299,7 +299,7 @@ export class GDriveClient implements DriveClientInterface {
 			id === '..' ||
 			id.includes('..') ||
 			/[\s/\\:]/u.test(id) ||
-			[...id].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
+			/\p{Cc}/u.test(id)
 		) {
 			throw new FoundryError(`Invalid remote Drive ${label} identifier.`, { code: 'PUBLISH' })
 		}

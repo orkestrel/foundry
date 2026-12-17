@@ -1,6 +1,6 @@
 import { createScratch } from '@orkestrel/test/server'
 import { parseJSON } from '@orkestrel/contract'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createSealGuard } from '@src/server'
@@ -483,6 +483,41 @@ describe('FoundryCLI', () => {
 			expect(await cli.execute(['audit', '--root', 'lake', '--release', 'v-iso'])).toBe(
 				FOUNDRY_EXIT_REFUSAL,
 			)
+
+			// Stage 3 R17 regressions: audit refuses symlinked adapter & stress zone catalog directories
+			const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+			const symAdpRoot = join(scratch.path, 'lake-sym-adp')
+			const symStrRoot = join(scratch.path, 'lake-sym-str')
+			const symTargetDir = join(scratch.path, 'sym-cat-target')
+			mkdirSync(symTargetDir, { recursive: true })
+			mkdirSync(symAdpRoot, { recursive: true })
+			mkdirSync(symStrRoot, { recursive: true })
+			symlinkSync(symTargetDir, join(symAdpRoot, 'zone2b-adapter'), symlinkType)
+			symlinkSync(symTargetDir, join(symStrRoot, 'zone1-parser-stress'), symlinkType)
+			expect(
+				await cli.execute([
+					'audit',
+					'--root',
+					symAdpRoot,
+					'--release',
+					'v-adp',
+					'--zone',
+					'adapter',
+				]),
+			).toBe(FOUNDRY_EXIT_REFUSAL)
+			expect(diag.at(-1) ?? '').toMatch(/Refused symlinked path/i)
+			expect(
+				await cli.execute([
+					'audit',
+					'--root',
+					symStrRoot,
+					'--release',
+					'v-str',
+					'--zone',
+					'stress',
+				]),
+			).toBe(FOUNDRY_EXIT_REFUSAL)
+			expect(diag.at(-1) ?? '').toMatch(/Refused symlinked path/i)
 		} finally {
 			process.chdir(prevCwd)
 			scratch.destroy()

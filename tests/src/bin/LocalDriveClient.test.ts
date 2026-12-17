@@ -170,5 +170,10 @@ describe('LocalDriveClient contained filesystem Drive mirror', () => {
 			await expect(client.read(badId)).rejects.toThrow(/Refused unsafe relative release path/i)
 			await expect(client.digest(badId)).rejects.toThrow(/Refused unsafe relative release path/i)
 		}
+		expect(() =>
+			Reflect.construct(client.constructor, [
+				join(scratch.path, `bad${String.fromCharCode(0x85)}root`),
+			]),
+		).toThrow(/Invalid local Drive mirror root path/i)
 	})
 })

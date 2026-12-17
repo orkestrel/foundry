@@ -36,7 +36,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 
 	/** Initializes a contained local filesystem Drive mirror rooted at `rootDir`. */
 	constructor(rootDir: string) {
-		if (!isString(rootDir) || rootDir.trim().length === 0 || rootDir.includes('\0')) {
+		if (!isString(rootDir) || rootDir.trim().length === 0 || /\p{Cc}/u.test(rootDir)) {
 			throw new FoundryError(`Invalid local Drive mirror root path "${rootDir}".`, {
 				code: 'PUBLISH',
 			})

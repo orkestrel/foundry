@@ -1,6 +1,13 @@
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { computeCanonicalDigest } from '@src/core'
@@ -1043,5 +1050,25 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(zeroDocs[0]?.digests.parent).not.toBe(zeroParent)
 		expect(zeroDocs[1]?.digests.parent).not.toBe(zeroParent)
 		expect(zeroDocs[0]?.digests.parent).not.toBe(zeroDocs[1]?.digests.parent)
+
+		// Stage 3 R17 regression: symlinked adapter zone directory refused before opening or copying snapshot
+		const symAdapterRoot = join(tmp.path, 'lake-sym-adapter')
+		const realAdapterDirTarget = join(tmp.path, 'real-adapter-zone-dir')
+		mkdirSync(realAdapterDirTarget, { recursive: true })
+		mkdirSync(symAdapterRoot, { recursive: true })
+		symlinkSync(
+			realAdapterDirTarget,
+			join(symAdapterRoot, 'zone2b-adapter'),
+			process.platform === 'win32' ? 'junction' : 'dir',
+		)
+		const symAdpErr = await pipeline
+			.ingest({
+				release: 'v1-sym-adp',
+				root: symAdapterRoot,
+				seal,
+				inputs: [buildRawLakeInputFixture({ key: 'sym-adp-1' })],
+			})
+			.catch((err: unknown) => err)
+		expect(symAdpErr instanceof Error ? symAdpErr.message : '').toMatch(/Refused symlinked path/i)
 	})
 })

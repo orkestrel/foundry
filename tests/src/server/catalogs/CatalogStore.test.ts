@@ -1,4 +1,5 @@
 import { createScratch } from '@orkestrel/test/server'
+import { mkdirSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
@@ -428,5 +429,16 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			trainableQuery.params,
 		).join(' ')
 		expect(trainablePlan).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/i)
+
+		// Stage 3 R17 regression: symlinked catalog parent directory refused cleanly before open
+		const realCatTarget = join(tmp.path, 'real-cat-target')
+		const symCatLink = join(tmp.path, 'sym-cat-link')
+		mkdirSync(realCatTarget, { recursive: true })
+		symlinkSync(realCatTarget, symCatLink, process.platform === 'win32' ? 'junction' : 'dir')
+		const symCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(symCatLink, 'sovereign-lake.sqlite'),
+		})
+		expect(() => symCat.open()).toThrow(/Refused symlinked catalog path/i)
 	})
 })

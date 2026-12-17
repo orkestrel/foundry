@@ -176,6 +176,14 @@ describe('strict server parsers', () => {
 		expect(
 			parseGDriveEntryList(JSON.stringify([{ id: 'f-1', name: 'bad:name.json', size: 12 }])),
 		).toBeUndefined()
+		for (const c1Char of [String.fromCharCode(0x85), String.fromCharCode(0x9b)]) {
+			expect(
+				parseGDriveEntryList(JSON.stringify([{ id: `f${c1Char}1`, name: 'ok.json', size: 12 }])),
+			).toBeUndefined()
+			expect(
+				parseGDriveEntryList(JSON.stringify([{ id: 'f-1', name: `bad${c1Char}.json`, size: 12 }])),
+			).toBeUndefined()
+		}
 	})
 
 	it('validates tar header checksums, strings, octal sizes, and PAX extended headers', () => {

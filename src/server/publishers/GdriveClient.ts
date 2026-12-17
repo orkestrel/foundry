@@ -12,7 +12,8 @@ import {
 	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
 import { FoundryError, isFoundryNonEmptyText } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
@@ -138,15 +139,45 @@ export class GdriveClient implements DriveClientInterface {
 
 	/** Lists validated file entries inside `folderId`, failing closed on malformed JSON output. */
 	async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
-		const res = await this.#runner('gdrive', ['readonly', 'ls', folderId, '--json'], {
+		const res = await this.#runner('gdrive', ['readonly', 'ls', folderId, '--max', '0', '--json'], {
 			timeout: this.#timeout,
 			limit: this.#limit,
 		})
 		return Object.freeze(parseGdriveEntryList(res.stdout))
 	}
 
+	/** Downloads and reads UTF-8 text of remote file `fileId` through a bounded temporary directory. */
+	async read(fileId: string): Promise<string> {
+		if (!isFoundryNonEmptyText(fileId)) {
+			throw new FoundryError('Invalid remote Drive file identifier.', { code: 'PUBLISH' })
+		}
+		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-read-'))
+		const outPath = resolve(scratchDir, 'payload.txt')
+		try {
+			await this.#runner('gdrive', ['readonly', 'download', fileId, '--out', outPath], {
+				timeout: this.#timeout,
+				limit: this.#limit,
+			})
+			if (!existsSync(outPath)) {
+				throw new FoundryError(`Drive download did not materialize file for "${fileId}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			return readFileSync(outPath, 'utf8')
+		} finally {
+			rmSync(scratchDir, { recursive: true, force: true })
+		}
+	}
+
 	async #findFolderId(name: string, parent: string | undefined): Promise<string | undefined> {
-		const args = ['readonly', 'ls', ...(parent === undefined ? [] : [parent]), '--json']
+		const args = [
+			'readonly',
+			'ls',
+			...(parent === undefined ? [] : [parent]),
+			'--max',
+			'0',
+			'--json',
+		]
 		const res = await this.#runner('gdrive', args, {
 			timeout: this.#timeout,
 			limit: this.#limit,

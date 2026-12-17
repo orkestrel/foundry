@@ -12,6 +12,7 @@ import {
 	isRecord,
 	optionFaultToError,
 	resolveOptions,
+	settle,
 } from '@orkestrel/contract'
 import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createNDJSONParser } from '@orkestrel/ndjson'
@@ -187,14 +188,10 @@ export class ShardStore implements ShardStoreInterface {
 		const decompress = isCompressed ? createZstdDecompress() : undefined
 		const pass = isCompressed ? new PassThrough() : undefined
 		const streamState = { aborted: false }
-		const pipePromise =
+		const pipeResultPromise =
 			decompress !== undefined && pass !== undefined
-				? pipeline(rawStream, decompress, pass).catch((error: unknown) => {
-						if (!streamState.aborted) {
-							throw error
-						}
-					})
-				: Promise.resolve()
+				? settle(() => pipeline(rawStream, decompress, pass))
+				: Promise.resolve({ success: true, value: undefined } as const)
 
 		const source = pass ?? rawStream
 		const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -229,7 +226,10 @@ export class ShardStore implements ShardStoreInterface {
 				}
 				yield parseShardRowObject(entry, full)
 			}
-			await pipePromise
+			const pipeOutcome = await pipeResultPromise
+			if (!pipeOutcome.success && !streamState.aborted) {
+				throw pipeOutcome.error
+			}
 		} catch (error) {
 			streamState.aborted = true
 			if (error instanceof FoundryError) throw error
@@ -242,7 +242,7 @@ export class ShardStore implements ShardStoreInterface {
 			rawStream.destroy()
 			decompress?.destroy()
 			pass?.destroy()
-			await pipePromise
+			await pipeResultPromise
 		}
 	}
 

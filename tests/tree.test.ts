@@ -33,7 +33,6 @@ import { createScratch, readMatrix } from '@orkestrel/test/server'
 import {
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_CAUSES,
-	FOUNDRY_CHUNK_CHAR_LIMIT,
 	FOUNDRY_EVALUATION_LICENCES,
 	FOUNDRY_HYGIENE_CONFIG,
 	FOUNDRY_HYGIENE_VERSION,
@@ -60,13 +59,13 @@ import {
 	readReleaseManifestFile,
 	resolveZonePaths,
 } from '@src/server'
-import { createMemoryDriveClient } from '../src/bin/helpers.js'
 import {
 	buildFoundryObservationFixture,
 	buildFoundryPolicyFixture,
 	buildFoundryRecordFixture,
 	buildFoundryTombstoneFixture,
 } from './setup.js'
+import { createFakeDriveClient } from './setupServer.js'
 
 const MATRIX_DIRECTORY = join(import.meta.dirname, 'fixtures', 'matrices')
 const MATRIX_SCOPES = ['admission', 'licence', 'seal', 'reclean', 'publish'] as const
@@ -115,6 +114,7 @@ const SPOKEN_RULES: Readonly<
 		[/parity/i, ['parity']],
 		[/provenance/i, ['scan']],
 		[/remote/i, ['remote']],
+		[/resume/i, ['resume']],
 		[/dry/i, ['dry']],
 		[/verification|matched remote/i, ['verified']],
 	],
@@ -351,6 +351,30 @@ describe('Foundry decision matrices and live contract parity', () => {
 				parent: missingParentDigest,
 			},
 		)
+		const symCyclicBase = await buildFoundryRecordFixture(
+			'Symbolic self-referential cyclic lineage record.',
+			{
+				origin: 'symbolic',
+				licence: 'MIT',
+				attribution: 'Orkestrel Symbolic Lab',
+			},
+		)
+		const symCyclicLineage = Object.freeze({
+			...symCyclicBase,
+			parent: symCyclicBase.id,
+		})
+		const humCyclicBase = await buildFoundryRecordFixture(
+			'Human self-referential cyclic lineage record.',
+			{
+				origin: 'human',
+				licence: 'MIT',
+				attribution: 'Orkestrel Authors',
+			},
+		)
+		const humCyclicLineage = Object.freeze({
+			...humCyclicBase,
+			parent: humCyclicBase.id,
+		})
 
 		const recordsByCombo: Readonly<Record<string, typeof symClean>> = {
 			'symbolic:valid:sovereign': symClean,
@@ -371,12 +395,12 @@ describe('Foundry decision matrices and live contract parity', () => {
 			'model:missing:sovereign': modMissingParent,
 			'model:missing:adapter': modMissingParent,
 			'model:missing:barred': modMissingParent,
-			'symbolic:mismatch:sovereign': symMissingParent,
-			'symbolic:mismatch:adapter': symMissingParent,
-			'symbolic:mismatch:barred': symMissingParent,
-			'human:mismatch:sovereign': humMissingParent,
-			'human:mismatch:adapter': humMissingParent,
-			'human:mismatch:barred': humMissingParent,
+			'symbolic:mismatch:sovereign': symCyclicLineage,
+			'symbolic:mismatch:adapter': symCyclicLineage,
+			'symbolic:mismatch:barred': symCyclicLineage,
+			'human:mismatch:sovereign': humCyclicLineage,
+			'human:mismatch:adapter': humCyclicLineage,
+			'human:mismatch:barred': humCyclicLineage,
 			'model:mismatch:sovereign': modAuditedParent,
 			'model:mismatch:adapter': modAuditedParent,
 			'model:mismatch:barred': modAuditedParent,
@@ -1126,12 +1150,6 @@ describe('Foundry decision matrices and live contract parity', () => {
 				mkdirSync(dirname(legacyCatalogPath), { recursive: true })
 
 				const shardStore = createShardStore({ compress: false })
-				const piiEmailText =
-					'Technical architecture report addressing cache coherence protocols, MESI invalidation messages, store buffers, memory barriers, and Email: stale@example.com from older cleaning generation.'
-				const splitText =
-					'Long structured mathematics treatise repeating valid distinct derivations about topology and measure theory. '.repeat(
-						Math.ceil((FOUNDRY_CHUNK_CHAR_LIMIT + 400) / 105),
-					)
 				const dupCleanText =
 					'Exact duplicate sovereign technical narrative discussing garbage collection barriers, tricolor invariants, incremental marking, and generational compaction.'
 				const dupTrailingText = `${dupCleanText}   `
@@ -1144,67 +1162,90 @@ describe('Foundry decision matrices and live contract parity', () => {
 					attribution: 'Orkestrel Legacy',
 				})
 
-				const piiDigest = await computeCanonicalDigest(piiEmailText)
-				const splitDigest = await computeCanonicalDigest(splitText)
 				const dupDigest = await computeCanonicalDigest(dupCleanText)
 				const dupTrailingDigest = await computeCanonicalDigest(dupTrailingText)
 				const badDigest = await computeCanonicalDigest(badHygieneText)
 
-				const shardRows: readonly LakeShardRow[] = [
-					{
+				const piiRows: LakeShardRow[] = []
+				const splitRows: LakeShardRow[] = []
+				for (const [index, format] of FOUNDRY_SOURCE_FORMATS.entries()) {
+					const piiRowText = `Technical architecture report for format ${format} section ${String(index)} addressing cache coherence protocols, MESI invalidation messages, store buffers, memory barriers, and Email: stale-${String(index)}@example.com from older cleaning generation.`
+					const piiRowDigest = await computeCanonicalDigest(piiRowText)
+					piiRows.push({
 						record: await computeCanonicalDigest({
 							source: srcId,
-							key: 'legacy-pii',
+							key: `legacy-pii-${format}`,
 							chunkIndex: 0,
 						}),
-						text: piiEmailText,
+						text: piiRowText,
 						source: 'legacy-source',
-						key: 'legacy-pii',
+						key: `legacy-pii-${format}`,
 						domain: 'general',
 						category: 'systems',
 						language: 'en',
 						modality: 'text',
 						structure: 'prose',
-						format: 'markdown',
+						format,
 						origin: 'human',
 						generator: 'foundry-cleaner',
 						date: '2026-12-16',
 						licence: 'MIT',
 						evidence: 'LICENSE',
 						attribution: 'Orkestrel Legacy',
-						digest: piiDigest,
-						content: piiDigest,
+						digest: piiRowDigest,
+						content: piiRowDigest,
 						parent: FOUNDRY_ZERO_DIGEST,
 						chunk: { index: 0, count: 1 },
 						seal: sealV1.digest,
-						characters: piiEmailText.length,
-						tokens: 24,
-					},
-					{
-						record: await computeCanonicalDigest({ key: 'legacy-split', text: splitText }),
-						text: splitText,
-						source: 'legacy-split',
-						key: 'legacy-split',
+						characters: piiRowText.length,
+						tokens: 26,
+					})
+
+					const splitLead = Array.from(
+						{ length: 450 },
+						(_unused, step) =>
+							`Measure theory derivation for ${format} index ${String(index)} lemma ${String(step)} proving Borel measurability on lattice partition ${(((index + 1) * 97 + step * 7919) % 104729).toString(36)}.`,
+					).join(' ')
+					const splitTail = Array.from(
+						{ length: 20 },
+						(_unused, step) =>
+							`Compiler engineering SSA pass ${String(step)} resolves dominance frontiers, Chaitin graph coloring, phi lowering, and store-load fences in ${format} unit ${String(index)}.`,
+					).join(' ')
+					const splitRowText = `${splitLead}\n\n${splitTail}`
+					const splitRowDigest = await computeCanonicalDigest(splitRowText)
+					splitRows.push({
+						record: await computeCanonicalDigest({
+							key: `legacy-split-${format}`,
+							text: splitRowText,
+						}),
+						text: splitRowText,
+						source: 'legacy-source',
+						key: `legacy-split-${format}`,
 						domain: 'general',
 						category: 'math',
 						language: 'en',
 						modality: 'text',
 						structure: 'prose',
-						format: 'text',
+						format,
 						origin: 'human',
 						generator: 'foundry-cleaner',
 						date: '2026-12-16',
 						licence: 'MIT',
 						evidence: 'LICENSE',
 						attribution: 'Orkestrel Legacy',
-						digest: splitDigest,
-						content: splitDigest,
+						digest: splitRowDigest,
+						content: splitRowDigest,
 						parent: FOUNDRY_ZERO_DIGEST,
 						chunk: { index: 0, count: 1 },
 						seal: sealV1.digest,
-						characters: splitText.length,
+						characters: splitRowText.length,
 						tokens: 12000,
-					},
+					})
+				}
+
+				const shardRows: readonly LakeShardRow[] = [
+					...piiRows,
+					...splitRows,
 					{
 						record: await computeCanonicalDigest({ key: 'legacy-dup-1', text: dupCleanText }),
 						text: dupCleanText,
@@ -1414,7 +1455,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					created: '2026-12-16T00:00:00.000Z',
 					totals: {
 						rows: shardRows.length,
-						tokens: 12065,
+						tokens: shardRows.reduce((acc, row) => acc + row.tokens, 0),
 						raw: written.shards.reduce((acc, shard) => acc + shard.bytes.raw, 0),
 						compressed: written.shards.reduce((acc, shard) => acc + shard.bytes.compressed, 0),
 					},
@@ -1436,6 +1477,22 @@ describe('Foundry decision matrices and live contract parity', () => {
 					seal: sealV1,
 					compress: false,
 				})
+
+				const legacyV2Catalog = createCatalogStore({
+					zone: 'sovereign',
+					path: resolveZonePaths(legacyRoot, 'v2').sovereignCatalogPath,
+					readonly: true,
+				})
+				try {
+					legacyV2Catalog.open()
+					const legacyKeys = new Set(legacyV2Catalog.query({}).map((doc) => doc.key))
+					for (const fmt of FOUNDRY_SOURCE_FORMATS) {
+						expect(legacyKeys.has(`legacy-pii-${fmt}`)).toBe(true)
+						expect(legacyKeys.has(`legacy-split-${fmt}`)).toBe(true)
+					}
+				} finally {
+					legacyV2Catalog.close()
+				}
 
 				const cases: readonly MatrixCase[] = [
 					{
@@ -1535,36 +1592,42 @@ describe('Foundry decision matrices and live contract parity', () => {
 								recleanV2.diff.retained >= FOUNDRY_SOURCE_FORMATS.length ? 'retained' : 'dropped',
 						},
 					})),
-					{
-						label: 'reclean-7',
+					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => ({
+						label: `reclean-7-${format}`,
 						subject: {
 							targetExists: false,
 							revoked: false,
-							format: 'markdown',
+							format,
 							sealHit: false,
 							duplicate: false,
 							hygiene: 'scrubbed',
 						},
 						observed: {
-							verdict: legacyReclean.diff.updated > 0 ? 'admit' : 'drop',
-							bucket: legacyReclean.diff.updated > 0 ? 'updated' : 'dropped',
+							verdict:
+								legacyReclean.diff.updated >= FOUNDRY_SOURCE_FORMATS.length ? 'admit' : 'drop',
+							bucket:
+								legacyReclean.diff.updated >= FOUNDRY_SOURCE_FORMATS.length ? 'updated' : 'dropped',
 						},
-					},
-					{
-						label: 'reclean-8',
+					})),
+					...FOUNDRY_SOURCE_FORMATS.map((format): MatrixCase => ({
+						label: `reclean-8-${format}`,
 						subject: {
 							targetExists: false,
 							revoked: false,
-							format: 'text',
+							format,
 							sealHit: false,
 							duplicate: false,
 							hygiene: 'upgraded',
 						},
 						observed: {
-							verdict: legacyReclean.diff.promoted > 0 ? 'admit' : 'drop',
-							bucket: legacyReclean.diff.promoted > 0 ? 'promoted' : 'dropped',
+							verdict:
+								legacyReclean.diff.promoted >= FOUNDRY_SOURCE_FORMATS.length ? 'admit' : 'drop',
+							bucket:
+								legacyReclean.diff.promoted >= FOUNDRY_SOURCE_FORMATS.length
+									? 'promoted'
+									: 'dropped',
 						},
-					},
+					})),
 				]
 
 				expect(recleanV2.manifest.version).toBe(2)
@@ -1588,7 +1651,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 			checksums: ['valid', 'mismatch'],
 			parity: ['matched', 'mismatch'],
 			scan: ['clean', 'failed'],
-			remote: ['absent', 'exists'],
+			remote: ['absent', 'partial_match', 'partial_mismatch', 'complete'],
+			resume: [true, false],
 			dry: [true, false],
 			verified: ['matched', 'mismatch'],
 		})
@@ -1792,7 +1856,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					'utf8',
 				)
 
-				const memoryClient = createMemoryDriveClient()
+				const memoryClient = createFakeDriveClient()
 				const dryPublisher = createDrivePublisher({ client: memoryClient })
 				const invalidAttempt = await settle(() =>
 					dryPublisher.publish({ root: cleanRoot, release: '../bad', seal }),
@@ -1836,10 +1900,187 @@ describe('Foundry decision matrices and live contract parity', () => {
 						async list() {
 							return [{ id: '1', name: 'manifest.json', bytes: 128 }]
 						},
+						async read() {
+							return ''
+						},
 					},
 				})
 				const remoteExistsAttempt = await settle(() =>
-					remoteExistsPublisher.publish({ root: cleanRoot, release: 'v1', seal, dry: false }),
+					remoteExistsPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: false,
+					}),
+				)
+				const remoteCompleteResumeAttempt = await settle(() =>
+					remoteExistsPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: true,
+					}),
+				)
+
+				const cleanSumsPath = join(cleanSovDir, cleanManifest.sums)
+				const cleanSumsContent = readFileSync(cleanSumsPath, 'utf8')
+				const cleanSumsBytes = readFileSync(cleanSumsPath).byteLength
+				const partialFolders = new Map<
+					string,
+					Array<{
+						readonly id: string
+						readonly name: string
+						readonly bytes: number
+						readonly content: string
+					}>
+				>([
+					[
+						'release-v1',
+						[
+							{
+								id: 'pre-sums-id',
+								name: cleanManifest.sums,
+								bytes: cleanSumsBytes,
+								content: cleanSumsContent,
+							},
+						],
+					],
+				])
+				const partialPublisher = createDrivePublisher({
+					client: {
+						async mkdir(path) {
+							const id = path.endsWith('/shards')
+								? 'release-v1/shards'
+								: path.endsWith('/catalog')
+									? 'release-v1/catalog'
+									: 'release-v1'
+							if (!partialFolders.has(id)) partialFolders.set(id, [])
+							return id
+						},
+						async upload(local, folderId, name): Promise<DriveRemoteEntry> {
+							const buf = readFileSync(local)
+							const id = `${folderId}:${name}`
+							const entry = {
+								id,
+								name,
+								bytes: buf.byteLength,
+								content: buf.toString('utf8'),
+							}
+							const bucket = partialFolders.get(folderId) ?? []
+							const next = bucket.filter((item) => item.name !== name)
+							next.push(entry)
+							partialFolders.set(folderId, next)
+							return { id, name, bytes: buf.byteLength }
+						},
+						async list(folderId) {
+							return (partialFolders.get(folderId) ?? []).map((item) => ({
+								id: item.id,
+								name: item.name,
+								bytes: item.bytes,
+							}))
+						},
+						async read(fileId) {
+							for (const bucket of partialFolders.values()) {
+								const hit = bucket.find((item) => item.id === fileId)
+								if (hit !== undefined) return hit.content
+							}
+							return ''
+						},
+					},
+				})
+				const partialNoResumeAttempt = await settle(() =>
+					partialPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: false,
+					}),
+				)
+				const partialResumeLiveResult = await partialPublisher.publish({
+					root: cleanRoot,
+					release: 'v1',
+					seal,
+					dry: false,
+					resume: true,
+				})
+
+				const partialMismatchPublisher = createDrivePublisher({
+					client: {
+						async mkdir(path) {
+							return path.endsWith('/shards')
+								? 'mismatch-partial/shards'
+								: path.endsWith('/catalog')
+									? 'mismatch-partial/catalog'
+									: 'mismatch-partial'
+						},
+						async upload(_local, _folderId, name): Promise<DriveRemoteEntry> {
+							return { id: '1', name, bytes: 10 }
+						},
+						async list(folderId) {
+							return folderId === 'mismatch-partial'
+								? [{ id: 'bad-sums-id', name: cleanManifest.sums, bytes: cleanSumsBytes }]
+								: []
+						},
+						async read(fileId) {
+							return fileId === 'bad-sums-id'
+								? '0'.repeat(cleanSumsContent.length)
+								: cleanSumsContent
+						},
+					},
+				})
+				const partialMismatchNoResumeAttempt = await settle(() =>
+					partialMismatchPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: false,
+					}),
+				)
+				const partialMismatchResumeAttempt = await settle(() =>
+					partialMismatchPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: true,
+					}),
+				)
+
+				const partialVerifyFailPublisher = createDrivePublisher({
+					client: {
+						async mkdir(path) {
+							return path.endsWith('/shards')
+								? 'partial-fail/shards'
+								: path.endsWith('/catalog')
+									? 'partial-fail/catalog'
+									: 'partial-fail'
+						},
+						async upload(_local, _folderId, name): Promise<DriveRemoteEntry> {
+							return { id: `u:${name}`, name, bytes: 10 }
+						},
+						async list(folderId) {
+							if (folderId === 'partial-fail') {
+								return [{ id: 'pre-sums-id', name: cleanManifest.sums, bytes: cleanSumsBytes }]
+							}
+							return []
+						},
+						async read(fileId) {
+							return fileId === 'pre-sums-id' ? cleanSumsContent : ''
+						},
+					},
+				})
+				const partialVerifyFailAttempt = await settle(() =>
+					partialVerifyFailPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: true,
+					}),
 				)
 
 				const mismatchPublisher = createDrivePublisher({
@@ -1853,10 +2094,29 @@ describe('Foundry decision matrices and live contract parity', () => {
 						async list() {
 							return []
 						},
+						async read() {
+							return ''
+						},
 					},
 				})
 				const mismatchAttempt = await settle(() =>
-					mismatchPublisher.publish({ root: cleanRoot, release: 'v1', seal, dry: false }),
+					mismatchPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: false,
+					}),
+				)
+
+				const mismatchResumeAttempt = await settle(() =>
+					mismatchPublisher.publish({
+						root: cleanRoot,
+						release: 'v1',
+						seal,
+						dry: false,
+						resume: true,
+					}),
 				)
 
 				const liveResult = await dryPublisher.publish({
@@ -1864,6 +2124,15 @@ describe('Foundry decision matrices and live contract parity', () => {
 					release: 'v1',
 					seal,
 					dry: false,
+					resume: false,
+				})
+				const liveResumeClient = createFakeDriveClient()
+				const liveResumeResult = await createDrivePublisher({ client: liveResumeClient }).publish({
+					root: cleanRoot,
+					release: 'v1',
+					seal,
+					dry: false,
+					resume: true,
 				})
 
 				expect(
@@ -1929,6 +2198,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -1953,6 +2223,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -1977,6 +2248,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -2001,6 +2273,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -2025,6 +2298,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -2049,6 +2323,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -2073,6 +2348,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'mismatch',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -2097,6 +2373,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'failed',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -2121,6 +2398,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: true,
 							verified: 'matched',
 						},
@@ -2130,7 +2408,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 						},
 					},
 					{
-						label: 'publish-9',
+						label: 'publish-9-no-resume',
 						subject: {
 							release: 'valid',
 							zone: 'sovereign',
@@ -2139,7 +2417,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 							checksums: 'valid',
 							parity: 'matched',
 							scan: 'clean',
-							remote: 'exists',
+							remote: 'complete',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
@@ -2154,7 +2433,107 @@ describe('Foundry decision matrices and live contract parity', () => {
 						},
 					},
 					{
-						label: 'publish-10',
+						label: 'publish-9-resume',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'complete',
+							resume: true,
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: remoteCompleteResumeAttempt.success ? 'allow' : 'refuse',
+							gate: remoteCompleteResumeAttempt.success
+								? 'allow'
+								: isFoundryError(remoteCompleteResumeAttempt.error) &&
+									  typeof remoteCompleteResumeAttempt.error.context?.['gate'] === 'string'
+									? remoteCompleteResumeAttempt.error.context['gate']
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-10-match',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'partial_match',
+							resume: false,
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: partialNoResumeAttempt.success ? 'allow' : 'refuse',
+							gate: partialNoResumeAttempt.success
+								? 'allow'
+								: isFoundryError(partialNoResumeAttempt.error) &&
+									  typeof partialNoResumeAttempt.error.context?.['gate'] === 'string'
+									? partialNoResumeAttempt.error.context['gate']
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-10-mismatch',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'partial_mismatch',
+							resume: false,
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: partialMismatchNoResumeAttempt.success ? 'allow' : 'refuse',
+							gate: partialMismatchNoResumeAttempt.success
+								? 'allow'
+								: isFoundryError(partialMismatchNoResumeAttempt.error) &&
+									  typeof partialMismatchNoResumeAttempt.error.context?.['gate'] === 'string'
+									? partialMismatchNoResumeAttempt.error.context['gate']
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-11',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'partial_mismatch',
+							resume: true,
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: partialMismatchResumeAttempt.success ? 'allow' : 'refuse',
+							gate: partialMismatchResumeAttempt.success
+								? 'allow'
+								: isFoundryError(partialMismatchResumeAttempt.error) &&
+									  typeof partialMismatchResumeAttempt.error.context?.['gate'] === 'string'
+									? partialMismatchResumeAttempt.error.context['gate']
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-12',
 						subject: {
 							release: 'valid',
 							zone: 'sovereign',
@@ -2164,6 +2543,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'mismatch',
 						},
@@ -2178,7 +2558,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 						},
 					},
 					{
-						label: 'publish-11',
+						label: 'publish-12-resume',
 						subject: {
 							release: 'valid',
 							zone: 'sovereign',
@@ -2188,12 +2568,103 @@ describe('Foundry decision matrices and live contract parity', () => {
 							parity: 'matched',
 							scan: 'clean',
 							remote: 'absent',
+							resume: true,
+							dry: false,
+							verified: 'mismatch',
+						},
+						observed: {
+							verdict: mismatchResumeAttempt.success ? 'allow' : 'refuse',
+							gate: mismatchResumeAttempt.success
+								? 'allow'
+								: isFoundryError(mismatchResumeAttempt.error) &&
+									  typeof mismatchResumeAttempt.error.context?.['gate'] === 'string'
+									? mismatchResumeAttempt.error.context['gate']
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-13',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'partial_match',
+							resume: true,
+							dry: false,
+							verified: 'mismatch',
+						},
+						observed: {
+							verdict: partialVerifyFailAttempt.success ? 'allow' : 'refuse',
+							gate: partialVerifyFailAttempt.success
+								? 'allow'
+								: isFoundryError(partialVerifyFailAttempt.error) &&
+									  typeof partialVerifyFailAttempt.error.context?.['gate'] === 'string'
+									? partialVerifyFailAttempt.error.context['gate']
+									: 'unexpected',
+						},
+					},
+					{
+						label: 'publish-14',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							resume: false,
 							dry: false,
 							verified: 'matched',
 						},
 						observed: {
 							verdict: liveResult.matched === true ? 'allow' : 'refuse',
 							gate: liveResult.matched === true ? 'allow' : 'publish',
+						},
+					},
+					{
+						label: 'publish-14-resume',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'absent',
+							resume: true,
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: liveResumeResult.matched === true ? 'allow' : 'refuse',
+							gate: liveResumeResult.matched === true ? 'allow' : 'publish',
+						},
+					},
+					{
+						label: 'publish-15',
+						subject: {
+							release: 'valid',
+							zone: 'sovereign',
+							seal: 'intact',
+							containment: 'intact',
+							checksums: 'valid',
+							parity: 'matched',
+							scan: 'clean',
+							remote: 'partial_match',
+							resume: true,
+							dry: false,
+							verified: 'matched',
+						},
+						observed: {
+							verdict: partialResumeLiveResult.matched === true ? 'allow' : 'refuse',
+							gate: partialResumeLiveResult.matched === true ? 'allow' : 'publish',
 						},
 					},
 				]

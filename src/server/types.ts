@@ -343,6 +343,7 @@ export interface LakeIngestInput {
 	readonly root: string
 	readonly inputs: AsyncIterable<LakeRawInput> | Iterable<LakeRawInput>
 	readonly seal: SealGuardInterface
+	readonly version?: number
 	readonly tokenizer?: { readonly instance: TokenizerInterface; readonly digest: Digest }
 	readonly compress?: boolean
 	readonly ledgers?: readonly string[]
@@ -461,6 +462,8 @@ export interface DriveClientInterface {
 	upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry>
 	/** Lists files stored directly inside one remote folder with byte sizes. */
 	list(folderId: string): Promise<readonly DriveRemoteEntry[]>
+	/** Reads UTF-8 text content of one remote file by identifier for checksum verification. */
+	read(fileId: string): Promise<string>
 }
 
 /** Configures `DrivePublisher` with an optional injected `DriveClientInterface` transport. */
@@ -520,8 +523,24 @@ export interface ZipCentralEntry {
 	readonly offset: number
 }
 
+/** Buffers decompressed tar stream chunks in linear copy time with bounded reads and skips. */
+export interface TarByteQueueInterface {
+	readonly length: number
+	/** Appends a decompressed byte chunk to the queue. */
+	push(chunk: Buffer): void
+	/** Consumes and returns exactly `count` bytes when buffered, or returns undefined. */
+	take(count: number): Buffer | undefined
+	/** Discards `count` trailing padding bytes when buffered, returning false when incomplete. */
+	skip(count: number): boolean
+}
+
+/** Configures bounded backpressure capacity on an `AsyncRowChannel`. */
+export interface AsyncRowChannelOptions {
+	readonly limit?: number
+}
+
 /** Coordinates bounded producer-consumer row streaming with error propagation. */
-export interface AsyncRowChannel<T> {
+export interface AsyncRowChannelInterface<T> {
 	/** Enqueues one item onto the bounded channel, waiting for consumer capacity. */
 	push(value: T): Promise<void>
 	/** Signals end-of-stream cleanly after all queued items flush. */
@@ -602,6 +621,11 @@ export interface RecleanScratchIndex {
 		| undefined
 	/** Marks one prior document digest as visited during reclean comparison. */
 	mark(id: Digest): void
+	readonly revoked: number
+	/** Stores carried revocation events out-of-core in scratch SQLite. */
+	quarantine(events: readonly CatalogQuarantine[]): void
+	/** Streams stored carried revocation events in bounded batches. */
+	quarantines(batchSize: number): IterableIterator<readonly CatalogQuarantine[]>
 	/** Releases the temporary reclean scratch SQLite database. */
 	close(): void
 }

@@ -54,6 +54,17 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 			'manifest.json',
 			'large-shard.jsonl.zst',
 		])
+		const lsCalls = fake.invocations.filter(
+			(inv) => inv.args[0] === 'readonly' && inv.args[1] === 'ls',
+		)
+		expect(lsCalls.length).toBeGreaterThanOrEqual(1)
+		for (const lsCall of lsCalls) {
+			expect(lsCall.args).toContain('--max')
+			expect(lsCall.args).toContain('0')
+		}
+
+		const downloadedText = await client.read(uploaded.id)
+		expect(downloadedText).toBe('{"ok":true}\n')
 	})
 
 	it('throws FoundryError when gdrive returns malformed listing JSON', async () => {

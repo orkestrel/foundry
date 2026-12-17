@@ -109,6 +109,33 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		disposers.push(() => stressCatalog.close())
 		stressCatalog.open()
 		expect(stressCatalog.quarantines(10).some((q) => q.stage === 'tombstone')).toBe(true)
+
+		const proseDoc = [...v2Catalog.iterate({})].find((doc) => doc.key === 'prose-updated')
+		if (proseDoc === undefined) {
+			throw new Error('Expected prose-updated document in v2 catalog.')
+		}
+		const wCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(lakeRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+		})
+		wCat.open()
+		wCat.revoke({
+			record: proseDoc.id,
+			revocation: 'takedown',
+			evidence: 'Batch revocation carry test',
+			date: '2026-12-16',
+		})
+		wCat.close()
+		const smallBatchRecleaner = new LakeRecleaner({ batch: 1, shards: { compress: false } })
+		const v3Result = await smallBatchRecleaner.reclean({
+			root: lakeRoot,
+			source: 'v2',
+			release: 'v3',
+			seal,
+			compress: false,
+		})
+		expect(v3Result.manifest.version).toBe(3)
+		expect(v3Result.diff.dropped.revoked).toBe(1)
 	})
 
 	it('refuses recleaning when source release checksums fail verification', async () => {

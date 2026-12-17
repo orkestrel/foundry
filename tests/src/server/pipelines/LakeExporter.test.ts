@@ -81,6 +81,19 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		})
 		expect(capped.tokens).toBeLessThanOrEqual(res1.tokens - 1)
 		expect(capped.rows).toBeLessThan(3)
+
+		const zeroBudgetOut = join(tmp.path, 'out', 'zero-budget.jsonl')
+		const tightZero = await exporter.export({
+			root: lakeRoot,
+			release: 'v1',
+			out: zeroBudgetOut,
+			seal,
+			budget: 1,
+			seed: 42,
+		})
+		expect(tightZero.rows).toBe(0)
+		expect(tightZero.tokens).toBe(0)
+		expect(readFileSync(zeroBudgetOut, 'utf8')).toBe('')
 	})
 
 	it('refuses look ledger drift before atomic export rename leaves any output file', async () => {

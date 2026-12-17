@@ -1,28 +1,35 @@
 import { createHash } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { parseCSV } from '@orkestrel/csv'
+import { parseLayoutProvenance } from '@orkestrel/markdown'
 import {
 	assembleChunkRecords,
 	attachSpoolEntryLocation,
 	buildCatalogQuerySQL,
+	buildEmptySealBloom,
 	buildExportProjectionSQL,
 	buildZoneCatalogDDL,
 	collectSealedFileTexts,
 	computeFileDigestSync,
 	createAsyncRowChannel,
-	createEmptySealBloom,
 	deriveSealBloomSeeds,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
+	extractSealedRecordStrings,
 	extractSealEntityCandidates,
 	iterateSpoolBatches,
 	matchesSealBloomBit,
+	matchesZoneReleaseShardName,
 	normalizeSealEntity,
+	readZip64ExtraField,
 	resolveContainedReleasePath,
+	SealGuard,
 	setSealBloomBit,
+	streamSealScanFile,
+	writeReleaseArtifacts,
 } from '@src/server'
-import { parseLayoutProvenance } from '@orkestrel/markdown'
 import {
 	buildRawLakeInputFixture,
 	collectAsyncItems,
@@ -66,7 +73,7 @@ describe('server helper utilities', () => {
 		writeFileSync(filePath, bytes)
 		expect(computeFileDigestSync(filePath)).toBe(createHash('sha256').update(bytes).digest('hex'))
 
-		const bloom = createEmptySealBloom()
+		const bloom = buildEmptySealBloom()
 		const seeds = deriveSealBloomSeeds(Buffer.alloc(32, 7))
 		setSealBloomBit(bloom, seeds, 'consolidated', 'revenue')
 		expect(matchesSealBloomBit(bloom, seeds, 'consolidated', 'revenue')).toBe(true)
@@ -180,7 +187,7 @@ describe('server helper utilities', () => {
 			/unsafe relative release path/i,
 		)
 
-		const channel = createAsyncRowChannel<number>(2)
+		const channel = createAsyncRowChannel<number>({ limit: 2 })
 		await channel.push(1)
 		const secondPush = channel.push(2)
 		const drained = collectAsyncItems(channel.iterate())
@@ -243,5 +250,97 @@ describe('server helper utilities', () => {
 			length: 100,
 		})
 		expect(hydrated.document.id).toBe('1'.repeat(64))
+	})
+
+	it('scans compound sealed tickers, rejects deep recursion/truncated ZIP64, writes >500 CSV rows cleanly, and scans cross-window UTF-8 files', () => {
+		const tmp = createServerScratchDir('foundry-hlp-r3-')
+		disposers.push(() => tmp.dispose())
+
+		for (const sample of ['NVDA-powered chip', 'NVDA_2024 filing', 'NVDA.O quote', 'US-NVDA-01']) {
+			expect(extractSealEntityCandidates(sample)).toContain('nvda')
+		}
+
+		const head = Array.from({ length: 35 }).reduce<Record<string, unknown>>(
+			(acc) => ({ nested: acc }),
+			{ text: 'leaf' },
+		)
+		expect(() => extractSealedRecordStrings(head, [])).toThrow(/exceeded maximum depth/i)
+
+		const truncExtra = Buffer.alloc(8)
+		truncExtra.writeUInt16LE(0x0001, 0)
+		truncExtra.writeUInt16LE(4, 2)
+		expect(() => readZip64ExtraField(truncExtra, 0xffff_ffff, 10, 0)).toThrow(
+			/Truncated ZIP64 extra field/i,
+		)
+
+		expect(matchesZoneReleaseShardName('adapter-v1-00000.jsonl.zst', 'adapter', 'v1')).toBe(true)
+		expect(matchesZoneReleaseShardName('adapter-v1-beta-00000.jsonl', 'adapter', 'v1')).toBe(false)
+
+		const baseManifest = Object.freeze({
+			version: 1,
+			release: 'v1',
+			zone: 'sovereign' as const,
+			eligible: true,
+			seal: 'a'.repeat(64),
+			versions: Object.freeze({ pii: '1.0.0', hygiene: '1.0.0' }),
+			created: '2026-12-16T00:00:00.000Z',
+			totals: Object.freeze({ rows: 505, tokens: 505, raw: 100, compressed: 100 }),
+			shards: Object.freeze([]),
+			catalog: Object.freeze({ path: 'catalog/sovereign-lake.sqlite', digest: 'b'.repeat(64) }),
+			sums: 'SHA256SUMS',
+			attribution: 'attribution.csv',
+		})
+		const sources505 = Array.from({ length: 505 }, (_unused, index) =>
+			Object.freeze({
+				id: index.toString(16).padStart(64, '0'),
+				name: `source-${String(index)}`,
+				locator: `https://example.org/${String(index)}`,
+				digest: 'c'.repeat(64),
+				date: '2026-12-16',
+				publisher: 'Orkestrel',
+				licence: 'MIT',
+				evidence: 'LICENSE',
+				attribution: 'Contributors',
+				verified: true,
+			}),
+		)
+
+		const attrReleaseDir = join(tmp.path, 'rel-505')
+		mkdirSync(attrReleaseDir, { recursive: true })
+		writeReleaseArtifacts(attrReleaseDir, baseManifest, sources505)
+		const attrRaw = readFileSync(join(attrReleaseDir, 'attribution.csv'), 'utf8')
+		expect(attrRaw.endsWith('\r\n')).toBe(true)
+		const parsedAttr = parseCSV(attrRaw)
+		expect(parsedAttr.table?.rows).toHaveLength(505)
+		expect(parsedAttr.table?.rows[500]?.['source']).toBe('source-500')
+		expect(parsedAttr.table?.rows[504]?.['source']).toBe('source-504')
+
+		const emptyReleaseDir = join(tmp.path, 'rel-0')
+		mkdirSync(emptyReleaseDir, { recursive: true })
+		writeReleaseArtifacts(emptyReleaseDir, baseManifest, [])
+		expect(readFileSync(join(emptyReleaseDir, 'attribution.csv'), 'utf8')).toBe(
+			'source,locator,publisher,licence,evidence,attribution,compilation\r\n',
+		)
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'crimson lantern drifts across harbor water every autumn night.',
+			'utf8',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const splitFile = join(tmp.path, 'split-scan.csv')
+		const prefixPadding = `${'a'.repeat(65_534)}€`
+		const afterBoundaryPadding = 'x'.repeat(64 * 1024 - 16)
+		const splitShingle = 'crimson lantern drifts across\nharbor water every autumn night.'
+		writeFileSync(
+			splitFile,
+			`${prefixPadding}\n${afterBoundaryPadding} ${splitShingle} trailing words.`,
+			'utf8',
+		)
+		expect(() => streamSealScanFile(splitFile, seal)).toThrow(/Sealed exclusion matched/i)
 	})
 })

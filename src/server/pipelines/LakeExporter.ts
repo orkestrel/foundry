@@ -21,10 +21,10 @@ import { FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH, DEFAULT_CATALOG_TIMEOUT } from '../constants.js'
+import { createExportScratchIndex } from '../factories.js'
 import {
 	buildExportProjectionSQL,
 	buildLakeFeedRow,
-	createExportScratchIndex,
 	readReleaseManifestFile,
 	readSQLiteNumber,
 	readSQLiteString,
@@ -222,6 +222,7 @@ export class LakeExporter implements LakeExporterInterface {
 						row.generator,
 						row.domain,
 						row.evidence,
+						...(row.attribution === undefined ? [] : [row.attribution]),
 					]) {
 						const check = input.seal.scan(candidateText)
 						if (!check.clean) {

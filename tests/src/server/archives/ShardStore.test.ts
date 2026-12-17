@@ -1,6 +1,7 @@
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { isFoundryError } from '@src/core'
 import { ShardStore } from '@src/server'
 import {
 	buildLakeShardRowFixture,
@@ -63,5 +64,34 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 		writeFileSync(badPath, '{not valid json\n', 'utf8')
 		const store = new ShardStore({ compress: false })
 		await expect(collectAsyncItems(store.read(badPath))).rejects.toThrow(/Failed streaming shard/i)
+
+		const badZstPath = join(tmp.path, 'corrupt.jsonl.zst')
+		writeFileSync(badZstPath, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xff]))
+		const zstError = await collectAsyncItems(store.read(badZstPath)).catch((err: unknown) => err)
+		if (!isFoundryError(zstError)) {
+			throw new Error('Expected FoundryError from corrupted zst shard.')
+		}
+		expect(zstError.code).toBe('ARCHIVE')
+
+		const multiDir = join(tmp.path, 'early-close')
+		mkdirSync(multiDir, { recursive: true })
+		const multiWritten = await store.write(
+			multiDir,
+			[
+				buildLakeShardRowFixture('1'.repeat(64), 'Row one text'),
+				buildLakeShardRowFixture('2'.repeat(64), 'Row two text'),
+			],
+			{ release: 'v1', zone: 'sovereign', compress: true },
+		)
+		const firstShard = join(
+			multiDir,
+			(multiWritten.shards[0]?.path ?? '').replace(/^shards\//u, ''),
+		)
+		const earlyRows: string[] = []
+		for await (const row of store.read(firstShard)) {
+			earlyRows.push(row.record)
+			break
+		}
+		expect(earlyRows).toHaveLength(1)
 	})
 })

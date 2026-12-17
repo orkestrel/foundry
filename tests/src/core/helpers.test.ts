@@ -3,7 +3,6 @@ import {
 	allowedLicencesForScope,
 	assertFoundryInterpretBars,
 	assertFoundryNoOverlap,
-	assertFoundryScopeLicence,
 	buildChunk,
 	buildFoundryManifest,
 	buildReceipt,
@@ -355,7 +354,7 @@ describe('foundry core helpers', () => {
 			),
 		).toStrictEqual([root])
 
-		assertFoundryScopeLicence(root, 'sovereign')
+		expect(() => checkFoundryRowLicence(recordToProvenance(root), ['MIT'])).not.toThrow()
 		expect(() => checkFoundryRowLicence(recordToProvenance(root), ['CC0-1.0'])).toThrow(
 			/is not permitted in target admission scope/i,
 		)

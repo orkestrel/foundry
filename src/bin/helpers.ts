@@ -7,13 +7,7 @@ import type {
 	LakeReleaseManifest,
 	LakeTokenBucket,
 } from '@src/core'
-import type {
-	CatalogQuery,
-	DriveClientInterface,
-	DriveRemoteEntry,
-	LakeRawInput,
-	SealSnapshot,
-} from '@src/server'
+import type { CatalogQuery, LakeRawInput, SealSnapshot } from '@src/server'
 import type { FoundryAuditResult, FoundryCLIVerb } from './types.js'
 import {
 	attempt,
@@ -74,6 +68,7 @@ import {
 	FOUNDRY_VERB_OPTIONS,
 } from './constants.js'
 import { isUsageError, UsageError } from './errors.js'
+import { createLocalDriveClient } from './factories.js'
 import { parseLakeRawInputLine } from './parsers.js'
 import { isFoundryCLIVerb } from './validators.js'
 
@@ -554,6 +549,7 @@ export function validateFoundryCLIArgs(
 			options: FOUNDRY_COMMAND_OPTIONS,
 			strict: true,
 			allowPositionals: true,
+			allowNegative: true,
 		}),
 	)
 	if (!parsed.success) {
@@ -787,56 +783,6 @@ export function runFoundryAudit(input: {
 		})
 	} finally {
 		catalog.close()
-	}
-}
-
-/** Creates a minimal in-memory `DriveClientInterface` recording folders and upload order. */
-export function createMemoryDriveClient(): DriveClientInterface & {
-	readonly uploads: ReadonlyArray<{
-		readonly folderId: string
-		readonly name: string
-		readonly bytes: number
-	}>
-	readonly folders: ReadonlyMap<string, string>
-} {
-	const folders = new Map<string, string>()
-	const filesByFolder = new Map<string, DriveRemoteEntry[]>()
-	const uploads: Array<{
-		readonly folderId: string
-		readonly name: string
-		readonly bytes: number
-	}> = []
-
-	return {
-		uploads,
-		folders,
-		async mkdir(folderPath: string): Promise<string> {
-			const existing = folders.get(folderPath)
-			if (existing !== undefined) return existing
-			const id = `folder-${String(folders.size + 1)}`
-			folders.set(folderPath, id)
-			filesByFolder.set(id, [])
-			return id
-		},
-		async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
-			const bytes = statSync(localPath).size
-			const entry: DriveRemoteEntry = Object.freeze({
-				id: `file-${String(uploads.length + 1)}`,
-				name,
-				bytes,
-			})
-			const bucket = filesByFolder.get(folderId)
-			if (bucket !== undefined) {
-				bucket.push(entry)
-			} else {
-				filesByFolder.set(folderId, [entry])
-			}
-			uploads.push(Object.freeze({ folderId, name, bytes }))
-			return entry
-		},
-		async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
-			return Object.freeze([...(filesByFolder.get(folderId) ?? [])])
-		},
 	}
 }
 
@@ -1246,7 +1192,7 @@ export async function verifyReleaseCheck(dir: string, verbose: boolean): Promise
 			staleGuard.close()
 		}
 
-		const drive = createMemoryDriveClient()
+		const drive = createLocalDriveClient(join(dir, 'drive-mirror'))
 		const publisher = createDrivePublisher({ client: drive })
 
 		const tamperedRoot = join(dir, 'tampered-lake')

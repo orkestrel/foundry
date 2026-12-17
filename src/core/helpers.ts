@@ -441,10 +441,10 @@ export function computeAdmission(
 	policyDigest: Digest = FOUNDRY_ZERO_DIGEST,
 ): FoundryAdmission {
 	const byId = new Map<Digest, FoundryRecord>()
-	byId.set(record.id, record)
 	for (const ancestor of evidence.ancestors) {
 		byId.set(ancestor.id, ancestor)
 	}
+	byId.set(record.id, record)
 
 	const reasons: FoundryReason[] = []
 	const lineageState: { chain: readonly FoundryRecord[] } = { chain: [record] }
@@ -965,15 +965,17 @@ export async function chunkFoundryText(
 	if (text.length <= limit) {
 		pieces.push(text)
 	} else {
-		const cursor = { offset: 0 }
-		while (cursor.offset < text.length) {
-			const remaining = text.length - cursor.offset
+		const steps: Array<{ readonly text: string; readonly end: number }> = []
+		while (true) {
+			const offset = steps[steps.length - 1]?.end ?? 0
+			if (offset >= text.length) break
+			const remaining = text.length - offset
 			if (remaining <= limit) {
-				pieces.push(text.slice(cursor.offset))
+				steps.push({ text: text.slice(offset), end: text.length })
 				break
 			}
-			const end = cursor.offset + limit
-			const windowSlice = text.slice(cursor.offset, end)
+			const end = offset + limit
+			const windowSlice = text.slice(offset, end)
 			const paraBreak = windowSlice.lastIndexOf('\n\n')
 			const lineBreak = windowSlice.lastIndexOf('\n')
 			const spaceBreak = windowSlice.lastIndexOf(' ')
@@ -986,7 +988,7 @@ export async function chunkFoundryText(
 						: spaceBreak >= minKeep
 							? spaceBreak + 1
 							: limit
-			const splitAt = cursor.offset + rawCut
+			const splitAt = offset + rawCut
 			const prevCode = text.charCodeAt(splitAt - 1)
 			const nextCode = text.charCodeAt(splitAt)
 			const isSurrogateBoundary =
@@ -996,8 +998,13 @@ export async function chunkFoundryText(
 				nextCode >= 0xdc00 &&
 				nextCode <= 0xdfff
 			const cutOffset = isSurrogateBoundary ? rawCut - 1 : rawCut
-			pieces.push(text.slice(cursor.offset, cursor.offset + cutOffset).trimEnd())
-			cursor.offset += cutOffset
+			steps.push({
+				text: text.slice(offset, offset + cutOffset).trimEnd(),
+				end: offset + cutOffset,
+			})
+		}
+		for (const step of steps) {
+			pieces.push(step.text)
 		}
 	}
 	const filtered = pieces.filter((piece) => piece.length > 0)
@@ -1032,13 +1039,14 @@ export function classifyTokenBucket(tokens: number): LakeTokenBucket {
  */
 export function computeSampleKey(domain: string, category: string, recordId: string): number {
 	const input = `${domain}\0${category}\0${recordId}`
-	const state = { hi: 0x811c9dc5, lo: 0x9e3779b1 }
+	let hi = 0x811c9dc5
+	let lo = 0x9e3779b1
 	for (let i = 0; i < input.length; i += 1) {
 		const code = input.charCodeAt(i)
-		state.hi = Math.imul(state.hi ^ code, 0x01000193) >>> 0
-		state.lo = Math.imul(state.lo ^ ((code + i) & 0xff), 0x85ebca6b) >>> 0
+		hi = Math.imul(hi ^ code, 0x01000193) >>> 0
+		lo = Math.imul(lo ^ ((code + i) & 0xff), 0x85ebca6b) >>> 0
 	}
-	return (state.hi & 0xffff) * 4_294_967_296 + state.lo
+	return (hi & 0xffff) * 4_294_967_296 + lo
 }
 
 /** Returns permitted SPDX licence identifiers cumulative up to `scope`. */
@@ -1069,11 +1077,6 @@ export function checkFoundryRowLicence(
 			context: { licence: id, source: provenance.source },
 		})
 	}
-}
-
-/** Enforces that `record` satisfies non-hosted provenance and carries a licence permitted by `scope`. */
-export function assertFoundryScopeLicence(record: FoundryRecord, scope: FoundryScope): void {
-	checkFoundryRowLicence(recordToProvenance(record), allowedLicencesForScope(scope))
 }
 
 /** Formats the combined normalized text surface inspected for overlap and MinHash deduplication. */
@@ -1155,11 +1158,11 @@ export function assertFoundryNoOverlap(
 export function measureMinHashSimilarity(left: Uint32Array, right: Uint32Array): number {
 	const len = Math.min(left.length, right.length)
 	if (len === 0) return 0
-	const matched = { count: 0 }
+	let matched = 0
 	for (let i = 0; i < len; i += 1) {
-		if (left[i] === right[i]) matched.count += 1
+		if (left[i] === right[i]) matched += 1
 	}
-	return matched.count / len
+	return matched / len
 }
 
 /** Deduplicates Foundry records deterministically in insertion order using `@orkestrel/train` MinHash. */

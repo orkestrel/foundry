@@ -15,7 +15,7 @@ import type {
 } from '@src/server'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest } from '@src/core'
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { crc32, deflateRawSync, gzipSync } from 'node:zlib'
@@ -499,6 +499,7 @@ export function buildTarFrame(
 /** Creates an isolated, mock-free in-memory `DriveClientInterface` recording uploads and folder states. */
 export function createFakeDriveClient(options?: {
 	readonly preseeded?: Readonly<Record<string, readonly DriveRemoteEntry[]>>
+	readonly preseededContent?: Readonly<Record<string, string>>
 }): DriveClientInterface & {
 	readonly folders: ReadonlyMap<string, string>
 	readonly uploads: ReadonlyArray<{
@@ -510,6 +511,7 @@ export function createFakeDriveClient(options?: {
 } {
 	const folderIds = new Map<string, string>()
 	const filesByFolder = new Map<string, DriveRemoteEntry[]>()
+	const contentsByFileId = new Map<string, string>(Object.entries(options?.preseededContent ?? {}))
 	const uploadLog: Array<{
 		readonly folderId: string
 		readonly name: string
@@ -546,10 +548,12 @@ export function createFakeDriveClient(options?: {
 			return createdId
 		},
 		async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
-			const bytes = statSync(localPath).size
+			const raw = readFileSync(localPath)
+			const bytes = raw.length
 			const fileId = `file-${String(counter.nextFile)}`
 			counter.nextFile += 1
 			const entry: DriveRemoteEntry = Object.freeze({ id: fileId, name, bytes })
+			contentsByFileId.set(fileId, raw.toString('utf8'))
 			const list = filesByFolder.get(folderId) ?? []
 			list.push(entry)
 			filesByFolder.set(folderId, list)
@@ -558,6 +562,13 @@ export function createFakeDriveClient(options?: {
 		},
 		async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
 			return Object.freeze([...(filesByFolder.get(folderId) ?? [])])
+		},
+		async read(fileId: string): Promise<string> {
+			const text = contentsByFileId.get(fileId)
+			if (text === undefined) {
+				throw new Error(`Missing fake Drive file content for "${fileId}".`)
+			}
+			return text
 		},
 	}
 }
@@ -576,6 +587,7 @@ export function createFakeGdriveRunner(options?: { readonly malformedList?: bool
 		string,
 		Array<{ readonly id: string; readonly name: string; readonly size: number }>
 	>()
+	const fileContentById = new Map<string, Buffer>()
 	const idCounter = { folder: 1, file: 1 }
 
 	return {
@@ -589,7 +601,8 @@ export function createFakeGdriveRunner(options?: { readonly malformedList?: bool
 				if (options?.malformedList === true) {
 					return { stdout: '{not valid json', stderr: '' }
 				}
-				const targetId = args[2] !== '--json' ? (args[2] ?? 'root') : 'root'
+				const candidate = args[2]
+				const targetId = candidate !== undefined && !candidate.startsWith('--') ? candidate : 'root'
 				const subFolders = (foldersByParent.get(targetId) ?? []).map((f) => ({
 					id: f.id,
 					name: f.name,
@@ -601,6 +614,18 @@ export function createFakeGdriveRunner(options?: { readonly malformedList?: bool
 					size: String(f.size),
 				}))
 				return { stdout: JSON.stringify([...subFolders, ...subFiles]), stderr: '' }
+			}
+
+			if (area === 'readonly' && op === 'download') {
+				const fileId = args[2] ?? ''
+				const outFlagIdx = args.indexOf('--out')
+				const outPath = outFlagIdx >= 0 ? (args[outFlagIdx + 1] ?? '') : ''
+				const content = fileContentById.get(fileId)
+				if (content === undefined || outPath.length === 0) {
+					throw new Error(`Unknown file id "${fileId}" in gdrive download.`)
+				}
+				writeFileSync(outPath, content)
+				return { stdout: JSON.stringify({ id: fileId, out: outPath }), stderr: '' }
 			}
 
 			if (area === 'mutate' && op === 'mkdir') {
@@ -623,9 +648,11 @@ export function createFakeGdriveRunner(options?: { readonly malformedList?: bool
 				const parentFlagIdx = args.indexOf('--parent')
 				const parentId = parentFlagIdx >= 0 ? (args[parentFlagIdx + 1] ?? 'root') : 'root'
 				const uploadedName = basename(localPath)
-				const size = readFileSync(localPath).length
+				const raw = readFileSync(localPath)
+				const size = raw.length
 				const id = `file-${String(idCounter.file)}`
 				idCounter.file += 1
+				fileContentById.set(id, raw)
 				const list = filesByFolder.get(parentId) ?? []
 				list.push({ id, name: uploadedName, size })
 				filesByFolder.set(parentId, list)

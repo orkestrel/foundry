@@ -2,14 +2,19 @@ import { parseJSON } from '@orkestrel/contract'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { createSealGuard } from '@src/server'
 import {
 	FOUNDRY_EXIT_CLEAN,
 	FOUNDRY_EXIT_REFUSAL,
 	FOUNDRY_EXIT_USAGE,
 } from '../../../src/bin/constants.js'
 import { FoundryCLI } from '../../../src/bin/FoundryCLI.js'
-import { createMemoryDriveClient } from '../../../src/bin/helpers.js'
-import { createServerScratchDir, writeSyntheticZip } from '../../setupServer.js'
+import {
+	createFakeDriveClient,
+	createServerScratchDir,
+	executeRawSQLite,
+	writeSyntheticZip,
+} from '../../setupServer.js'
 
 describe('FoundryCLI', () => {
 	it('refuses invalid constructor options through resolveOptions', () => {
@@ -60,7 +65,7 @@ describe('FoundryCLI', () => {
 		try {
 			const out: string[] = []
 			const diag: string[] = []
-			const drive = createMemoryDriveClient()
+			const drive = createFakeDriveClient()
 			const cli = new FoundryCLI({
 				cwd: scratch.path,
 				drive,
@@ -151,6 +156,35 @@ describe('FoundryCLI', () => {
 				release: 'v1',
 				counts: { sovereign: 2 },
 			})
+
+			const noCompressIngestCode = await cli.execute([
+				'ingest',
+				'--root',
+				'lake-plain',
+				'--release',
+				'v1',
+				'--inputs',
+				'inputs/b.zip',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--no-compress',
+				'--json',
+			])
+			expect(noCompressIngestCode).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(
+				existsSync(
+					join(
+						scratch.path,
+						'lake-plain',
+						'zone2a-sovereign',
+						'v1',
+						'shards',
+						'sovereign-v1-00000.jsonl',
+					),
+				),
+			).toBe(true)
 
 			const auditCode = await cli.execute([
 				'audit',
@@ -298,6 +332,29 @@ describe('FoundryCLI', () => {
 			])
 			expect(missingPublishCode).toBe(FOUNDRY_EXIT_REFUSAL)
 			expect(diag.length).toBeGreaterThanOrEqual(1)
+
+			executeRawSQLite(
+				join(scratch.path, 'seal', 'seal-exclusions.sqlite'),
+				'DELETE FROM sealed_record_hmacs',
+			)
+			const tamperedAuditCode = await cli.execute([
+				'audit',
+				'--root',
+				'lake',
+				'--release',
+				'v2',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+			])
+			expect(tamperedAuditCode).toBe(FOUNDRY_EXIT_REFUSAL)
+			const reopenGuard = createSealGuard({
+				database: join(scratch.path, 'seal', 'seal-exclusions.sqlite'),
+				key: join(scratch.path, 'seal', 'seal.key'),
+			})
+			expect(() => reopenGuard.snapshot()).toThrow(/mismatch|vault/i)
+			reopenGuard.close()
 		} finally {
 			scratch.dispose()
 		}

@@ -264,5 +264,67 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				compress: false,
 			}),
 		).rejects.toThrow(/already exists.*immutable releases cannot be overwritten/i)
+
+		await pipeline.ingest({
+			release: 'v2-beta',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'beta-adp',
+					identifier: 'GPL-3.0-only',
+					evidence: 'COPYING',
+					payload: 'Beta adapter text for prefix collision regression.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+
+		const rotatingPipeline = new LakePipeline({
+			batch: 16,
+			shards: { limit: 2048, compress: true },
+		})
+		const badDateBase = buildRawLakeInputFixture({
+			key: 'bad-date',
+			locator: 'https://example.org/bad-date',
+			payload: 'Non-ISO year-only date must be quarantined cleanly.',
+		})
+		const mixedInputs = [
+			...Array.from({ length: 80 }, (_unused, index) =>
+				buildRawLakeInputFixture({
+					key: `rot-${String(index)}`,
+					locator: `https://example.org/rot/${String(index)}`,
+					payload: `Deterministic compressed rotation entry ${String(index)} studying operating leverage and working capital across distinct quarters (${Array.from(
+						{ length: 24 },
+						(_u, j) => `factor_${String(index)}_${String(j)}`,
+					).join(' ')}).`,
+				}),
+			),
+			buildRawLakeInputFixture({
+				key: 'hosted-marker',
+				sourceName: 'Google Patents Extract',
+				locator: 'https://patents.google.com/patent/US12345',
+				payload: 'Hosted provenance marker row must quarantine instead of aborting ingest.',
+			}),
+			{
+				...badDateBase,
+				source: {
+					...badDateBase.source,
+					date: '2023',
+				},
+			},
+		]
+		const v2Res = await rotatingPipeline.ingest({
+			release: 'v2',
+			root: lakeRoot,
+			version: 3,
+			inputs: mixedInputs,
+			seal,
+			compress: true,
+		})
+		expect(v2Res.sovereign?.version).toBe(3)
+		expect(v2Res.counts.sovereign).toBe(80)
+		expect(v2Res.counts.quarantined).toBe(2)
+		expect(v2Res.sovereign?.shards.length ?? 0).toBeGreaterThanOrEqual(3)
 	})
 })

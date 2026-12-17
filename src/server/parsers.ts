@@ -1,4 +1,4 @@
-import type { DriveRemoteEntry, TarEntryHeader } from './types.js'
+import type { DriveRemoteEntry, ShardRowLocation, TarEntryHeader } from './types.js'
 import type {
 	FoundryRevocation,
 	FoundryTier,
@@ -259,17 +259,14 @@ export function parseTarStringField(header: Buffer, start: number, length: numbe
 export function parseTarOctalField(header: Buffer, start: number, length: number): number {
 	const firstByte = header[start] ?? 0
 	if ((firstByte & 0x80) !== 0) {
-		const state = { total: 0 }
-		const cursor = { index: 1 }
-		while (cursor.index < length) {
-			const byte = header[start + cursor.index] ?? 0
-			state.total = state.total * 256 + byte
-			cursor.index += 1
+		let total = 0
+		for (let index = 1; index < length; index += 1) {
+			total = total * 256 + (header[start + index] ?? 0)
 		}
-		if (!Number.isSafeInteger(state.total) || state.total < 0) {
+		if (!Number.isSafeInteger(total) || total < 0) {
 			throw new FoundryError('Invalid base-256 tar header size.', { code: 'ARCHIVE' })
 		}
-		return state.total
+		return total
 	}
 	const raw = parseTarStringField(header, start, length).trim()
 	if (raw.length === 0) return 0
@@ -289,15 +286,14 @@ export function parseTarHeaderBlock(header: Buffer): TarEntryHeader {
 		throw new FoundryError('Truncated tar header block.', { code: 'ARCHIVE' })
 	}
 	const expectedChecksum = parseTarOctalField(header, 148, 8)
-	const sums = { unsigned: 0, signed: 0 }
-	const cursor = { index: 0 }
-	while (cursor.index < TAR_BLOCK_BYTES) {
-		const rawByte = cursor.index >= 148 && cursor.index < 156 ? 0x20 : (header[cursor.index] ?? 0)
-		sums.unsigned += rawByte
-		sums.signed += rawByte > 127 ? rawByte - 256 : rawByte
-		cursor.index += 1
+	let unsigned = 0
+	let signed = 0
+	for (let index = 0; index < TAR_BLOCK_BYTES; index += 1) {
+		const rawByte = index >= 148 && index < 156 ? 0x20 : (header[index] ?? 0)
+		unsigned += rawByte
+		signed += rawByte > 127 ? rawByte - 256 : rawByte
 	}
-	if (expectedChecksum !== sums.unsigned && expectedChecksum !== sums.signed) {
+	if (expectedChecksum !== unsigned && expectedChecksum !== signed) {
 		throw new FoundryError('Tar header checksum verification failed.', { code: 'ARCHIVE' })
 	}
 	const name = parseTarStringField(header, 0, 100)
@@ -341,4 +337,27 @@ export function parsePAXHeaderRecords(payload: Uint8Array): ReadonlyMap<string, 
 		cursor.offset = endIdx
 	}
 	return records
+}
+
+/** Validates one decoded location spool object into an immutable `ShardRowLocation`. */
+export function parseSpoolLocation(entry: Readonly<Record<string, unknown>>): ShardRowLocation {
+	const record = entry['record']
+	const shard = entry['shard']
+	const line = entry['line']
+	const offset = entry['offset']
+	const length = entry['length']
+	if (
+		!isFoundryDigestString(record) ||
+		!isString(shard) ||
+		shard.length === 0 ||
+		!isSafeInteger(line) ||
+		line < 1 ||
+		!isSafeInteger(offset) ||
+		offset < 0 ||
+		!isSafeInteger(length) ||
+		length <= 0
+	) {
+		throw new FoundryError(`Invalid location spool entry "${String(record)}".`, { code: 'ARCHIVE' })
+	}
+	return Object.freeze({ record, shard, line, offset, length })
 }

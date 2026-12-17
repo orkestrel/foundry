@@ -15,6 +15,7 @@ import {
 	DEFAULT_ARCHIVE_RATIO_LIMIT,
 	ZIP_LOCAL_SIGNATURE,
 } from '../constants.js'
+import { createTarByteQueue } from '../factories.js'
 import {
 	computeArchiveCRC32,
 	iterateTarArchiveEntries,
@@ -59,12 +60,16 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const lower = full.toLowerCase()
 		if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
 			const entries: ArchiveEntry[] = []
-			for await (const item of iterateTarArchiveEntries(full, {
-				entries: this.#maxEntries,
-				entry: this.#maxEntryBytes,
-				total: this.#maxTotalBytes,
-				ratio: this.#maxRatio,
-			})) {
+			for await (const item of iterateTarArchiveEntries(
+				full,
+				{
+					entries: this.#maxEntries,
+					entry: this.#maxEntryBytes,
+					total: this.#maxTotalBytes,
+					ratio: this.#maxRatio,
+				},
+				createTarByteQueue(),
+			)) {
 				entries.push(item.entry)
 			}
 			return Object.freeze(entries)
@@ -90,12 +95,16 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const full = resolve(archivePath)
 		const lower = full.toLowerCase()
 		if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
-			for await (const item of iterateTarArchiveEntries(full, {
-				entries: this.#maxEntries,
-				entry: this.#maxEntryBytes,
-				total: this.#maxTotalBytes,
-				ratio: this.#maxRatio,
-			})) {
+			for await (const item of iterateTarArchiveEntries(
+				full,
+				{
+					entries: this.#maxEntries,
+					entry: this.#maxEntryBytes,
+					total: this.#maxTotalBytes,
+					ratio: this.#maxRatio,
+				},
+				createTarByteQueue(),
+			)) {
 				if (item.bytes !== undefined) {
 					yield Object.freeze({ path: item.entry.path, bytes: item.bytes })
 				}

@@ -222,11 +222,12 @@ export class CatalogStore implements CatalogStoreInterface {
 		this.#state.open = false
 	}
 
-	/** Truncates WAL frames and vacuums the SQLite catalog into a clean single-file snapshot. */
+	/** Truncates WAL frames, refreshes query statistics, and vacuums the SQLite catalog into a clean snapshot. */
 	compact(): void {
 		this.#ensureWritable()
 		this.#db.execute('PRAGMA wal_checkpoint(TRUNCATE);')
 		this.#db.execute('PRAGMA journal_mode = DELETE;')
+		this.#db.execute('ANALYZE;')
 		this.#db.execute('VACUUM;')
 	}
 

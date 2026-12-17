@@ -1,14 +1,7 @@
 import type { LakeLicenceProof } from '@src/core'
 import type { LakeRawInput } from '@src/server'
-import {
-	attempt,
-	isNonEmptyString,
-	isRecord,
-	isString,
-	parseJSON,
-	pickDefined,
-} from '@orkestrel/contract'
-import { FoundryError, isLakeSourceFormat, isLakeStructure } from '@src/core'
+import { isNonEmptyString, isRecord, isString, parseJSON, pickDefined } from '@orkestrel/contract'
+import { FoundryError, isFoundryDateString, isLakeSourceFormat, isLakeStructure } from '@src/core'
 import { isLakeLicenceProof } from '@src/server'
 
 /** Parses one licence proof string into a strict `LakeLicenceProof` or throws `FoundryError`. */
@@ -111,12 +104,49 @@ export function parseLakeRawInputRecord(
 		})
 	}
 
+	const publisherRaw = sourceRaw.publisher
+	if (publisherRaw !== undefined && !isString(publisherRaw)) {
+		throw new FoundryError(`Invalid source.publisher at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const dateRaw = sourceRaw.date
+	if (dateRaw !== undefined && (!isString(dateRaw) || !isFoundryDateString(dateRaw))) {
+		throw new FoundryError(`Invalid source.date at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const attributionRaw = licenceRaw.attribution
+	if (attributionRaw !== undefined && !isString(attributionRaw)) {
+		throw new FoundryError(`Invalid licence.attribution at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const compilationRaw = licenceRaw.compilation
+	if (compilationRaw !== undefined && !isString(compilationRaw)) {
+		throw new FoundryError(`Invalid licence.compilation at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const subdomainRaw = value.subdomain
+	if (subdomainRaw !== undefined && !isString(subdomainRaw)) {
+		throw new FoundryError(`Invalid subdomain at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const generatorRaw = value.generator
+	if (generatorRaw !== undefined && !isString(generatorRaw)) {
+		throw new FoundryError(`Invalid generator at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+
 	const source = Object.freeze({
 		name: sourceRaw.name,
 		locator: sourceRaw.locator,
 		...pickDefined({
-			publisher: isString(sourceRaw.publisher) ? sourceRaw.publisher : undefined,
-			date: isString(sourceRaw.date) ? sourceRaw.date : undefined,
+			publisher: publisherRaw,
+			date: dateRaw,
 		}),
 	})
 	const proof = parseLicenceProofField(licenceRaw.proof, sourceLabel, lineNumber)
@@ -125,8 +155,8 @@ export function parseLakeRawInputRecord(
 		evidence: licenceRaw.evidence,
 		...pickDefined({
 			proof,
-			attribution: isString(licenceRaw.attribution) ? licenceRaw.attribution : undefined,
-			compilation: isString(licenceRaw.compilation) ? licenceRaw.compilation : undefined,
+			attribution: attributionRaw,
+			compilation: compilationRaw,
 			verified: verifiedRaw,
 		}),
 	})
@@ -143,9 +173,9 @@ export function parseLakeRawInputRecord(
 		...(canonicalRaw === undefined ? {} : { canonical: canonicalRaw }),
 		...pickDefined({
 			domain: domainRaw === undefined ? undefined : domainRaw.trim(),
-			subdomain: isString(value.subdomain) ? value.subdomain : undefined,
+			subdomain: subdomainRaw,
 			language: languageRaw === undefined ? undefined : languageRaw.trim(),
-			generator: isString(value.generator) ? value.generator : undefined,
+			generator: generatorRaw,
 		}),
 	})
 }
@@ -156,12 +186,11 @@ export function parseLakeRawInputLine(
 	sourceLabel: string,
 	lineNumber: number,
 ): LakeRawInput {
-	const decoded = attempt(() => parseJSON(line))
-	if (!decoded.success) {
+	const decoded = parseJSON(line)
+	if (decoded === undefined) {
 		throw new FoundryError(`Invalid JSON line at ${sourceLabel}:${String(lineNumber)}.`, {
 			code: 'ARGUMENT',
-			cause: decoded.error,
 		})
 	}
-	return parseLakeRawInputRecord(decoded.value, sourceLabel, lineNumber)
+	return parseLakeRawInputRecord(decoded, sourceLabel, lineNumber)
 }

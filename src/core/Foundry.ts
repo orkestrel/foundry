@@ -87,9 +87,9 @@ export class Foundry implements FoundryInterface {
 		return this.#records.get(id)
 	}
 
-	/** Returns all stored records in insertion order. */
+	/** Returns all stored records in deterministic digest order. */
 	records(): readonly FoundryRecord[] {
-		return Object.freeze([...this.#records.values()])
+		return Object.freeze([...this.#records.values()].sort((a, b) => a.id.localeCompare(b.id)))
 	}
 
 	/** Verifies content digest and acyclic lineage references, then stores a deep-frozen record. */

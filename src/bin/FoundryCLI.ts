@@ -1,5 +1,6 @@
 import type { DriveClientInterface } from '@src/server'
 import type { FoundryCLIInterface, FoundryCLIOptions, FoundryOutputHandler } from './types.js'
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
 	attempt,
@@ -17,6 +18,7 @@ import {
 	createLakePipeline,
 	createLakeRecleaner,
 	createSealGuard,
+	DEFAULT_SEAL_LEDGERS,
 	isDriveClientInterface,
 } from '@src/server'
 import { FOUNDRY_EXIT_CLEAN } from './constants.js'
@@ -133,10 +135,10 @@ export class FoundryCLI implements FoundryCLIInterface {
 					const sealed = collectSealedInputFiles(
 						command.sealed.map((entry) => resolve(this.#cwd, entry)),
 					)
-					const ledgers = command.ledger.map((entry) => resolve(this.#cwd, entry))
+					const ledgers = this.#resolveLedgers(command.ledger)
 					const snapshot = seal.build({
 						sealed,
-						...(ledgers.length > 0 ? { ledgers } : {}),
+						...(ledgers === undefined ? {} : { ledgers }),
 						...(command.tickers.length > 0 ? { tickers: command.tickers } : {}),
 					})
 					this.#emit({ verb: 'seal', ...snapshot }, command.json)
@@ -155,14 +157,14 @@ export class FoundryCLI implements FoundryCLIInterface {
 				})
 				try {
 					const inputs = command.inputs.map((entry) => resolve(this.#cwd, entry))
-					const ledgers = command.ledger.map((entry) => resolve(this.#cwd, entry))
+					const ledgers = this.#resolveLedgers(command.ledger)
 					const result = await createLakePipeline().ingest({
 						release: command.release,
 						root: resolve(this.#cwd, command.root),
 						inputs: streamFoundryInputs(inputs),
 						seal,
 						...(command.compress === undefined ? {} : { compress: command.compress }),
-						...(ledgers.length > 0 ? { ledgers } : {}),
+						...(ledgers === undefined ? {} : { ledgers }),
 					})
 					this.#emit({ verb: 'ingest', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -179,14 +181,14 @@ export class FoundryCLI implements FoundryCLIInterface {
 					}),
 				})
 				try {
-					const ledgers = command.ledger.map((entry) => resolve(this.#cwd, entry))
+					const ledgers = this.#resolveLedgers(command.ledger)
 					const result = await createLakeRecleaner().reclean({
 						source: command.source,
 						release: command.release,
 						root: resolve(this.#cwd, command.root),
 						seal,
 						...(command.compress === undefined ? {} : { compress: command.compress }),
-						...(ledgers.length > 0 ? { ledgers } : {}),
+						...(ledgers === undefined ? {} : { ledgers }),
 					})
 					this.#emit({ verb: 'reclean', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -196,7 +198,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 			}
 
 			case 'audit': {
-				const ledgers = command.ledger.map((entry) => resolve(this.#cwd, entry))
+				const ledgers = this.#resolveLedgers(command.ledger)
 				const audit = runFoundryAudit({
 					root: resolve(this.#cwd, command.root),
 					release: command.release,
@@ -206,7 +208,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 							command.database === undefined ? undefined : resolve(this.#cwd, command.database),
 						key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
 					}),
-					...(ledgers.length > 0 ? { ledgers } : {}),
+					...(ledgers === undefined ? {} : { ledgers }),
 				})
 				this.#emit({ verb: 'audit', ...audit }, command.json)
 				return FOUNDRY_EXIT_CLEAN
@@ -220,7 +222,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 					}),
 				})
 				try {
-					const ledgers = command.ledger.map((entry) => resolve(this.#cwd, entry))
+					const ledgers = this.#resolveLedgers(command.ledger)
 					const result = await createLakeExporter().export({
 						root: resolve(this.#cwd, command.root),
 						release: command.release,
@@ -229,7 +231,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 						budget: command.budget,
 						...(command.seed === undefined ? {} : { seed: command.seed }),
 						...(Object.keys(command.query).length > 0 ? { query: command.query } : {}),
-						...(ledgers.length > 0 ? { ledgers } : {}),
+						...(ledgers === undefined ? {} : { ledgers }),
 					})
 					this.#emit({ verb: 'export', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -246,7 +248,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 					}),
 				})
 				try {
-					const ledgers = command.ledger.map((entry) => resolve(this.#cwd, entry))
+					const ledgers = this.#resolveLedgers(command.ledger)
 					const client =
 						this.#drive ??
 						(command.timeout === undefined
@@ -260,7 +262,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 						...(command.prefix === undefined ? {} : { prefix: command.prefix }),
 						...(command.dry === undefined ? {} : { dry: command.dry }),
 						...(command.resume === undefined ? {} : { resume: command.resume }),
-						...(ledgers.length > 0 ? { ledgers } : {}),
+						...(ledgers === undefined ? {} : { ledgers }),
 					})
 					this.#emit({ verb: 'publish', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
@@ -281,5 +283,18 @@ export class FoundryCLI implements FoundryCLIInterface {
 				return result.passed ? FOUNDRY_EXIT_CLEAN : errorToExitCode(new Error('verify failed'))
 			}
 		}
+	}
+
+	#resolveLedgers(explicit: readonly string[]): readonly string[] | undefined {
+		if (explicit.length > 0) {
+			return explicit.map((entry) => resolve(this.#cwd, entry))
+		}
+		if (this.#cwd === process.cwd()) {
+			return undefined
+		}
+		const discovered = DEFAULT_SEAL_LEDGERS.map((entry) => resolve(this.#cwd, entry)).filter((p) =>
+			existsSync(p),
+		)
+		return discovered.length > 0 ? discovered : undefined
 	}
 }

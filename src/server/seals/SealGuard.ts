@@ -34,11 +34,11 @@ import {
 	DEFAULT_SEAL_NORMALIZER_VERSION,
 } from '../constants.js'
 import {
+	buildEmptySealBloom,
 	collectSealedFileTexts,
 	computeFileDigestSync,
 	computeKeyedBufferHmac,
 	computeKeyedHmac,
-	createEmptySealBloom,
 	deriveSealBloomSeeds,
 	extractSealEntityCandidates,
 	initializeSealVaultSchema,
@@ -72,6 +72,8 @@ export class SealGuard implements SealGuardInterface {
 					readonly exactHmacs: ReadonlySet<string>
 					readonly shingleHmacs: ReadonlyMap<number, ReadonlySet<string>>
 					readonly entityHmacs: ReadonlySet<string>
+					readonly fileDigests: ReadonlySet<string>
+					readonly snapshot: SealSnapshot
 			  }
 			| undefined
 	} = { db: undefined, key: undefined, digest: FOUNDRY_ZERO_DIGEST, cache: undefined }
@@ -129,7 +131,7 @@ export class SealGuard implements SealGuardInterface {
 
 		if (!existsSync(this.#keyPath)) {
 			const secret = randomBytes(32)
-			writeFileSync(this.#keyPath, secret)
+			writeFileSync(this.#keyPath, secret, { mode: 0o600 })
 			try {
 				chmodSync(this.#keyPath, 0o600)
 			} catch (error) {
@@ -170,7 +172,7 @@ export class SealGuard implements SealGuardInterface {
 				shingleHmacs.set(width, new Set())
 			}
 			const entityHmacSet = new Set<string>()
-			const bloom = createEmptySealBloom()
+			const bloom = buildEmptySealBloom()
 			const bloomSeeds = deriveSealBloomSeeds(keyBytes)
 
 			for (const filePath of sortedSealed) {
@@ -190,18 +192,13 @@ export class SealGuard implements SealGuardInterface {
 					for (const width of this.#windows) {
 						const targetSet = shingleHmacs.get(width)
 						if (targetSet === undefined || words.length < width) continue
-						const cursor = { offset: 0 }
-						while (cursor.offset <= words.length - width) {
-							const first = words[cursor.offset] ?? ''
-							const second = words[cursor.offset + 1] ?? ''
+						for (let offset = 0; offset <= words.length - width; offset += 1) {
+							const first = words[offset] ?? ''
+							const second = words[offset + 1] ?? ''
 							setSealBloomBit(bloom, bloomSeeds, first, second)
 							targetSet.add(
-								computeKeyedHmac(
-									keyBytes,
-									words.slice(cursor.offset, cursor.offset + width).join(' '),
-								),
+								computeKeyedHmac(keyBytes, words.slice(offset, offset + width).join(' ')),
 							)
-							cursor.offset += 1
 						}
 					}
 				}
@@ -245,12 +242,11 @@ export class SealGuard implements SealGuardInterface {
 			const created = new Date().toISOString()
 
 			const counts = {
-				files: fileDigestPairs.length,
+				files: sortedFileDigests.length,
 				records: recordHmacSet.size,
-				shingles: 0,
+				shingles: [...shingleHmacs.values()].reduce((acc, set) => acc + set.size, 0),
 				entities: entityHmacSet.size,
 			}
-			for (const s of shingleHmacs.values()) counts.shingles += s.size
 
 			const serializedLedgers = JSON.stringify(ledgerMap, (_key, val) =>
 				val === undefined ? null : val,
@@ -265,7 +261,7 @@ export class SealGuard implements SealGuardInterface {
 				db.execute('DELETE FROM seal_snapshot;')
 
 				const insFile = db.prepare('INSERT OR IGNORE INTO sealed_file_digests (sha256) VALUES (?)')
-				for (const sha of fileDigestPairs) insFile.execute([sha])
+				for (const sha of sortedFileDigests) insFile.execute([sha])
 
 				const insRec = db.prepare('INSERT OR IGNORE INTO sealed_record_hmacs (hmac) VALUES (?)')
 				for (const h of recordHmacSet) insRec.execute([h])
@@ -316,51 +312,16 @@ export class SealGuard implements SealGuardInterface {
 		}
 	}
 
-	/** Reads the persisted local exclusion snapshot summary without exposing sealed content. */
+	/** Verifies the persisted local exclusion vault cryptographically and returns its snapshot summary. */
 	snapshot(): SealSnapshot {
-		const db = this.#ensureReadDb()
-		const row = db
-			.prepare(
-				'SELECT digest, created, files, records, shingles, entities, ledgers_json FROM seal_snapshot WHERE id = 1',
-			)
-			.get()
-		if (row === undefined) {
-			throw new FoundryError(
-				`Seal vault "${this.#dbPath}" has not been built; run foundry seal first.`,
-				{ code: 'SEAL' },
-			)
-		}
-		const ledgersParsed = parseJSON(readSQLiteString(row, 'ledgers_json'))
-		if (!isRecord(ledgersParsed)) {
-			throw new FoundryError('Seal vault snapshot contains corrupt ledgers metadata.', {
-				code: 'SEAL',
-			})
-		}
-		const ledgersOut: Record<string, string | undefined> = {}
-		for (const [k, v] of Object.entries(ledgersParsed)) {
-			if (isString(v)) {
-				ledgersOut[k] = v
-			} else if (v === null) {
-				ledgersOut[k] = undefined
-			} else {
-				throw new FoundryError(`Invalid ledger snapshot value for "${k}".`, { code: 'SEAL' })
-			}
-		}
-		const digest = readSQLiteString(row, 'digest')
-		this.#state.digest = digest
-		return Object.freeze({
-			digest,
-			created: readSQLiteString(row, 'created'),
-			files: readSQLiteNumber(row, 'files'),
-			records: readSQLiteNumber(row, 'records'),
-			shingles: readSQLiteNumber(row, 'shingles'),
-			entities: readSQLiteNumber(row, 'entities'),
-			ledgers: Object.freeze(ledgersOut),
-		})
+		const cache = this.#ensureCache()
+		this.#state.digest = cache.snapshot.digest
+		return cache.snapshot
 	}
 
 	/** Refuses forbidden paths and regular files whose SHA-256 digest matches the sealed vault. */
 	guard(targetPath: string): void {
+		const cache = this.#ensureCache()
 		const resolved = resolve(targetPath)
 		const base = basename(resolved)
 		const normalized = resolved.replaceAll('\\', '/')
@@ -376,12 +337,8 @@ export class SealGuard implements SealGuardInterface {
 		if (existsSync(resolved)) {
 			const stats = statSync(resolved)
 			if (!stats.isFile()) return
-			const db = this.#ensureReadDb()
 			const digest = computeFileDigestSync(resolved)
-			const hit = db
-				.prepare('SELECT 1 AS hit FROM sealed_file_digests WHERE sha256 = ?')
-				.get([digest])
-			if (hit !== undefined) {
+			if (cache.fileDigests.has(digest)) {
 				throw new FoundryError(
 					`Refused sealed file "${targetPath}" whose SHA-256 digest matches the local seal vault.`,
 					{ code: 'SEAL', context: { path: targetPath, digest, reason: 'file_digest' } },
@@ -404,19 +361,15 @@ export class SealGuard implements SealGuardInterface {
 				})
 			}
 
-			const cursor = { offset: 0 }
-			while (cursor.offset <= words.length - cache.minWindow) {
-				const first = words[cursor.offset] ?? ''
-				const second = words[cursor.offset + 1] ?? ''
+			for (let offset = 0; offset <= words.length - cache.minWindow; offset += 1) {
+				const first = words[offset] ?? ''
+				const second = words[offset + 1] ?? ''
 				if (matchesSealBloomBit(cache.bloom, cache.bloomSeeds, first, second)) {
 					for (const width of this.#windows) {
-						if (cursor.offset + width > words.length) continue
+						if (offset + width > words.length) continue
 						const widthSet = cache.shingleHmacs.get(width)
 						if (widthSet === undefined || widthSet.size === 0) continue
-						const wHmac = computeKeyedHmac(
-							cache.key,
-							words.slice(cursor.offset, cursor.offset + width).join(' '),
-						)
+						const wHmac = computeKeyedHmac(cache.key, words.slice(offset, offset + width).join(' '))
 						if (widthSet.has(wHmac)) {
 							return Object.freeze({
 								clean: false,
@@ -426,7 +379,6 @@ export class SealGuard implements SealGuardInterface {
 						}
 					}
 				}
-				cursor.offset += 1
 			}
 		}
 
@@ -566,13 +518,15 @@ export class SealGuard implements SealGuardInterface {
 		readonly exactHmacs: ReadonlySet<string>
 		readonly shingleHmacs: ReadonlyMap<number, ReadonlySet<string>>
 		readonly entityHmacs: ReadonlySet<string>
+		readonly fileDigests: ReadonlySet<string>
+		readonly snapshot: SealSnapshot
 	} {
 		if (this.#state.cache !== undefined) return this.#state.cache
 		const db = this.#ensureReadDb()
 		const key = this.#ensureKey()
 		const snapRow = db
 			.prepare(
-				'SELECT digest, files, records, shingles, entities, ledgers_json, windows_json, bloom_bytes, normalizer_version, key_check_hmac, bloom_hmac, bloom FROM seal_snapshot WHERE id = 1',
+				'SELECT digest, created, files, records, shingles, entities, ledgers_json, windows_json, bloom_bytes, normalizer_version, key_check_hmac, bloom_hmac, bloom FROM seal_snapshot WHERE id = 1',
 			)
 			.get()
 		if (snapRow === undefined || readSQLiteNumber(snapRow, 'records') <= 0) {
@@ -632,6 +586,7 @@ export class SealGuard implements SealGuardInterface {
 			)
 		}
 
+		const createdAt = readSQLiteString(snapRow, 'created')
 		const expectedFiles = readSQLiteNumber(snapRow, 'files', -1)
 		const expectedRecords = readSQLiteNumber(snapRow, 'records', -1)
 		const expectedEntities = readSQLiteNumber(snapRow, 'entities', -1)
@@ -642,19 +597,24 @@ export class SealGuard implements SealGuardInterface {
 				code: 'SEAL',
 			})
 		}
+		const ledgersOut: Record<string, string | undefined> = {}
+		for (const [k, v] of Object.entries(ledgersParsed)) {
+			if (isString(v)) {
+				ledgersOut[k] = v
+			} else if (v === null) {
+				ledgersOut[k] = undefined
+			} else {
+				throw new FoundryError(`Invalid ledger snapshot value for "${k}".`, { code: 'SEAL' })
+			}
+		}
 
-		const loadedFileDigests: string[] = []
+		const loadedFileDigests = new Set<string>()
 		for (const row of db.prepare('SELECT sha256 FROM sealed_file_digests').iterate()) {
 			const sha = readSQLiteString(row, 'sha256')
 			if (sha.length !== 64) {
 				throw new FoundryError('Seal vault contains corrupt file digest entry.', { code: 'SEAL' })
 			}
-			loadedFileDigests.push(sha)
-		}
-		if (expectedFiles > 0 && loadedFileDigests.length === 0) {
-			throw new FoundryError('Seal vault file digest table is unexpectedly empty.', {
-				code: 'SEAL',
-			})
+			loadedFileDigests.add(sha)
 		}
 
 		const exactHmacs = new Set<string>()
@@ -668,7 +628,6 @@ export class SealGuard implements SealGuardInterface {
 
 		const shingleHmacs = new Map<number, Set<string>>()
 		for (const w of this.#windows) shingleHmacs.set(w, new Set())
-		const shingleCount = { total: 0 }
 		for (const row of db.prepare('SELECT window_size, hmac FROM sealed_shingle_hmacs').iterate()) {
 			const w = readSQLiteNumber(row, 'window_size', -1)
 			const h = readSQLiteString(row, 'hmac')
@@ -680,8 +639,8 @@ export class SealGuard implements SealGuardInterface {
 				)
 			}
 			target.add(h)
-			shingleCount.total += 1
 		}
+		const totalShingles = [...shingleHmacs.values()].reduce((acc, set) => acc + set.size, 0)
 
 		const entityHmacs = new Set<string>()
 		for (const row of db.prepare('SELECT hmac FROM sealed_entity_hmacs').iterate()) {
@@ -693,8 +652,9 @@ export class SealGuard implements SealGuardInterface {
 		}
 
 		if (
+			loadedFileDigests.size !== expectedFiles ||
 			exactHmacs.size !== expectedRecords ||
-			shingleCount.total !== shinglesCount ||
+			totalShingles !== shinglesCount ||
 			entityHmacs.size !== expectedEntities
 		) {
 			throw new FoundryError(
@@ -721,8 +681,8 @@ export class SealGuard implements SealGuardInterface {
 		for (const entHmac of [...entityHmacs].sort()) {
 			verifyHasher.update(`entity:${entHmac}\n`)
 		}
-		for (const [k, v] of Object.entries(ledgersParsed).sort(([a], [b]) => a.localeCompare(b))) {
-			verifyHasher.update(`ledger:${k}=${isString(v) ? v : ''}\n`)
+		for (const [k, v] of Object.entries(ledgersOut).sort(([a], [b]) => a.localeCompare(b))) {
+			verifyHasher.update(`ledger:${k}=${v ?? ''}\n`)
 		}
 		if (verifyHasher.digest('hex') !== storedDigest) {
 			throw new FoundryError('Seal vault full index digest verification failed.', {
@@ -730,6 +690,15 @@ export class SealGuard implements SealGuardInterface {
 			})
 		}
 
+		const snapshot: SealSnapshot = Object.freeze({
+			digest: storedDigest,
+			created: createdAt,
+			files: loadedFileDigests.size,
+			records: exactHmacs.size,
+			shingles: totalShingles,
+			entities: entityHmacs.size,
+			ledgers: Object.freeze(ledgersOut),
+		})
 		const minWindow = Math.min(...this.#windows)
 		const bloomSeeds = deriveSealBloomSeeds(key)
 		const cache = {
@@ -740,8 +709,11 @@ export class SealGuard implements SealGuardInterface {
 			exactHmacs,
 			shingleHmacs,
 			entityHmacs,
+			fileDigests: loadedFileDigests,
+			snapshot,
 		}
 		this.#state.cache = cache
+		this.#state.digest = storedDigest
 		return cache
 	}
 }

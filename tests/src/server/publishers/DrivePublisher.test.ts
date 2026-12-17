@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { FoundryError } from '@src/core'
+import { FoundryError, isFoundryError } from '@src/core'
 import {
 	CatalogStore,
 	computeFileDigestSync,
@@ -180,10 +180,41 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		const shardName = manifest.shards[0].path.split('/').pop() ?? 'sovereign-v1-00000.jsonl'
 		const shardBytes = readFileSync(join(releaseDir, manifest.shards[0].path)).length
 
+		const sumsPath = join(releaseDir, 'SHA256SUMS')
+		const origSums = readFileSync(sumsPath, 'utf8')
+
+		await expect(
+			new DrivePublisher({
+				client: createFakeDriveClient({
+					preseeded: {
+						'foundry/v1/sovereign/v1/shards': [{ id: 's1', name: shardName, bytes: shardBytes }],
+					},
+				}),
+			}).publish({ root: lakeRoot, release: 'v1', seal, resume: true }),
+		).rejects.toThrow(/remote SHA256SUMS ledger is missing/i)
+
+		const equalLenCorruptSums = origSums.replace(/^[0-9a-f]{64}/mu, 'f'.repeat(64))
+		expect(equalLenCorruptSums.length).toBe(origSums.length)
+		await expect(
+			new DrivePublisher({
+				client: createFakeDriveClient({
+					preseeded: {
+						'foundry/v1/sovereign/v1': [
+							{ id: 'sum-bad', name: 'SHA256SUMS', bytes: origSums.length },
+						],
+						'foundry/v1/sovereign/v1/shards': [{ id: 's1', name: shardName, bytes: shardBytes }],
+					},
+					preseededContent: { 'sum-bad': equalLenCorruptSums },
+				}),
+			}).publish({ root: lakeRoot, release: 'v1', seal, resume: true }),
+		).rejects.toThrow(/remote SHA256SUMS digests mismatch/i)
+
 		const resumeClient = createFakeDriveClient({
 			preseeded: {
+				'foundry/v1/sovereign/v1': [{ id: 'sum-ok', name: 'SHA256SUMS', bytes: origSums.length }],
 				'foundry/v1/sovereign/v1/shards': [{ id: 's1', name: shardName, bytes: shardBytes }],
 			},
+			preseededContent: { 'sum-ok': origSums },
 		})
 		const resumePublisher = new DrivePublisher({ client: resumeClient })
 		const resumed = await resumePublisher.publish({
@@ -194,6 +225,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		})
 		expect(resumed.matched).toBe(true)
 		expect(resumeClient.uploads.some((u) => u.name === shardName)).toBe(false)
+		expect(resumeClient.uploads.some((u) => u.name === 'SHA256SUMS')).toBe(false)
 		expect(resumeClient.uploads.at(-1)?.name).toBe('manifest.json')
 
 		await expect(
@@ -214,8 +246,6 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			}),
 		).rejects.toThrow(/Resume aborted.*mismatches local/i)
 
-		const sumsPath = join(releaseDir, 'SHA256SUMS')
-		const origSums = readFileSync(sumsPath, 'utf8')
 		writeFileSync(
 			sumsPath,
 			origSums
@@ -224,14 +254,15 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 				.join('\n') + '\n',
 			'utf8',
 		)
-		await expect(
-			new DrivePublisher({ client: createFakeDriveClient() }).publish({
+		const missingAttrErr = await new DrivePublisher({ client: createFakeDriveClient() })
+			.publish({
 				root: lakeRoot,
 				release: 'v1',
 				seal,
 				dry: true,
-			}),
-		).rejects.toThrow(/SHA256SUMS attribution\.csv digest mismatch/i)
+			})
+			.catch((err: unknown) => err)
+		expect(isFoundryError(missingAttrErr) && missingAttrErr.context?.['gate']).toBe('digest')
 		writeFileSync(sumsPath, origSums, 'utf8')
 
 		const attrPath = join(releaseDir, 'attribution.csv')
@@ -247,13 +278,77 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			throw new Error('Expected attribution.csv digest in SHA256SUMS')
 		}
 		writeFileSync(sumsPath, origSums.replace(oldAttrDigest, newAttrDigest), 'utf8')
-		await expect(
-			new DrivePublisher({ client: createFakeDriveClient() }).publish({
+		const attrLeakErr = await new DrivePublisher({ client: createFakeDriveClient() })
+			.publish({
 				root: lakeRoot,
 				release: 'v1',
 				seal,
 				dry: true,
-			}),
-		).rejects.toThrow(/Sealed exclusion matched inside file.*attribution\.csv/i)
+			})
+			.catch((err: unknown) => err)
+		expect(isFoundryError(attrLeakErr) && attrLeakErr.context?.['gate']).toBe('provenance')
+
+		const failingDrivePublisher = new DrivePublisher({
+			client: {
+				async mkdir() {
+					throw new Error('remote mkdir socket reset')
+				},
+				async upload() {
+					throw new Error('upload unreachable')
+				},
+				async list() {
+					return []
+				},
+				async read() {
+					return ''
+				},
+			},
+		})
+		const tmpFresh = createServerScratchDir('foundry-pub-gates-')
+		disposers.push(() => tmpFresh.dispose())
+		const ledgerPath = join(tmpFresh.path, 'looks.json')
+		writeFileSync(ledgerPath, '[]', 'utf8')
+		const freshSeal = new SealGuard({ database: join(tmpFresh.path, 'seal.sqlite') })
+		disposers.push(() => freshSeal.close())
+		freshSeal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
+		await pipeline.ingest({
+			release: 'v-gate',
+			root: join(tmpFresh.path, 'lake'),
+			inputs: [buildRawLakeInputFixture({ key: 'g-1' })],
+			seal: freshSeal,
+			compress: false,
+		})
+		const driveErr = await failingDrivePublisher
+			.publish({ root: join(tmpFresh.path, 'lake'), release: 'v-gate', seal: freshSeal })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(driveErr) && driveErr.context?.['gate']).toBe('publish')
+
+		const driftedUploads: string[] = []
+		const baseDelegate = createFakeDriveClient()
+		const driftPublisher = new DrivePublisher({
+			client: {
+				mkdir: (p) => baseDelegate.mkdir(p),
+				list: (id) => baseDelegate.list(id),
+				read: (id) => baseDelegate.read(id),
+				async upload(localPath, folderId, name) {
+					driftedUploads.push(name)
+					if (name === 'attribution.csv') {
+						writeFileSync(ledgerPath, JSON.stringify([{ suite: 'drift' }]), 'utf8')
+					}
+					return baseDelegate.upload(localPath, folderId, name)
+				},
+			},
+		})
+		const driftErr = await driftPublisher
+			.publish({
+				root: join(tmpFresh.path, 'lake'),
+				release: 'v-gate',
+				seal: freshSeal,
+				ledgers: [ledgerPath],
+			})
+			.catch((err: unknown) => err)
+		expect(isFoundryError(driftErr) && driftErr.code).toBe('LOOK')
+		expect(isFoundryError(driftErr) && driftErr.context?.['gate']).toBe('seal')
+		expect(driftedUploads).not.toContain('manifest.json')
 	})
 })

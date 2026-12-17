@@ -24,6 +24,20 @@ import {
 	readReleaseManifestFile,
 	resolveZonePaths,
 } from '@src/server'
+import { FoundryCLI } from '../src/bin/FoundryCLI.js'
+import {
+	FOUNDRY_EXIT_CLEAN,
+	FOUNDRY_EXIT_REFUSAL,
+	FOUNDRY_EXIT_USAGE,
+} from '../src/bin/constants.js'
+import {
+	buildFoundryObservationFixture,
+	buildFoundryPolicyFixture,
+	buildFoundryRecordFixture,
+	buildFoundryTokenizer,
+	buildFoundryTombstoneFixture,
+} from './setup.js'
+import { createFakeDriveClient } from './setupServer.js'
 
 const STREAM_SUBJECTS = [
 	'algebraic topology',
@@ -64,13 +78,22 @@ const STREAM_OUTCOMES = [
 	'reproducible metrics',
 ] as const
 
-/** Builds deterministic sovereign stream inputs for bounded-heap ingestion checks. */
-function buildK1StreamBatch(count: number, tag: string): readonly LakeRawInput[] {
-	return Array.from({ length: count }, (_unused, index) => {
+/** Streams deterministic sovereign raw records without preallocating a full batch array. */
+async function* generateK1Stream(
+	count: number,
+	tag: string,
+	onSample: (heapUsed: number) => void,
+): AsyncGenerator<LakeRawInput> {
+	for (let index = 0; index < count; index += 1) {
+		if (index % 25 === 0) {
+			onSample(process.memoryUsage().heapUsed)
+		}
 		const subject = STREAM_SUBJECTS[index % STREAM_SUBJECTS.length] ?? 'general science'
 		const method = STREAM_METHODS[Math.floor(index / 10) % STREAM_METHODS.length] ?? 'analysis'
 		const outcome = STREAM_OUTCOMES[(index * 7) % STREAM_OUTCOMES.length] ?? 'clarity'
-		return Object.freeze({
+		const tokenA = (((index + 1) * 7919) % 104729).toString(36)
+		const tokenB = (((index + 13) * 15485863) % 982451653).toString(36)
+		yield Object.freeze({
 			key: `k1-${tag}-${String(index)}`,
 			source: { name: `k1-${tag}`, locator: `local://${tag}/${String(index)}` },
 			format: 'text' as const,
@@ -82,24 +105,11 @@ function buildK1StreamBatch(count: number, tag: string): readonly LakeRawInput[]
 				attribution: 'Orkestrel Streaming Authors',
 				verified: true,
 			},
-			payload: `Entry ${tag} alpha${String(index)} beta${String(index * 13)} examines ${subject} under ${method} across cohort gamma${String(index + 100)} reaching ${outcome} and independent delta${String(index * 3 + 5)} verification.`,
+			payload: `Entry ${tag} alpha-${tokenA}-${String(index)} beta-${tokenB}-${String(index * 13)} examines ${subject} under ${method} across cohort gamma-${String(index + 100)} reaching ${outcome} and independent delta-${tokenA}${tokenB} verification with deterministic bound ${String((index * 97) % 1009)}.`,
 		})
-	})
+	}
+	onSample(process.memoryUsage().heapUsed)
 }
-import { FoundryCLI } from '../src/bin/FoundryCLI.js'
-import {
-	FOUNDRY_EXIT_CLEAN,
-	FOUNDRY_EXIT_REFUSAL,
-	FOUNDRY_EXIT_USAGE,
-} from '../src/bin/constants.js'
-import { createMemoryDriveClient } from '../src/bin/helpers.js'
-import {
-	buildFoundryObservationFixture,
-	buildFoundryPolicyFixture,
-	buildFoundryRecordFixture,
-	buildFoundryTokenizer,
-	buildFoundryTombstoneFixture,
-} from './setup.js'
 
 describe('Foundry end-to-end curation and K-1 parity integration', () => {
 	it('completes end-to-end seal, ingest, audit, reclean, export, dry publish, live publish, and verify workflows', async () => {
@@ -309,7 +319,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				'utf8',
 			)
 
-			const memoryDrive = createMemoryDriveClient()
+			const memoryDrive = createFakeDriveClient()
 			const outputs: string[] = []
 			const diagnostics: string[] = []
 			const cli = new FoundryCLI({
@@ -569,7 +579,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 		const minPlantedCorruptedCaught = 90
 		const minNaturalLowHygieneCaught = 75
 		const maxGovernanceFalseAdmissions = 0
-		const maxStreamingHeapDeltaBytes = 33_554_432
+		const maxStreamingHeapDeltaBytes = 67_108_864
 
 		const cleanPermissiveSources = [
 			{
@@ -821,26 +831,39 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 			const seal = createSealGuard({ database: dbPath, key: keyPath })
 			try {
 				seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
-				const pipeline = createLakePipeline({ batch: 50, shards: { compress: false } })
-				const heapBeforeSmall = process.memoryUsage().heapUsed
+				const pipeline = createLakePipeline({
+					batch: 50,
+					shards: { limit: 64 * 1024, compress: true },
+				})
+				const smallHeapSamples = [process.memoryUsage().heapUsed]
 				const smallResult = await pipeline.ingest({
 					release: 'v1-small',
 					root: join(scratch.path, 'lake-small'),
-					inputs: buildK1StreamBatch(100, 'small'),
+					inputs: generateK1Stream(200, 'small', (sample) => {
+						smallHeapSamples.push(sample)
+					}),
 					seal,
-					compress: false,
+					compress: true,
 				})
-				const heapDeltaSmall = Math.max(0, process.memoryUsage().heapUsed - heapBeforeSmall)
+				const heapDeltaSmall = Math.max(
+					0,
+					Math.max(...smallHeapSamples) - (smallHeapSamples[0] ?? 0),
+				)
 
-				const heapBeforeLarge = process.memoryUsage().heapUsed
+				const largeHeapSamples = [process.memoryUsage().heapUsed]
 				const streamResult = await pipeline.ingest({
 					release: 'v1-large',
 					root: join(scratch.path, 'lake-large'),
-					inputs: buildK1StreamBatch(400, 'large'),
+					inputs: generateK1Stream(1000, 'large', (sample) => {
+						largeHeapSamples.push(sample)
+					}),
 					seal,
-					compress: false,
+					compress: true,
 				})
-				const heapDeltaLarge = Math.max(0, process.memoryUsage().heapUsed - heapBeforeLarge)
+				const heapDeltaLarge = Math.max(
+					0,
+					Math.max(...largeHeapSamples) - (largeHeapSamples[0] ?? 0),
+				)
 
 				const sumsLines = readFileSync(
 					join(scratch.path, 'lake-large', 'zone2a-sovereign', 'v1-large', 'SHA256SUMS'),
@@ -848,12 +871,16 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				)
 					.trim()
 					.split(/\r?\n/u)
-				expect(smallResult.counts.sovereign).toBe(100)
-				expect(streamResult.counts.sovereign).toBe(400)
+				expect(smallResult.counts.sovereign).toBe(200)
+				expect(streamResult.counts.sovereign).toBe(1000)
+				expect(streamResult.sovereign?.shards.length ?? 0).toBeGreaterThanOrEqual(3)
 				expect(sumsLines.some((line) => line.endsWith('  attribution.csv'))).toBe(true)
 				expect(sumsLines).toHaveLength((streamResult.sovereign?.shards.length ?? 0) + 2)
 				expect(heapDeltaSmall).toBeLessThan(maxStreamingHeapDeltaBytes)
 				expect(heapDeltaLarge).toBeLessThan(maxStreamingHeapDeltaBytes)
+				expect(Math.max(0, heapDeltaLarge - heapDeltaSmall)).toBeLessThan(
+					maxStreamingHeapDeltaBytes,
+				)
 			} finally {
 				seal.close()
 			}

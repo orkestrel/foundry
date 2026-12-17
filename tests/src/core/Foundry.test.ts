@@ -53,6 +53,11 @@ describe('Foundry', () => {
 
 		const child = await buildFoundryRecordFixture('Valid child.', { parent: rec.id })
 		expect(await foundry.add(child)).toBe(true)
+
+		const second = await buildFoundryRecordFixture('Independent peer record.')
+		await foundry.add(second)
+		const orderedIds = foundry.records().map((entry) => entry.id)
+		expect(orderedIds).toStrictEqual([...orderedIds].sort((a, b) => a.localeCompare(b)))
 	})
 
 	it('scores, admits, revokes, assembles chunks, and resets state including cached policy digest on clear', async () => {

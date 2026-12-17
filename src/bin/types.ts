@@ -1,5 +1,5 @@
-import type { FoundryZone, LakeRecleanDiff, LakeReleaseManifest } from '@src/core'
-import type { DriveClientInterface, SealSnapshot } from '@src/server'
+import type { FoundryZone, LakeReleaseManifest } from '@src/core'
+import type { DriveClientInterface, DriveRemoteEntry, SealSnapshot } from '@src/server'
 
 /** Names the closed `foundry` subcommand vocabulary. */
 export type FoundryCLIVerb =
@@ -50,6 +50,27 @@ export interface FoundryVerifierInterface {
 	execute(input?: FoundryVerifierInput): Promise<FoundryVerifierResult>
 }
 
+/** Summarizes one mirrored artifact upload recorded by `createLocalDriveClient`. */
+export interface LocalDriveUpload {
+	readonly folder: string
+	readonly name: string
+	readonly bytes: number
+}
+
+/** Exposes a local filesystem-backed `DriveClientInterface` recording folders and upload order. */
+export interface LocalDriveClientInterface extends DriveClientInterface {
+	readonly uploads: readonly LocalDriveUpload[]
+	readonly folders: ReadonlyMap<string, string>
+	/** Creates or resolves a folder directory relative to the local mirror root. */
+	mkdir(path: string): Promise<string>
+	/** Copies one local artifact into the mirrored folder and records upload order. */
+	upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry>
+	/** Lists files stored inside one mirrored folder sorted by filename. */
+	list(folderId: string): Promise<readonly DriveRemoteEntry[]>
+	/** Reads UTF-8 text content of one mirrored artifact by relative identifier. */
+	read(fileId: string): Promise<string>
+}
+
 /** Summarizes CLI audit metrics for a data root or release directory. */
 export interface FoundryAuditResult {
 	readonly release: string
@@ -61,6 +82,5 @@ export interface FoundryAuditResult {
 		readonly seal: boolean
 	}
 	readonly snapshot?: SealSnapshot
-	readonly reclean?: LakeRecleanDiff
 	readonly manifest?: LakeReleaseManifest
 }

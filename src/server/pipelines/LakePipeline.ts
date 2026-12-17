@@ -17,8 +17,10 @@ import type {
 	SourceAccumulatorInterface,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isBoolean,
+	isSafeInteger,
 	isString,
 	optionalOption,
 	optionFaultToError,
@@ -46,6 +48,7 @@ import {
 	FOUNDRY_PII_VERSION,
 	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FoundryError,
+	isFoundryDateString,
 	isFoundryError,
 	normalizeCanonicalText,
 	scrubFoundryPII,
@@ -54,21 +57,24 @@ import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH, DEFAULT_CHANNEL_HIGH_WATER } from '../constants.js'
 import {
+	createAsyncRowChannel,
+	createSourceAccumulator,
+	createStreamingDedupIndex,
+} from '../factories.js'
+import {
 	assembleChunkRecords,
 	attachSpoolEntryLocation,
 	buildFoundryIntake,
 	buildLakeFeedRow,
 	buildQuarantineRecord,
 	computeFileDigestSync,
-	createAsyncRowChannel,
-	createSourceAccumulator,
-	createStreamingDedupIndex,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
 	extractRawInputContent,
 	iterateExpandedRawInputs,
 	iterateLocationBatches,
 	iterateSpoolBatches,
+	matchesZoneReleaseShardName,
 	resolveZonePaths,
 	writeJsonLineSync,
 	writeReleaseArtifacts,
@@ -135,16 +141,27 @@ export class LakePipeline implements LakePipelineInterface {
 				code: 'ARGUMENT',
 			})
 		}
+		if (input.version !== undefined && (!isSafeInteger(input.version) || input.version < 1)) {
+			throw new FoundryError(
+				'LakePipeline.ingest version option must be a positive safe integer.',
+				{
+					code: 'ARGUMENT',
+				},
+			)
+		}
+		const releaseVersion = input.version ?? 1
 
 		const paths = resolveZonePaths(input.root, input.release)
 		if (
 			existsSync(paths.sovereignDir) ||
 			(existsSync(paths.adapterShardsDir) &&
 				readdirSync(paths.adapterShardsDir).some((n) =>
-					n.startsWith(`adapter-${input.release}-`),
+					matchesZoneReleaseShardName(n, 'adapter', input.release),
 				)) ||
 			(existsSync(paths.stressShardsDir) &&
-				readdirSync(paths.stressShardsDir).some((n) => n.startsWith(`stress-${input.release}-`)))
+				readdirSync(paths.stressShardsDir).some((n) =>
+					matchesZoneReleaseShardName(n, 'stress', input.release),
+				))
 		) {
 			throw new FoundryError(
 				`Release "${input.release}" already exists under "${input.root}"; immutable releases cannot be overwritten.`,
@@ -179,9 +196,9 @@ export class LakePipeline implements LakePipelineInterface {
 		const adpLocPath = resolve(tmpDir, 'adapter-loc.ndjson')
 		const strLocPath = resolve(tmpDir, 'stress-loc.ndjson')
 
-		const sovChannel = createAsyncRowChannel<LakeShardRow>(DEFAULT_CHANNEL_HIGH_WATER)
-		const adpChannel = createAsyncRowChannel<LakeShardRow>(DEFAULT_CHANNEL_HIGH_WATER)
-		const strChannel = createAsyncRowChannel<LakeShardRow>(DEFAULT_CHANNEL_HIGH_WATER)
+		const sovChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
+		const adpChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
+		const strChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
 
 		const spoolFds = {
 			sov: { fd: openSync(sovSpoolPath, 'w'), closed: false },
@@ -316,10 +333,12 @@ export class LakePipeline implements LakePipelineInterface {
 						if (cached === undefined) {
 							try {
 								input.seal.guard(guardTarget)
+								if (locatorGuardCache.size >= 10_000) locatorGuardCache.clear()
 								locatorGuardCache.set(raw.source.locator, true)
 							} catch (error) {
 								if (isFoundryError(error) && error.code === 'SEAL') {
 									allowed.ok = false
+									if (locatorGuardCache.size >= 10_000) locatorGuardCache.clear()
 									locatorGuardCache.set(raw.source.locator, false)
 								} else {
 									throw error
@@ -416,6 +435,24 @@ export class LakePipeline implements LakePipelineInterface {
 								...raw,
 								licence: Object.freeze({ ...raw.licence, evidence: normalizedEvidence }),
 							})
+
+				if (raw.source.date !== undefined && !isFoundryDateString(raw.source.date)) {
+					this.#recordQuarantine(
+						buildQuarantineRecord(
+							raw,
+							'source',
+							'invalid_source_date',
+							nowIso,
+							raw.source.date,
+							extracted.format,
+						),
+						quarantineBuffer,
+						stressCatalog,
+						counters,
+						stateFlags,
+					)
+					continue
+				}
 
 				const sourceDigest = await computeCanonicalDigest({
 					locator: normalizedRaw.source.locator,
@@ -556,11 +593,33 @@ export class LakePipeline implements LakePipelineInterface {
 						nowIso,
 					})
 
+					const provenanceCheck = attempt(() => {
+						checkRowProvenance(buildLakeFeedRow(assembled.shardRow).provenance)
+					})
+					if (!provenanceCheck.success) {
+						this.#recordQuarantine(
+							buildQuarantineRecord(
+								raw,
+								'provenance',
+								'provenance_refused',
+								nowIso,
+								provenanceCheck.error instanceof Error
+									? provenanceCheck.error.message
+									: String(provenanceCheck.error),
+								extracted.format,
+							),
+							quarantineBuffer,
+							stressCatalog,
+							counters,
+							stateFlags,
+						)
+						continue
+					}
+
 					if (!dedupIndex.claim(assembled.document.id)) {
 						counters.duplicate += 1
 						continue
 					}
-					checkRowProvenance(buildLakeFeedRow(assembled.shardRow).provenance)
 
 					const tokenEntry: LakeTokenCount | undefined =
 						input.tokenizer === undefined
@@ -602,14 +661,7 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 			}
 
-			for (const handle of [
-				spoolFds.sov,
-				spoolFds.adp,
-				spoolFds.str,
-				spoolFds.sovLoc,
-				spoolFds.adpLoc,
-				spoolFds.strLoc,
-			]) {
+			for (const handle of [spoolFds.sov, spoolFds.adp, spoolFds.str]) {
 				if (!handle.closed) {
 					closeSync(handle.fd)
 					handle.closed = true
@@ -626,6 +678,13 @@ export class LakePipeline implements LakePipelineInterface {
 				adpShardPromise,
 				strShardPromise,
 			])
+
+			for (const handle of [spoolFds.sovLoc, spoolFds.adpLoc, spoolFds.strLoc]) {
+				if (!handle.closed) {
+					closeSync(handle.fd)
+					handle.closed = true
+				}
+			}
 
 			const versionUpdate = {
 				seal: sealDigest,
@@ -663,7 +722,7 @@ export class LakePipeline implements LakePipelineInterface {
 				const compressedBytes = sovShardsRes.shards.reduce((acc, s) => acc + s.bytes.compressed, 0)
 				const catalogDigest: Digest = computeFileDigestSync(sovereignStageCatalogPath)
 				const manifest: LakeReleaseManifest = Object.freeze({
-					version: 1,
+					version: releaseVersion,
 					release: input.release,
 					zone: 'sovereign',
 					eligible: true,
@@ -688,18 +747,10 @@ export class LakePipeline implements LakePipelineInterface {
 					attribution: 'attribution.csv',
 				})
 				writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
-				input.seal.ledgers(input.ledgers, beforeLedgers)
-				mkdirSync(dirname(paths.sovereignDir), { recursive: true })
-				renameSync(sovereignStageDir, paths.sovereignDir)
 				manifestResult.value = manifest
 			}
 
 			if (counters.adapter > 0) {
-				mkdirSync(paths.adapterShardsDir, { recursive: true })
-				for (const shard of adpShardsRes.shards) {
-					const name = basename(shard.path)
-					renameSync(resolve(adapterStageShardsDir, name), resolve(paths.adapterShardsDir, name))
-				}
 				const adpCatalog = new CatalogStore({
 					zone: 'adapter',
 					path: paths.adapterCatalogPath,
@@ -718,16 +769,14 @@ export class LakePipeline implements LakePipelineInterface {
 				} finally {
 					adpCatalog.close()
 				}
+				mkdirSync(paths.adapterShardsDir, { recursive: true })
+				for (const shard of adpShardsRes.shards) {
+					const name = basename(shard.path)
+					renameSync(resolve(adapterStageShardsDir, name), resolve(paths.adapterShardsDir, name))
+				}
 			}
 
 			if (counters.stress > 0 || quarantineBuffer.length > 0 || counters.quarantinesWritten > 0) {
-				if (counters.stress > 0) {
-					mkdirSync(paths.stressShardsDir, { recursive: true })
-					for (const shard of strShardsRes.shards) {
-						const name = basename(shard.path)
-						renameSync(resolve(stressStageShardsDir, name), resolve(paths.stressShardsDir, name))
-					}
-				}
 				try {
 					if (!stateFlags.stressOpen) {
 						stressCatalog.open()
@@ -755,9 +804,20 @@ export class LakePipeline implements LakePipelineInterface {
 						stateFlags.stressOpen = false
 					}
 				}
+				if (counters.stress > 0) {
+					mkdirSync(paths.stressShardsDir, { recursive: true })
+					for (const shard of strShardsRes.shards) {
+						const name = basename(shard.path)
+						renameSync(resolve(stressStageShardsDir, name), resolve(paths.stressShardsDir, name))
+					}
+				}
 			}
 
 			input.seal.ledgers(input.ledgers, beforeLedgers)
+			if (manifestResult.value !== undefined) {
+				mkdirSync(dirname(paths.sovereignDir), { recursive: true })
+				renameSync(sovereignStageDir, paths.sovereignDir)
+			}
 			return Object.freeze({
 				release: input.release,
 				...(manifestResult.value === undefined ? {} : { sovereign: manifestResult.value }),

@@ -42,9 +42,37 @@ describe('CLI parsers', () => {
 		expect(() => parseLakeRawInputRecord({ ...VALID_BASE, language: '' }, 'in.jsonl', 3)).toThrow(
 			/Invalid empty language/u,
 		)
-		expect(() => parseLakeRawInputLine('{bad', 'bad.jsonl', 1)).toThrow(/Expected JSON object/u)
+		expect(() => parseLakeRawInputLine('{bad', 'bad.jsonl', 1)).toThrow(/Invalid JSON line/u)
+		expect(() => parseLakeRawInputLine('null', 'bad.jsonl', 1)).toThrow(/Expected JSON object/u)
 		expect(() => parseLakeRawInputLine('{"key":"x"}', 'bad.jsonl', 2)).toThrow(
 			/Malformed LakeRawInput fields/u,
 		)
+		expect(() =>
+			parseLakeRawInputRecord(
+				{ ...VALID_BASE, source: { ...VALID_BASE.source, date: '2023' } },
+				'in.jsonl',
+				4,
+			),
+		).toThrow(/Invalid source\.date/u)
+		expect(() =>
+			parseLakeRawInputRecord(
+				{ ...VALID_BASE, source: { ...VALID_BASE.source, publisher: 123 } },
+				'in.jsonl',
+				5,
+			),
+		).toThrow(/Invalid source\.publisher/u)
+		expect(() => parseLakeRawInputRecord({ ...VALID_BASE, subdomain: 99 }, 'in.jsonl', 6)).toThrow(
+			/Invalid subdomain/u,
+		)
+		expect(() =>
+			parseLakeRawInputRecord({ ...VALID_BASE, generator: false }, 'in.jsonl', 7),
+		).toThrow(/Invalid generator/u)
+		expect(() =>
+			parseLakeRawInputRecord(
+				{ ...VALID_BASE, licence: { ...VALID_BASE.licence, attribution: 7 } },
+				'in.jsonl',
+				8,
+			),
+		).toThrow(/Invalid licence\.attribution/u)
 	})
 })

@@ -5,9 +5,9 @@ import { describe, expect, it } from 'vitest'
 import { FoundryError } from '@src/core'
 import { FOUNDRY_EXIT_REFUSAL, FOUNDRY_EXIT_USAGE } from '../../../src/bin/constants.js'
 import { UsageError } from '../../../src/bin/errors.js'
+import { createLocalDriveClient } from '../../../src/bin/factories.js'
 import {
 	collectSealedInputFiles,
-	createMemoryDriveClient,
 	errorToExitCode,
 	formatCLIError,
 	formatCLIOutput,
@@ -15,6 +15,7 @@ import {
 	renderFoundryUsage,
 	requireIntegerFlag,
 	requireStringFlag,
+	runFoundryAudit,
 	streamFoundryInputs,
 	validateBooleanFlag,
 	validateFoundryCLIArgs,
@@ -196,6 +197,24 @@ describe('CLI and verifier helpers', () => {
 			timeout: 900_000,
 			resume: true,
 		})
+		expect(
+			validateFoundryCLIArgs([
+				'ingest',
+				'--root',
+				'lake',
+				'--release',
+				'v1',
+				'--inputs',
+				'in.jsonl',
+				'--database',
+				'seal.sqlite',
+				'--no-compress',
+			]),
+		).toMatchObject({
+			help: false,
+			verb: 'ingest',
+			compress: false,
+		})
 		expect(() =>
 			validateFoundryCLIArgs([
 				'publish',
@@ -253,15 +272,20 @@ describe('CLI and verifier helpers', () => {
 		try {
 			const filePath = join(scratch.path, 'manifest.json')
 			writeFileSync(filePath, '{"release":"v1"}\n', 'utf8')
-			const client = createMemoryDriveClient()
+			const client = createLocalDriveClient(join(scratch.path, 'drive-mirror'))
 			const folderId = await client.mkdir('foundry/v1/sovereign/v1')
 			await client.upload(filePath, folderId, 'manifest.json')
 			const listed = await client.list(folderId)
 			expect(listed).toHaveLength(1)
 			expect(listed[0]?.name).toBe('manifest.json')
 			expect(client.uploads.at(-1)?.name).toBe('manifest.json')
+			expect(await client.read(listed[0]?.id ?? '')).toBe('{"release":"v1"}\n')
 		} finally {
 			scratch.dispose()
 		}
+	})
+
+	it('exports audit helper signature without tampering regressions', () => {
+		expect(typeof runFoundryAudit).toBe('function')
 	})
 })

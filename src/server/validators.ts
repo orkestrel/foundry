@@ -147,17 +147,28 @@ export function isLakeLicenceProof(value: unknown): value is LakeLicenceProof {
 
 /** Checks whether an unknown value satisfies the exclusion guard interface contract. */
 export function isSealGuardInterface(value: unknown): value is SealGuardInterface {
-	return holds(
-		() =>
-			isObject(value) &&
-			isFoundryDigestString(Reflect.get(value, 'digest')) &&
+	return holds(() => {
+		if (!isObject(value) || !('digest' in value)) return false
+		const proto: unknown = Object.getPrototypeOf(value)
+		const ownDesc = Object.getOwnPropertyDescriptor(value, 'digest')
+		const protoDesc = isObject(proto) ? Object.getOwnPropertyDescriptor(proto, 'digest') : undefined
+		const desc = ownDesc ?? protoDesc
+		const hasValidDigest =
+			desc !== undefined
+				? 'value' in desc
+					? isFoundryDigestString(desc.value)
+					: typeof desc.get === 'function'
+				: true
+		return (
+			hasValidDigest &&
 			isFunction(Reflect.get(value, 'build')) &&
 			isFunction(Reflect.get(value, 'snapshot')) &&
 			isFunction(Reflect.get(value, 'guard')) &&
 			isFunction(Reflect.get(value, 'scan')) &&
 			isFunction(Reflect.get(value, 'ledgers')) &&
-			isFunction(Reflect.get(value, 'close')),
-	)
+			isFunction(Reflect.get(value, 'close'))
+		)
+	})
 }
 
 /** Checks whether an unknown value satisfies the remote Drive transport interface contract. */
@@ -167,6 +178,7 @@ export function isDriveClientInterface(value: unknown): value is DriveClientInte
 			isObject(value) &&
 			isFunction(Reflect.get(value, 'mkdir')) &&
 			isFunction(Reflect.get(value, 'upload')) &&
-			isFunction(Reflect.get(value, 'list')),
+			isFunction(Reflect.get(value, 'list')) &&
+			isFunction(Reflect.get(value, 'read')),
 	)
 }

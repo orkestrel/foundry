@@ -865,5 +865,39 @@ describe('SealGuard exclusion vault and leak screening', () => {
 			/Refused symlinked seal HMAC key path/i,
 		)
 		expect(() => directWarmed.digest).toThrow(/Refused symlinked seal HMAC key path/i)
+
+		// Immediate post-build() key-ancestor replacement on the building instance fails closed before any warm read
+		const immKeyParent = join(tmp.path, 'imm-key-parent')
+		mkdirSync(immKeyParent, { recursive: true })
+		const immBuilder = new SealGuard({
+			database: join(tmp.path, 'imm.sqlite'),
+			key: join(immKeyParent, 'imm.key'),
+			windows: [8],
+		})
+		disposers.push(() => immBuilder.close())
+		immBuilder.build({ sealed: [sealedTextFile], ledgers: [] })
+		rmSync(immKeyParent, { recursive: true, force: true })
+		symlinkSync(swapTarget, immKeyParent, SYMLINK_DIR_TYPE)
+		expect(() => immBuilder.snapshot()).toThrow(/Refused symlinked seal HMAC key path/i)
+		expect(() => immBuilder.scan('Any benign financial sentence.')).toThrow(
+			/Refused symlinked seal HMAC key path/i,
+		)
+		expect(() => immBuilder.guard(join(realInputDir, 'benign.txt'))).toThrow(
+			/Refused symlinked seal HMAC key path/i,
+		)
+		expect(() => immBuilder.digest).toThrow(/Refused symlinked seal HMAC key path/i)
+
+		// Passing a directory in input.sealed refuses with FoundryError SEAL rather than raw EISDIR
+		const dirAsSealed = join(tmp.path, 'dir-as-sealed')
+		mkdirSync(dirAsSealed, { recursive: true })
+		const dirGuard = new SealGuard({
+			database: join(tmp.path, 'dir-input.sqlite'),
+			key: join(tmp.path, 'dir-input.key'),
+			windows: [8],
+		})
+		disposers.push(() => dirGuard.close())
+		expect(() => dirGuard.build({ sealed: [dirAsSealed], ledgers: [] })).toThrow(
+			/Refused symlinked or non-file sealed input/i,
+		)
 	})
 })

@@ -153,5 +153,22 @@ describe('LocalDriveClient contained filesystem Drive mirror', () => {
 		await expect(
 			client.upload(`${safeFile}${String.fromCharCode(7)}`, validFolder, 'ok.txt'),
 		).rejects.toThrow(/Invalid local upload file path/i)
+
+		// Stage 3 R16 regressions: non-letter colons and control chars refused across folderId/fileId containment
+		for (const badId of [
+			'1:2',
+			':stream',
+			'foundry/0:alt',
+			`foundry/bad${String.fromCharCode(7)}`,
+			'foundry/bad\n',
+			`foundry/bad${String.fromCharCode(127)}`,
+		]) {
+			await expect(client.upload(safeFile, badId, 'ok.txt')).rejects.toThrow(
+				/Refused unsafe relative release path/i,
+			)
+			await expect(client.list(badId)).rejects.toThrow(/Refused unsafe relative release path/i)
+			await expect(client.read(badId)).rejects.toThrow(/Refused unsafe relative release path/i)
+			await expect(client.digest(badId)).rejects.toThrow(/Refused unsafe relative release path/i)
+		}
 	})
 })

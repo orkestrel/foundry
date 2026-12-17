@@ -48,9 +48,8 @@ export function isSafeReleaseName(value: unknown): value is string {
 
 /** Checks whether an unknown value is a traversal-free archive member path. */
 export function isSafeArchiveMember(value: unknown): value is string {
-	if (!isString(value) || value.length === 0 || value.includes('\0')) return false
-	if (value.startsWith('/') || value.startsWith('\\')) return false
-	if (/^[A-Za-z]:/u.test(value)) return false
+	if (!isString(value) || value.length === 0 || /\p{Cc}/u.test(value)) return false
+	if (value.startsWith('/') || value.startsWith('\\') || value.includes(':')) return false
 	return !value
 		.replaceAll('\\', '/')
 		.split('/')

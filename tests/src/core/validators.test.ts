@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+	FOUNDRY_CONTRACTS,
 	isFoundryAdmission,
 	isFoundryCause,
 	isFoundryChunk,
@@ -99,6 +100,30 @@ describe('foundry core validators', () => {
 		expect(isSafeRelativeManifestPath('shards//part.jsonl')).toBe(false)
 		expect(isSafeRelativeManifestPath('shards/')).toBe(false)
 		expect(isSafeRelativeManifestPath('shards\0part')).toBe(false)
+		expect(isSafeRelativeManifestPath('1:2')).toBe(false)
+		expect(isSafeRelativeManifestPath(':stream')).toBe(false)
+		expect(isSafeRelativeManifestPath('dir/0:alt')).toBe(false)
+		expect(isSafeRelativeManifestPath(`dir/${String.fromCharCode(0x85)}c1`)).toBe(false)
+		for (const unsafeRel of [
+			'1:2',
+			':stream',
+			'dir/0:alt',
+			'shards/bad\nline.jsonl',
+			`shards/bad${String.fromCharCode(0x7f)}.jsonl`,
+			`shards/bad${String.fromCharCode(0x85)}.jsonl`,
+		]) {
+			const shardCandidate = {
+				id: 'a'.repeat(64),
+				zone: 'sovereign',
+				path: unsafeRel,
+				rows: 1,
+				tokens: 1,
+				digest: { raw: 'b'.repeat(64) },
+				bytes: { raw: 1 },
+			}
+			expect(FOUNDRY_CONTRACTS.shard.is(shardCandidate)).toBe(false)
+			expect(isLakeShard(shardCandidate)).toBe(false)
+		}
 		expect(isSafeRelativeManifestPath('')).toBe(false)
 		expect(isSafeRelativeManifestPath(123)).toBe(false)
 	})

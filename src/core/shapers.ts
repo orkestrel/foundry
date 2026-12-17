@@ -27,7 +27,7 @@ export const foundryDateShape = dateShape()
 export const foundryManifestPathShape = stringShape({
 	min: 1,
 	pattern:
-		/^(?!.*[\0\\])(?!.*[A-Za-z]:)(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.\.?(?:\/|$))(?:[^/]+(?:\/[^/]+)*)$/,
+		/^(?!.*(?:^|\/)\.\.?(?:\/|$))[\u0020-\u002e\u0030-\u0039\u003b-\u005b\u005d-\u007e\u00a0-\uffff]+(?:\/[\u0020-\u002e\u0030-\u0039\u003b-\u005b\u005d-\u007e\u00a0-\uffff]+)*$/,
 })
 
 /** Validates a non-empty text field. */

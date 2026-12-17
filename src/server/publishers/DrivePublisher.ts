@@ -343,6 +343,24 @@ export class DrivePublisher implements DrivePublisherInterface {
 							{ code: 'SEAL', context: { gate: 'provenance' } },
 						)
 					}
+					const tombstoneCount = readSQLiteNumber(
+						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM tombstones').get(),
+						'cnt',
+					)
+					const sourceCount = readSQLiteNumber(
+						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM sources').get(),
+						'cnt',
+					)
+					const invalidSourceCount = readSQLiteNumber(
+						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM sources WHERE verified != 1').get(),
+						'cnt',
+					)
+					if (tombstoneCount !== 0 || sourceCount === 0 || invalidSourceCount !== 0) {
+						throw new FoundryError(
+							`Refusing sovereign release catalog failing tombstone (${String(tombstoneCount)}) or source verification (${String(sourceCount)} total, ${String(invalidSourceCount)} unverified) checks.`,
+							{ code: 'SEAL', context: { gate: 'provenance' } },
+						)
+					}
 					for (const tombRow of rawCheckDB.prepare('SELECT evidence FROM tombstones').iterate()) {
 						const evidence = readSQLiteString(tombRow, 'evidence')
 						const tombScan = input.seal.scan(evidence)
@@ -445,16 +463,11 @@ export class DrivePublisher implements DrivePublisherInterface {
 				})
 				const rowsBefore = publishSeen.rows
 				const canonicalShardHash = createHash('sha256')
-				const rowFrames: Array<{
-					readonly line: number
-					readonly endOffset: number
-					readonly bytes: number
-				}> = []
+				const frameState = { line: 0, offset: 0, bytes: 0 }
 				await this.#executeAsyncGate('digest', 'ARCHIVE', async () => {
 					for await (const row of this.#shards.read(shardPath)) {
-						const prevFrame = rowFrames[rowFrames.length - 1]
-						const rowLine = (prevFrame?.line ?? 0) + 1
-						const rowOffset = prevFrame?.endOffset ?? 0
+						const rowLine = frameState.line + 1
+						const rowOffset = frameState.offset
 						if (!publishSeen.claim(row.record, row.tokens)) {
 							throw new FoundryError(
 								`Duplicate shard record "${row.record}" encountered across shards.`,
@@ -593,15 +606,11 @@ export class DrivePublisher implements DrivePublisherInterface {
 							)
 						}
 						canonicalShardHash.update(canonicalLineBytes)
-						rowFrames.push(
-							Object.freeze({
-								line: rowLine,
-								endOffset: rowOffset + canonicalLineBytes.byteLength,
-								bytes: canonicalLineBytes.byteLength,
-							}),
-						)
+						frameState.line = rowLine
+						frameState.offset = rowOffset + canonicalLineBytes.byteLength
+						frameState.bytes += canonicalLineBytes.byteLength
 					}
-					const canonicalRawBytes = rowFrames.reduce((sum, frame) => sum + frame.bytes, 0)
+					const canonicalRawBytes = frameState.bytes
 					const actualRaw = await this.#digestShardRawStream(shardPath)
 					if (
 						canonicalRawBytes !== shard.bytes.raw ||
@@ -1194,12 +1203,12 @@ export class DrivePublisher implements DrivePublisherInterface {
 				: Promise.resolve({ success: true, value: undefined } as const)
 		const source = pass ?? rawStream
 		const hash = createHash('sha256')
-		const chunkSizes: number[] = []
+		const byteTotal = { bytes: 0 }
 		try {
 			for await (const chunk of source) {
 				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
 				hash.update(buf)
-				chunkSizes.push(buf.byteLength)
+				byteTotal.bytes += buf.byteLength
 			}
 			const pipeOutcome = await pipePromise
 			if (!pipeOutcome.success) {
@@ -1207,7 +1216,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			}
 			return Object.freeze({
 				digest: hash.digest('hex'),
-				bytes: chunkSizes.reduce((sum, size) => sum + size, 0),
+				bytes: byteTotal.bytes,
 			})
 		} finally {
 			abort?.abort()

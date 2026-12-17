@@ -737,9 +737,11 @@ export function computeKeyedBufferHMAC(key: Uint8Array, data: Uint8Array): strin
 /** Streams a local file in fixed 1 MiB chunks to compute its SHA-256 digest without 2 GiB caps. */
 export function computeFileDigestSync(filePath: string): string {
 	const hash = createHash('sha256')
-	const chunk = Buffer.allocUnsafe(DEFAULT_DIGEST_CHUNK_BYTES)
 	const fd = openSync(filePath, 'r')
 	try {
+		const fileSize = fstatSync(fd).size
+		const chunkSize = fileSize > 0 ? Math.min(DEFAULT_DIGEST_CHUNK_BYTES, fileSize) : 4096
+		const chunk = Buffer.allocUnsafe(chunkSize)
 		while (true) {
 			const bytesRead = readSync(fd, chunk, 0, chunk.length, null)
 			if (bytesRead === 0) break

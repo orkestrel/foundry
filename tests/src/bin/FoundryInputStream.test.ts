@@ -1,6 +1,6 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createFoundryInputStream } from '../../../src/bin/factories.js'
@@ -149,11 +149,24 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 			/malformed NDJSON/i,
 		)
 
-		// Stage 3 R14 regressions: .ndjson directory (EISDIR) wraps cleanly in FoundryError ARCHIVE
+		// Stage 3 R14/R16 regressions: .ndjson directory (EISDIR) and symlinked input paths wrap in FoundryError ARCHIVE
 		const dirAsNdjson = join(tmp.path, 'dir-as-input.ndjson')
 		mkdirSync(dirAsNdjson, { recursive: true })
 		await expect(collect(createFoundryInputStream(dirAsNdjson).iterate())).rejects.toThrow(
 			/not a regular file/i,
 		)
+
+		const realSymSrc = join(tmp.path, 'real-sym-src')
+		const linkSymSrc = join(tmp.path, 'link-sym-src')
+		mkdirSync(realSymSrc, { recursive: true })
+		writeFileSync(join(realSymSrc, 'ok.ndjson'), `${validLine}\n`, 'utf8')
+		writeSyntheticZip(join(realSymSrc, 'ok.zip'), [['part-01.jsonl', `${validLine}\n`]])
+		symlinkSync(realSymSrc, linkSymSrc, process.platform === 'win32' ? 'junction' : 'dir')
+		await expect(
+			collect(createFoundryInputStream(join(linkSymSrc, 'ok.ndjson')).iterate()),
+		).rejects.toThrow(/Refused symlinked path/i)
+		await expect(
+			collect(createFoundryInputStream(join(linkSymSrc, 'ok.zip')).iterate()),
+		).rejects.toThrow(/Refused symlinked/i)
 	})
 })

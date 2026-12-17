@@ -188,20 +188,25 @@ export class SealGuard implements SealGuardInterface {
 			!keyStatOutcome.success ||
 			keyStatOutcome.value.isSymbolicLink() ||
 			!keyStatOutcome.value.isFile() ||
-			(process.platform !== 'win32' && (keyStatOutcome.value.mode & 0o077) !== 0)
+			keyStatOutcome.value.size > 1_048_576 ||
+			(process.platform !== 'win32' && (keyStatOutcome.value.mode & 0o077) !== 0) ||
+			keyStatOutcome.value.mtimeMs !== this.#vaultState.keyMtimeMs ||
+			keyStatOutcome.value.size !== this.#vaultState.keySize ||
+			keyStatOutcome.value.ino !== this.#vaultState.keyIno ||
+			keyStatOutcome.value.mode !== this.#vaultState.keyMode
 		) {
 			this.close()
 			return
 		}
-		const keyDigestOutcome = attempt(() => computeFileDigestSync(this.#keyPath))
-		if (
-			!keyDigestOutcome.success ||
-			keyStatOutcome.value.mtimeMs !== this.#vaultState.keyMtimeMs ||
-			keyStatOutcome.value.size !== this.#vaultState.keySize ||
-			keyStatOutcome.value.ino !== this.#vaultState.keyIno ||
-			keyStatOutcome.value.mode !== this.#vaultState.keyMode ||
-			keyDigestOutcome.value !== this.#vaultState.keyDigest
-		) {
+		const keyDigestOutcome = attempt(() => {
+			const keyBuf = readFileSync(this.#keyPath)
+			try {
+				return createHash('sha256').update(keyBuf).digest('hex')
+			} finally {
+				keyBuf.fill(0)
+			}
+		})
+		if (!keyDigestOutcome.success || keyDigestOutcome.value !== this.#vaultState.keyDigest) {
 			this.close()
 		}
 	}
@@ -300,8 +305,15 @@ export class SealGuard implements SealGuardInterface {
 			const minWindow = Math.min(...this.#windows)
 			for (const filePath of sortedSealed) {
 				this.#assertVaultPathSafe(filePath, 'sealed input file')
-				if (!existsSync(filePath)) {
+				const fileStat = attempt(() => lstatSync(filePath))
+				if (!fileStat.success) {
 					throw new FoundryError(`Sealed file missing at "${filePath}".`, {
+						code: 'SEAL',
+						context: { path: filePath },
+					})
+				}
+				if (fileStat.value.isSymbolicLink() || !fileStat.value.isFile()) {
+					throw new FoundryError(`Refused symlinked or non-file sealed input "${filePath}".`, {
 						code: 'SEAL',
 						context: { path: filePath },
 					})
@@ -509,8 +521,6 @@ export class SealGuard implements SealGuardInterface {
 				])
 			})
 
-			this.#db = db
-			this.#digest = sealDigest
 			return Object.freeze({
 				digest: sealDigest,
 				created,
@@ -520,10 +530,9 @@ export class SealGuard implements SealGuardInterface {
 				entities: counts.entities,
 				ledgers: ledgerMap,
 			})
-		} catch (error) {
-			db.close()
+		} finally {
+			attempt(() => db.close())
 			this.close()
-			throw error
 		}
 	}
 
@@ -1013,8 +1022,29 @@ export class SealGuard implements SealGuardInterface {
 				files: loadedFileDigests,
 				snapshot,
 			})
-			const dbStat = lstatSync(this.#dbPath)
-			const keyStat = lstatSync(this.#keyPath)
+			const dbStatOutcome = attempt(() => lstatSync(this.#dbPath))
+			if (
+				!dbStatOutcome.success ||
+				dbStatOutcome.value.isSymbolicLink() ||
+				!dbStatOutcome.value.isFile()
+			) {
+				throw new FoundryError(`Refused symlinked or non-file seal vault "${this.#dbPath}".`, {
+					code: 'SEAL',
+				})
+			}
+			const keyStatOutcome = attempt(() => lstatSync(this.#keyPath))
+			if (
+				!keyStatOutcome.success ||
+				keyStatOutcome.value.isSymbolicLink() ||
+				!keyStatOutcome.value.isFile() ||
+				(process.platform !== 'win32' && (keyStatOutcome.value.mode & 0o077) !== 0)
+			) {
+				throw new FoundryError(`Refused symlinked or non-file seal HMAC key "${this.#keyPath}".`, {
+					code: 'SEAL',
+				})
+			}
+			const dbStat = dbStatOutcome.value
+			const keyStat = keyStatOutcome.value
 			const keyDigest = createHash('sha256').update(key).digest('hex')
 			const dataVersion = readSQLiteNumber(
 				db.prepare('PRAGMA data_version').get(),

@@ -728,11 +728,11 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 						{ code: 'SEAL', context: { release: entry.name } },
 					)
 				}
-				const shardCounts: number[] = []
+				const rowCounters = { shard: 0, total: 0 }
 				for (const shard of manifest.shards) {
 					const shardPath = resolveContainedReleasePath(relDir, shard.path)
 					assertNoSymlinkPath(shardPath, relDir)
-					const rowIds: string[] = []
+					rowCounters.shard = 0
 					for await (const row of shardReader.read(shardPath)) {
 						const contentDigest = createHash('sha256').update(row.text, 'utf8').digest('hex')
 						const licenceClass = classifyFoundryLicence({
@@ -757,17 +757,17 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 								{ code: 'SEAL', context: { release: entry.name, record: row.record } },
 							)
 						}
-						rowIds.push(row.record)
+						rowCounters.shard += 1
 					}
-					if (rowIds.length !== shard.rows) {
+					if (rowCounters.shard !== shard.rows) {
 						throw new FoundryError(
 							`Release "${entry.name}" shard "${shard.id}" row count mismatches manifest declaration.`,
 							{ code: 'PUBLISH', context: { release: entry.name, shard: shard.id } },
 						)
 					}
-					shardCounts.push(rowIds.length)
+					rowCounters.total += rowCounters.shard
 				}
-				if (shardCounts.reduce((sum, count) => sum + count, 0) !== manifest.totals.rows) {
+				if (rowCounters.total !== manifest.totals.rows) {
 					throw new FoundryError(
 						`Release "${entry.name}" streamed shard row total mismatches manifest totals.`,
 						{ code: 'PUBLISH', context: { release: entry.name } },

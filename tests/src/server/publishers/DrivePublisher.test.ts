@@ -992,5 +992,25 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(isFoundryError(ctrlPrefixErr) && ctrlPrefixErr.code).toBe('ARGUMENT')
+
+		// Stage 3 R16 P2-1: tombstones in sovereign catalog fail publish cleanly
+		const tombRoot = join(tmp.path, 'lake-tomb')
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1-tomb',
+			root: tombRoot,
+			seal,
+			inputs: [buildRawLakeInputFixture({ key: 'pub-r16-tomb' })],
+		})
+		const tombRelDir = join(tombRoot, 'zone2a-sovereign', 'v1-tomb')
+		executeRawSQLite(
+			join(tombRelDir, 'catalog', 'sovereign-lake.sqlite'),
+			`INSERT INTO tombstones (record, revocation, evidence, date)
+			 SELECT id, 'defect', 'manual revocation', '2026-12-17' FROM records LIMIT 1;`,
+		)
+		resignReleaseFixtures(tombRelDir)
+		const tombPubErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: tombRoot, release: 'v1-tomb', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(tombPubErr) && tombPubErr.code).toBe('SEAL')
 	})
 })

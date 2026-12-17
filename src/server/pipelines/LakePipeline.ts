@@ -1,5 +1,5 @@
 import type { Digest } from '@orkestrel/infer'
-import type { SQLiteDatabaseInterface } from '@orkestrel/sqlite'
+import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type {
 	LakeReleaseManifest,
 	LakeShard,
@@ -116,6 +116,14 @@ export class LakePipeline implements LakePipelineInterface {
 	readonly #batch: number
 	readonly #shards: ShardStore
 	readonly #parquet: LakeParquetFunction | undefined
+	readonly #preparedMetrics = new WeakMap<
+		SQLiteDatabaseInterface,
+		{
+			readonly bump: SQLiteStatementInterface
+			readonly read: SQLiteStatementInterface
+			readonly quarantine: SQLiteStatementInterface
+		}
+	>()
 
 	/** Creates a streaming ingestion pipeline configured with batch size, shard, and Parquet options. */
 	constructor(options?: LakePipelineOptions) {
@@ -352,7 +360,19 @@ export class LakePipeline implements LakePipelineInterface {
 				const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
 				closers.push(() => strSourceAcc.close())
 				const metricsDB = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
-				closers.push(() => metricsDB.close())
+				closers.push(() => {
+					this.#preparedMetrics.delete(metricsDB)
+					metricsDB.close()
+				})
+				const stmtInsertGroup = metricsDB.prepare(
+					'INSERT OR IGNORE INTO canonical_groups (group_key, source_id) VALUES (?, ?)',
+				)
+				const stmtInsertSource = metricsDB.prepare(
+					'INSERT OR IGNORE INTO canonical_sources (id, payload) VALUES (?, ?)',
+				)
+				const stmtInsertChunk = metricsDB.prepare(
+					'INSERT INTO canonical_chunks (group_key, zone, origin_chunk_index, sub_chunk_index, doc_key, content_digest) VALUES (?, ?, ?, ?, ?, ?)',
+				)
 				const existingAdpCatalog = existsSync(paths.adapter.catalog)
 					? new CatalogStore({ zone: 'adapter', path: paths.adapter.catalog, readonly: true })
 					: undefined
@@ -686,11 +706,7 @@ export class LakePipeline implements LakePipelineInterface {
 							)
 						: undefined
 					if (isCanonical && canonicalGroupKey !== undefined) {
-						metricsDB
-							.prepare(
-								'INSERT OR IGNORE INTO canonical_groups (group_key, source_id) VALUES (?, ?)',
-							)
-							.execute([canonicalGroupKey, sourceId])
+						stmtInsertGroup.execute([canonicalGroupKey, sourceId])
 					}
 
 					for (const chunk of chunks) {
@@ -837,26 +853,17 @@ export class LakePipeline implements LakePipelineInterface {
 						}
 
 						if (isCanonical && canonicalGroupKey !== undefined) {
-							metricsDB
-								.prepare('INSERT OR IGNORE INTO canonical_sources (id, payload) VALUES (?, ?)')
-								.execute([sourceTemplate.id, JSON.stringify(sourceTemplate)])
+							stmtInsertSource.execute([sourceTemplate.id, JSON.stringify(sourceTemplate)])
 							const originChunkIndex = raw.chunk !== undefined ? raw.chunk.index : 0
-							metricsDB
-								.prepare(
-									'INSERT INTO canonical_chunks (group_key, zone, origin_chunk_index, sub_chunk_index, doc_key, content_digest) VALUES (?, ?, ?, ?, ?, ?)',
-								)
-								.execute([
-									canonicalGroupKey,
-									targetZone,
-									originChunkIndex,
-									chunk.index,
-									scrubbedRaw.key,
-									chunk.digest,
-								])
-							const seq = readSQLiteNumber(
-								metricsDB.prepare('SELECT last_insert_rowid() AS seq').get(),
-								'seq',
-							)
+							const insertChunkRes = stmtInsertChunk.execute([
+								canonicalGroupKey,
+								targetZone,
+								originChunkIndex,
+								chunk.index,
+								scrubbedRaw.key,
+								chunk.digest,
+							])
+							const seq = Number(insertChunkRes.rowid)
 							writeJSONLineSync(canonicalSpoolFd, {
 								seq,
 								zone: targetZone,
@@ -1163,6 +1170,16 @@ export class LakePipeline implements LakePipelineInterface {
 				parent_digest TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
 		`)
+		this.#preparedMetrics.set(
+			db,
+			Object.freeze({
+				bump: db.prepare('UPDATE metrics SET value = value + ? WHERE name = ?'),
+				read: db.prepare('SELECT value FROM metrics WHERE name = ?'),
+				quarantine: db.prepare(
+					'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
+				),
+			}),
+		)
 		return db
 	}
 
@@ -1176,7 +1193,7 @@ export class LakePipeline implements LakePipelineInterface {
 		const srcRow = stmtSource.get([sourceId])
 		const rawSrcPayload = readSQLiteString(srcRow, 'payload')
 		const parsed = this.#parseCanonicalSourceJSON(rawSrcPayload)
-		if (sourceCache.size >= 4096) sourceCache.clear()
+		if (sourceCache.size >= 256) sourceCache.clear()
 		sourceCache.set(sourceId, parsed)
 		return parsed
 	}
@@ -1226,36 +1243,61 @@ export class LakePipeline implements LakePipelineInterface {
 		const stmtZones = metricsDB.prepare(
 			'SELECT DISTINCT zone FROM canonical_chunks WHERE group_key = ?',
 		)
-		for (const groupRow of metricsDB
+		const groupsIter = metricsDB
 			.prepare('SELECT group_key, source_id FROM canonical_groups')
-			.all()) {
-			const groupKey = readSQLiteString(groupRow, 'group_key')
-			const sourceId = readSQLiteString(groupRow, 'source_id')
-			for (const zoneRow of stmtZones.all([groupKey])) {
-				const zoneName = readSQLiteString(zoneRow, 'zone')
-				const groupChunks = stmtChunks.all([groupKey, zoneName])
-				const finalCount = groupChunks.length
-				const hasher = createHash('sha256')
-				hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
-				for (let idx = 0; idx < finalCount; idx += 1) {
-					const chunkRow = groupChunks[idx]
-					if (chunkRow === undefined) continue
-					const chunkKey = readSQLiteString(chunkRow, 'doc_key')
-					const contentDigest = readSQLiteString(chunkRow, 'content_digest')
-					hasher.update(`${String(idx)}:${chunkKey}:${contentDigest}\n`, 'utf8')
-				}
-				const parentDigest = hasher.digest('hex')
-				for (let idx = 0; idx < finalCount; idx += 1) {
-					const chunkRow = groupChunks[idx]
-					if (chunkRow === undefined) continue
-					const seq = readSQLiteNumber(chunkRow, 'seq')
-					const chunkKey = readSQLiteString(chunkRow, 'doc_key')
-					const finalRecordId = await computeCanonicalDigest({
-						source: sourceId,
-						key: chunkKey,
-						chunkIndex: idx,
-					})
-					stmtInsert.execute([seq, finalRecordId, idx, finalCount, parentDigest])
+			.iterate()
+		const counters = { count: 0, offset: 0 }
+		while (true) {
+			const groupBatch = takeIteratorBatch(groupsIter, this.#batch)
+			if (groupBatch.length === 0) break
+			for (const groupRow of groupBatch) {
+				const groupKey = readSQLiteString(groupRow, 'group_key')
+				const sourceId = readSQLiteString(groupRow, 'source_id')
+				for (const zoneRow of stmtZones.iterate([groupKey])) {
+					const zoneName = readSQLiteString(zoneRow, 'zone')
+					const hasher = createHash('sha256')
+					hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
+					counters.count = 0
+					for (const chunkRow of stmtChunks.iterate([groupKey, zoneName])) {
+						const chunkKey = readSQLiteString(chunkRow, 'doc_key')
+						const contentDigest = readSQLiteString(chunkRow, 'content_digest')
+						hasher.update(`${String(counters.count)}:${chunkKey}:${contentDigest}\n`, 'utf8')
+						counters.count += 1
+					}
+					const finalCount = counters.count
+					const parentDigest = hasher.digest('hex')
+					const chunkIter = stmtChunks.iterate([groupKey, zoneName])
+					counters.offset = 0
+					while (true) {
+						const batchRows = takeIteratorBatch(chunkIter, Math.min(this.#batch, 256))
+						if (batchRows.length === 0) break
+						const baseIndex = counters.offset
+						const resolvedEntries = await Promise.all(
+							batchRows.map(async (chunkRow, offset) => {
+								const chunkIdx = baseIndex + offset
+								const seq = readSQLiteNumber(chunkRow, 'seq')
+								const chunkKey = readSQLiteString(chunkRow, 'doc_key')
+								const finalRecordId = await computeCanonicalDigest({
+									source: sourceId,
+									key: chunkKey,
+									chunkIndex: chunkIdx,
+								})
+								return Object.freeze({ seq, finalRecordId, chunkIdx })
+							}),
+						)
+						metricsDB.transact(() => {
+							for (const resolved of resolvedEntries) {
+								stmtInsert.execute([
+									resolved.seq,
+									resolved.finalRecordId,
+									resolved.chunkIdx,
+									finalCount,
+									parentDigest,
+								])
+							}
+						})
+						counters.offset += batchRows.length
+					}
 				}
 			}
 		}
@@ -1381,14 +1423,15 @@ export class LakePipeline implements LakePipelineInterface {
 	}
 
 	#bumpMetric(db: SQLiteDatabaseInterface, name: string, delta: number): void {
-		db.prepare('UPDATE metrics SET value = value + ? WHERE name = ?').execute([delta, name])
+		const cached = this.#preparedMetrics.get(db)
+		const stmt = cached?.bump ?? db.prepare('UPDATE metrics SET value = value + ? WHERE name = ?')
+		stmt.execute([delta, name])
 	}
 
 	#readMetric(db: SQLiteDatabaseInterface, name: string): number {
-		return readSQLiteNumber(
-			db.prepare('SELECT value FROM metrics WHERE name = ?').get([name]),
-			'value',
-		)
+		const cached = this.#preparedMetrics.get(db)
+		const stmt = cached?.read ?? db.prepare('SELECT value FROM metrics WHERE name = ?')
+		return readSQLiteNumber(stmt.get([name]), 'value')
 	}
 
 	#stageQuarantine(
@@ -1396,9 +1439,13 @@ export class LakePipeline implements LakePipelineInterface {
 		entry: CatalogQuarantine,
 		countAsQuarantined: boolean,
 	): void {
-		db.prepare(
-			'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
-		).execute([
+		const cached = this.#preparedMetrics.get(db)
+		const stmt =
+			cached?.quarantine ??
+			db.prepare(
+				'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
+			)
+		stmt.execute([
 			entry.key,
 			entry.source,
 			entry.format ?? null,

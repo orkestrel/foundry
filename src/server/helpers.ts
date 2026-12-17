@@ -176,7 +176,9 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 		'17 u.s.c. s.105',
 		'17 u.s.c.105',
 	]
-		.map((form) => `(' ' || lower(evidence) || ' ') GLOB '*[^a-z0-9]${form}[^0-9]*'`)
+		.map(
+			(form) => `(' ' || lower(evidence) || ' ') GLOB '*[] \t\n\r!-/:-@[\\^_\`{-~]${form}[^0-9]*'`,
+		)
 		.join(' OR ')})`
 	const attributionClause = `licence IN (${waivedAttributionList}) OR (attribution IS NOT NULL AND length(trim(attribution)) > 0)`
 
@@ -649,46 +651,24 @@ export function buildCatalogWhereClause(
 			code: 'CATALOG',
 		})
 	}
-	const clauses: string[] = []
-	const params: SQLiteValue[] = []
-	if (options?.zone === 'sovereign') {
-		clauses.push('eligible = 1')
-	}
-	if (options?.revoked === true && filter.revoked !== true) {
-		clauses.push('revoked = 0')
-	}
-	if (filter.domain !== undefined) {
-		clauses.push('domain = ?')
-		params.push(filter.domain)
-	}
-	if (filter.category !== undefined) {
-		clauses.push('category = ?')
-		params.push(filter.category)
-	}
-	if (filter.language !== undefined) {
-		clauses.push('language = ?')
-		params.push(filter.language)
-	}
-	if (filter.modality !== undefined) {
-		clauses.push('modality = ?')
-		params.push(filter.modality)
-	}
-	if (filter.licence !== undefined) {
-		clauses.push('licence = ?')
-		params.push(filter.licence)
-	}
-	if (filter.bucket !== undefined) {
-		clauses.push('token_bucket = ?')
-		params.push(filter.bucket)
-	}
-	if (filter.density !== undefined) {
-		clauses.push('density = ?')
-		params.push(filter.density)
-	}
-	if (filter.ceiling !== undefined) {
-		clauses.push('sample_key <= ?')
-		params.push(filter.ceiling)
-	}
+	const filterPairs: ReadonlyArray<readonly [string, SQLiteValue | undefined]> = [
+		['domain = ?', filter.domain],
+		['category = ?', filter.category],
+		['language = ?', filter.language],
+		['modality = ?', filter.modality],
+		['licence = ?', filter.licence],
+		['token_bucket = ?', filter.bucket],
+		['density = ?', filter.density],
+		['sample_key <= ?', filter.ceiling],
+	]
+	const clauses: readonly string[] = [
+		...(options?.zone === 'sovereign' ? ['eligible = 1'] : []),
+		...(options?.revoked === true && filter.revoked !== true ? ['revoked = 0'] : []),
+		...filterPairs.flatMap(([clause, value]) => (value === undefined ? [] : [clause])),
+	]
+	const params: readonly SQLiteValue[] = filterPairs.flatMap(([, value]) =>
+		value === undefined ? [] : [value],
+	)
 	const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
 	const limit =
 		filter.limit !== undefined
@@ -899,11 +879,8 @@ export function matchesSealEntityText(
 	const hasTokenPunct = hasApostrophe || hasSplitPunct || lowerText.includes('&')
 	const collectMultiTokens = options.phrases && hasTokenPunct
 	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
-	const tokenWords: string[] = []
-	const baseTokenWords: string[] = []
-	const punctSplitBaseWords: string[] = []
 
-	if (options.singles || collectMultiTokens) {
+	if (options.singles && options.single !== undefined) {
 		for (const match of lowerText.matchAll(tokenPattern)) {
 			const rawToken = match[0]
 			const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
@@ -915,70 +892,51 @@ export function matchesSealEntityText(
 					: token.endsWith("'") && token.length > 1
 						? token.slice(0, -1)
 						: token
-			if (collectMultiTokens) {
-				tokenWords.push(token)
-				baseTokenWords.push(baseToken)
-				if (hasSplitPunct) {
-					for (const seg of baseToken.split(/[/._-]+/u)) {
-						if (seg.length === 0) continue
-						const baseSeg =
-							seg.endsWith("'s") && seg.length > 2
-								? seg.slice(0, -2)
-								: seg.endsWith("'") && seg.length > 1
-									? seg.slice(0, -1)
-									: seg
-						punctSplitBaseWords.push(baseSeg)
-					}
-				}
-			}
-			if (options.singles && options.single !== undefined) {
-				for (const variant of baseToken === token ? [token] : [token, baseToken]) {
-					if (options.single(variant)) return true
-					if (/[&/._-]/u.test(variant)) {
-						if (/[/._-]/u.test(variant)) {
-							const dotted = variant.replace(/[/._-]+/gu, '.')
-							if (dotted !== variant && options.single(dotted)) return true
-							for (const seg of variant.split(/[/._-]+/u)) {
-								if (seg.length === 0) continue
-								const baseSeg =
-									seg.endsWith("'s") && seg.length > 2
-										? seg.slice(0, -2)
-										: seg.endsWith("'") && seg.length > 1
-											? seg.slice(0, -1)
-											: seg
-								if (options.single(seg) || (baseSeg !== seg && options.single(baseSeg))) {
-									return true
-								}
-							}
-						}
-						for (const part of variant.split(/[&/._-]+/u)) {
-							if (part.length === 0) continue
-							const basePart =
-								part.endsWith("'s") && part.length > 2
-									? part.slice(0, -2)
-									: part.endsWith("'") && part.length > 1
-										? part.slice(0, -1)
-										: part
-							const firstCode = part.charCodeAt(0)
-							const digits =
-								firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
-									? part.replace(/^0+/u, '')
-									: undefined
-							if (
-								options.single(part) ||
-								(basePart !== part && options.single(basePart)) ||
-								(digits !== undefined &&
-									options.single(`cik:${digits.length === 0 ? '0' : digits}`))
-							) {
+			for (const variant of baseToken === token ? [token] : [token, baseToken]) {
+				if (options.single(variant)) return true
+				if (/[&/._-]/u.test(variant)) {
+					if (/[/._-]/u.test(variant)) {
+						const dotted = variant.replace(/[/._-]+/gu, '.')
+						if (dotted !== variant && options.single(dotted)) return true
+						for (const seg of variant.split(/[/._-]+/u)) {
+							if (seg.length === 0) continue
+							const baseSeg =
+								seg.endsWith("'s") && seg.length > 2
+									? seg.slice(0, -2)
+									: seg.endsWith("'") && seg.length > 1
+										? seg.slice(0, -1)
+										: seg
+							if (options.single(seg) || (baseSeg !== seg && options.single(baseSeg))) {
 								return true
 							}
 						}
-					} else {
-						const firstCode = variant.charCodeAt(0)
-						if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
-							const digits = variant.replace(/^0+/u, '')
-							if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) return true
+					}
+					for (const part of variant.split(/[&/._-]+/u)) {
+						if (part.length === 0) continue
+						const basePart =
+							part.endsWith("'s") && part.length > 2
+								? part.slice(0, -2)
+								: part.endsWith("'") && part.length > 1
+									? part.slice(0, -1)
+									: part
+						const firstCode = part.charCodeAt(0)
+						const digits =
+							firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
+								? part.replace(/^0+/u, '')
+								: undefined
+						if (
+							options.single(part) ||
+							(basePart !== part && options.single(basePart)) ||
+							(digits !== undefined && options.single(`cik:${digits.length === 0 ? '0' : digits}`))
+						) {
+							return true
 						}
+					}
+				} else {
+					const firstCode = variant.charCodeAt(0)
+					if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
+						const digits = variant.replace(/^0+/u, '')
+						if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) return true
 					}
 				}
 			}
@@ -996,12 +954,47 @@ export function matchesSealEntityText(
 	if (options.phrases && options.phrase !== undefined) {
 		const upperWidth = Math.max(2, options.limit ?? DEFAULT_SEAL_MAX_ENTITY_WORDS)
 		const normalizedWords = options.words ?? extractNormalizedWords(normalizedText)
-		const sequences: Array<readonly string[]> = [normalizedWords]
-		if (collectMultiTokens) {
-			sequences.push(tokenWords)
-			if (hasApostrophe) sequences.push(baseTokenWords)
-			if (hasSplitPunct) sequences.push(punctSplitBaseWords)
-		}
+		const punctTokenPairs = collectMultiTokens
+			? [...lowerText.matchAll(tokenPattern)].flatMap((match) => {
+					const rawToken = match[0]
+					const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
+					if (token.length === 0) return []
+					const baseToken = !token.includes("'")
+						? token
+						: token.endsWith("'s") && token.length > 2
+							? token.slice(0, -2)
+							: token.endsWith("'") && token.length > 1
+								? token.slice(0, -1)
+								: token
+					return [{ token, baseToken }]
+				})
+			: []
+		const tokenWords = punctTokenPairs.map((pair) => pair.token)
+		const baseTokenWords = punctTokenPairs.map((pair) => pair.baseToken)
+		const punctSplitBaseWords = hasSplitPunct
+			? baseTokenWords.flatMap((baseToken) =>
+					baseToken.split(/[/._-]+/u).flatMap((seg) => {
+						if (seg.length === 0) return []
+						const baseSeg =
+							seg.endsWith("'s") && seg.length > 2
+								? seg.slice(0, -2)
+								: seg.endsWith("'") && seg.length > 1
+									? seg.slice(0, -1)
+									: seg
+						return [baseSeg]
+					}),
+				)
+			: []
+		const sequences: ReadonlyArray<readonly string[]> = [
+			normalizedWords,
+			...(collectMultiTokens
+				? [
+						tokenWords,
+						...(hasApostrophe ? [baseTokenWords] : []),
+						...(hasSplitPunct ? [punctSplitBaseWords] : []),
+					]
+				: []),
+		]
 		for (const sequence of sequences) {
 			for (let i = 0; i < sequence.length - 1; i += 1) {
 				if (options.pair !== undefined && !options.pair(sequence[i] ?? '', sequence[i + 1] ?? '')) {
@@ -1025,21 +1018,114 @@ export function extractSealEntityCandidates(
 	maxWords = DEFAULT_SEAL_MAX_ENTITY_WORDS,
 ): readonly string[] {
 	const normalizedText = foldSealTypography(text)
-	const out = new Set<string>()
-	matchesSealEntityText(normalizedText, {
-		singles: true,
-		phrases: true,
-		limit: maxWords,
-		single: (candidate) => {
-			out.add(candidate)
-			return false
-		},
-		phrase: (phrase) => {
-			out.add(phrase)
-			return false
-		},
+	const lowerText = normalizedText.toLowerCase()
+	const hasApostrophe = lowerText.includes("'")
+	const hasSplitPunct = /[/._-]/u.test(lowerText)
+	const hasTokenPunct = hasApostrophe || hasSplitPunct || lowerText.includes('&')
+	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
+	const tokenPairs = [...lowerText.matchAll(tokenPattern)].flatMap((match) => {
+		const rawToken = match[0]
+		const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
+		if (token.length === 0) return []
+		const baseToken = !token.includes("'")
+			? token
+			: token.endsWith("'s") && token.length > 2
+				? token.slice(0, -2)
+				: token.endsWith("'") && token.length > 1
+					? token.slice(0, -1)
+					: token
+		return [{ token, baseToken }]
 	})
-	return Object.freeze([...out])
+	const singleCandidates = tokenPairs.flatMap(({ token, baseToken }) =>
+		(baseToken === token ? [token] : [token, baseToken]).flatMap((variant) => {
+			if (!/[&/._-]/u.test(variant)) {
+				const firstCode = variant.charCodeAt(0)
+				if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
+					const digits = variant.replace(/^0+/u, '')
+					return [variant, `cik:${digits.length === 0 ? '0' : digits}`]
+				}
+				return [variant]
+			}
+			const dottedVariants = /[/._-]/u.test(variant)
+				? [
+						variant.replace(/[/._-]+/gu, '.'),
+						...variant.split(/[/._-]+/u).flatMap((seg) => {
+							if (seg.length === 0) return []
+							const baseSeg =
+								seg.endsWith("'s") && seg.length > 2
+									? seg.slice(0, -2)
+									: seg.endsWith("'") && seg.length > 1
+										? seg.slice(0, -1)
+										: seg
+							return baseSeg === seg ? [seg] : [seg, baseSeg]
+						}),
+					]
+				: []
+			const partVariants = variant.split(/[&/._-]+/u).flatMap((part) => {
+				if (part.length === 0) return []
+				const basePart =
+					part.endsWith("'s") && part.length > 2
+						? part.slice(0, -2)
+						: part.endsWith("'") && part.length > 1
+							? part.slice(0, -1)
+							: part
+				const firstCode = part.charCodeAt(0)
+				const digits =
+					firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
+						? part.replace(/^0+/u, '')
+						: undefined
+				return [
+					part,
+					...(basePart === part ? [] : [basePart]),
+					...(digits === undefined ? [] : [`cik:${digits.length === 0 ? '0' : digits}`]),
+				]
+			})
+			return [variant, ...dottedVariants, ...partVariants]
+		}),
+	)
+	const cikCandidates = lowerText.includes('cik')
+		? [...lowerText.matchAll(/\bcik[-_:\s]*0*(\d{1,10})\b/gu)].map((match) => {
+				const digits = (match[1] ?? '').replace(/^0+/u, '')
+				return `cik:${digits.length === 0 ? '0' : digits}`
+			})
+		: []
+	const upperWidth = Math.max(2, maxWords)
+	const normalizedWords = extractNormalizedWords(normalizedText)
+	const tokenWords = tokenPairs.map((pair) => pair.token)
+	const baseTokenWords = tokenPairs.map((pair) => pair.baseToken)
+	const punctSplitBaseWords = hasSplitPunct
+		? baseTokenWords.flatMap((baseToken) =>
+				baseToken.split(/[/._-]+/u).flatMap((seg) => {
+					if (seg.length === 0) return []
+					const baseSeg =
+						seg.endsWith("'s") && seg.length > 2
+							? seg.slice(0, -2)
+							: seg.endsWith("'") && seg.length > 1
+								? seg.slice(0, -1)
+								: seg
+					return [baseSeg]
+				}),
+			)
+		: []
+	const sequences: ReadonlyArray<readonly string[]> = [
+		normalizedWords,
+		...(hasTokenPunct
+			? [
+					tokenWords,
+					...(hasApostrophe ? [baseTokenWords] : []),
+					...(hasSplitPunct ? [punctSplitBaseWords] : []),
+				]
+			: []),
+	]
+	const phraseCandidates = sequences.flatMap((sequence) =>
+		Array.from({ length: Math.max(0, sequence.length - 1) }, (_, start) => {
+			const limit = Math.min(upperWidth, sequence.length - start)
+			return Array.from({ length: Math.max(0, limit - 1) }, (__, offset) =>
+				sequence.slice(start, start + offset + 2).join(' '),
+			)
+		}).flat(),
+	)
+	return Object.freeze([...new Set([...singleCandidates, ...cikCandidates, ...phraseCandidates])])
 }
 
 /** Walks nested objects and arrays recursively to return immutable sealed record text payloads safely. */
@@ -1065,38 +1151,33 @@ export function extractSealedRecordStrings(
 	}
 	if (!isRecord(record) || seen.has(record)) return Object.freeze([])
 	seen.add(record)
-	const collected: string[] = []
-	const primaryParts: string[] = []
-	for (const key of SEAL_PRIMARY_TEXT_KEYS) {
+	const primaryParts = SEAL_PRIMARY_TEXT_KEYS.flatMap((key) => {
 		const val = record[key]
-		if (isString(val) && val.trim().length > 0) {
-			primaryParts.push(val)
-		}
-	}
-	if (primaryParts.length > 0) {
-		collected.push(primaryParts.join('\n'))
-	}
+		return isString(val) && val.trim().length > 0 ? [val] : []
+	})
 	const singlePrimary = primaryParts.length === 1 ? primaryParts[0] : undefined
-	const leafParts: string[] = []
-	for (const [key, value] of Object.entries(record)) {
-		if (isArray(value) || isRecord(value)) {
-			collected.push(...extractSealedRecordStrings(value, seen, depth + 1))
-			continue
-		}
-		if (
-			isString(value) &&
-			value.trim().length >= 3 &&
-			!SEAL_IGNORED_METADATA_KEYS.includes(key) &&
-			value !== singlePrimary
-		) {
-			collected.push(value)
-			leafParts.push(value)
-		}
-	}
-	if (primaryParts.length === 0 && leafParts.length > 1) {
-		collected.push(leafParts.join('\n'))
-	}
-	return Object.freeze(collected)
+	const entryResults = Object.entries(record).map(
+		([key, value]): { readonly collected: readonly string[]; readonly leaf?: string } => {
+			if (isArray(value) || isRecord(value)) {
+				return { collected: extractSealedRecordStrings(value, seen, depth + 1) }
+			}
+			if (
+				isString(value) &&
+				value.trim().length >= 3 &&
+				!SEAL_IGNORED_METADATA_KEYS.includes(key) &&
+				value !== singlePrimary
+			) {
+				return { collected: [value], leaf: value }
+			}
+			return { collected: [] }
+		},
+	)
+	const leafParts = entryResults.flatMap((item) => (item.leaf === undefined ? [] : [item.leaf]))
+	return Object.freeze([
+		...(primaryParts.length > 0 ? [primaryParts.join('\n')] : []),
+		...entryResults.flatMap((item) => item.collected),
+		...(primaryParts.length === 0 && leafParts.length > 1 ? [leafParts.join('\n')] : []),
+	])
 }
 
 /** Collects candidate text payloads grouped per record from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
@@ -1133,60 +1214,81 @@ export function collectSealedFileGroups(filePath: string): ReadonlyArray<readonl
 				const extracted = extractSealedRecordStrings(doc)
 				if (extracted.length > 0) return Object.freeze([extracted])
 			} else {
-				const groups: Array<readonly string[]> = []
-				const rootLeafs: string[] = []
-				for (const [key, value] of Object.entries(doc)) {
-					if (isArray(value)) {
-						for (const element of value) {
-							const extracted = extractSealedRecordStrings(element)
-							if (extracted.length > 0) groups.push(extracted)
+				const rootEntries = Object.entries(doc).map(
+					([key, value]): {
+						readonly groups: ReadonlyArray<readonly string[]>
+						readonly rootLeaf?: string
+					} => {
+						if (isArray(value)) {
+							return {
+								groups: value
+									.map((element) => extractSealedRecordStrings(element))
+									.filter((extracted) => extracted.length > 0),
+							}
 						}
-					} else if (isRecord(value)) {
-						const extracted = extractSealedRecordStrings(value)
-						if (extracted.length > 0) groups.push(extracted)
-					} else if (
-						isString(value) &&
-						value.trim().length >= 3 &&
-						!SEAL_IGNORED_METADATA_KEYS.includes(key)
-					) {
-						rootLeafs.push(value)
-					}
-				}
-				if (rootLeafs.length > 0) {
-					groups.unshift(
-						Object.freeze([...rootLeafs, ...(rootLeafs.length > 1 ? [rootLeafs.join('\n')] : [])]),
-					)
-				}
+						if (isRecord(value)) {
+							const extracted = extractSealedRecordStrings(value)
+							return { groups: extracted.length > 0 ? [extracted] : [] }
+						}
+						if (
+							isString(value) &&
+							value.trim().length >= 3 &&
+							!SEAL_IGNORED_METADATA_KEYS.includes(key)
+						) {
+							return { groups: [], rootLeaf: value }
+						}
+						return { groups: [] }
+					},
+				)
+				const rootLeafs = rootEntries.flatMap((entry) =>
+					entry.rootLeaf === undefined ? [] : [entry.rootLeaf],
+				)
+				const groups: ReadonlyArray<readonly string[]> = [
+					...(rootLeafs.length > 0
+						? [
+								Object.freeze([
+									...rootLeafs,
+									...(rootLeafs.length > 1 ? [rootLeafs.join('\n')] : []),
+								]),
+							]
+						: []),
+					...rootEntries.flatMap((entry) => entry.groups),
+				]
 				if (groups.length > 0) return Object.freeze(groups)
 			}
 		}
 	}
 	const parser = createNDJSONParser({ strict: false })
-	const groups: Array<readonly string[]> = []
-	const plainLines: string[] = []
-	for (const line of raw.split(/\r?\n/u)) {
-		const trimmed = line.trim()
-		if (trimmed.length === 0) continue
-		if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-			const lineOutcome = attempt(() => parseJSON(trimmed))
-			if (lineOutcome.success) {
-				const extracted = extractSealedRecordStrings(lineOutcome.value)
-				groups.push(extracted.length > 0 ? extracted : Object.freeze([trimmed]))
-			} else {
-				const parsedLines = parser.parse(`${trimmed}\n`)
-				for (const entry of parsedLines) {
-					const extracted = extractSealedRecordStrings(entry)
-					if (extracted.length > 0) groups.push(extracted)
+	const lineOutcomes = raw
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter((trimmed) => trimmed.length > 0)
+		.map(
+			(trimmed): { readonly groups: ReadonlyArray<readonly string[]>; readonly plain?: string } => {
+				if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+					const lineOutcome = attempt(() => parseJSON(trimmed))
+					if (lineOutcome.success) {
+						const extracted = extractSealedRecordStrings(lineOutcome.value)
+						return { groups: [extracted.length > 0 ? extracted : Object.freeze([trimmed])] }
+					}
+					const parsedLines = parser.parse(`${trimmed}\n`)
+					return {
+						groups: parsedLines
+							.map((entry) => extractSealedRecordStrings(entry))
+							.filter((extracted) => extracted.length > 0),
+					}
 				}
-			}
-		} else {
-			plainLines.push(trimmed)
-		}
-	}
-	if (plainLines.length > 0) {
-		groups.push(Object.freeze(plainLines.length > 1 ? [...plainLines, raw] : [...plainLines]))
-	}
-	return Object.freeze(groups)
+				return { groups: [], plain: trimmed }
+			},
+		)
+	const lineGroups = lineOutcomes.flatMap((item) => item.groups)
+	const plainLines = lineOutcomes.flatMap((item) => (item.plain === undefined ? [] : [item.plain]))
+	return Object.freeze([
+		...lineGroups,
+		...(plainLines.length > 0
+			? [Object.freeze(plainLines.length > 1 ? [...plainLines, raw] : [...plainLines])]
+			: []),
+	])
 }
 
 /** Collects flattened candidate text payloads from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
@@ -2614,26 +2716,32 @@ export function verifyReleaseSumsLedger(
 		})
 	}
 	const content = readFileSync(sumsFile, 'utf8')
-	const entries = new Map<string, string>()
-	for (const rawLine of content.split(/\r?\n/u)) {
-		if (rawLine.trim().length === 0) continue
-		const match = /^([0-9a-f]{64})  (.+)$/u.exec(rawLine)
-		if (match === null) {
-			throw new FoundryError(`Malformed line in SHA256SUMS: "${rawLine}".`, {
-				code: 'DIGEST',
-				context: { gate: 'digest' },
-			})
-		}
-		const digest = match[1] ?? ''
-		const relTarget = match[2] ?? ''
-		resolveContainedReleasePath(releaseDir, relTarget)
-		if (entries.has(relTarget)) {
-			throw new FoundryError(`Duplicate entry "${relTarget}" in SHA256SUMS.`, {
-				code: 'DIGEST',
-				context: { gate: 'digest' },
-			})
-		}
-		entries.set(relTarget, digest)
+	const parsedPairs = content
+		.split(/\r?\n/u)
+		.filter((rawLine) => rawLine.trim().length > 0)
+		.map((rawLine): readonly [string, string] => {
+			const match = /^([0-9a-f]{64})  (.+)$/u.exec(rawLine)
+			if (match === null) {
+				throw new FoundryError(`Malformed line in SHA256SUMS: "${rawLine}".`, {
+					code: 'DIGEST',
+					context: { gate: 'digest' },
+				})
+			}
+			const digest = match[1] ?? ''
+			const relTarget = match[2] ?? ''
+			resolveContainedReleasePath(releaseDir, relTarget)
+			return [relTarget, digest]
+		})
+	const entries = new Map<string, string>(parsedPairs)
+	if (entries.size !== parsedPairs.length) {
+		const duplicateTarget = parsedPairs.find(
+			([relTarget], index) =>
+				parsedPairs.findIndex(([candidate]) => candidate === relTarget) !== index,
+		)?.[0]
+		throw new FoundryError(`Duplicate entry "${duplicateTarget ?? ''}" in SHA256SUMS.`, {
+			code: 'DIGEST',
+			context: { gate: 'digest' },
+		})
 	}
 	if (entries.get(manifest.catalog.path) !== manifest.catalog.digest) {
 		throw new FoundryError('SHA256SUMS catalog digest mismatch against manifest.', {
@@ -3588,21 +3696,15 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 			isString(sovereignRaw) && sovereignRaw.length > 0
 				? resolveContainedReleasePath(rootDir, sovereignRaw.split(pathSep).join('/'))
 				: undefined
-		const shardPaths: string[] = []
-		for (const shardItem of parsed['shards']) {
+		const shardPaths = parsed['shards'].map((shardItem) => {
 			if (!isString(shardItem) || shardItem.trim() !== shardItem || isAbsolute(shardItem)) {
 				throw new FoundryError(`Malformed shard entry in "${journalPath}".`, {
 					code: 'CATALOG',
 				})
 			}
-			shardPaths.push(resolveContainedReleasePath(rootDir, shardItem.split(pathSep).join('/')))
-		}
-		const catalogEntries: Array<{
-			readonly liveBase: string
-			readonly backupBase: string
-			readonly existed: boolean
-		}> = []
-		for (const catItem of parsed['catalogs']) {
+			return resolveContainedReleasePath(rootDir, shardItem.split(pathSep).join('/'))
+		})
+		const catalogEntries = parsed['catalogs'].map((catItem) => {
 			if (
 				!isRecord(catItem) ||
 				!isString(catItem['live']) ||
@@ -3616,15 +3718,15 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 					code: 'CATALOG',
 				})
 			}
-			catalogEntries.push({
+			return {
 				liveBase: resolveContainedReleasePath(rootDir, catItem['live'].split(pathSep).join('/')),
 				backupBase: resolveContainedReleasePath(
 					rootDir,
 					catItem['backup'].split(pathSep).join('/'),
 				),
 				existed: catItem['existed'] === true,
-			})
-		}
+			}
+		})
 		for (const shardPath of shardPaths) {
 			if (existsSync(shardPath)) {
 				unlinkSync(shardPath)
@@ -3749,61 +3851,114 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 	}
 	renameSync(journalTmpPath, journalPath)
 
-	const rollbacks: Array<() => void> = []
-	try {
-		for (const spec of zoneSpecs) {
-			if (spec.shards !== undefined && spec.shards.names.length > 0) {
-				mkdirSync(spec.shards.live, { recursive: true })
-				for (const name of spec.shards.names) {
-					const destPath = resolve(spec.shards.live, name)
-					renameSync(resolve(spec.shards.stage, name), destPath)
-					rollbacks.push(() => {
-						if (existsSync(destPath)) unlinkSync(destPath)
-					})
-				}
-			}
-			mkdirSync(dirname(spec.catalog.live), { recursive: true })
-			mkdirSync(containedBackup, { recursive: true })
-			for (const suffix of ['', '-wal', '-shm']) {
+	const swapSteps: ReadonlyArray<
+		| { readonly operation: 'mkdir'; readonly path: string }
+		| { readonly operation: 'shard'; readonly src: string; readonly dest: string }
+		| { readonly operation: 'backup'; readonly live: string; readonly backup: string }
+		| { readonly operation: 'created'; readonly live: string }
+		| { readonly operation: 'promote'; readonly stage: string; readonly live: string }
+		| { readonly operation: 'sovereign'; readonly stage: string; readonly live: string }
+	> = [
+		...zoneSpecs.flatMap((spec) => {
+			const shardSteps =
+				spec.shards !== undefined && spec.shards.names.length > 0
+					? [
+							{ operation: 'mkdir' as const, path: spec.shards.live },
+							...spec.shards.names.map((name) => ({
+								operation: 'shard' as const,
+								src: resolve(spec.shards?.stage ?? '', name),
+								dest: resolve(spec.shards?.live ?? '', name),
+							})),
+						]
+					: []
+			const prepSteps = [
+				{ operation: 'mkdir' as const, path: dirname(spec.catalog.live) },
+				{ operation: 'mkdir' as const, path: containedBackup },
+			]
+			const suffixStates = ['', '-wal', '-shm'].map((suffix) => {
 				const liveFile = `${spec.catalog.live}${suffix}`
-				if (existsSync(liveFile)) {
-					const backupFile = resolve(containedBackup, `${spec.prefix}${suffix}`)
-					renameSync(liveFile, backupFile)
-					rollbacks.push(() => {
-						if (existsSync(backupFile)) {
-							mkdirSync(dirname(liveFile), { recursive: true })
-							renameSync(backupFile, liveFile)
-						}
-					})
-				} else if (suffix === '') {
-					rollbacks.push(() => {
-						if (existsSync(liveFile)) unlinkSync(liveFile)
-					})
+				return {
+					liveFile,
+					exists: existsSync(liveFile),
+					backupFile: resolve(containedBackup, `${spec.prefix}${suffix}`),
+					isMain: suffix === '',
 				}
-			}
-			renameSync(spec.catalog.stage, spec.catalog.live)
-		}
-
-		if (containedSovereign !== undefined) {
-			const liveSovDir = containedSovereign.live
-			mkdirSync(dirname(liveSovDir), { recursive: true })
-			renameSync(containedSovereign.stage, liveSovDir)
-			rollbacks.push(() => {
-				rmSync(liveSovDir, { recursive: true, force: true })
 			})
-		}
+			const existingBackupSteps = suffixStates
+				.filter((state) => state.exists)
+				.map((state) => ({
+					operation: 'backup' as const,
+					live: state.liveFile,
+					backup: state.backupFile,
+				}))
+			const createdCatalogSteps = suffixStates
+				.filter((state) => !state.exists && state.isMain)
+				.map((state) => ({
+					operation: 'created' as const,
+					live: state.liveFile,
+				}))
+			return [
+				...shardSteps,
+				...prepSteps,
+				...existingBackupSteps,
+				...createdCatalogSteps,
+				{
+					operation: 'promote' as const,
+					stage: spec.catalog.stage,
+					live: spec.catalog.live,
+				},
+			]
+		}),
+		...(containedSovereign === undefined
+			? []
+			: [
+					{
+						operation: 'mkdir' as const,
+						path: dirname(containedSovereign.live),
+					},
+					{
+						operation: 'sovereign' as const,
+						stage: containedSovereign.stage,
+						live: containedSovereign.live,
+					},
+				]),
+	]
 
+	const executedSteps: Array<(typeof swapSteps)[number]> = []
+	try {
+		for (const step of swapSteps) {
+			if (step.operation === 'mkdir') {
+				mkdirSync(step.path, { recursive: true })
+			} else if (step.operation === 'shard') {
+				renameSync(step.src, step.dest)
+			} else if (step.operation === 'backup') {
+				renameSync(step.live, step.backup)
+			} else if (step.operation === 'promote' || step.operation === 'sovereign') {
+				renameSync(step.stage, step.live)
+			}
+			executedSteps.push(step)
+		}
 		rmSync(journalPath, { force: true })
 	} catch (swapError) {
-		const failures: string[] = []
-		for (const undo of [...rollbacks].reverse()) {
-			const outcome = attempt(undo)
-			if (!outcome.success) {
-				failures.push(
-					outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
-				)
-			}
-		}
+		const failures = [...executedSteps].reverse().flatMap((step) => {
+			const outcome = attempt(() => {
+				if (step.operation === 'shard') {
+					if (existsSync(step.dest)) unlinkSync(step.dest)
+				} else if (step.operation === 'backup') {
+					if (existsSync(step.backup)) {
+						mkdirSync(dirname(step.live), { recursive: true })
+						renameSync(step.backup, step.live)
+					}
+				} else if (step.operation === 'created') {
+					if (existsSync(step.live)) unlinkSync(step.live)
+				} else if (step.operation === 'sovereign') {
+					rmSync(step.live, { recursive: true, force: true })
+				}
+			})
+			return outcome.success
+				? []
+				: [outcome.error instanceof Error ? outcome.error.message : String(outcome.error)]
+		})
 		if (failures.length > 0) {
 			throw new FoundryError(
 				`Zone swap rollback incomplete; backups preserved in "${containedStaging}": ${failures.join('; ')}`,

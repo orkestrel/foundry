@@ -102,11 +102,12 @@ export class Foundry implements FoundryInterface {
 				code: 'ARGUMENT',
 			})
 		}
-		const { id, ...input } = record
-		if (record.parent === id) {
+		const frozen = freezeFoundryRecord(record)
+		const { id, ...input } = frozen
+		if (frozen.parent === id) {
 			throw new FoundryError(`Self-parent lineage cycle refused for record ${id}.`, {
 				code: 'LINEAGE',
-				context: { id, parent: record.parent },
+				context: { id, parent: frozen.parent },
 			})
 		}
 		const computed = await computeCanonicalDigest(input)
@@ -116,21 +117,20 @@ export class Foundry implements FoundryInterface {
 				context: { expected: computed, actual: id },
 			})
 		}
-		if (record.parent !== undefined) {
-			if (!this.#records.has(record.parent)) {
-				throw new FoundryError(`Missing parent record ${record.parent} for ${id}.`, {
+		if (frozen.parent !== undefined) {
+			if (!this.#records.has(frozen.parent)) {
+				throw new FoundryError(`Missing parent record ${frozen.parent} for ${id}.`, {
 					code: 'LINEAGE',
-					context: { id, parent: record.parent },
+					context: { id, parent: frozen.parent },
 				})
 			}
-			collectLineage(record.parent, (lookupId) =>
+			collectLineage(frozen.parent, (lookupId) =>
 				lookupId === id ? undefined : this.#records.get(lookupId),
 			)
 		}
 		if (this.#records.has(id)) {
 			return false
 		}
-		const frozen = freezeFoundryRecord(record)
 		this.#records.set(id, frozen)
 		const approxTokens = Math.max(
 			1,

@@ -1,5 +1,5 @@
 import type { Digest } from '@orkestrel/infer'
-import type { CorpusOverlap, FinetuneRow, RowProvenance } from '@orkestrel/train'
+import type { FinetuneRow, RowProvenance } from '@orkestrel/train'
 import type {
 	FoundryAdmission,
 	FoundryBar,
@@ -290,44 +290,44 @@ export function evaluateFoundryBars(
 	observations: readonly FoundryObservation[],
 	recordId: Digest,
 ): readonly FoundryReason[] {
-	const reasons: FoundryReason[] = []
-	for (const bar of bars) {
-		const matched = observations.reduce<FoundryObservation | undefined>(
-			(best, entry) =>
-				entry.record === recordId &&
-				entry.scorer === bar.scorer &&
-				entry.version === bar.version &&
-				entry.config === bar.config
-					? entry
-					: best,
-			undefined,
-		)
-		const metricVal = matched?.metrics[bar.metric]
-		if (matched === undefined || metricVal === undefined || !Number.isFinite(metricVal)) {
-			reasons.push(
-				Object.freeze({
-					cause: 'unread',
-					scorer: bar.scorer,
-					metric: bar.metric,
-				}),
+	return Object.freeze(
+		bars.flatMap((bar): readonly FoundryReason[] => {
+			const matched = observations.reduce<FoundryObservation | undefined>(
+				(best, entry) =>
+					entry.record === recordId &&
+					entry.scorer === bar.scorer &&
+					entry.version === bar.version &&
+					entry.config === bar.config
+						? entry
+						: best,
+				undefined,
 			)
-			continue
-		}
-		if (
-			(bar.floor !== undefined && metricVal < bar.floor) ||
-			(bar.ceiling !== undefined && metricVal > bar.ceiling)
-		) {
-			reasons.push(
-				Object.freeze({
-					cause: 'bar',
-					scorer: bar.scorer,
-					metric: bar.metric,
-					value: metricVal,
-				}),
-			)
-		}
-	}
-	return Object.freeze(reasons)
+			const metricVal = matched?.metrics[bar.metric]
+			if (matched === undefined || metricVal === undefined || !Number.isFinite(metricVal)) {
+				return [
+					Object.freeze({
+						cause: 'unread',
+						scorer: bar.scorer,
+						metric: bar.metric,
+					}),
+				]
+			}
+			if (
+				(bar.floor !== undefined && metricVal < bar.floor) ||
+				(bar.ceiling !== undefined && metricVal > bar.ceiling)
+			) {
+				return [
+					Object.freeze({
+						cause: 'bar',
+						scorer: bar.scorer,
+						metric: bar.metric,
+						value: metricVal,
+					}),
+				]
+			}
+			return []
+		}),
+	)
 }
 
 /** Returns all policy grades matching `origin`, sorted from highest to lowest precedence. */
@@ -474,10 +474,10 @@ export function computeAdmission(
 	evidence: FoundryEvidence,
 	policyDigest: Digest = FOUNDRY_ZERO_DIGEST,
 ): FoundryAdmission {
-	const byId = new Map<Digest, FoundryRecord>(
-		evidence.ancestors.map((ancestor) => [ancestor.id, ancestor] as const),
-	)
-	byId.set(record.id, record)
+	const byId = new Map<Digest, FoundryRecord>([
+		...evidence.ancestors.map((ancestor) => [ancestor.id, ancestor] as const),
+		[record.id, record] as const,
+	])
 
 	const lineageOutcome = attempt(() => collectLineage(record.id, (targetId) => byId.get(targetId)))
 	if (
@@ -489,24 +489,16 @@ export function computeAdmission(
 	}
 	const lineageChain = lineageOutcome.success ? lineageOutcome.value : [record]
 	const lineageIds = new Set(lineageChain.map((entry) => entry.id))
-	const reasons: FoundryReason[] = [
-		...(evidence.tombstones.some((tomb) => lineageIds.has(tomb.record))
-			? [Object.freeze<FoundryReason>({ cause: 'tombstone' })]
-			: []),
-		...(lineageOutcome.success ? [] : [Object.freeze<FoundryReason>({ cause: 'lineage' })]),
-	]
-
-	if (record.origin === 'model' && !reasons.some((r) => r.cause === 'lineage')) {
-		const parentRecord = record.parent !== undefined ? byId.get(record.parent) : undefined
-		if (parentRecord === undefined) {
-			reasons.push(Object.freeze({ cause: 'lineage' }))
-		} else {
-			const parentAdmission = computeAdmission(parentRecord, policy, evidence, policyDigest)
-			if (parentAdmission.tier !== 'verified') {
-				reasons.push(Object.freeze({ cause: 'lineage' }))
-			}
-		}
-	}
+	const hasLineageFailure = !lineageOutcome.success
+	const modelParentRecord =
+		record.origin === 'model' && !hasLineageFailure && record.parent !== undefined
+			? byId.get(record.parent)
+			: undefined
+	const modelParentMissingOrUnverified =
+		record.origin === 'model' &&
+		!hasLineageFailure &&
+		(modelParentRecord === undefined ||
+			computeAdmission(modelParentRecord, policy, evidence, policyDigest).tier !== 'verified')
 
 	const hasBadLicence = lineageChain.some((entry) => {
 		const inferred = inferLicenceScope(entry.source.licence.identifier)
@@ -524,47 +516,53 @@ export function computeAdmission(
 			}).zone === 'quarantine'
 		)
 	})
-	if (hasBadLicence) {
-		reasons.push(Object.freeze({ cause: 'licence' }))
-	}
 
-	reasons.push(...evaluateFoundryBars(policy.bars, evidence.observations, record.id))
-
+	const policyBarReasons = evaluateFoundryBars(policy.bars, evidence.observations, record.id)
 	const eligibleGrades = selectEligibleGrades(policy, record.origin)
+	const baseReasons: readonly FoundryReason[] = [
+		...(evidence.tombstones.some((tomb) => lineageIds.has(tomb.record))
+			? [Object.freeze<FoundryReason>({ cause: 'tombstone' })]
+			: []),
+		...(hasLineageFailure || modelParentMissingOrUnverified
+			? [Object.freeze<FoundryReason>({ cause: 'lineage' })]
+			: []),
+		...(hasBadLicence ? [Object.freeze<FoundryReason>({ cause: 'licence' })] : []),
+		...policyBarReasons,
+	]
+
 	if (eligibleGrades.length === 0) {
-		reasons.push(Object.freeze({ cause: 'origin' }))
 		return Object.freeze({
 			record: record.id,
 			policy: policyDigest,
-			reasons: Object.freeze(reasons),
+			reasons: Object.freeze([...baseReasons, Object.freeze<FoundryReason>({ cause: 'origin' })]),
 		})
 	}
 
-	const gradeReasons: FoundryReason[] = []
-	for (const grade of eligibleGrades) {
-		const barFailures = evaluateFoundryBars(grade.bars, evidence.observations, record.id)
-		if (barFailures.length === 0) {
-			if (reasons.length === 0) {
-				return Object.freeze({
-					record: record.id,
-					policy: policyDigest,
-					tier: grade.tier,
-					reasons: Object.freeze([]),
-				})
-			}
+	const evaluatedGrades = eligibleGrades.map((grade) => ({
+		tier: grade.tier,
+		failures: evaluateFoundryBars(grade.bars, evidence.observations, record.id),
+	}))
+	const passingGrade = evaluatedGrades.find((entry) => entry.failures.length === 0)
+	if (passingGrade !== undefined) {
+		if (baseReasons.length === 0) {
 			return Object.freeze({
 				record: record.id,
 				policy: policyDigest,
-				reasons: Object.freeze(reasons),
+				tier: passingGrade.tier,
+				reasons: Object.freeze([]),
 			})
 		}
-		gradeReasons.push(...barFailures)
+		return Object.freeze({
+			record: record.id,
+			policy: policyDigest,
+			reasons: Object.freeze(baseReasons),
+		})
 	}
 
 	return Object.freeze({
 		record: record.id,
 		policy: policyDigest,
-		reasons: Object.freeze([...reasons, ...gradeReasons]),
+		reasons: Object.freeze([...baseReasons, ...evaluatedGrades.flatMap((entry) => entry.failures)]),
 	})
 }
 
@@ -618,32 +616,25 @@ export async function buildChunk(
 	const validCandidates = candidates.filter(
 		(cand) => isSafeInteger(cand.tokens) && cand.tokens >= 1,
 	)
-	const spentSet = new Set<Digest>(options.spent ?? [])
+	const initialSpent = new Set<Digest>(options.spent ?? [])
 	const replaySet = new Set<Digest>(options.replay?.records ?? [])
 	const replayShare = options.replay?.share ?? 0
 	// Draw replay eligibility from the full candidate pool before excluding spent records.
 	const replayPool = validCandidates.filter((cand) => replaySet.has(cand.record))
-	const freshPool = validCandidates.filter((cand) => !spentSet.has(cand.record))
+	const freshPool = validCandidates.filter((cand) => !initialSpent.has(cand.record))
 
-	const tiers = new Map<FoundryTier, FoundryCandidate[]>()
-	for (const tier of FOUNDRY_TIERS) {
-		tiers.set(tier, [])
-	}
-	for (const cand of freshPool) {
-		tiers.get(cand.tier)?.push(cand)
-	}
+	const tiers = new Map<FoundryTier, readonly FoundryCandidate[]>(
+		FOUNDRY_TIERS.map((tier) => [tier, freshPool.filter((cand) => cand.tier === tier)] as const),
+	)
+	const gradeShares = new Map<FoundryTier, readonly [floor: number, ceiling: number]>(
+		policy.grades.map((grade) => [grade.tier, grade.share] as const),
+	)
+	const tierCeilings = new Map<FoundryTier, number>(
+		policy.grades.map(
+			(grade) => [grade.tier, Math.floor(grade.share[1] * options.budget)] as const,
+		),
+	)
 
-	const tierCeilings = new Map<FoundryTier, number>()
-	const gradeShares = new Map<FoundryTier, readonly [floor: number, ceiling: number]>()
-	for (const grade of policy.grades) {
-		gradeShares.set(grade.tier, grade.share)
-		tierCeilings.set(grade.tier, Math.floor(grade.share[1] * options.budget))
-	}
-
-	const selectedSet = new Set<Digest>()
-	const selectedRecords: Digest[] = []
-	const selectedReplay: Digest[] = []
-	const groupSet = new Set<string>()
 	const verifiedCeil = tierCeilings.get('verified') ?? options.budget
 	const auditedCeil = tierCeilings.get('audited') ?? options.budget
 	const syntheticCeil = tierCeilings.get('synthetic') ?? options.budget
@@ -652,21 +643,40 @@ export async function buildChunk(
 		replaySet.size > 0 && replayShare > 0
 			? shuffleDeterministic(replayPool, options.seed ^ 0x9e37)
 			: []
+	const orderedTierCandidates = FOUNDRY_TIERS.flatMap((tier, offset) =>
+		shuffleDeterministic(tiers.get(tier) ?? [], options.seed + offset + 1),
+	)
+	const orderedSteps = [
+		...replayCandidates.map((cand) => ({ cand, replay: true as const })),
+		...orderedTierCandidates.map((cand) => ({ cand, replay: false as const })),
+	]
 
-	let usedAfterReplay = 0
-	let replayUsed = 0
-	let verifiedAfterReplay = 0
-	let auditedAfterReplay = 0
-	let syntheticAfterReplay = 0
-	for (let idx = 0; idx < replayCandidates.length; idx += 1) {
-		const cand = replayCandidates[idx]
-		if (cand === undefined || selectedSet.has(cand.record)) continue
+	const selections: Array<{
+		readonly record: Digest
+		readonly replay: boolean
+		readonly group: string | undefined
+		readonly used: number
+		readonly replayUsed: number
+		readonly verified: number
+		readonly audited: number
+		readonly synthetic: number
+	}> = []
+	for (const step of orderedSteps) {
+		const cand = step.cand
+		if (!step.replay && initialSpent.has(cand.record)) continue
+		if (selections.some((entry) => entry.record === cand.record)) continue
+		const prev = selections[selections.length - 1]
+		const prevUsed = prev?.used ?? 0
+		const prevReplayUsed = prev?.replayUsed ?? 0
+		const prevVerified = prev?.verified ?? 0
+		const prevAudited = prev?.audited ?? 0
+		const prevSynthetic = prev?.synthetic ?? 0
 		const currentTierTokens =
 			cand.tier === 'verified'
-				? verifiedAfterReplay
+				? prevVerified
 				: cand.tier === 'audited'
-					? auditedAfterReplay
-					: syntheticAfterReplay
+					? prevAudited
+					: prevSynthetic
 		const ceil =
 			cand.tier === 'verified'
 				? verifiedCeil
@@ -674,63 +684,39 @@ export async function buildChunk(
 					? auditedCeil
 					: syntheticCeil
 		if (
-			usedAfterReplay + cand.tokens > options.budget ||
-			replayUsed + cand.tokens > replayCap ||
+			prevUsed + cand.tokens > options.budget ||
+			(step.replay && prevReplayUsed + cand.tokens > replayCap) ||
 			currentTierTokens + cand.tokens > ceil
 		) {
 			continue
 		}
-		selectedSet.add(cand.record)
-		selectedRecords.push(cand.record)
-		selectedReplay.push(cand.record)
-		spentSet.add(cand.record)
-		usedAfterReplay += cand.tokens
-		replayUsed += cand.tokens
-		if (cand.tier === 'verified') verifiedAfterReplay += cand.tokens
-		else if (cand.tier === 'audited') auditedAfterReplay += cand.tokens
-		else syntheticAfterReplay += cand.tokens
-		if (cand.group !== undefined && cand.group.length > 0) groupSet.add(cand.group)
+		selections.push(
+			Object.freeze({
+				record: cand.record,
+				replay: step.replay,
+				group: cand.group,
+				used: prevUsed + cand.tokens,
+				replayUsed: step.replay ? prevReplayUsed + cand.tokens : prevReplayUsed,
+				verified: cand.tier === 'verified' ? prevVerified + cand.tokens : prevVerified,
+				audited: cand.tier === 'audited' ? prevAudited + cand.tokens : prevAudited,
+				synthetic: cand.tier === 'synthetic' ? prevSynthetic + cand.tokens : prevSynthetic,
+			}),
+		)
 	}
 
-	const orderedTierCandidates = FOUNDRY_TIERS.flatMap((tier, offset) =>
-		shuffleDeterministic(tiers.get(tier) ?? [], options.seed + offset + 1),
-	)
-	let totalUsed = usedAfterReplay
-	let verifiedTokens = verifiedAfterReplay
-	let auditedTokens = auditedAfterReplay
-	let syntheticTokens = syntheticAfterReplay
-	for (let idx = 0; idx < orderedTierCandidates.length; idx += 1) {
-		const cand = orderedTierCandidates[idx]
-		if (cand === undefined || spentSet.has(cand.record) || selectedSet.has(cand.record)) continue
-		const currentTierTokens =
-			cand.tier === 'verified'
-				? verifiedTokens
-				: cand.tier === 'audited'
-					? auditedTokens
-					: syntheticTokens
-		const ceil =
-			cand.tier === 'verified'
-				? verifiedCeil
-				: cand.tier === 'audited'
-					? auditedCeil
-					: syntheticCeil
-		if (totalUsed + cand.tokens > options.budget || currentTierTokens + cand.tokens > ceil) {
-			continue
-		}
-		selectedSet.add(cand.record)
-		selectedRecords.push(cand.record)
-		spentSet.add(cand.record)
-		totalUsed += cand.tokens
-		if (cand.tier === 'verified') verifiedTokens += cand.tokens
-		else if (cand.tier === 'audited') auditedTokens += cand.tokens
-		else syntheticTokens += cand.tokens
-		if (cand.group !== undefined && cand.group.length > 0) groupSet.add(cand.group)
-	}
-
+	const lastSelection = selections[selections.length - 1]
+	const totalUsed = lastSelection?.used ?? 0
+	const selectedRecords = selections.map((entry) => entry.record)
+	const selectedReplay = selections.filter((entry) => entry.replay).map((entry) => entry.record)
+	const groupCount = new Set(
+		selections.flatMap((entry) =>
+			entry.group !== undefined && entry.group.length > 0 ? [entry.group] : [],
+		),
+	).size
 	const tokens: Readonly<Record<FoundryTier, number>> = Object.freeze({
-		verified: verifiedTokens,
-		audited: auditedTokens,
-		synthetic: syntheticTokens,
+		verified: lastSelection?.verified ?? 0,
+		audited: lastSelection?.audited ?? 0,
+		synthetic: lastSelection?.synthetic ?? 0,
 	})
 
 	if (selectedRecords.length === 0) {
@@ -761,7 +747,7 @@ export async function buildChunk(
 		records: Object.freeze(selectedRecords),
 		replay: Object.freeze(selectedReplay),
 		tokens,
-		groups: groupSet.size,
+		groups: groupCount,
 	}
 	const digest = await computeCanonicalDigest(chunkInput)
 	return Object.freeze({ digest, ...chunkInput })
@@ -822,19 +808,23 @@ export function renderRecordId(id: Digest): string {
 
 /** Renders deduplicated SPDX attribution rows across records as RFC 4180 CSV using `@orkestrel/csv`. */
 export function renderAttribution(records: readonly FoundryRecord[]): string {
-	const seenSources = new Map<Digest, FoundryRecord['source']>()
-	for (const rec of records) {
-		if (!seenSources.has(rec.source.digest)) {
-			seenSources.set(rec.source.digest, rec.source)
-		}
-	}
-	const table = [...seenSources.values()].map((src) => ({
-		source: src.name,
-		locator: src.locator,
-		licence: src.licence.identifier,
-		evidence: src.licence.evidence,
-		attribution: src.licence.attribution ?? '',
-	}))
+	const firstByDigest = new Map<Digest, FoundryRecord['source']>(
+		[...records].reverse().map((rec) => [rec.source.digest, rec.source] as const),
+	)
+	const orderedDigests = [...new Set(records.map((rec) => rec.source.digest))]
+	const table = orderedDigests.flatMap((digest) => {
+		const src = firstByDigest.get(digest)
+		if (src === undefined) return []
+		return [
+			{
+				source: src.name,
+				locator: src.locator,
+				licence: src.licence.identifier,
+				evidence: src.licence.evidence,
+				attribution: src.licence.attribution ?? '',
+			},
+		]
+	})
 	return renderCSV(table)
 }
 
@@ -855,11 +845,12 @@ export function scanHygiene(
 		})
 	}
 	const isCode = options?.format === 'code'
-	const findings: FoundryFinding[] = []
 	if (text.trim().length === 0) {
-		findings.push(Object.freeze({ code: 'empty', span: Object.freeze([0, text.length] as const) }))
-		return Object.freeze(findings)
+		return Object.freeze([
+			Object.freeze({ code: 'empty', span: Object.freeze([0, text.length] as const) }),
+		])
 	}
+	let hasControl = false
 	for (let index = 0; index < text.length; index += 1) {
 		const code = text.charCodeAt(index)
 		if (
@@ -869,29 +860,47 @@ export function scanHygiene(
 			code === 0x0c ||
 			(code >= 0x0e && code <= 0x1f)
 		) {
-			findings.push(
-				Object.freeze({ code: 'control', span: Object.freeze([index, index + 1] as const) }),
-			)
+			hasControl = true
+			break
 		}
 	}
-	for (const rule of FOUNDRY_HYGIENE_RULES) {
-		if (isCode && rule.code === 'markup') continue
-		const pattern = isCode && rule.code === 'spacing' ? FOUNDRY_CODE_SPACING_PATTERN : rule.pattern
-		pattern.lastIndex = 0
-		while (true) {
-			const match = pattern.exec(text)
-			if (match === null) break
+	const controlFindings: readonly FoundryFinding[] = hasControl
+		? Array.from({ length: text.length }, (_, index) => index).flatMap((index) => {
+				const code = text.charCodeAt(index)
+				if (
+					code === 0x7f ||
+					(code >= 0x00 && code <= 0x08) ||
+					code === 0x0b ||
+					code === 0x0c ||
+					(code >= 0x0e && code <= 0x1f)
+				) {
+					return [
+						Object.freeze({
+							code: 'control' as const,
+							span: Object.freeze([index, index + 1] as const),
+						}),
+					]
+				}
+				return []
+			})
+		: []
+	const ruleFindings = FOUNDRY_HYGIENE_RULES.flatMap((rule): readonly FoundryFinding[] => {
+		if (isCode && rule.code === 'markup') return []
+		const sourcePattern =
+			isCode && rule.code === 'spacing' ? FOUNDRY_CODE_SPACING_PATTERN : rule.pattern
+		const cloned = new RegExp(sourcePattern.source, sourcePattern.flags)
+		return [...text.matchAll(cloned)].map((match) => {
 			const start = match.index
 			const matched = match[0] ?? ''
 			const end = start + Math.max(1, matched.length)
-			findings.push(Object.freeze({ code: rule.code, span: Object.freeze([start, end] as const) }))
-			if (matched.length === 0) {
-				pattern.lastIndex = start + 1
-			}
-		}
-	}
-	findings.sort((left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1])
-	return Object.freeze(findings)
+			return Object.freeze({ code: rule.code, span: Object.freeze([start, end] as const) })
+		})
+	})
+	return Object.freeze(
+		[...controlFindings, ...ruleFindings].sort(
+			(left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1],
+		),
+	)
 }
 
 /** Scans a `FoundryRecord` so an empty completion never hides behind a non-empty prompt. */
@@ -899,21 +908,23 @@ export function scanFoundryRecordHygiene(record: FoundryRecord): readonly Foundr
 	const hasPrompt = record.prompt !== undefined && record.prompt.length > 0
 	const prefixOffset = hasPrompt ? (record.prompt?.length ?? 0) + 1 : 0
 	const combinedText = hasPrompt ? `${record.prompt}\n${record.completion}` : record.completion
-	const baseFindings = [...scanHygiene(combinedText)]
+	const baseFindings = scanHygiene(combinedText)
 	if (
 		hasPrompt &&
 		record.completion.trim().length === 0 &&
 		!baseFindings.some((item) => item.code === 'empty')
 	) {
-		baseFindings.push(
-			Object.freeze({
-				code: 'empty',
-				span: Object.freeze([prefixOffset, combinedText.length] as const),
-			}),
+		return Object.freeze(
+			[
+				...baseFindings,
+				Object.freeze({
+					code: 'empty' as const,
+					span: Object.freeze([prefixOffset, combinedText.length] as const),
+				}),
+			].sort((left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1]),
 		)
-		baseFindings.sort((left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1])
 	}
-	return Object.freeze(baseFindings)
+	return baseFindings
 }
 
 /** Aggregates scanned hygiene findings and basic length statistics for a `FoundryRecord`. */
@@ -1134,19 +1145,16 @@ export async function chunkFoundryText(
 	const pieces = steps.map((step) => step.text)
 	const filtered = pieces.filter((piece) => piece.length > 0)
 	const count = filtered.length
-	const out = []
-	for (let index = 0; index < filtered.length; index += 1) {
-		const chunkText = filtered[index] ?? ''
-		const digest = await digestBytes(UTF8_ENCODER.encode(chunkText))
-		out.push(
+	const out = await Promise.all(
+		filtered.map(async (chunkText, index) =>
 			Object.freeze({
 				text: chunkText,
 				index,
 				count,
-				digest,
+				digest: await digestBytes(UTF8_ENCODER.encode(chunkText)),
 			}),
-		)
-	}
+		),
+	)
 	return Object.freeze(out)
 }
 
@@ -1221,39 +1229,40 @@ export function scanFoundryOverlap(
 		options?.windows !== undefined && options.windows.length > 0
 			? options.windows
 			: ([8, 13] as const)
-	const overlaps: CorpusOverlap[] = []
-	const witnesses: FoundryOverlapWitness[] = []
 	const recordNorms = records.map((record) =>
 		extractNormalizedWords(formatFoundryRecordText(record)).join(' '),
 	)
 	const recordTexts = records.map(formatFoundryRecordText)
-	for (const [split, texts] of Object.entries(splits)) {
+	const splitResults = Object.entries(splits).map(([split, texts]) => {
 		const splitSet = new Set(texts.map((text) => extractNormalizedWords(text).join(' ')))
 		const exact = recordNorms.filter((norm) => norm.length > 0 && splitSet.has(norm)).length
-		const windowEntries = windows.map((width) => {
+		const windowResults = windows.map((width) => {
 			const res = scanSealedOverlap(recordTexts, texts, width)
-			const matchedRows = new Set<number>()
-			for (const match of res.matches) {
-				matchedRows.add(match.candidate)
-				witnesses.push(
-					Object.freeze({
-						split,
-						window: width,
-						position: match.offset,
-						shingle: match.shingle,
-					}),
-				)
+			const matchedRows = new Set(res.matches.map((match) => match.candidate))
+			const windowWitnesses: readonly FoundryOverlapWitness[] = res.matches.map((match) =>
+				Object.freeze({
+					split,
+					window: width,
+					position: match.offset,
+					shingle: match.shingle,
+				}),
+			)
+			return {
+				entry: [width, matchedRows.size] as const,
+				witnesses: windowWitnesses,
 			}
-			return [width, matchedRows.size] as const
 		})
-		overlaps.push(
-			Object.freeze({
+		return {
+			overlap: Object.freeze({
 				split,
 				exact,
-				windows: Object.freeze(Object.fromEntries(windowEntries)),
+				windows: Object.freeze(Object.fromEntries(windowResults.map((item) => item.entry))),
 			}),
-		)
-	}
+			witnesses: windowResults.flatMap((item) => item.witnesses),
+		}
+	})
+	const overlaps = splitResults.map((result) => result.overlap)
+	const witnesses = splitResults.flatMap((result) => result.witnesses)
 	const clean = overlaps.every(
 		(entry) => entry.exact === 0 && Object.values(entry.windows).every((count) => count === 0),
 	)
@@ -1301,82 +1310,82 @@ export function deduplicateFoundryRecords(
 ): FoundryDedupResult {
 	const bandCount = options?.bands ?? MINHASH_BANDS
 	const threshold = options?.threshold ?? MINHASH_THRESHOLD
-	const kept: FoundryRecord[] = []
-	const keptSignatures: Uint32Array[] = []
-	const keptByNorm = new Map<string, FoundryRecord>()
-	const buckets = new Map<string, number[]>()
-	const dropped: FoundryDedupDrop[] = []
+	const decisions: Array<
+		| {
+				readonly kept: true
+				readonly record: FoundryRecord
+				readonly norm: string
+				readonly signature: Uint32Array
+				readonly bandKeys: ReadonlySet<string>
+		  }
+		| { readonly kept: false; readonly drop: FoundryDedupDrop }
+	> = []
 
 	for (const record of records) {
 		const text = formatFoundryRecordText(record)
 		const norm = extractNormalizedWords(text).join(' ')
 		if (norm.length > 0) {
-			const exactAnchor = keptByNorm.get(norm)
-			if (exactAnchor !== undefined) {
-				dropped.push(Object.freeze({ record: record.id, match: exactAnchor.id, similarity: 1 }))
+			const exactAnchor = decisions.find((entry) => entry.kept && entry.norm === norm)
+			if (exactAnchor !== undefined && exactAnchor.kept) {
+				decisions.push({
+					kept: false,
+					drop: Object.freeze({
+						record: record.id,
+						match: exactAnchor.record.id,
+						similarity: 1,
+					}),
+				})
 				continue
 			}
 		}
 
 		const signature = computeMinHashSignature(text, options)
 		const rowsPerBand = Math.max(1, Math.floor(signature.length / bandCount))
-		const candidates = new Set<number>()
-		const keys: string[] = []
-		for (let band = 0; band < bandCount; band += 1) {
-			const start = band * rowsPerBand
-			const parts: string[] = []
-			for (let r = 0; r < rowsPerBand && start + r < signature.length; r += 1) {
-				parts.push((signature[start + r] ?? 0).toString(16).padStart(8, '0'))
-			}
-			const key = `${band}:${parts.join('')}`
-			keys.push(key)
-			const bucket = buckets.get(key)
-			if (bucket !== undefined) {
-				for (const idx of bucket) candidates.add(idx)
-			}
-		}
+		const bandKeys = new Set(
+			Array.from({ length: bandCount }, (_, band) => {
+				const start = band * rowsPerBand
+				const slice = signature.subarray(start, Math.min(signature.length, start + rowsPerBand))
+				return `${band}:${Array.from(slice, (word) => word.toString(16).padStart(8, '0')).join('')}`
+			}),
+		)
 
-		const bestMatch = [...candidates].reduce<
-			{ readonly index: number; readonly similarity: number } | undefined
-		>((best, idx) => {
-			const priorSig = keptSignatures[idx]
-			if (priorSig === undefined) return best
-			const sim = measureMinHashSimilarity(signature, priorSig)
+		const bestMatch = decisions.reduce<
+			{ readonly record: FoundryRecord; readonly similarity: number } | undefined
+		>((best, prior) => {
+			if (!prior.kept) return best
+			const hasBandMatch = [...bandKeys].some((key) => prior.bandKeys.has(key))
+			if (!hasBandMatch) return best
+			const sim = measureMinHashSimilarity(signature, prior.signature)
 			if (sim >= threshold && (best === undefined || sim > best.similarity)) {
-				return { index: idx, similarity: sim }
+				return { record: prior.record, similarity: sim }
 			}
 			return best
 		}, undefined)
 
-		const matchedRecord = bestMatch !== undefined ? kept[bestMatch.index] : undefined
-		if (matchedRecord !== undefined && bestMatch !== undefined) {
-			dropped.push(
-				Object.freeze({
+		if (bestMatch !== undefined) {
+			decisions.push({
+				kept: false,
+				drop: Object.freeze({
 					record: record.id,
-					match: matchedRecord.id,
+					match: bestMatch.record.id,
 					similarity: Math.round(bestMatch.similarity * 10_000) / 10_000,
 				}),
-			)
+			})
 			continue
 		}
 
-		const keptIdx = kept.length
-		kept.push(record)
-		keptSignatures.push(signature)
-		if (norm.length > 0) keptByNorm.set(norm, record)
-		for (const key of keys) {
-			const bucket = buckets.get(key)
-			if (bucket !== undefined) {
-				bucket.push(keptIdx)
-			} else {
-				buckets.set(key, [keptIdx])
-			}
-		}
+		decisions.push({
+			kept: true,
+			record,
+			norm,
+			signature,
+			bandKeys,
+		})
 	}
 
 	return Object.freeze({
-		kept: Object.freeze(kept),
-		dropped: Object.freeze(dropped),
+		kept: Object.freeze(decisions.flatMap((entry) => (entry.kept ? [entry.record] : []))),
+		dropped: Object.freeze(decisions.flatMap((entry) => (entry.kept ? [] : [entry.drop]))),
 	})
 }
 

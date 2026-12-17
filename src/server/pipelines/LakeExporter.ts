@@ -183,7 +183,6 @@ export class LakeExporter implements LakeExporterInterface {
 			readonly: true,
 		})
 
-		const shardRelativePathById = new Map<string, string>()
 		const seed = input.seed ?? 0
 
 		const outDir = dirname(outPath)
@@ -223,25 +222,25 @@ export class LakeExporter implements LakeExporterInterface {
 					{ code: 'PUBLISH' },
 				)
 			}
-			for (const shard of catalog.shards()) {
-				shardRelativePathById.set(shard.id, shard.path)
-			}
+			const shardRelativePathById = new Map<string, string>(
+				catalog.shards().map((shard) => [shard.id, shard.path] as const),
+			)
 
-			const rawDb = createSQLiteDatabase({
+			const rawDB = createSQLiteDatabase({
 				path: catalogPath,
 				readonly: true,
 				timeout: DEFAULT_CATALOG_TIMEOUT,
 			})
 			try {
-				rawDb.connect()
-				const attachedDbs = rawDb.prepare('PRAGMA database_list').all()
-				if (attachedDbs.length !== 1) {
+				rawDB.connect()
+				const attachedDBs = rawDB.prepare('PRAGMA database_list').all()
+				if (attachedDBs.length !== 1) {
 					throw new FoundryError('Refusing export catalog with unexpected attached databases.', {
 						code: 'CATALOG',
 					})
 				}
 				const appId = readSQLiteNumber(
-					rawDb.prepare('PRAGMA application_id').get(),
+					rawDB.prepare('PRAGMA application_id').get(),
 					'application_id',
 				)
 				if (appId !== FOUNDRY_APPLICATION_IDS.sovereign) {
@@ -252,7 +251,7 @@ export class LakeExporter implements LakeExporterInterface {
 				const built = buildExportProjectionSQL(input.query ?? {})
 				if (input.tokenizer !== undefined) {
 					await this.#populateTokenizedScratch({
-						rawDb,
+						rawDB,
 						sql: built.sql,
 						params: built.params,
 						seed,
@@ -265,7 +264,7 @@ export class LakeExporter implements LakeExporterInterface {
 						...(input.context === undefined ? {} : { context: input.context }),
 					})
 				} else {
-					const rowIter = rawDb.prepare(built.sql).iterate(built.params)
+					const rowIter = rawDB.prepare(built.sql).iterate(built.params)
 					while (true) {
 						const rows = this.#takeNextExportBatch(rowIter, this.#batch)
 						if (rows.length === 0) break
@@ -285,7 +284,7 @@ export class LakeExporter implements LakeExporterInterface {
 					}
 				}
 			} finally {
-				rawDb.close()
+				rawDB.close()
 			}
 
 			const selection = scratch.select(input.budget)
@@ -430,7 +429,7 @@ export class LakeExporter implements LakeExporterInterface {
 	}
 
 	async #populateTokenizedScratch(params: {
-		readonly rawDb: ReturnType<typeof createSQLiteDatabase>
+		readonly rawDB: ReturnType<typeof createSQLiteDatabase>
 		readonly sql: string
 		readonly params: ReadonlyArray<string | number | bigint | Uint8Array | null>
 		readonly seed: number
@@ -442,11 +441,11 @@ export class LakeExporter implements LakeExporterInterface {
 		readonly tokenizer: NonNullable<LakeExportInput['tokenizer']>
 		readonly context?: number
 	}): Promise<void> {
-		const tokenDbPath = resolve(params.scratchDir, 'tokenized-candidates.sqlite')
-		const tokenDb = createSQLiteDatabase({ path: tokenDbPath })
-		tokenDb.connect()
+		const tokenDBPath = resolve(params.scratchDir, 'tokenized-candidates.sqlite')
+		const tokenDB = createSQLiteDatabase({ path: tokenDBPath })
+		tokenDB.connect()
 		try {
-			tokenDb.execute(`
+			tokenDB.execute(`
 				PRAGMA journal_mode = WAL;
 				PRAGMA synchronous = OFF;
 				PRAGMA temp_store = MEMORY;
@@ -460,12 +459,12 @@ export class LakeExporter implements LakeExporterInterface {
 				) WITHOUT ROWID, STRICT;
 				CREATE INDEX idx_raw_candidates_shard ON raw_candidates (shard, id);
 			`)
-			const stmtInsert = tokenDb.prepare(
+			const stmtInsert = tokenDB.prepare(
 				'INSERT INTO raw_candidates (id, rank, shard, content_sha256, licence, exact_tokens) VALUES (?, ?, ?, ?, ?, NULL)',
 			)
-			const stmtHas = tokenDb.prepare('SELECT 1 AS hit FROM raw_candidates WHERE id = ?')
-			const stmtUpdate = tokenDb.prepare('UPDATE raw_candidates SET exact_tokens = ? WHERE id = ?')
-			const rowIter = params.rawDb.prepare(params.sql).iterate(params.params)
+			const stmtHas = tokenDB.prepare('SELECT 1 AS hit FROM raw_candidates WHERE id = ?')
+			const stmtUpdate = tokenDB.prepare('UPDATE raw_candidates SET exact_tokens = ? WHERE id = ?')
+			const rowIter = params.rawDB.prepare(params.sql).iterate(params.params)
 			while (true) {
 				const rows = this.#takeNextExportBatch(rowIter, this.#batch)
 				if (rows.length === 0) break
@@ -479,14 +478,14 @@ export class LakeExporter implements LakeExporterInterface {
 						licence: readSQLiteString(row, 'licence'),
 					}
 				})
-				tokenDb.transact(() => {
+				tokenDB.transact(() => {
 					for (const item of items) {
 						stmtInsert.execute([item.id, item.rank, item.shard, item.content, item.licence])
 					}
 				})
 			}
 
-			const shardIds = tokenDb
+			const shardIds = tokenDB
 				.prepare('SELECT DISTINCT shard FROM raw_candidates ORDER BY shard ASC')
 				.all()
 				.map((row) => readSQLiteString(row, 'shard'))
@@ -515,7 +514,7 @@ export class LakeExporter implements LakeExporterInterface {
 						updateItems.push({ id: row.record, tokens: exactTokens })
 					}
 					if (updateItems.length > 0) {
-						tokenDb.transact(() => {
+						tokenDB.transact(() => {
 							for (const item of updateItems) {
 								stmtUpdate.execute([item.tokens, item.id])
 							}
@@ -524,7 +523,7 @@ export class LakeExporter implements LakeExporterInterface {
 				}
 			}
 
-			const missingRow = tokenDb
+			const missingRow = tokenDB
 				.prepare('SELECT id FROM raw_candidates WHERE exact_tokens IS NULL LIMIT 1')
 				.get()
 			if (missingRow !== undefined) {
@@ -534,7 +533,7 @@ export class LakeExporter implements LakeExporterInterface {
 				)
 			}
 
-			const forwardIter = tokenDb
+			const forwardIter = tokenDB
 				.prepare(
 					'SELECT rank, id, shard, exact_tokens, content_sha256, licence FROM raw_candidates',
 				)
@@ -554,10 +553,10 @@ export class LakeExporter implements LakeExporterInterface {
 				)
 			}
 		} finally {
-			tokenDb.close()
-			rmSync(tokenDbPath, { force: true })
-			rmSync(`${tokenDbPath}-wal`, { force: true })
-			rmSync(`${tokenDbPath}-shm`, { force: true })
+			tokenDB.close()
+			rmSync(tokenDBPath, { force: true })
+			rmSync(`${tokenDBPath}-wal`, { force: true })
+			rmSync(`${tokenDBPath}-shm`, { force: true })
 		}
 	}
 

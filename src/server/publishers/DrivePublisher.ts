@@ -31,6 +31,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
 import {
+	classifyFoundryLicence,
 	FOUNDRY_APPLICATION_IDS,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
@@ -49,6 +50,7 @@ import {
 	buildLakeFeedRow,
 	computeFileDigestSync,
 	readSQLiteNumber,
+	readSQLiteString,
 	resolveContainedReleasePath,
 	resolveZonePaths,
 	rowToLakeSource,
@@ -296,22 +298,22 @@ export class DrivePublisher implements DrivePublisherInterface {
 				}
 			}
 
-			const rawCheckDb = createSQLiteDatabase({
+			const rawCheckDB = createSQLiteDatabase({
 				path: catalogPath,
 				readonly: true,
 				timeout: DEFAULT_CATALOG_TIMEOUT,
 			})
 			try {
 				this.#executeGate('digest', 'CATALOG', () => {
-					rawCheckDb.connect()
-					if (rawCheckDb.prepare('PRAGMA database_list').all().length !== 1) {
+					rawCheckDB.connect()
+					if (rawCheckDB.prepare('PRAGMA database_list').all().length !== 1) {
 						throw new FoundryError(`Refused attached databases on catalog "${catalogPath}".`, {
 							code: 'CATALOG',
 							context: { gate: 'seal' },
 						})
 					}
 					const appId = readSQLiteNumber(
-						rawCheckDb.prepare('PRAGMA application_id').get(),
+						rawCheckDB.prepare('PRAGMA application_id').get(),
 						'application_id',
 					)
 					if (appId !== FOUNDRY_APPLICATION_IDS.sovereign) {
@@ -320,8 +322,56 @@ export class DrivePublisher implements DrivePublisherInterface {
 							context: { gate: 'seal' },
 						})
 					}
+					const declaredTables = new Set([
+						'catalog_meta',
+						'sources',
+						'shards',
+						'records',
+						'record_token_counts',
+						'quarantine_events',
+						'tombstones',
+					])
+					for (const tableRow of rawCheckDB
+						.prepare(
+							"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+						)
+						.iterate()) {
+						const tableName = readSQLiteString(tableRow, 'name')
+						if (!declaredTables.has(tableName)) {
+							throw new FoundryError(
+								`Unexpected user table "${tableName}" inside sovereign release catalog.`,
+								{ code: 'SEAL', context: { gate: 'provenance', table: tableName } },
+							)
+						}
+					}
+					const quarantineCount = readSQLiteNumber(
+						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
+						'cnt',
+					)
+					if (quarantineCount !== 0) {
+						throw new FoundryError(
+							`Refusing sovereign release catalog carrying ${String(quarantineCount)} quarantine events.`,
+							{ code: 'SEAL', context: { gate: 'provenance' } },
+						)
+					}
+					for (const tombRow of rawCheckDB.prepare('SELECT evidence FROM tombstones').iterate()) {
+						const evidence = readSQLiteString(tombRow, 'evidence')
+						const tombScan = input.seal.scan(evidence)
+						if (!tombScan.clean) {
+							throw new FoundryError(
+								'Sealed exclusion matched inside catalog tombstone evidence.',
+								{ code: 'SEAL', context: { gate: 'provenance', match: tombScan.match } },
+							)
+						}
+						if (scrubFoundryPII(evidence, { modality: 'tabular' }).replacements > 0) {
+							throw new FoundryError('Unscrubbed PII detected inside catalog tombstone evidence.', {
+								code: 'SEAL',
+								context: { gate: 'provenance' },
+							})
+						}
+					}
 					const trainableCount = readSQLiteNumber(
-						rawCheckDb.prepare('SELECT COUNT(*) AS cnt FROM trainable').get(),
+						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM trainable').get(),
 						'cnt',
 					)
 					if (trainableCount !== manifest.totals.rows) {
@@ -362,9 +412,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 				this.#executeGate('provenance', 'SEAL', () => {
 					streamSealScanFile(attributionFile, input.seal)
 				})
-				this.#verifyCatalogSourcesAndAttribution(rawCheckDb, input.seal, actualAttrDigest)
+				this.#verifyCatalogSourcesAndAttribution(rawCheckDB, input.seal, actualAttrDigest)
 			} finally {
-				rawCheckDb.close()
+				rawCheckDB.close()
 			}
 
 			for (const shard of manifest.shards) {
@@ -395,7 +445,13 @@ export class DrivePublisher implements DrivePublisherInterface {
 								{ code: 'SEAL', context: { gate: 'seal' } },
 							)
 						}
-						if (!sovereignSet.has(row.licence)) {
+						const rowLicenceClass = classifyFoundryLicence({
+							identifier: row.licence,
+							evidence: row.evidence,
+							...(row.attribution === undefined ? {} : { attribution: row.attribution }),
+							verified: true,
+						})
+						if (!sovereignSet.has(row.licence) || rowLicenceClass.zone !== 'sovereign') {
 							throw new FoundryError(
 								`Non-sovereign licence "${row.licence}" in shard row "${row.record}".`,
 								{ code: 'SEAL', context: { gate: 'provenance' } },
@@ -418,13 +474,23 @@ export class DrivePublisher implements DrivePublisherInterface {
 							catalogRecord.zone !== 'sovereign' ||
 							catalogRecord.seal.digest !== sealDigest ||
 							catalogRecord.digests.content !== row.content ||
+							catalogRecord.digests.parent !== row.parent ||
+							catalogRecord.chunk.index !== row.chunk.index ||
+							catalogRecord.chunk.count !== row.chunk.count ||
 							catalogRecord.licence !== row.licence ||
 							catalogRecord.tokens.count !== row.tokens ||
 							catalogRecord.key !== row.key ||
 							catalogRecord.taxonomy.category !== row.category ||
 							catalogRecord.taxonomy.domain !== row.domain ||
 							catalogRecord.taxonomy.language !== row.language ||
+							catalogRecord.taxonomy.modality !== row.modality ||
+							catalogRecord.taxonomy.structure !== row.structure ||
+							catalogRecord.taxonomy.format !== row.format ||
+							catalogRecord.taxonomy.origin !== row.origin ||
 							catalogRecord.taxonomy.generator !== row.generator ||
+							catalogRecord.location.shard !== shard.id ||
+							catalogRecord.location.characters !== row.characters ||
+							row.characters !== row.text.length ||
 							catalogRecord.evidence !== row.evidence ||
 							catalogRecord.attribution !== row.attribution ||
 							catalogSource?.name !== row.source
@@ -948,7 +1014,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 	}
 
 	#verifyCatalogSourcesAndAttribution(
-		rawCheckDb: SQLiteDatabaseInterface,
+		rawCheckDB: SQLiteDatabaseInterface,
 		seal: SealGuardInterface,
 		actualAttrDigest: Digest,
 	): void {
@@ -966,12 +1032,24 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const attrHash = createHash('sha256')
 		const hasSources =
 			this.#executeGate('digest', 'CATALOG', () =>
-				rawCheckDb.prepare('SELECT 1 AS present FROM sources LIMIT 1').get(),
+				rawCheckDB.prepare('SELECT 1 AS present FROM sources LIMIT 1').get(),
 			) !== undefined
-		for (const rawRow of rawCheckDb
+		for (const rawRow of rawCheckDB
 			.prepare('SELECT * FROM sources ORDER BY name ASC, id ASC')
 			.iterate()) {
 			const src = rowToLakeSource(rawRow)
+			const sourceLicenceClass = classifyFoundryLicence({
+				identifier: src.licence,
+				evidence: src.evidence,
+				...(src.attribution === undefined ? {} : { attribution: src.attribution }),
+				verified: src.verified,
+			})
+			if (sourceLicenceClass.zone !== 'sovereign') {
+				throw new FoundryError(
+					`Catalog source "${src.id}" failed sovereign licence verification (${sourceLicenceClass.reason ?? sourceLicenceClass.zone}).`,
+					{ code: 'SEAL', context: { gate: 'provenance' } },
+				)
+			}
 			for (const val of [
 				src.name,
 				src.locator,
@@ -1020,8 +1098,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 				'utf8',
 			)
 		}
-		const expectedAttrCsvDigest = attrHash.digest('hex')
-		if (expectedAttrCsvDigest !== actualAttrDigest) {
+		const expectedAttrCSVDigest = attrHash.digest('hex')
+		if (expectedAttrCSVDigest !== actualAttrDigest) {
 			throw new FoundryError('attribution.csv does not match catalog sources table.', {
 				code: 'PUBLISH',
 				context: { gate: 'digest' },

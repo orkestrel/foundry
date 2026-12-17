@@ -605,5 +605,20 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(wideGuard.scan(`Prose excerpt containing ${thirteenWords} verbatim.`).match).toBe(
 			'entity_hmac',
 		)
+
+		// Frozen global custom guard patterns refuse without mutating caller regex objects
+		const frozenPattern = Object.freeze(/secret-export/gu)
+		const frozenGuard = new SealGuard({
+			database: wideGuard ? join(tmp.path, 'wide-seal.sqlite') : '',
+			key: join(tmp.path, 'seal.key'),
+			windows: [16],
+			patterns: [frozenPattern],
+		})
+		disposers.push(() => frozenGuard.close())
+		expect(() => frozenGuard.guard(join(tmp.path, 'secret-export', 'out.jsonl'))).toThrow(
+			/Refused restricted path/i,
+		)
+		frozenGuard.guard(join(tmp.path, 'safe-export', 'out.jsonl'))
+		expect(frozenPattern.lastIndex).toBe(0)
 	})
 })

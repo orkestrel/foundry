@@ -2,7 +2,15 @@ import type { Digest } from '@orkestrel/infer'
 import type { DriveRemoteEntry } from '@src/server'
 import type { LocalDriveClientInterface, LocalDriveUpload } from './types.js'
 import { isString } from '@orkestrel/contract'
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import {
+	cpSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	statSync,
+} from 'node:fs'
 import { join, resolve } from 'node:path'
 import { FoundryError } from '@src/core'
 import { computeFileDigestSync, resolveContainedReleasePath } from '@src/server'
@@ -92,7 +100,17 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 			throw new FoundryError(`Invalid local upload file path "${localPath}".`, { code: 'PUBLISH' })
 		}
 		const resolvedLocal = resolve(localPath)
-		if (!existsSync(resolvedLocal) || !statSync(resolvedLocal).isFile()) {
+		if (!existsSync(resolvedLocal)) {
+			throw new FoundryError(`Cannot upload missing or non-file "${resolvedLocal}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		if (lstatSync(resolvedLocal).isSymbolicLink()) {
+			throw new FoundryError(`Refused symlinked upload file "${resolvedLocal}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		if (!statSync(resolvedLocal).isFile()) {
 			throw new FoundryError(`Cannot upload missing or non-file "${resolvedLocal}".`, {
 				code: 'PUBLISH',
 			})

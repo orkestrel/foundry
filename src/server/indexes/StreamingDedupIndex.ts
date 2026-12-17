@@ -33,17 +33,17 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 	readonly #stmtCountLsh: SQLiteStatementInterface
 
 	/** Opens or creates the scratch SQLite tables backing streaming exact and MinHash deduplication. */
-	constructor(scratchDbPath: string) {
+	constructor(scratchDBPath: string) {
 		if (
-			!isString(scratchDbPath) ||
-			scratchDbPath.trim().length === 0 ||
-			scratchDbPath.includes('\0')
+			!isString(scratchDBPath) ||
+			scratchDBPath.trim().length === 0 ||
+			scratchDBPath.includes('\0')
 		) {
 			throw new FoundryError('Streaming dedup index requires a non-empty SQLite path.', {
 				code: 'CATALOG',
 			})
 		}
-		this.#db = createSQLiteDatabase({ path: scratchDbPath })
+		this.#db = createSQLiteDatabase({ path: scratchDBPath })
 		this.#db.connect()
 		this.#db.execute(`
 			PRAGMA journal_mode = WAL;
@@ -106,20 +106,19 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 			return { duplicate: true, cause: 'exact', detail: contentDigestHex }
 		}
 		const sig = computeMinHashSignature(text)
-		const bandKeys: string[] = []
-		const candidateIds = new Set<number>()
-		for (
-			let offset = 0;
-			offset + DEFAULT_MINHASH_BAND_WIDTH <= sig.length;
-			offset += DEFAULT_MINHASH_BAND_WIDTH
-		) {
-			const bandKey = `${String(offset)}:${String(sig[offset])},${String(sig[offset + 1])},${String(sig[offset + 2])},${String(sig[offset + 3])}`
-			bandKeys.push(bandKey)
-			for (const row of this.#stmtFindBand.all([bandKey])) {
-				const candidateId = readSQLiteNumber(row, 'row_id', -1)
-				if (candidateId > 0) candidateIds.add(candidateId)
-			}
-		}
+		const bandCount = Math.floor(sig.length / DEFAULT_MINHASH_BAND_WIDTH)
+		const bandKeys = Array.from({ length: bandCount }, (_, bandIndex) => {
+			const offset = bandIndex * DEFAULT_MINHASH_BAND_WIDTH
+			return `${String(offset)}:${String(sig[offset])},${String(sig[offset + 1])},${String(sig[offset + 2])},${String(sig[offset + 3])}`
+		})
+		const candidateIds = new Set<number>(
+			bandKeys.flatMap((bandKey) =>
+				this.#stmtFindBand
+					.all([bandKey])
+					.map((row) => readSQLiteNumber(row, 'row_id', -1))
+					.filter((candidateId) => candidateId > 0),
+			),
+		)
 		for (const candidateId of candidateIds) {
 			const sigRow = this.#stmtReadSig.get([candidateId])
 			const blob = sigRow?.['sig']

@@ -161,9 +161,9 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			`${JSON.stringify({ prompt: sealedSentence, completion: 'quantum fiscal attestation period' })}\n`,
 			'utf8',
 		)
-		const sealDb = join(dir, 'seal-exclusions.sqlite')
+		const sealDB = join(dir, 'seal-exclusions.sqlite')
 		const keyPath = join(dir, 'seal.key')
-		const guard = createSealGuard({ database: sealDb, key: keyPath })
+		const guard = createSealGuard({ database: sealDB, key: keyPath })
 		try {
 			guard.build({ sealed: [sealedFile], tickers: ['NVDA', 'AAPL'] })
 			const exact = guard.scan(`${sealedSentence}\nquantum fiscal attestation period`)
@@ -202,14 +202,14 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			guard.close()
 		}
 
-		const rawDb = createSQLiteDatabase({ path: sealDb })
-		rawDb.connect()
+		const rawDB = createSQLiteDatabase({ path: sealDB })
+		rawDB.connect()
 		try {
-			rawDb.execute('UPDATE seal_snapshot SET bloom = zeroblob(16) WHERE id = 1;')
+			rawDB.execute('UPDATE seal_snapshot SET bloom = zeroblob(16) WHERE id = 1;')
 		} finally {
-			rawDb.close()
+			rawDB.close()
 		}
-		const corruptGuard = createSealGuard({ database: sealDb, key: keyPath })
+		const corruptGuard = createSealGuard({ database: sealDB, key: keyPath })
 		try {
 			expectFoundryRefusal(
 				() => corruptGuard.scan('Any candidate text'),
@@ -386,9 +386,9 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			'confidential sealed benchmark sequence delta echo foxtrot golf hotel india juliet kilo'
 		writeFileSync(sealedFile, `${JSON.stringify({ text: sealedText })}\n`, 'utf8')
 
-		const sealDb = join(dir, 'seal-exclusions.sqlite')
+		const sealDB = join(dir, 'seal-exclusions.sqlite')
 		const keyPath = join(dir, 'seal.key')
-		const guard = createSealGuard({ database: sealDb, key: keyPath })
+		const guard = createSealGuard({ database: sealDB, key: keyPath })
 		const root = join(dir, 'lake')
 
 		try {
@@ -607,11 +607,10 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 				{ code: 'PUBLISH', context: { root: rootPath } },
 			)
 		}
-		const checkedReleases: string[] = []
 		const entries = readdirSync(sovereignRoot, { withFileTypes: true }).sort((a, b) =>
 			a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
 		)
-		for (const entry of entries) {
+		const checkedReleases = entries.map((entry) => {
 			if (entry.isSymbolicLink()) {
 				throw new FoundryError(
 					`Refused symlinked release entry "${entry.name}" inside zone2a-sovereign.`,
@@ -634,8 +633,8 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			}
 			verifyReleaseManifestChecksums(relDir, manifest)
 			verifyReleaseSumsLedger(relDir, manifest)
-			checkedReleases.push(manifest.release)
-		}
+			return manifest.release
+		})
 		if (checkedReleases.length === 0) {
 			throw new FoundryError(
 				`Verification root "${rootPath}" contains zero sovereign releases under zone2a-sovereign.`,

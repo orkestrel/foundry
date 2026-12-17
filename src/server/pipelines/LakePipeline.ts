@@ -1,7 +1,6 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface } from '@orkestrel/sqlite'
 import type {
-	LakeDocument,
 	LakeReleaseManifest,
 	LakeShard,
 	LakeShardRow,
@@ -330,8 +329,8 @@ export class LakePipeline implements LakePipelineInterface {
 				closers.push(() => adpSourceAcc.close())
 				const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
 				closers.push(() => strSourceAcc.close())
-				const metricsDb = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
-				closers.push(() => metricsDb.close())
+				const metricsDB = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
+				closers.push(() => metricsDB.close())
 				const existingAdpCatalog = existsSync(paths.adapter.catalog)
 					? new CatalogStore({ zone: 'adapter', path: paths.adapter.catalog, readonly: true })
 					: undefined
@@ -349,7 +348,7 @@ export class LakePipeline implements LakePipelineInterface {
 				for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
 					if (!isString(raw.key) || raw.key.trim().length === 0) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'key',
@@ -364,7 +363,7 @@ export class LakePipeline implements LakePipelineInterface {
 					}
 					if (!isString(raw.source.name) || raw.source.name.trim().length === 0) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'source',
@@ -382,7 +381,7 @@ export class LakePipeline implements LakePipelineInterface {
 						(!isString(raw.domain) || raw.domain.trim().length === 0)
 					) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'taxonomy',
@@ -400,7 +399,7 @@ export class LakePipeline implements LakePipelineInterface {
 						(!isString(raw.language) || raw.language.trim().length === 0)
 					) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'taxonomy',
@@ -415,7 +414,7 @@ export class LakePipeline implements LakePipelineInterface {
 					}
 					if (!isLakeLicenceProof(raw.licence.proof)) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'licence',
@@ -439,7 +438,7 @@ export class LakePipeline implements LakePipelineInterface {
 					})
 					if (licenceClass.zone === 'quarantine') {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'licence',
@@ -455,9 +454,9 @@ export class LakePipeline implements LakePipelineInterface {
 
 					const matchedMetaSeal = this.#findMetadataSealMatch(input.seal, raw)
 					if (matchedMetaSeal !== undefined) {
-						this.#bumpMetric(metricsDb, 'seal', 1)
+						this.#bumpMetric(metricsDB, 'seal', 1)
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'seal',
@@ -472,15 +471,15 @@ export class LakePipeline implements LakePipelineInterface {
 					}
 
 					if (licenceClass.zone === 'sovereign') {
-						const isFileUrl = /^file:/iu.test(raw.source.locator)
-						const isUrlLocator =
-							!isFileUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
-						const guardTargetOutcome = isFileUrl
+						const isFileURL = /^file:/iu.test(raw.source.locator)
+						const isURLLocator =
+							!isFileURL && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
+						const guardTargetOutcome = isFileURL
 							? attempt(() => fileURLToPath(raw.source.locator))
 							: ({ success: true, value: raw.source.locator } as const)
 						if (!guardTargetOutcome.success) {
 							this.#stageQuarantine(
-								metricsDb,
+								metricsDB,
 								buildQuarantineRecord(
 									raw,
 									'locator',
@@ -494,7 +493,7 @@ export class LakePipeline implements LakePipelineInterface {
 							continue
 						}
 						if (
-							!isUrlLocator &&
+							!isURLLocator &&
 							!this.#passesLocatorGuard(
 								input.seal,
 								raw.source.locator,
@@ -502,9 +501,9 @@ export class LakePipeline implements LakePipelineInterface {
 								locatorGuardCache,
 							)
 						) {
-							this.#bumpMetric(metricsDb, 'seal', 1)
+							this.#bumpMetric(metricsDB, 'seal', 1)
 							this.#stageQuarantine(
-								metricsDb,
+								metricsDB,
 								buildQuarantineRecord(
 									raw,
 									'seal',
@@ -522,7 +521,7 @@ export class LakePipeline implements LakePipelineInterface {
 					const extracted = await extractRawInputContent(raw, intake)
 					if (!extracted.ok) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								extracted.stage,
@@ -539,7 +538,7 @@ export class LakePipeline implements LakePipelineInterface {
 					const initialNormalized = normalizeCanonicalText(extracted.text)
 					if (initialNormalized.length === 0) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'normalize',
@@ -555,9 +554,9 @@ export class LakePipeline implements LakePipelineInterface {
 
 					const preScrubSeal = input.seal.scan(initialNormalized)
 					if (!preScrubSeal.clean) {
-						this.#bumpMetric(metricsDb, 'seal', 1)
+						this.#bumpMetric(metricsDB, 'seal', 1)
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								raw,
 								'seal',
@@ -579,7 +578,7 @@ export class LakePipeline implements LakePipelineInterface {
 						raw.licence.identifier.trim(),
 						raw.licence.evidence,
 					)
-					const { scrubbed: scrubbedRaw, replacements: metaPiiReplacements } =
+					const { scrubbed: scrubbedRaw, replacements: metaPIIReplacements } =
 						this.#scrubRawMetadata(raw, normalizedEvidence, piiResult.text)
 
 					if (
@@ -587,7 +586,7 @@ export class LakePipeline implements LakePipelineInterface {
 						!isFoundryDateString(scrubbedRaw.source.date)
 					) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								scrubbedRaw,
 								'source',
@@ -601,9 +600,9 @@ export class LakePipeline implements LakePipelineInterface {
 						continue
 					}
 
-					const totalPiiReplacements = metaPiiReplacements + piiResult.replacements
-					if (totalPiiReplacements > 0) {
-						this.#bumpMetric(metricsDb, 'pii', totalPiiReplacements)
+					const totalPIIReplacements = metaPIIReplacements + piiResult.replacements
+					if (totalPIIReplacements > 0) {
+						this.#bumpMetric(metricsDB, 'pii', totalPIIReplacements)
 					}
 
 					const sourceDigest = await computeCanonicalDigest({
@@ -639,7 +638,7 @@ export class LakePipeline implements LakePipelineInterface {
 					const chunks = await chunkFoundryText(piiResult.text)
 					if (chunks.length === 0) {
 						this.#stageQuarantine(
-							metricsDb,
+							metricsDB,
 							buildQuarantineRecord(
 								scrubbedRaw,
 								'chunk',
@@ -656,9 +655,9 @@ export class LakePipeline implements LakePipelineInterface {
 					for (const chunk of chunks) {
 						const sealScan = input.seal.scan(chunk.text)
 						if (!sealScan.clean) {
-							this.#bumpMetric(metricsDb, 'seal', 1)
+							this.#bumpMetric(metricsDB, 'seal', 1)
 							this.#stageQuarantine(
-								metricsDb,
+								metricsDB,
 								buildQuarantineRecord(
 									scrubbedRaw,
 									'seal',
@@ -675,7 +674,7 @@ export class LakePipeline implements LakePipelineInterface {
 						const hygiene = evaluateChunkHygiene(chunk.text, extracted.format)
 						if (licenceClass.zone === 'sovereign' && hygiene.status === 'quarantined') {
 							this.#stageQuarantine(
-								metricsDb,
+								metricsDB,
 								buildQuarantineRecord(
 									scrubbedRaw,
 									'hygiene',
@@ -723,7 +722,7 @@ export class LakePipeline implements LakePipelineInterface {
 							chunkCount: chunk.count,
 							chunkDigest: chunk.digest,
 							parentDigest: sourceDigest,
-							piiReplacements: piiResult.replacements + metaPiiReplacements,
+							piiReplacements: piiResult.replacements + metaPIIReplacements,
 							hygiene,
 							signals,
 							tokenCount,
@@ -737,7 +736,7 @@ export class LakePipeline implements LakePipelineInterface {
 						})
 						if (!provenanceCheck.success) {
 							this.#stageQuarantine(
-								metricsDb,
+								metricsDB,
 								buildQuarantineRecord(
 									scrubbedRaw,
 									'provenance',
@@ -765,19 +764,19 @@ export class LakePipeline implements LakePipelineInterface {
 									assembled.document.digests.content,
 								) === true)
 						) {
-							this.#bumpMetric(metricsDb, 'duplicate', 1)
+							this.#bumpMetric(metricsDB, 'duplicate', 1)
 							continue
 						}
 
 						const zoneDedup =
 							targetZone === 'sovereign' ? sovDedup : targetZone === 'adapter' ? adpDedup : strDedup
 						if (!zoneDedup.claim(assembled.document.id)) {
-							this.#bumpMetric(metricsDb, 'duplicate', 1)
+							this.#bumpMetric(metricsDB, 'duplicate', 1)
 							continue
 						}
 						const dedupDecision = zoneDedup.classify(chunk.digest, chunk.text)
 						if (dedupDecision.duplicate) {
-							this.#bumpMetric(metricsDb, 'duplicate', 1)
+							this.#bumpMetric(metricsDB, 'duplicate', 1)
 							continue
 						}
 
@@ -807,16 +806,16 @@ export class LakePipeline implements LakePipelineInterface {
 						if (targetZone === 'sovereign') {
 							await sovChannel.push(assembled.shardRow)
 							writeJSONLineSync(sovSpoolFd, spoolPayload)
-							this.#bumpMetric(metricsDb, 'sovereign', 1)
-							this.#bumpMetric(metricsDb, 'sovereignTokens', tokenCount)
+							this.#bumpMetric(metricsDB, 'sovereign', 1)
+							this.#bumpMetric(metricsDB, 'sovereignTokens', tokenCount)
 						} else if (targetZone === 'adapter') {
 							await adpChannel.push(assembled.shardRow)
 							writeJSONLineSync(adpSpoolFd, spoolPayload)
-							this.#bumpMetric(metricsDb, 'adapter', 1)
+							this.#bumpMetric(metricsDB, 'adapter', 1)
 						} else {
 							await strChannel.push(assembled.shardRow)
 							writeJSONLineSync(strSpoolFd, spoolPayload)
-							this.#bumpMetric(metricsDb, 'stress', 1)
+							this.#bumpMetric(metricsDB, 'stress', 1)
 						}
 					}
 				}
@@ -842,15 +841,15 @@ export class LakePipeline implements LakePipelineInterface {
 					if (openFds.delete(fd)) closeSync(fd)
 				}
 
-				const sovCount = this.#readMetric(metricsDb, 'sovereign')
-				const sovTokens = this.#readMetric(metricsDb, 'sovereignTokens')
-				const adpCount = this.#readMetric(metricsDb, 'adapter')
-				const strCount = this.#readMetric(metricsDb, 'stress')
-				const quarantinedCount = this.#readMetric(metricsDb, 'quarantined')
-				const stagedQuarantineCount = this.#readMetric(metricsDb, 'quarantinesStaged')
-				const duplicateCount = this.#readMetric(metricsDb, 'duplicate')
-				const sealCount = this.#readMetric(metricsDb, 'seal')
-				const piiCount = this.#readMetric(metricsDb, 'pii')
+				const sovCount = this.#readMetric(metricsDB, 'sovereign')
+				const sovTokens = this.#readMetric(metricsDB, 'sovereignTokens')
+				const adpCount = this.#readMetric(metricsDB, 'adapter')
+				const strCount = this.#readMetric(metricsDB, 'stress')
+				const quarantinedCount = this.#readMetric(metricsDB, 'quarantined')
+				const stagedQuarantineCount = this.#readMetric(metricsDB, 'quarantinesStaged')
+				const duplicateCount = this.#readMetric(metricsDB, 'duplicate')
+				const sealCount = this.#readMetric(metricsDB, 'seal')
+				const piiCount = this.#readMetric(metricsDB, 'pii')
 
 				const versionUpdate = {
 					seal: sealDigest,
@@ -912,7 +911,7 @@ export class LakePipeline implements LakePipelineInterface {
 							)
 						}
 						if (stagedQuarantineCount > 0) {
-							this.#flushStagedQuarantines(metricsDb, stressCatalog)
+							this.#flushStagedQuarantines(metricsDB, stressCatalog)
 						}
 						stressCatalog.stamp(versionUpdate)
 						stressCatalog.compact()
@@ -1182,17 +1181,17 @@ export class LakePipeline implements LakePipelineInterface {
 					{ code: 'ARCHIVE' },
 				)
 			}
-			const documents: LakeDocument[] = []
-			const counts: LakeTokenCount[] = []
-			for (const [idx, entry] of rawBatch.entries()) {
+			const hydratedEntries = rawBatch.map((entry, idx) => {
 				const loc = locBatch[idx]
 				if (loc === undefined) {
 					throw new FoundryError('Missing aligned shard location entry.', { code: 'ARCHIVE' })
 				}
-				const hydrated = attachSpoolEntryLocation(entry, loc)
-				documents.push(hydrated.document)
-				if (hydrated.count !== undefined) counts.push(hydrated.count)
-			}
+				return attachSpoolEntryLocation(entry, loc)
+			})
+			const documents = hydratedEntries.map((hydrated) => hydrated.document)
+			const counts = hydratedEntries.flatMap((hydrated) =>
+				hydrated.count === undefined ? [] : [hydrated.count],
+			)
 			const insertResult = catalog.insert({
 				sources: [],
 				shards: [],
@@ -1282,56 +1281,56 @@ export class LakePipeline implements LakePipelineInterface {
 		normalizedEvidence: string,
 		scrubbedBodyText: string,
 	): { readonly scrubbed: LakeRawInput; readonly replacements: number } {
-		const keyPii = scrubFoundryPII(raw.key, { modality: 'tabular' })
+		const keyPII = scrubFoundryPII(raw.key, { modality: 'tabular' })
 		const disambiguatedKey =
-			keyPii.replacements > 0
-				? `${keyPii.text}#${createHash('sha256').update(scrubbedBodyText, 'utf8').digest('hex').slice(0, 12)}`
-				: keyPii.text
-		const namePii = scrubFoundryPII(raw.source.name)
-		const locatorPii = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
-		const publisherPii =
+			keyPII.replacements > 0
+				? `${keyPII.text}#${createHash('sha256').update(scrubbedBodyText, 'utf8').digest('hex').slice(0, 12)}`
+				: keyPII.text
+		const namePII = scrubFoundryPII(raw.source.name)
+		const locatorPII = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
+		const publisherPII =
 			raw.source.publisher === undefined ? undefined : scrubFoundryPII(raw.source.publisher)
-		const evidencePii = scrubFoundryPII(normalizedEvidence, { modality: 'tabular' })
-		const attributionPii =
+		const evidencePII = scrubFoundryPII(normalizedEvidence, { modality: 'tabular' })
+		const attributionPII =
 			raw.licence.attribution === undefined ? undefined : scrubFoundryPII(raw.licence.attribution)
-		const compilationPii =
+		const compilationPII =
 			raw.licence.compilation === undefined ? undefined : scrubFoundryPII(raw.licence.compilation)
-		const domainPii = raw.domain === undefined ? undefined : scrubFoundryPII(raw.domain)
-		const subdomainPii = raw.subdomain === undefined ? undefined : scrubFoundryPII(raw.subdomain)
-		const languagePii = raw.language === undefined ? undefined : scrubFoundryPII(raw.language)
-		const generatorPii = raw.generator === undefined ? undefined : scrubFoundryPII(raw.generator)
+		const domainPII = raw.domain === undefined ? undefined : scrubFoundryPII(raw.domain)
+		const subdomainPII = raw.subdomain === undefined ? undefined : scrubFoundryPII(raw.subdomain)
+		const languagePII = raw.language === undefined ? undefined : scrubFoundryPII(raw.language)
+		const generatorPII = raw.generator === undefined ? undefined : scrubFoundryPII(raw.generator)
 		const replacements =
-			keyPii.replacements +
-			namePii.replacements +
-			locatorPii.replacements +
-			(publisherPii?.replacements ?? 0) +
-			evidencePii.replacements +
-			(attributionPii?.replacements ?? 0) +
-			(compilationPii?.replacements ?? 0) +
-			(domainPii?.replacements ?? 0) +
-			(subdomainPii?.replacements ?? 0) +
-			(languagePii?.replacements ?? 0) +
-			(generatorPii?.replacements ?? 0)
+			keyPII.replacements +
+			namePII.replacements +
+			locatorPII.replacements +
+			(publisherPII?.replacements ?? 0) +
+			evidencePII.replacements +
+			(attributionPII?.replacements ?? 0) +
+			(compilationPII?.replacements ?? 0) +
+			(domainPII?.replacements ?? 0) +
+			(subdomainPII?.replacements ?? 0) +
+			(languagePII?.replacements ?? 0) +
+			(generatorPII?.replacements ?? 0)
 		return Object.freeze({
 			scrubbed: Object.freeze({
 				...raw,
 				key: disambiguatedKey,
 				source: Object.freeze({
 					...raw.source,
-					name: namePii.text,
-					locator: locatorPii.text,
-					...(publisherPii === undefined ? {} : { publisher: publisherPii.text }),
+					name: namePII.text,
+					locator: locatorPII.text,
+					...(publisherPII === undefined ? {} : { publisher: publisherPII.text }),
 				}),
 				licence: Object.freeze({
 					...raw.licence,
-					evidence: evidencePii.text,
-					...(attributionPii === undefined ? {} : { attribution: attributionPii.text }),
-					...(compilationPii === undefined ? {} : { compilation: compilationPii.text }),
+					evidence: evidencePII.text,
+					...(attributionPII === undefined ? {} : { attribution: attributionPII.text }),
+					...(compilationPII === undefined ? {} : { compilation: compilationPII.text }),
 				}),
-				...(domainPii === undefined ? {} : { domain: domainPii.text }),
-				...(subdomainPii === undefined ? {} : { subdomain: subdomainPii.text }),
-				...(languagePii === undefined ? {} : { language: languagePii.text }),
-				...(generatorPii === undefined ? {} : { generator: generatorPii.text }),
+				...(domainPII === undefined ? {} : { domain: domainPII.text }),
+				...(subdomainPII === undefined ? {} : { subdomain: subdomainPII.text }),
+				...(languagePII === undefined ? {} : { language: languagePII.text }),
+				...(generatorPII === undefined ? {} : { generator: generatorPII.text }),
 			}),
 			replacements,
 		})

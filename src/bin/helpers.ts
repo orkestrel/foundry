@@ -24,6 +24,7 @@ import { join, resolve } from 'node:path'
 import {
 	FoundryError,
 	isFoundryDateString,
+	isFoundryDigestString,
 	isFoundryError,
 	isFoundryZone,
 	isLakeDensityClass,
@@ -68,16 +69,16 @@ export function formatCLIOutput(payload: unknown, json: boolean): readonly strin
 	if (!isRecord(payload)) {
 		return Object.freeze([String(payload)])
 	}
-	const lines: string[] = []
-	for (const [key, value] of Object.entries(payload)) {
-		if (value === undefined) continue
-		const rendered =
-			typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-				? String(value)
-				: JSON.stringify(value)
-		lines.push(`${key}: ${rendered}`)
-	}
-	return Object.freeze(lines)
+	return Object.freeze(
+		Object.entries(payload).flatMap(([key, value]) => {
+			if (value === undefined) return []
+			const rendered =
+				typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+					? String(value)
+					: JSON.stringify(value)
+			return [`${key}: ${rendered}`]
+		}),
+	)
 }
 
 /** Extracts a concise diagnostic message from any thrown error value. */
@@ -103,10 +104,9 @@ export function refuseBinOptionFault(fault: OptionFault): FoundryError {
 /** Collects sorted sealed file paths, expanding directories and symlinks safely without cycles. */
 export function collectSealedInputFiles(
 	targets: readonly string[],
-	visitedDirs: Set<string> = new Set(),
+	visitedDirs: ReadonlySet<string> = new Set(),
 ): readonly string[] {
-	const files: string[] = []
-	for (const target of targets) {
+	const files = targets.flatMap((target): readonly string[] => {
 		const resolved = resolve(target)
 		const rootStatOutcome = attempt(() => statSync(resolved))
 		if (!rootStatOutcome.success) {
@@ -117,17 +117,16 @@ export function collectSealedInputFiles(
 					context: { path: target },
 				})
 			}
-			files.push(resolved)
-			continue
+			return [resolved]
 		}
 		if (rootStatOutcome.value.isDirectory()) {
 			const realDir = realpathSync(resolved)
-			if (visitedDirs.has(realDir)) continue
-			visitedDirs.add(realDir)
+			if (visitedDirs.has(realDir)) return []
+			const nextVisited = new Set<string>([...visitedDirs, realDir])
 			const entries = readdirSync(realDir, { withFileTypes: true }).sort((a, b) =>
 				a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
 			)
-			for (const entry of entries) {
+			return entries.flatMap((entry): readonly string[] => {
 				const child = join(realDir, entry.name)
 				if (entry.isSymbolicLink()) {
 					const linkStat = attempt(() => statSync(child))
@@ -138,23 +137,19 @@ export function collectSealedInputFiles(
 						})
 					}
 					if (linkStat.value.isDirectory()) {
-						files.push(...collectSealedInputFiles([child], visitedDirs))
-					} else if (linkStat.value.isFile()) {
-						files.push(child)
+						return collectSealedInputFiles([child], nextVisited)
 					}
-					continue
+					return linkStat.value.isFile() ? [child] : []
 				}
 				if (entry.isDirectory()) {
-					files.push(...collectSealedInputFiles([child], visitedDirs))
-				} else if (entry.isFile()) {
-					files.push(child)
+					return collectSealedInputFiles([child], nextVisited)
 				}
-			}
-			continue
+				return entry.isFile() ? [child] : []
+			})
 		}
-		files.push(resolved)
-	}
-	return Object.freeze(files)
+		return [resolved]
+	})
+	return Object.freeze([...new Set(files)])
 }
 
 /** Requires a non-empty trimmed string flag value or throws a `UsageError`. */
@@ -187,20 +182,18 @@ export function validateRepeatedStringFlag(
 		return Object.freeze([])
 	}
 	const rawItems = Array.isArray(value) ? value : [value]
-	const out: string[] = []
-	for (const raw of rawItems) {
+	const out = rawItems.flatMap((raw) => {
 		if (!isString(raw)) {
 			throw new UsageError(`Invalid value for --${flag}; expected string entries.`)
 		}
-		const parts = raw.split(',')
-		for (const part of parts) {
+		return raw.split(',').map((part) => {
 			const trimmed = part.trim()
 			if (trimmed.length === 0) {
 				throw new UsageError(`Invalid empty entry in --${flag}.`)
 			}
-			out.push(trimmed)
-		}
-	}
+			return trimmed
+		})
+	})
 	if (required && out.length === 0) {
 		throw new UsageError(`Missing required flag --${flag}.`)
 	}
@@ -734,6 +727,28 @@ export function requireLakeRawInputRecord(
 		throw new FoundryError(`Invalid generator at ${sourceLabel}:${String(lineNumber)}.`, {
 			code: 'ARGUMENT',
 		})
+	}
+	if (value['parent'] !== undefined && !isFoundryDigestString(value['parent'])) {
+		throw new FoundryError(`Invalid parent digest at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const chunkRaw = value['chunk']
+	if (chunkRaw !== undefined) {
+		const chunkIndex = isRecord(chunkRaw) ? chunkRaw['index'] : undefined
+		const chunkCount = isRecord(chunkRaw) ? chunkRaw['count'] : undefined
+		if (
+			!isRecord(chunkRaw) ||
+			!isSafeInteger(chunkIndex) ||
+			!isSafeInteger(chunkCount) ||
+			chunkIndex < 0 ||
+			chunkCount < 1 ||
+			chunkIndex >= chunkCount
+		) {
+			throw new FoundryError(`Invalid chunk descriptor at ${sourceLabel}:${String(lineNumber)}.`, {
+				code: 'ARGUMENT',
+			})
+		}
 	}
 	const proofRaw = licenceRaw['proof']
 	if (

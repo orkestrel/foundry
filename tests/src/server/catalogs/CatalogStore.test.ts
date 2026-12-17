@@ -294,7 +294,12 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			reopenCat.insert({ sources: [unverifiedSource], shards: [], documents: [] }),
 		).toThrow(/CHECK constraint failed/i)
 
-		for (const badEvidence of ['17 U.S.C. § 1052', '117 U.S.C. § 105', 'a17 U.S.C. § 105']) {
+		for (const badEvidence of [
+			'17 U.S.C. § 1052',
+			'117 U.S.C. § 105',
+			'a17 U.S.C. § 105',
+			'\u03b117 U.S.C. \u00a7 105',
+		]) {
 			expect(() =>
 				executeRawSQLite(
 					sovDbPath,
@@ -305,6 +310,10 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 		executeRawSQLite(
 			sovDbPath,
 			`INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES ('${'b'.repeat(64)}', 'valid-statute-paren', 'https://example.org/gov-ok', '${'2'.repeat(64)}', '2026-12-16', 'USGov', 'LicenseRef-US-Gov-PD', '(17 U.S.C. § 105)', '', '', 1)`,
+		)
+		executeRawSQLite(
+			sovDbPath,
+			`INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES ('${'d'.repeat(64)}', 'valid-statute-bracket', 'https://example.org/gov-ok2', '${'3'.repeat(64)}', '2026-12-16', 'USGov', 'LicenseRef-US-Gov-PD', '[17 U.S.C. § 105]', '', '', 1)`,
 		)
 
 		const planDbPath = join(tmp.path, 'export-plan-310.sqlite')

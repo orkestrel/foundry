@@ -88,48 +88,6 @@ export class GDriveClient implements DriveClientInterface {
 		return await this.#ensureSegments(rawSegments, 0, undefined)
 	}
 
-	async #ensureSegments(
-		segments: readonly string[],
-		index: number,
-		parent: string | undefined,
-	): Promise<string> {
-		const segment = segments[index]
-		if (segment === undefined) {
-			if (parent === undefined) {
-				throw new FoundryError('Drive path must contain at least one folder segment.', {
-					code: 'PUBLISH',
-				})
-			}
-			return parent
-		}
-		const existing = await this.#findFolderId(segment, parent)
-		if (existing !== undefined) {
-			return await this.#ensureSegments(segments, index + 1, existing)
-		}
-		const args = [
-			'mutate',
-			'mkdir',
-			segment,
-			...(parent === undefined ? [] : ['--parent', parent]),
-			'--json',
-		]
-		const res = await this.#runner('gdrive', args, {
-			timeout: this.#timeout,
-			limit: this.#limit,
-		})
-		const parsed = parseJSON(res.stdout)
-		const id =
-			isRecord(parsed) && isString(parsed['id']) && parsed['id'].trim().length > 0
-				? this.#requireSafeDriveId(parsed['id'], 'folder')
-				: undefined
-		if (id === undefined) {
-			throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
-				code: 'PUBLISH',
-			})
-		}
-		return await this.#ensureSegments(segments, index + 1, id)
-	}
-
 	/** Uploads one local file into a target Drive folder and renames it when remote name differs. */
 	async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
 		const safeFolderId = this.#requireSafeDriveId(folderId, 'folder')
@@ -223,7 +181,7 @@ export class GDriveClient implements DriveClientInterface {
 					code: 'PUBLISH',
 				})
 			}
-			return readFileSync(outPath, 'utf8')
+			return readFileSync(resolveContainedReleasePath(scratchDir, 'payload.txt'), 'utf8')
 		} finally {
 			rmSync(scratchDir, { recursive: true, force: true })
 		}
@@ -249,6 +207,48 @@ export class GDriveClient implements DriveClientInterface {
 		} finally {
 			rmSync(scratchDir, { recursive: true, force: true })
 		}
+	}
+
+	async #ensureSegments(
+		segments: readonly string[],
+		index: number,
+		parent: string | undefined,
+	): Promise<string> {
+		const segment = segments[index]
+		if (segment === undefined) {
+			if (parent === undefined) {
+				throw new FoundryError('Drive path must contain at least one folder segment.', {
+					code: 'PUBLISH',
+				})
+			}
+			return parent
+		}
+		const existing = await this.#findFolderId(segment, parent)
+		if (existing !== undefined) {
+			return await this.#ensureSegments(segments, index + 1, existing)
+		}
+		const args = [
+			'mutate',
+			'mkdir',
+			segment,
+			...(parent === undefined ? [] : ['--parent', parent]),
+			'--json',
+		]
+		const res = await this.#runner('gdrive', args, {
+			timeout: this.#timeout,
+			limit: this.#limit,
+		})
+		const parsed = parseJSON(res.stdout)
+		const id =
+			isRecord(parsed) && isString(parsed['id']) && parsed['id'].trim().length > 0
+				? this.#requireSafeDriveId(parsed['id'], 'folder')
+				: undefined
+		if (id === undefined) {
+			throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		return await this.#ensureSegments(segments, index + 1, id)
 	}
 
 	#requireSafeDriveId(id: unknown, label: string): string {
@@ -295,18 +295,15 @@ export class GDriveClient implements DriveClientInterface {
 				code: 'PUBLISH',
 			})
 		}
-		const matches: string[] = []
-		for (const entry of items) {
-			if (
-				isRecord(entry) &&
-				entry['name'] === name &&
-				entry['mimeType'] === 'application/vnd.google-apps.folder' &&
-				isString(entry['id']) &&
-				entry['id'].trim().length > 0
-			) {
-				matches.push(this.#requireSafeDriveId(entry['id'], 'folder'))
-			}
-		}
+		const matches = items.flatMap((entry) =>
+			isRecord(entry) &&
+			entry['name'] === name &&
+			entry['mimeType'] === 'application/vnd.google-apps.folder' &&
+			isString(entry['id']) &&
+			entry['id'].trim().length > 0
+				? [this.#requireSafeDriveId(entry['id'], 'folder')]
+				: [],
+		)
 		if (matches.length > 1) {
 			throw new FoundryError(
 				`Ambiguous remote Drive folder "${name}": found ${String(matches.length)} matching folders.`,

@@ -123,28 +123,28 @@ export function createAsyncRowChannel<T>(
 }
 
 /** Creates an out-of-core SQLite scratch index for exact, LSH near-duplicate, and record-ID tracking. */
-export function createStreamingDedupIndex(scratchDbPath: string): StreamingDedupIndexInterface {
-	return new StreamingDedupIndex(scratchDbPath)
+export function createStreamingDedupIndex(scratchDBPath: string): StreamingDedupIndexInterface {
+	return new StreamingDedupIndex(scratchDBPath)
 }
 
 /** Creates an out-of-core SQLite accumulator tracking per-source metadata and rolling SHA-256 digests. */
-export function createSourceAccumulator(scratchDbPath: string): SourceAccumulatorInterface {
-	return new SourceAccumulator(scratchDbPath)
+export function createSourceAccumulator(scratchDBPath: string): SourceAccumulatorInterface {
+	return new SourceAccumulator(scratchDBPath)
 }
 
 /** Creates an out-of-core SQLite scratch index tracking prior release records, proofs, and revocations. */
-export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratchIndexInterface {
-	return new RecleanScratchIndex(scratchDbPath)
+export function createRecleanScratchIndex(scratchDBPath: string): RecleanScratchIndexInterface {
+	return new RecleanScratchIndex(scratchDBPath)
 }
 
 /** Creates an out-of-core SQLite scratch sorter and budget selector for curriculum exports. */
-export function createExportScratchIndex(scratchDbPath: string): ExportScratchIndexInterface {
-	return new ExportScratchIndex(scratchDbPath)
+export function createExportScratchIndex(scratchDBPath: string): ExportScratchIndexInterface {
+	return new ExportScratchIndex(scratchDBPath)
 }
 
 /** Creates an out-of-core SQLite set tracking shard records during Gate 3 release publishing. */
-export function createPublishSeenIndex(scratchDbPath: string): PublishSeenIndexInterface {
-	return new PublishSeenIndex(scratchDbPath)
+export function createPublishSeenIndex(scratchDBPath: string): PublishSeenIndexInterface {
+	return new PublishSeenIndex(scratchDBPath)
 }
 
 /** Creates a streaming `ShardWriterInterface` bound to validated shard options. */

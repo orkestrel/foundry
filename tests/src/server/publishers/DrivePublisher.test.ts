@@ -1,3 +1,4 @@
+import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -711,7 +712,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		)
 		executeRawSQLite(
 			catalogDbPath,
-			`UPDATE records SET content_sha256 = '${piiHash}' WHERE id = '${String(rowObj.record)}';`,
+			`UPDATE records SET content_sha256 = '${piiHash}', char_count = ${String(piiText.length)} WHERE id = '${String(rowObj.record)}';`,
 		)
 		resignReleaseFixtures(releaseDir)
 		const rowPiiErr = await new DrivePublisher({ client: createStubDriveClient() })
@@ -719,5 +720,88 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.catch((err: unknown) => err)
 		expect(isFoundryError(rowPiiErr) && rowPiiErr.context?.['gate']).toBe('provenance')
 		expect(existsSync(manifestPath)).toBe(true)
+	})
+
+	it('refuses Gate 3 non-sovereign shard row evidence, field mismatch, quarantine events, and unexpected tables', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pub-g3-ext-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential sealed benchmark string with nine distinct words total.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'pub-ext-1' })],
+			seal,
+			compress: false,
+		})
+
+		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
+		const shardFilePath = join(releaseDir, 'shards', 'sovereign-v1-00000.jsonl')
+		const origCatalogBytes = readFileSync(catalogDbPath)
+		const origShardBytes = readFileSync(shardFilePath)
+		const parsedRow = parseJSON(origShardBytes.toString('utf8').trim())
+		if (!isRecord(parsedRow)) {
+			throw new FoundryError('Expected valid shard row fixture.', { code: 'PUBLISH' })
+		}
+
+		// Shard row carrying unicode-prefixed US-Gov statute fails Gate 3 sovereign licence check
+		writeFileSync(
+			shardFilePath,
+			`${JSON.stringify({ ...parsedRow, licence: 'LicenseRef-US-Gov-PD', evidence: '\u03b117 U.S.C. \u00a7 105' })}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(releaseDir)
+		const badStatuteErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(badStatuteErr) && badStatuteErr.context?.['gate']).toBe('provenance')
+
+		// Restore and verify shard/catalog chunk count mismatch refuses at digest gate
+		writeFileSync(catalogDbPath, origCatalogBytes)
+		writeFileSync(shardFilePath, origShardBytes)
+		writeFileSync(
+			shardFilePath,
+			`${JSON.stringify({ ...parsedRow, chunk: { index: 0, count: 2 } })}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(releaseDir)
+		const mismatchErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(mismatchErr) && mismatchErr.context?.['gate']).toBe('digest')
+
+		// Restore and verify non-empty quarantine_events in sovereign catalog refuses
+		writeFileSync(catalogDbPath, origCatalogBytes)
+		writeFileSync(shardFilePath, origShardBytes)
+		executeRawSQLite(
+			catalogDbPath,
+			"INSERT INTO quarantine_events (item_key, source, format, stage, reason, detail, date) VALUES ('q1', 'src', 'markdown', 'hygiene', 'rogue_quarantine', NULL, '2026-12-16');",
+		)
+		resignReleaseFixtures(releaseDir)
+		const quarErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(quarErr) && quarErr.context?.['gate']).toBe('provenance')
+
+		// Restore and verify unexpected user table in sqlite_master refuses
+		writeFileSync(catalogDbPath, origCatalogBytes)
+		writeFileSync(shardFilePath, origShardBytes)
+		executeRawSQLite(catalogDbPath, 'CREATE TABLE rogue_table (payload TEXT) STRICT;')
+		resignReleaseFixtures(releaseDir)
+		const rogueTableErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(rogueTableErr) && rogueTableErr.context?.['gate']).toBe('provenance')
 	})
 })

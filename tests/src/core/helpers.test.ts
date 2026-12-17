@@ -25,10 +25,13 @@ import {
 	evaluateFoundryBars,
 	filterAdmitted,
 	formatFoundryRecordText,
+	FOUNDRY_CODE_SPACING_PATTERN,
 	FOUNDRY_HYGIENE_CONFIG,
+	FOUNDRY_HYGIENE_RULES,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FOUNDRY_ZERO_DIGEST,
+	FoundryError,
 	freezeFoundryRecord,
 	inferLicenceScope,
 	matchesFoundryScope,
@@ -669,5 +672,50 @@ describe('foundry core helpers', () => {
 		})
 		expect(tombAndLineage.tier).toBeUndefined()
 		expect(tombAndLineage.reasons[0]?.cause).toBe('tombstone')
+
+		// Stage 3 R11 regressions: stateless scanHygiene regexes, frozen FoundryError.context, ghr_/npm_/hf_ scrubbing, and replay overflow
+		const dirtySample = '<b>Hello   world</b>\r\nfoo foo foo foo...'
+		expect(scanHygiene(dirtySample)).toStrictEqual(scanHygiene(dirtySample))
+		for (const rule of FOUNDRY_HYGIENE_RULES) {
+			expect(rule.pattern.lastIndex).toBe(0)
+		}
+		expect(FOUNDRY_CODE_SPACING_PATTERN.lastIndex).toBe(0)
+		expect(scanHygiene('ab\x07cd')).toStrictEqual([{ code: 'control', span: [2, 3] }])
+
+		const rawErrCtx: Record<string, unknown> = { step: 'initial' }
+		const foundryErr = new FoundryError('Contextual failure.', {
+			code: 'ARGUMENT',
+			context: rawErrCtx,
+		})
+		rawErrCtx['step'] = 'mutated'
+		expect(Object.isFrozen(foundryErr.context)).toBe(true)
+		expect(foundryErr.context?.['step']).toBe('initial')
+
+		const extraTokenLine = [
+			'ghr_ABCDEFGHIJKLMNOPQRSTUVWXYZ01',
+			'npm_0123456789abcdef0123456789abcdef',
+			'hf_abcdefghijklmnopqrstuvwxyz1234',
+		].join(' ')
+		const extraTokenOut = scrubFoundryPII(extraTokenLine)
+		expect(extraTokenOut.secrets).toBe(3)
+		expect(extraTokenOut.text).toBe('[SECRET] [SECRET] [SECRET]')
+
+		const candR1 = await buildFoundryRecordFixture('Chunk replay overflow candidate one.')
+		const candR2 = await buildFoundryRecordFixture('Chunk replay overflow candidate two.')
+		const candF1 = await buildFoundryRecordFixture('Chunk fresh fallback candidate one.')
+		const replayPolicy = buildFoundryPolicyFixture()
+		const chunkOut = await buildChunk(
+			[
+				{ record: candR1.id, tier: 'verified', tokens: 60 },
+				{ record: candR2.id, tier: 'verified', tokens: 60 },
+				{ record: candF1.id, tier: 'verified', tokens: 35 },
+			],
+			replayPolicy,
+			{ budget: 100, seed: 7, replay: { records: [candR1.id, candR2.id], share: 0.7 } },
+		)
+		expect(chunkOut.replay).toHaveLength(1)
+		expect(chunkOut.records).toHaveLength(2)
+		expect(new Set(chunkOut.records).size).toBe(2)
+		expect(chunkOut.tokens.verified).toBe(95)
 	})
 })

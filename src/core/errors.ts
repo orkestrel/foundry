@@ -61,7 +61,8 @@ export class FoundryError extends Error {
 		super(message, INTRINSICS.own(resolved, 'cause') ? { cause: resolved.cause } : undefined)
 		INTRINSICS.define(this, FOUNDRY_ERROR_BRAND, { value: this })
 		this.code = resolved.code
-		this.context = resolved.context
+		this.context =
+			resolved.context === undefined ? undefined : Object.freeze({ ...resolved.context })
 	}
 }
 

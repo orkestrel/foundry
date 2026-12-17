@@ -204,20 +204,19 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 					? parsed['files']
 					: undefined
 	if (rawList === undefined) return undefined
-	const out: DriveRemoteEntry[] = []
-	for (const entry of rawList) {
-		if (!isRecord(entry)) return undefined
+	const parsedEntries = rawList.map((entry): DriveRemoteEntry | 'skip' | 'invalid' => {
+		if (!isRecord(entry)) return 'invalid'
 		if (
 			entry['mimeType'] === 'application/vnd.google-apps.folder' ||
 			entry['type'] === 'folder' ||
 			entry['dir'] === true
 		) {
-			continue
+			return 'skip'
 		}
 		const id = entry['id']
 		const name = entry['name']
 		const rawSize = entry['bytes'] ?? entry['size']
-		if (rawSize === undefined || rawSize === null) return undefined
+		if (rawSize === undefined || rawSize === null) return 'invalid'
 		const parsedBytes =
 			isString(rawSize) && /^\d+$/u.test(rawSize) ? Number.parseInt(rawSize, 10) : rawSize
 		if (
@@ -228,11 +227,14 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 			!isSafeInteger(parsedBytes) ||
 			parsedBytes < 0
 		) {
-			return undefined
+			return 'invalid'
 		}
-		out.push(Object.freeze({ id, name, bytes: parsedBytes }))
-	}
-	return Object.freeze(out)
+		return Object.freeze({ id, name, bytes: parsedBytes })
+	})
+	if (parsedEntries.some((entry) => entry === 'invalid')) return undefined
+	return Object.freeze(
+		parsedEntries.flatMap((entry) => (entry === 'skip' || entry === 'invalid' ? [] : [entry])),
+	)
 }
 
 /** Parses a NUL-terminated UTF-8 string slice from a fixed-size tar header block, or returns `undefined` out of bounds. */

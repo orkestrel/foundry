@@ -1,6 +1,18 @@
 import type { LakeRawInput } from '@src/server'
-import { isNonEmptyString, isRecord, isString, parseJSON, pickDefined } from '@orkestrel/contract'
-import { isFoundryDateString, isLakeSourceFormat, isLakeStructure } from '@src/core'
+import {
+	isNonEmptyString,
+	isRecord,
+	isSafeInteger,
+	isString,
+	parseJSON,
+	pickDefined,
+} from '@orkestrel/contract'
+import {
+	isFoundryDateString,
+	isFoundryDigestString,
+	isLakeSourceFormat,
+	isLakeStructure,
+} from '@src/core'
 import { parseLakeLicenceProof } from '@src/server'
 
 /** Parses one decoded NDJSON value into a validated frozen `LakeRawInput` record, or returns `undefined`. */
@@ -65,6 +77,27 @@ export function parseLakeRawInputRecord(value: unknown): LakeRawInput | undefine
 	const proof = proofRaw === undefined ? undefined : parseLakeLicenceProof(proofRaw)
 	if (proofRaw !== undefined && proof === undefined) return undefined
 
+	const parentRaw = value['parent']
+	if (parentRaw !== undefined && !isFoundryDigestString(parentRaw)) return undefined
+	const chunkRaw = value['chunk']
+	const chunkIndex = isRecord(chunkRaw) ? chunkRaw['index'] : undefined
+	const chunkCount = isRecord(chunkRaw) ? chunkRaw['count'] : undefined
+	if (
+		chunkRaw !== undefined &&
+		(!isRecord(chunkRaw) ||
+			!isSafeInteger(chunkIndex) ||
+			!isSafeInteger(chunkCount) ||
+			chunkIndex < 0 ||
+			chunkCount < 1 ||
+			chunkIndex >= chunkCount)
+	) {
+		return undefined
+	}
+	const chunk =
+		isSafeInteger(chunkIndex) && isSafeInteger(chunkCount)
+			? Object.freeze({ index: chunkIndex, count: chunkCount })
+			: undefined
+
 	const source = Object.freeze({
 		name: sourceRaw['name'],
 		locator: sourceRaw['locator'],
@@ -94,6 +127,8 @@ export function parseLakeRawInputRecord(value: unknown): LakeRawInput | undefine
 		...(structureRaw === undefined ? {} : { structure: structureRaw }),
 		...(originRaw === undefined ? {} : { origin: originRaw }),
 		...(canonicalRaw === undefined ? {} : { canonical: canonicalRaw }),
+		...(parentRaw === undefined ? {} : { parent: parentRaw }),
+		...(chunk === undefined ? {} : { chunk }),
 		...pickDefined({
 			domain: domainRaw === undefined ? undefined : domainRaw.trim(),
 			subdomain: subdomainRaw,

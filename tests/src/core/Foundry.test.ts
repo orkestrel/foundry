@@ -183,5 +183,16 @@ describe('Foundry', () => {
 		expect(scored).toHaveLength(1)
 		expect(Object.isFrozen(scored[0]?.metrics)).toBe(true)
 		expect(Object.isFrozen(scored[0]?.findings)).toBe(true)
+
+		// Resists synchronous caller mutation during Foundry.add() digest await
+		const validFixture = await buildFoundryRecordFixture('Immutable digest input text.')
+		const mutableRecord = {
+			...validFixture,
+			source: { ...validFixture.source, licence: { ...validFixture.source.licence } },
+		}
+		const addPromise = isolatedFoundry.add(mutableRecord)
+		mutableRecord.completion = 'Tampered post-call completion.'
+		expect(await addPromise).toBe(true)
+		expect(isolatedFoundry.record(validFixture.id)?.completion).toBe('Immutable digest input text.')
 	})
 })

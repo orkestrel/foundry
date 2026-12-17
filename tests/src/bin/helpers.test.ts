@@ -72,6 +72,10 @@ describe('CLI and verifier helpers', () => {
 			const collected = collectSealedInputFiles([scratch.path])
 			expect(collected).toStrictEqual([fileB, fileA])
 
+			const callerVisited = new Set<string>(['/some/unrelated/dir'])
+			expect(collectSealedInputFiles([scratch.path], callerVisited)).toStrictEqual([fileB, fileA])
+			expect([...callerVisited]).toStrictEqual(['/some/unrelated/dir'])
+
 			const externalScratch = createScratch({ prefix: 'foundry-bin-ext-' })
 			const nestedLinked = join(externalScratch.path, 'c.jsonl')
 			writeFileSync(nestedLinked, '{}\n', 'utf8')

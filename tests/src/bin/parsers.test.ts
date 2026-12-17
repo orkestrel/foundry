@@ -16,19 +16,28 @@ const VALID_BASE = Object.freeze({
 
 describe('CLI parsers', () => {
 	it('returns validated records cleanly and returns undefined without throwing on bad inputs', () => {
+		const validParent = 'a'.repeat(64)
 		const parsed = parseLakeRawInputRecord({
 			...VALID_BASE,
 			domain: '  finance ',
 			language: ' en ',
+			parent: validParent,
+			chunk: { index: 0, count: 2 },
 		})
 		expect(parsed?.domain).toBe('finance')
 		expect(parsed?.language).toBe('en')
+		expect(parsed?.parent).toBe(validParent)
+		expect(parsed?.chunk).toStrictEqual({ index: 0, count: 2 })
 
 		const lineParsed = parseLakeRawInputLine(JSON.stringify(VALID_BASE))
 		expect(lineParsed?.key).toBe('doc-1')
 
 		expect(parseLakeRawInputRecord({ ...VALID_BASE, domain: '   ' })).toBeUndefined()
 		expect(parseLakeRawInputRecord({ ...VALID_BASE, language: '' })).toBeUndefined()
+		expect(parseLakeRawInputRecord({ ...VALID_BASE, parent: 'bad' })).toBeUndefined()
+		expect(
+			parseLakeRawInputRecord({ ...VALID_BASE, chunk: { index: 2, count: 2 } }),
+		).toBeUndefined()
 		expect(
 			parseLakeRawInputRecord({ ...VALID_BASE, source: { ...VALID_BASE.source, date: '2023' } }),
 		).toBeUndefined()
@@ -38,13 +47,29 @@ describe('CLI parsers', () => {
 	})
 
 	it('throws contextual errors via require helpers when domain, language, or syntax fails', () => {
+		const validParent = 'b'.repeat(64)
 		const parsed = requireLakeRawInputRecord(
-			{ ...VALID_BASE, domain: '  finance ', language: ' en ' },
+			{
+				...VALID_BASE,
+				domain: '  finance ',
+				language: ' en ',
+				parent: validParent,
+				chunk: { index: 1, count: 2 },
+			},
 			'in.jsonl',
 			1,
 		)
 		expect(parsed.domain).toBe('finance')
 		expect(parsed.language).toBe('en')
+		expect(parsed.parent).toBe(validParent)
+		expect(parsed.chunk).toStrictEqual({ index: 1, count: 2 })
+
+		expect(() =>
+			requireLakeRawInputRecord({ ...VALID_BASE, parent: 'bad' }, 'in.jsonl', 2),
+		).toThrow(/Invalid parent digest/u)
+		expect(() =>
+			requireLakeRawInputRecord({ ...VALID_BASE, chunk: { index: 2, count: 2 } }, 'in.jsonl', 2),
+		).toThrow(/Invalid chunk descriptor/u)
 
 		expect(() =>
 			requireLakeRawInputRecord({ ...VALID_BASE, domain: '   ' }, 'in.jsonl', 2),

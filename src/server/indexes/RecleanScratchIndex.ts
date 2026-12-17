@@ -41,17 +41,17 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 	readonly #stmtIterQuarantine: SQLiteStatementInterface
 
 	/** Opens or creates the scratch SQLite tables backing immutable release recleaning. */
-	constructor(scratchDbPath: string) {
+	constructor(scratchDBPath: string) {
 		if (
-			!isString(scratchDbPath) ||
-			scratchDbPath.trim().length === 0 ||
-			scratchDbPath.includes('\0')
+			!isString(scratchDBPath) ||
+			scratchDBPath.trim().length === 0 ||
+			scratchDBPath.includes('\0')
 		) {
 			throw new FoundryError('Reclean scratch index requires a non-empty SQLite path.', {
 				code: 'CATALOG',
 			})
 		}
-		this.#db = createSQLiteDatabase({ path: scratchDbPath })
+		this.#db = createSQLiteDatabase({ path: scratchDBPath })
 		this.#db.connect()
 		this.#db.execute(`
 			PRAGMA journal_mode = WAL;

@@ -1,6 +1,6 @@
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createLocalDriveClient } from '../../../src/bin/factories.js'
@@ -102,6 +102,14 @@ describe('LocalDriveClient contained filesystem Drive mirror', () => {
 		mkdirSync(subDir, { recursive: true })
 		await expect(client.upload(subDir, validFolder, 'dir.txt')).rejects.toThrow(
 			/missing or non-file/i,
+		)
+
+		const symLink = join(scratch.path, 'sym-upload')
+		const symTarget = process.platform === 'win32' ? subDir : safeFile
+		const symType = process.platform === 'win32' ? 'junction' : 'file'
+		symlinkSync(symTarget, symLink, symType)
+		await expect(client.upload(symLink, validFolder, 'sym.txt')).rejects.toThrow(
+			/Refused symlinked upload file/i,
 		)
 	})
 })

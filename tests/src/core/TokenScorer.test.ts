@@ -58,5 +58,11 @@ describe('TokenScorer', () => {
 		expect(() => Reflect.apply(scorer.score, scorer, [JSON.parse('{}')])).toThrow(
 			'TokenScorer requires a record with string completion.',
 		)
+		expect(() =>
+			Reflect.apply(scorer.score, scorer, [JSON.parse('{"completion":"ok","notes":"oops"}')]),
+		).toThrow('TokenScorer requires a record with string completion.')
+		expect(() =>
+			Reflect.apply(scorer.score, scorer, [JSON.parse('{"completion":"ok","notes":[123]}')]),
+		).toThrow('TokenScorer requires a record with string completion.')
 	})
 })

@@ -2058,7 +2058,7 @@ export async function extractRawInputContent(
 		)
 		const headerKeys = cleanedHeaders
 			.map((cell) => cell.replace(/\s+/gu, ' ').trim().toLowerCase())
-			.filter((cell) => cell.length >= 2)
+			.filter((cell) => /[\p{L}\p{N}]/u.test(cell))
 		if (new Set(headerKeys).size < headerKeys.length) {
 			return {
 				ok: false,
@@ -3741,6 +3741,12 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 
 /** Recovers or cleans up an interrupted lake zone swap journal left under `root`. */
 export function recoverLakeZoneSwapJournal(root: string): boolean {
+	if (!isString(root) || root.trim().length === 0 || /\p{Cc}/u.test(root)) {
+		throw new FoundryError(
+			'Foundry swap journal recovery requires a non-empty root directory without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const rootDir = resolve(root)
 	assertNoSymlinkPath(rootDir)
 	const journalPath = resolve(rootDir, '.foundry-swap-journal.json')
@@ -3861,6 +3867,40 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 
 /** Commits staged sovereign, adapter, and stress zone artifacts atomically using a durable recovery journal. */
 export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
+	const planPaths: unknown[] = [
+		plan?.root,
+		plan?.staging,
+		plan?.backup,
+		...(plan?.sovereign === undefined ? [] : [plan.sovereign.stage, plan.sovereign.live]),
+		...(plan?.adapter === undefined
+			? []
+			: [
+					plan.adapter.catalog.stage,
+					plan.adapter.catalog.live,
+					plan.adapter.shards.stage,
+					plan.adapter.shards.live,
+				]),
+		...(plan?.stress === undefined
+			? []
+			: [
+					plan.stress.catalog.stage,
+					plan.stress.catalog.live,
+					...(plan.stress.shards === undefined
+						? []
+						: [plan.stress.shards.stage, plan.stress.shards.live]),
+				]),
+	]
+	if (
+		!isRecord(plan) ||
+		planPaths.some(
+			(value) => !isString(value) || value.trim().length === 0 || /\p{Cc}/u.test(value),
+		)
+	) {
+		throw new FoundryError(
+			'Foundry zone swap commit requires non-empty paths without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const rootDir = resolve(plan.root)
 	assertNoSymlinkPath(rootDir)
 	mkdirSync(rootDir, { recursive: true })
@@ -4164,6 +4204,12 @@ export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): 
 
 /** Verifies that workspace `root` contains no symlinks, swap journals, or active write locks before `operation`. */
 export function assertLakeWorkspaceStable(root: string, operation: 'publish' | 'export'): void {
+	if (!isString(root) || root.trim().length === 0 || /\p{Cc}/u.test(root)) {
+		throw new FoundryError(
+			'Foundry workspace stability check requires a non-empty root directory without control characters.',
+			{ code: 'ARGUMENT' },
+		)
+	}
 	const rootDir = resolve(root)
 	assertNoSymlinkPath(rootDir)
 	const actionVerb = operation === 'publish' ? 'publishing' : 'exporting'
@@ -4396,11 +4442,7 @@ export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResu
 			) {
 				originState.value = 'constant'
 			}
-			if (
-				originState.value === 'none' ||
-				originState.value === 'note' ||
-				originState.value === 'constant'
-			) {
+			if (originState.value === 'none' || originState.value === 'note') {
 				const yearCandidates =
 					originState.value === 'none' ? allPromptNums : [...sourceNums, ...questionNums]
 				const matchesAtUnit = yearCandidates.some((src) => {
@@ -4513,7 +4555,7 @@ export function auditFoundryNumericSample(
 
 	const rawHeaderCols = (parsedTableRows[0] ?? [])
 		.map((cell) => cell.replace(/\s+/gu, ' ').trim().toLowerCase())
-		.filter((cell) => cell.length >= 2)
+		.filter((cell) => /[\p{L}\p{N}]/u.test(cell))
 	const header = new Set(rawHeaderCols).size < rawHeaderCols.length
 
 	const opLower = input.operation.toLowerCase().trim()
@@ -4527,7 +4569,8 @@ export function auditFoundryNumericSample(
 	const headerRow = parsedTableRows[0]
 	if (headerRow !== undefined) {
 		for (const yr of [...new Set([...headerYears, ...qYears])]) {
-			const colIdx = headerRow.findIndex((cell) => cell.includes(yr))
+			const yrPattern = new RegExp(`(?<!\\d)${yr}(?!\\d)`, 'u')
+			const colIdx = headerRow.findIndex((cell) => yrPattern.test(cell))
 			if (colIdx < 0) {
 				colValuesByYear.set(yr, [])
 				continue
@@ -4599,69 +4642,85 @@ export function auditFoundryNumericSample(
 						)
 					})
 				})
-				if (!op0InProse && !op1InProse) {
-					const askedVals = colValuesByYear.get(onlyYear) ?? []
-					const op0InAsked = askedVals.some((src) => {
-						const effectiveScales =
-							Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-								? [1]
-								: DEFAULT_GROUND_SCALES
-						return effectiveScales.some((scale) => {
-							const scaled = Math.abs(src) * scale
-							return (
-								Math.abs(Math.abs(op0) - scaled) <=
-								Math.max(
-									DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
-									DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
-								)
+				const askedVals = colValuesByYear.get(onlyYear) ?? []
+				const op0InAsked = askedVals.some((src) => {
+					const effectiveScales =
+						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+							? [1]
+							: DEFAULT_GROUND_SCALES
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(Math.abs(op0) - scaled) <=
+							Math.max(
+								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
 							)
-						})
+						)
 					})
-					const op1InAsked = askedVals.some((src) => {
-						const effectiveScales =
-							Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-								? [1]
-								: DEFAULT_GROUND_SCALES
-						return effectiveScales.some((scale) => {
-							const scaled = Math.abs(src) * scale
-							return (
-								Math.abs(Math.abs(op1) - scaled) <=
-								Math.max(
-									DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
-									DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
-								)
+				})
+				const op1InAsked = askedVals.some((src) => {
+					const effectiveScales =
+						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+							? [1]
+							: DEFAULT_GROUND_SCALES
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(Math.abs(op1) - scaled) <=
+							Math.max(
+								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
 							)
-						})
+						)
 					})
-					if (!(op0InAsked && op1InAsked)) {
-						auditState.yearDefect = [...new Set([...headerYears, ...qYears])]
-							.filter((yr) => yr !== onlyYear)
-							.some((yr) => {
-								const otherVals = colValuesByYear.get(yr) ?? []
-								return otherVals.some((src) => {
-									const effectiveScales =
-										Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
-											? [1]
-											: DEFAULT_GROUND_SCALES
-									return effectiveScales.some((scale) => {
-										const scaled = Math.abs(src) * scale
-										const tol0 = Math.max(
-											DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
-											DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
-										)
-										const tol1 = Math.max(
-											DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
-											DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
-										)
-										return (
-											Math.abs(Math.abs(op0) - scaled) <= tol0 ||
-											Math.abs(Math.abs(op1) - scaled) <= tol1
-										)
-									})
-								})
+				})
+				const otherYears = [...new Set([...headerYears, ...qYears])].filter((yr) => yr !== onlyYear)
+				const op0WrongYear =
+					!op0InAsked &&
+					!op0InProse &&
+					otherYears.some((yr) => {
+						const otherVals = colValuesByYear.get(yr) ?? []
+						return otherVals.some((src) => {
+							const effectiveScales =
+								Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+									? [1]
+									: DEFAULT_GROUND_SCALES
+							return effectiveScales.some((scale) => {
+								const scaled = Math.abs(src) * scale
+								return (
+									Math.abs(Math.abs(op0) - scaled) <=
+									Math.max(
+										DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+										DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
+									)
+								)
 							})
-					}
-				}
+						})
+					})
+				const op1WrongYear =
+					!op1InAsked &&
+					!op1InProse &&
+					otherYears.some((yr) => {
+						const otherVals = colValuesByYear.get(yr) ?? []
+						return otherVals.some((src) => {
+							const effectiveScales =
+								Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+									? [1]
+									: DEFAULT_GROUND_SCALES
+							return effectiveScales.some((scale) => {
+								const scaled = Math.abs(src) * scale
+								return (
+									Math.abs(Math.abs(op1) - scaled) <=
+									Math.max(
+										DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+										DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
+									)
+								)
+							})
+						})
+					})
+				auditState.yearDefect = op0WrongYear || op1WrongYear
 			}
 		}
 

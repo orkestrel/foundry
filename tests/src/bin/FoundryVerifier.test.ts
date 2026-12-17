@@ -277,6 +277,9 @@ describe('FoundryVerifier', () => {
 				const danglingRes = await verifier.execute({ root: danglingRoot })
 				expect(danglingRes.passed).toBe(false)
 				expect(danglingRes.checks.root).toBe(false)
+
+				// Stage 3 R21: whitespace-only root refuses cleanly
+				await expect(verifier.execute({ root: '   ' })).rejects.toThrow(/Invalid option/i)
 			} finally {
 				seal.close()
 			}

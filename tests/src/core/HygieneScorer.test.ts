@@ -41,6 +41,12 @@ describe('HygieneScorer', () => {
 		expect(() => Reflect.apply(scorer.score, scorer, [JSON.parse('{}')])).toThrow(
 			'HygieneScorer requires a record with string completion.',
 		)
+		expect(() =>
+			Reflect.apply(scorer.score, scorer, [JSON.parse('{"completion":"ok","notes":"oops"}')]),
+		).toThrow('HygieneScorer requires a record with string completion.')
+		expect(() =>
+			Reflect.apply(scorer.score, scorer, [JSON.parse('{"completion":"ok","notes":[123]}')]),
+		).toThrow('HygieneScorer requires a record with string completion.')
 	})
 
 	it('scores duplicate table headers under hygiene.table and scans FoundryRecord.notes', async () => {

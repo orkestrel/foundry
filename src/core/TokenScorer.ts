@@ -5,7 +5,7 @@ import type {
 	FoundryScorerInterface,
 	FoundryScorerOptions,
 } from './types.js'
-import { isRecord, isString } from '@orkestrel/contract'
+import { isArray, isRecord, isString } from '@orkestrel/contract'
 import { FOUNDRY_TOKEN_CONFIG, FOUNDRY_TOKEN_VERSION } from './constants.js'
 import { FoundryError } from './errors.js'
 import { resolveFoundryScorerOptions } from './helpers.js'
@@ -40,7 +40,8 @@ export class TokenScorer implements FoundryScorerInterface {
 		if (
 			!isRecord(record) ||
 			!isString(record.completion) ||
-			(record.prompt !== undefined && !isString(record.prompt))
+			(record.prompt !== undefined && !isString(record.prompt)) ||
+			(record.notes !== undefined && (!isArray(record.notes) || !record.notes.every(isString)))
 		) {
 			throw new FoundryError('TokenScorer requires a record with string completion.', {
 				code: 'ARGUMENT',

@@ -10,8 +10,8 @@ import {
 	defaultOption,
 	isArray,
 	isBoolean,
-	isNonEmptyString,
 	isRecord,
+	isString,
 	optionalOption,
 	resolveOptions,
 	settle,
@@ -105,7 +105,8 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			input,
 			{
 				root: optionalOption(
-					(value): value is string => isNonEmptyString(value) && !/\p{Cc}/u.test(value),
+					(value): value is string =>
+						isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value),
 				),
 				verbose: defaultOption(isBoolean, this.#verbose),
 			},
@@ -601,6 +602,12 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 	}
 
 	async #checkWorkspaceRoot(rootPath: string, verbose: boolean): Promise<string> {
+		if (!isString(rootPath) || rootPath.trim().length === 0 || /\p{Cc}/u.test(rootPath)) {
+			throw new FoundryError(
+				'FoundryVerifier requires a non-empty root directory without control characters.',
+				{ code: 'ARGUMENT' },
+			)
+		}
 		const resolved = resolve(rootPath)
 		assertNoSymlinkPath(resolved)
 		if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {

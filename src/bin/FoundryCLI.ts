@@ -12,7 +12,7 @@ import { resolve } from 'node:path'
 import {
 	attempt,
 	defaultOption,
-	isNonEmptyString,
+	isString,
 	optionalOption,
 	pickDefined,
 	resolveOptions,
@@ -86,7 +86,8 @@ export class FoundryCLI implements FoundryCLIInterface {
 				output: defaultOption(isFoundryOutputHandler, writeOutput),
 				diagnostic: defaultOption(isFoundryOutputHandler, writeDiagnostic),
 				cwd: defaultOption(
-					(value): value is string => isNonEmptyString(value) && !/\p{Cc}/u.test(value),
+					(value): value is string =>
+						isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value),
 					process.cwd(),
 				),
 				drive: optionalOption(isDriveClientInterface),

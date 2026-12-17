@@ -5,7 +5,7 @@ import type {
 	FoundryScorerInterface,
 	FoundryScorerOptions,
 } from './types.js'
-import { isRecord, isString } from '@orkestrel/contract'
+import { isArray, isRecord, isString } from '@orkestrel/contract'
 import { FOUNDRY_HYGIENE_CONFIG, FOUNDRY_HYGIENE_VERSION } from './constants.js'
 import { FoundryError } from './errors.js'
 import {
@@ -36,7 +36,8 @@ export class HygieneScorer implements FoundryScorerInterface {
 		if (
 			!isRecord(record) ||
 			!isString(record.completion) ||
-			(record.prompt !== undefined && !isString(record.prompt))
+			(record.prompt !== undefined && !isString(record.prompt)) ||
+			(record.notes !== undefined && (!isArray(record.notes) || !record.notes.every(isString)))
 		) {
 			throw new FoundryError('HygieneScorer requires a record with string completion.', {
 				code: 'ARGUMENT',

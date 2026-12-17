@@ -885,12 +885,16 @@ export function scanHygiene(
 	})
 	const lineRepeatAndHeaderFindings: FoundryFinding[] = []
 	if (!isCode) {
-		const lines = text.split(/\r\n|\n|\r/gu)
+		const parts = text.split(/(\r\n|\n|\r)/gu)
+		const lines: string[] = []
 		const lineOffsets: number[] = []
-		let cursor = 0
-		for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
-			lineOffsets.push(cursor)
-			cursor += (lines[lineIdx]?.length ?? 0) + 1
+		const cursorState = { offset: 0 }
+		for (let partIdx = 0; partIdx < parts.length; partIdx += 2) {
+			const line = parts[partIdx] ?? ''
+			const sep = parts[partIdx + 1] ?? ''
+			lines.push(line)
+			lineOffsets.push(cursorState.offset)
+			cursorState.offset += line.length + sep.length
 		}
 		let runStart = 0
 		let runCount = 0
@@ -933,7 +937,7 @@ export function scanHygiene(
 				const cols = stripped
 					.split('|')
 					.map((col) => col.replace(/\s+/gu, ' ').trim().toLowerCase())
-					.filter((col) => col.length >= 2)
+					.filter((col) => /[\p{L}\p{N}]/u.test(col))
 				const seenCols = new Map<string, number>()
 				for (const col of cols) {
 					seenCols.set(col, (seenCols.get(col) ?? 0) + 1)
@@ -980,13 +984,11 @@ export function scanHygiene(
 
 /** Scans a `FoundryRecord` (including `prompt`, `notes`, and `completion`) so empty completions never hide. */
 export function scanFoundryRecordHygiene(record: FoundryRecord): readonly FoundryFinding[] {
+	const nonEmptyNotes =
+		record.notes !== undefined ? record.notes.filter((note) => note.length > 0) : []
 	const hasPrompt = record.prompt !== undefined && record.prompt.length > 0
-	const hasNotes = record.notes !== undefined && record.notes.length > 0
-	const parts = [
-		...(hasPrompt ? [record.prompt ?? ''] : []),
-		...(hasNotes ? (record.notes ?? []) : []),
-		record.completion,
-	]
+	const hasNotes = nonEmptyNotes.length > 0
+	const parts = [...(hasPrompt ? [record.prompt ?? ''] : []), ...nonEmptyNotes, record.completion]
 	const combinedText = parts.join('\n')
 	const completionOffset = combinedText.length - record.completion.length
 	const baseFindings = scanHygiene(combinedText)
@@ -1072,12 +1074,19 @@ export function normalizeFoundryText(
 		})
 	}
 	if (options?.format === 'code') {
-		return text
+		const codeNormalized = text
 			.replace(/^\uFEFF/gu, '')
 			.replace(/\r\n?/gu, '\n')
-			.trim()
+			.split('\n')
+			.map((line) => line.replace(/[ \t]+$/gu, ''))
+			.join('\n')
+			.replace(/\n{3,}/gu, '\n\n')
+			.replace(/^\n+|\n+$/gu, '')
+		return codeNormalized.trim().length === 0 ? '' : codeNormalized
 	}
 	const repaired = text
+		.replace(/\u00c2\u00a0/gu, ' ')
+		.replace(/\u00c2([\u00a2-\u00bf])/gu, '$1')
 		.replace(/\uFEFF|\u00ef\u00bb\u00bf|\u00AD|\u200B|\u2060/gu, '')
 		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2122|\u0099)/gu, "'")
 		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u02dc|\u0098)/gu, "'")
@@ -1087,8 +1096,6 @@ export function normalizeFoundryText(
 		.replace(/\u00e2(?:\u20ac|\u0080)\u009d/gu, '"')
 		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2026|\u00a6)/gu, '\u2026')
 		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2022|\u00a2)/gu, '\u2022')
-		.replace(/\u00c2\u00a0/gu, ' ')
-		.replace(/\u00c2([\u00a2\u00a3\u00a7\u00a9\u00ae\u00b0\u00b1\u00b5])/gu, '$1')
 		.replace(/[\u00a0\u2000-\u200a\u202f\u205f]/gu, ' ')
 		.replace(/<!--[\s\S]*?-->/gu, ' ')
 		.replace(/&(?:nbsp|#160|#x0*a0);/giu, ' ')
@@ -1101,8 +1108,8 @@ export function normalizeFoundryText(
 		.replace(/\r\n?/gu, '\n')
 	const normalizedLines = repaired.split('\n').map((line) => {
 		const trimmedEnd = line.replace(/[ \t]+$/gu, '')
-		const isTableRow = trimmedEnd.trimStart().startsWith('|') || trimmedEnd.includes(' | ')
-		return isTableRow ? trimmedEnd : trimmedEnd.replace(/(\S)[ \t]{2,}/gu, '$1 ')
+		const collapsedLead = trimmedEnd.replace(/^[ \t]{3,}/gu, '  ')
+		return collapsedLead.replace(/(\S)[ \t]{2,}/gu, '$1 ')
 	})
 	return normalizedLines
 		.join('\n')

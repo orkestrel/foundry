@@ -1292,6 +1292,13 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				},
 				{
 					...buildRawLakeInputFixture({
+						key: 'hyg-dup-csv-single',
+						payload: 'A,A\n10,20\n',
+					}),
+					format: 'csv',
+				},
+				{
+					...buildRawLakeInputFixture({
 						key: 'hyg-dup-md-table',
 						payload: '| Metric | Metric |\n| --- | --- |\n| 10 | 20 |',
 					}),
@@ -1300,7 +1307,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			],
 		})
 		expect(hygieneRes.counts.sovereign).toBe(1)
-		expect(hygieneRes.counts.quarantined).toBe(1)
+		expect(hygieneRes.counts.quarantined).toBe(2)
 		expect(hygieneRes.counts.stress).toBe(1)
 
 		const hygSovShard = join(
@@ -1313,6 +1320,53 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		const hygRow = JSON.parse(readFileSync(hygSovShard, 'utf8').trim())
 		expect(hygRow.text).toBe("Issuer's filing noted \u2014 12\u00b0 margin.")
 
+		// Stage 3 R21: >256 multi-batch canonical parent resolution (270 chunks with 1 sealed drop -> 269 contiguous chunks 0..268)
+		const batch270Parent = createHash('sha256').update('batch-270-parent', 'utf8').digest('hex')
+		const batch270Inputs = Array.from({ length: 270 }, (_, idx) => ({
+			...buildRawLakeInputFixture({
+				key: 'batch-270-doc',
+				payload:
+					idx === 0
+						? sealedTrigger
+						: `Unique fiscal filing segment number ${String(idx).padStart(4, '0')} across regional subsidiaries.`,
+			}),
+			source: sharedSource,
+			canonical: true,
+			parent: batch270Parent,
+			chunk: { index: idx, count: 270 },
+		}))
+		const batch270Res = await pipeline.ingest({
+			release: 'v1-batch-270',
+			root: collisionRoot,
+			seal: r20Seal,
+			compress: false,
+			inputs: batch270Inputs,
+		})
+		expect(batch270Res.counts.sovereign).toBe(269)
+		const batch270Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(
+				collisionRoot,
+				'zone2a-sovereign',
+				'v1-batch-270',
+				'catalog',
+				'sovereign-lake.sqlite',
+			),
+			readonly: true,
+		})
+		disposers.push(() => batch270Cat.close())
+		batch270Cat.open()
+		const batch270Docs = batch270Cat
+			.query({ limit: 300 })
+			.slice()
+			.sort((left, right) => left.chunk.index - right.chunk.index)
+		expect(batch270Docs).toHaveLength(269)
+		expect(batch270Docs.map((doc) => doc.chunk.index)).toStrictEqual(
+			Array.from({ length: 269 }, (_, idx) => idx),
+		)
+		expect(batch270Docs.every((doc) => doc.chunk.count === 269)).toBe(true)
+		expect(new Set(batch270Docs.map((doc) => doc.digests.parent)).size).toBe(1)
+
 		const rootCtrlErr = await pipeline
 			.ingest({
 				release: 'v1-ctrl',
@@ -1322,5 +1376,5 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(rootCtrlErr instanceof FoundryError && rootCtrlErr.code).toBe('ARGUMENT')
-	})
+	}, 30_000)
 })

@@ -518,6 +518,21 @@ describe('FoundryCLI', () => {
 				]),
 			).toBe(FOUNDRY_EXIT_REFUSAL)
 			expect(diag.at(-1) ?? '').toMatch(/Refused symlinked path/i)
+
+			// Stage 3 R21 regressions: control chars in CLI path flags & whitespace cwd reject without path normalization bypass
+			expect(() => new FoundryCLI({ cwd: '   ' })).toThrow(/Invalid option/i)
+			const badSealPath = join(scratch.path, 'bypass-seal.sqlite')
+			expect(
+				await cli.execute([
+					'seal',
+					'--database',
+					`bad\x00/../bypass-seal.sqlite`,
+					'--sealed',
+					'sealed.txt',
+				]),
+			).toBe(FOUNDRY_EXIT_USAGE)
+			expect(existsSync(badSealPath)).toBe(false)
+			expect(await cli.execute(['verify', '--root', 'bad\u0085/../ok'])).toBe(FOUNDRY_EXIT_USAGE)
 		} finally {
 			process.chdir(prevCwd)
 			scratch.destroy()

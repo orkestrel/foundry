@@ -760,14 +760,31 @@ describe('foundry core helpers', () => {
 			'\uFEFFCompany\u200B\u00e2\u20ac\u2122s\u00a0\u00a0margin\u00a0<!-- hidden note -->rose &mdash; 12\u00c2\u00b0 &amp; stable \u00e2\u20ac\u02dchi\u00e2\u20ac\u2122 \u00e2\u20ac\u0153ok\u00e2\u20ac\u009d a\u00e2\u20ac\u201cb\u00e2\u20ac\u201dc.\r\n\r\n\r\n| Col A |   Col B |\r| 1     |   2     |'
 		const cleanedProse = normalizeFoundryText(noisyProse)
 		expect(cleanedProse).toBe(
-			"Company's margin rose \u2014 12\u00b0 & stable 'hi' \"ok\" a\u2013b\u2014c.\n\n| Col A |   Col B |\n| 1     |   2     |",
+			"Company's margin rose \u2014 12\u00b0 & stable 'hi' \"ok\" a\u2013b\u2014c.\n\n| Col A | Col B |\n| 1 | 2 |",
 		)
+		expect(scanHygiene(cleanedProse)).toStrictEqual([])
 
-		// format: 'code' preserves indentation, HTML entities, comments, and mojibake while stripping leading BOM and CR
-		const codeSample = '\uFEFF  const x = "<!-- c --> &amp; \u00e2\u20ac\u2122"\r\n'
-		expect(normalizeFoundryText(codeSample, { format: 'code' })).toBe(
-			'const x = "<!-- c --> &amp; \u00e2\u20ac\u2122"',
+		// format: 'code' preserves leading line-1 indentation, HTML entities, comments, and mojibake while stripping leading BOM, CR, and excessive blank lines
+		const codeSample =
+			'\uFEFF\n  const x = "<!-- c --> &amp; \u00e2\u20ac\u2122"\r\n\r\n\r\n  const y = 2  \r\n\n'
+		const normalizedCode = normalizeFoundryText(codeSample, { format: 'code' })
+		expect(normalizedCode).toBe(
+			'  const x = "<!-- c --> &amp; \u00e2\u20ac\u2122"\n\n  const y = 2',
 		)
+		expect(
+			scanHygiene(normalizedCode, { format: 'code' }).filter((f) => f.code === 'spacing'),
+		).toStrictEqual([])
+
+		// All 31 Windows-1252 0xC2 mojibake pairs (0xA2..0xBF + 0xA0) and 4-space prose indent normalize to zero hygiene findings
+		const allC2Mojibake = Array.from(
+			{ length: 0xbf - 0xa2 + 1 },
+			(_, idx) => `\u00c2${String.fromCharCode(0xa2 + idx)}`,
+		).join(' ')
+		const cleanedC2 = normalizeFoundryText(`Alpha \u00c2\u00a0 ${allC2Mojibake} omega.`)
+		expect(scanHygiene(cleanedC2)).toStrictEqual([])
+		const leadingIndentProse = normalizeFoundryText('Line one.\n    Indented line two.')
+		expect(leadingIndentProse).toBe('Line one.\n  Indented line two.')
+		expect(scanHygiene(leadingIndentProse)).toStrictEqual([])
 
 		// Preserves raw U+FFFD, C0 controls, and visible HTML tags so hygiene checks can catch them
 		expect(normalizeFoundryText('Bad \uFFFD\x07 <div>markup</div>')).toBe(
@@ -796,17 +813,30 @@ describe('foundry core helpers', () => {
 			['NBSP\u00a0\u00a0run', 'spacing'],
 			['Repeat line\nRepeat line\nRepeat line\nRepeat line', 'repetition'],
 			['| Revenue | Revenue |\n| --- | --- |\n| 10 | 20 |', 'table'],
+			['| A | A |\n| --- | --- |\n| 1 | 2 |', 'table'],
 			['Metric | Metric\n1 | 2', 'table'],
+			['A | A\n1 | 2', 'table'],
 		] as const
 		for (const [sample, expectedCode] of dirtyHits) {
 			const codes = scanHygiene(sample).map((finding) => finding.code)
 			expect(codes).toContain(expectedCode)
 		}
 
-		// Unique headers must not trigger 'table'
+		// Unique headers and punctuation-only cells must not trigger 'table'
 		expect(
 			scanHygiene('| Revenue 2023 | Revenue 2024 |\n| --- | --- |\n| 10 | 20 |').map((f) => f.code),
 		).not.toContain('table')
+		expect(scanHygiene('| - | - |\n| --- | --- |\n| 1 | 2 |').map((f) => f.code)).not.toContain(
+			'table',
+		)
+
+		// CRLF lineOffsets stay exact without off-by-one shift
+		const crlfRepeat = 'Header\r\nRepeat line\r\nRepeat line\r\nRepeat line\r\nRepeat line'
+		const crlfRep = scanHygiene(crlfRepeat).find((finding) => finding.code === 'repetition')
+		expect(crlfRep).toBeDefined()
+		expect(crlfRepeat.slice(crlfRep?.span[0], crlfRep?.span[1])).toBe(
+			'Repeat line\r\nRepeat line\r\nRepeat line\r\nRepeat line',
+		)
 
 		// FoundryRecord.notes support across freeze, guard, hygiene scan, metrics, and overlap
 		const baseRec = await buildFoundryRecordFixture('Audited debt fell 5 percent.')
@@ -833,6 +863,14 @@ describe('foundry core helpers', () => {
 			completion: '   ',
 		})
 		expect(scanFoundryRecordHygiene(emptyCompNotes).some((f) => f.code === 'empty')).toBe(true)
+
+		// Empty-string notes match computeHygieneMetrics and never emit offset newline spans
+		const blankNotesRec = freezeFoundryRecord({
+			...baseRec,
+			notes: [''],
+			completion: '   ',
+		})
+		expect(scanFoundryRecordHygiene(blankNotesRec)).toStrictEqual([{ code: 'empty', span: [0, 3] }])
 		expect(
 			computeHygieneMetrics({
 				...baseRec,

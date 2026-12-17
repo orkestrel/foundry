@@ -157,18 +157,18 @@ export function collectSealedInputFiles(
 	return Object.freeze([...new Set(files)])
 }
 
-/** Requires a non-empty trimmed string flag value or throws a `UsageError`. */
+/** Requires a non-empty trimmed string flag value without control characters or throws a `UsageError`. */
 export function requireStringFlag(value: unknown, flag: string): string {
-	if (!isString(value) || value.trim().length === 0) {
+	if (!isString(value) || value.trim().length === 0 || /\p{Cc}/u.test(value)) {
 		throw new UsageError(`Missing or invalid required flag --${flag}.`)
 	}
 	return value.trim()
 }
 
-/** Validates an optional non-empty string flag value or throws a `UsageError`. */
+/** Validates an optional non-empty string flag value without control characters or throws a `UsageError`. */
 export function validateOptionalStringFlag(value: unknown, flag: string): string | undefined {
 	if (value === undefined) return undefined
-	if (!isString(value) || value.trim().length === 0) {
+	if (!isString(value) || value.trim().length === 0 || /\p{Cc}/u.test(value)) {
 		throw new UsageError(`Invalid value for --${flag}; expected a non-empty string.`)
 	}
 	return value.trim()
@@ -188,12 +188,12 @@ export function validateRepeatedStringFlag(
 	}
 	const rawItems = Array.isArray(value) ? value : [value]
 	const out = rawItems.flatMap((raw) => {
-		if (!isString(raw)) {
-			throw new UsageError(`Invalid value for --${flag}; expected string entries.`)
+		if (!isString(raw) || /\p{Cc}/u.test(raw)) {
+			throw new UsageError(`Invalid value for --${flag}; expected clean string entries.`)
 		}
 		return raw.split(',').map((part) => {
 			const trimmed = part.trim()
-			if (trimmed.length === 0) {
+			if (trimmed.length === 0 || /\p{Cc}/u.test(trimmed)) {
 				throw new UsageError(`Invalid empty entry in --${flag}.`)
 			}
 			return trimmed

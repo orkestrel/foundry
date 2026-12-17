@@ -1040,6 +1040,24 @@ describe('server helper utilities', () => {
 				/Invalid filesystem path|non-empty|control characters/i,
 			)
 		}
+		for (const invalidRoot of ['   ', 'bad\0/../ok', 'bad\u0085/../ok']) {
+			expect(() => assertLakeWorkspaceStable(invalidRoot, 'export')).toThrow(
+				/non-empty root directory without control characters/i,
+			)
+			expect(() => recoverLakeZoneSwapJournal(invalidRoot)).toThrow(
+				/non-empty root directory without control characters/i,
+			)
+			expect(() => acquireLakeWriteLock(invalidRoot, 'owner')).toThrow(
+				/non-empty root and owner labels/i,
+			)
+			expect(() =>
+				commitLakeZoneSwap({
+					root: invalidRoot,
+					staging: 'stage',
+					backup: 'backup',
+				}),
+			).toThrow(/non-empty paths without control characters/i)
+		}
 
 		// checkFoundryGround: strict source/question vs note absorption & 4-digit year scale exclusion
 		const directGround = checkFoundryGround({
@@ -1099,6 +1117,20 @@ describe('server helper utilities', () => {
 			origins: ['source'],
 		})
 
+		// Authorized structural constant (2 alongside year 2000) never sets year: true
+		const constantBesideYear = checkFoundryGround({
+			source: 'In 2000 revenue was $50 million.',
+			question: 'What was half of 2000 revenue?',
+			operands: [50, 2],
+		})
+		expect(constantBesideYear).toStrictEqual({
+			grounded: true,
+			inclusive: true,
+			absorbed: false,
+			year: false,
+			origins: ['source', 'constant'],
+		})
+
 		// auditFoundryNumericSample: clean, duplicate header, single-year mismatch + prose negative, direction, and percent conventions
 		const cleanAudit = auditFoundryNumericSample({
 			source: '| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
@@ -1119,6 +1151,16 @@ describe('server helper utilities', () => {
 		expect(dupHeaderAudit.clean).toBe(false)
 		expect(dupHeaderAudit.defects).toContain('header')
 
+		// Single-character duplicate headers are detected too
+		expect(
+			auditFoundryNumericSample({
+				source: '| A | A |\n| --- | --- |\n| 10 | 20 |',
+				question: 'Compare columns?',
+				operation: 'minus',
+				operands: [20, 10],
+			}).defects,
+		).toContain('header')
+
 		const yearMismatchAudit = auditFoundryNumericSample({
 			source:
 				'| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Operating | 100 | 150 |\n| Tax | 20 | 30 |',
@@ -1127,6 +1169,25 @@ describe('server helper utilities', () => {
 			operands: [150, 20],
 		})
 		expect(yearMismatchAudit.defects).toContain('year')
+
+		// One operand in prose does NOT let another operand from a wrong table column bypass year defect
+		const partialProseBypassAudit = auditFoundryNumericSample({
+			source:
+				'Prose note lists target 20.\n| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Operating | 100 | 150 |\n| Tax | 20 | 30 |',
+			question: 'Difference between operating and tax in 2019?',
+			operation: 'minus',
+			operands: [150, 20],
+		})
+		expect(partialProseBypassAudit.defects).toContain('year')
+
+		// Substring year IDs like ID-20201 must not trigger year column matches for '2020'
+		const substringIdHeaderAudit = auditFoundryNumericSample({
+			source: '| ID-20201 | 2019 | 2020 |\n| --- | --- | --- |\n| 999 | 100 | 200 |',
+			question: 'By how much did value increase from 2019 to 2020?',
+			operation: 'minus',
+			operands: [200, 100],
+		})
+		expect(substringIdHeaderAudit.defects).not.toContain('direction')
 
 		// Prose negative proof: operand in prose alongside table does not falsely fire year defect
 		const proseValidAudit = auditFoundryNumericSample({

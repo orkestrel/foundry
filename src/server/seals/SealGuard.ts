@@ -693,7 +693,14 @@ export class SealGuard implements SealGuardInterface {
 	): Readonly<Record<string, string | undefined>> {
 		const explicitPaths = paths === undefined ? new Set<string>() : new Set(paths)
 		const basePaths = paths ?? DEFAULT_SEAL_LEDGERS
-		const snapshotLedgers = existsSync(this.#dbPath) ? this.snapshot().ledgers : undefined
+		const wasWarm = this.#cache !== undefined || this.#db !== undefined
+		this.#assertVaultDatabaseSafe()
+		this.#assertVaultPathSafe(this.#keyPath, 'seal HMAC key path')
+		if (wasWarm) {
+			this.#refreshIfVaultStale()
+		}
+		const snapshotLedgers =
+			wasWarm || existsSync(this.#dbPath) ? this.snapshot().ledgers : undefined
 		const targetPaths =
 			snapshotLedgers === undefined
 				? [...new Set(basePaths)]

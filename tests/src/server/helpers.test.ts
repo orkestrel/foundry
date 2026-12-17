@@ -956,4 +956,80 @@ describe('server helper utilities', () => {
 			/Catalog schema object count mismatch/i,
 		)
 	})
+
+	it('refuses live and dangling symlinks on lock, reclaim, journal, sidecar recovery, and workspace stability', () => {
+		const tmp = createScratch({ prefix: 'foundry-helpers-r19-' })
+		disposers.push(() => tmp.destroy())
+
+		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+		const targetDir = join(tmp.path, 'target-dir')
+		mkdirSync(targetDir, { recursive: true })
+
+		// Live and dangling .foundry-swap-journal.json symlinks refuse in recoverLakeZoneSwapJournal & assertLakeWorkspaceStable
+		const journalRoot = join(tmp.path, 'journal-root')
+		mkdirSync(journalRoot, { recursive: true })
+		const journalLink = join(journalRoot, '.foundry-swap-journal.json')
+		symlinkSync(targetDir, journalLink, symlinkType)
+		expect(() => recoverLakeZoneSwapJournal(journalRoot)).toThrow(/Refused symlinked path/i)
+		expect(() => assertLakeWorkspaceStable(journalRoot, 'publish')).toThrow(
+			/Refused symlinked path/i,
+		)
+		rmSync(targetDir, { recursive: true, force: true })
+		expect(() => recoverLakeZoneSwapJournal(journalRoot)).toThrow(/Refused symlinked path/i)
+		expect(() => assertLakeWorkspaceStable(journalRoot, 'export')).toThrow(
+			/Refused symlinked path/i,
+		)
+
+		// Live and dangling .foundry-write.lock symlinks refuse in assertLakeWorkspaceStable & acquireLakeWriteLock
+		mkdirSync(targetDir, { recursive: true })
+		const lockRoot = join(tmp.path, 'lock-root')
+		mkdirSync(lockRoot, { recursive: true })
+		const lockLink = join(lockRoot, '.foundry-write.lock')
+		symlinkSync(targetDir, lockLink, symlinkType)
+		expect(() => assertLakeWorkspaceStable(lockRoot, 'publish')).toThrow(/Refused symlinked path/i)
+		expect(() => acquireLakeWriteLock(lockRoot, 'owner')).toThrow(/Refused symlinked path/i)
+		rmSync(targetDir, { recursive: true, force: true })
+		expect(() => assertLakeWorkspaceStable(lockRoot, 'export')).toThrow(/Refused symlinked path/i)
+		expect(() => acquireLakeWriteLock(lockRoot, 'owner')).toThrow(/Refused symlinked path/i)
+		rmSync(lockLink, { recursive: true, force: true })
+
+		// Dangling .foundry-write.lock.reclaim symlink refuses in acquireLakeWriteLock
+		mkdirSync(targetDir, { recursive: true })
+		symlinkSync(targetDir, `${lockLink}.reclaim`, symlinkType)
+		rmSync(targetDir, { recursive: true, force: true })
+		expect(() => acquireLakeWriteLock(lockRoot, 'owner')).toThrow(/Refused symlinked path/i)
+		rmSync(`${lockLink}.reclaim`, { recursive: true, force: true })
+
+		// Dangling -wal / -shm backup & live catalog symlinks refuse during recoverLakeZoneSwapJournal
+		mkdirSync(targetDir, { recursive: true })
+		const recRoot = join(tmp.path, 'recover-sidecar-root')
+		mkdirSync(join(recRoot, 'stage'), { recursive: true })
+		mkdirSync(join(recRoot, 'backup'), { recursive: true })
+		mkdirSync(join(recRoot, 'zone1-parser-stress'), { recursive: true })
+		const journalPayload = JSON.stringify({
+			staging: 'stage',
+			backup: 'backup',
+			shards: [],
+			catalogs: [
+				{
+					live: 'zone1-parser-stress/parser-stress.sqlite',
+					backup: 'backup/parser-stress.sqlite',
+					existed: true,
+				},
+			],
+		})
+		writeFileSync(join(recRoot, '.foundry-swap-journal.json'), journalPayload, 'utf8')
+		writeFileSync(join(recRoot, 'backup', 'parser-stress.sqlite'), 'main-backup', 'utf8')
+		const backupWalLink = join(recRoot, 'backup', 'parser-stress.sqlite-wal')
+		symlinkSync(targetDir, backupWalLink, symlinkType)
+		rmSync(targetDir, { recursive: true, force: true })
+		expect(() => recoverLakeZoneSwapJournal(recRoot)).toThrow(/Refused symlinked path/i)
+		rmSync(backupWalLink, { recursive: true, force: true })
+
+		mkdirSync(targetDir, { recursive: true })
+		const liveShmLink = join(recRoot, 'zone1-parser-stress', 'parser-stress.sqlite-shm')
+		symlinkSync(targetDir, liveShmLink, symlinkType)
+		rmSync(targetDir, { recursive: true, force: true })
+		expect(() => recoverLakeZoneSwapJournal(recRoot)).toThrow(/Refused symlinked path/i)
+	})
 })

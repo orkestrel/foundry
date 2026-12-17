@@ -76,6 +76,17 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 			)
 		}
 		this.#started = true
+		const symlinkOutcome = attempt(() => {
+			assertNoSymlinkPath(this.#fullPath)
+		})
+		if (!symlinkOutcome.success) {
+			throw new FoundryError(
+				symlinkOutcome.error instanceof Error
+					? symlinkOutcome.error.message
+					: String(symlinkOutcome.error),
+				{ code: 'ARCHIVE', cause: symlinkOutcome.error, context: { path: this.#rawPath } },
+			)
+		}
 		if (!existsSync(this.#fullPath)) {
 			throw new FoundryError(`Missing input file "${this.#rawPath}".`, {
 				code: 'ARCHIVE',
@@ -83,7 +94,6 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 			})
 		}
 		const checkOutcome = attempt(() => {
-			assertNoSymlinkPath(this.#fullPath)
 			if (!statSync(this.#fullPath).isFile()) {
 				throw new FoundryError(`Input file "${this.#rawPath}" is not a regular file.`, {
 					code: 'ARCHIVE',

@@ -175,5 +175,29 @@ describe('LocalDriveClient contained filesystem Drive mirror', () => {
 				join(scratch.path, `bad${String.fromCharCode(0x85)}root`),
 			]),
 		).toThrow(/Invalid local Drive mirror root path/i)
+
+		// Stage 3 R19 regression: C1 control U+0085 refused across mkdir, upload, list, read, and digest
+		const nel = String.fromCharCode(0x85)
+		await expect(client.mkdir(`foundry/bad${nel}dir`)).rejects.toThrow(
+			/Invalid local Drive mirror folder path|Refused unsafe relative release path/i,
+		)
+		await expect(client.upload(`${safeFile}${nel}`, validFolder, 'ok.txt')).rejects.toThrow(
+			/Invalid local upload file path/i,
+		)
+		await expect(client.upload(safeFile, `foundry/bad${nel}dir`, 'ok.txt')).rejects.toThrow(
+			/Refused unsafe relative release path/i,
+		)
+		await expect(client.upload(safeFile, validFolder, `bad${nel}.txt`)).rejects.toThrow(
+			/Invalid upload artifact name/i,
+		)
+		await expect(client.list(`foundry/bad${nel}dir`)).rejects.toThrow(
+			/Refused unsafe relative release path/i,
+		)
+		await expect(client.read(`foundry/bad${nel}file.txt`)).rejects.toThrow(
+			/Refused unsafe relative release path/i,
+		)
+		await expect(client.digest(`foundry/bad${nel}file.txt`)).rejects.toThrow(
+			/Refused unsafe relative release path/i,
+		)
 	})
 })

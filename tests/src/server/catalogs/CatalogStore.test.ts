@@ -441,7 +441,7 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 		})
 		expect(() => symCat.open()).toThrow(/Refused symlinked catalog path/i)
 
-		// Stage 3 R18 P2-3 regression: direct -wal and -shm leaf symlinks refused cleanly
+		// Stage 3 R18 P2-3 & R19 regression: live and dangling -wal and -shm leaf symlinks refused cleanly
 		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
 		const sidecarTarget = join(tmp.path, 'cat-sidecar-target')
 		mkdirSync(sidecarTarget, { recursive: true })
@@ -450,6 +450,10 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			symlinkSync(sidecarTarget, `${sidecarDb}${suffix}`, symlinkType)
 			const sidecarCat = new CatalogStore({ zone: 'sovereign', path: sidecarDb })
 			expect(() => sidecarCat.open()).toThrow(/Refused symlinked catalog path/i)
+			rmSync(sidecarTarget, { recursive: true, force: true })
+			const danglingSidecarCat = new CatalogStore({ zone: 'sovereign', path: sidecarDb })
+			expect(() => danglingSidecarCat.open()).toThrow(/Refused symlinked catalog path/i)
+			mkdirSync(sidecarTarget, { recursive: true })
 			rmSync(`${sidecarDb}${suffix}`, { recursive: true, force: true })
 		}
 	})

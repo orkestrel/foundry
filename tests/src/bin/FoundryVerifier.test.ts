@@ -1,7 +1,7 @@
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createLakePipeline, createSealGuard } from '@src/server'
@@ -232,6 +232,53 @@ describe('FoundryVerifier', () => {
 				expect(licRes.checks.root).toBe(false)
 			} finally {
 				r14Seal.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	}, 30_000)
+
+	it('refuses sovereign tombstones tampering and dangling symlink roots', async () => {
+		const scratch = createScratch({ prefix: 'foundry-verify-r19-' })
+		try {
+			const verifier = new FoundryVerifier({ verbose: false })
+			const sealFile = join(scratch.path, 'sealed.txt')
+			writeFileSync(
+				sealFile,
+				'Confidential benchmark question exceeding eight words verified here.',
+				'utf8',
+			)
+			const seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+			seal.build({ sealed: [sealFile], ledgers: [] })
+			const pipeline = createLakePipeline({ shards: { compress: false } })
+			try {
+				const tombRoot = join(scratch.path, 'root-tombstone')
+				await pipeline.ingest({
+					release: 'v1',
+					root: tombRoot,
+					seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-tomb-1' })],
+				})
+				const relDir = join(tombRoot, 'zone2a-sovereign', 'v1')
+				executeRawSQLite(
+					join(relDir, 'catalog', 'sovereign-lake.sqlite'),
+					"INSERT INTO tombstones (record, revocation, evidence, date) SELECT id, 'takedown', 'tamper test', '2026-12-17' FROM records LIMIT 1;",
+				)
+				resignReleaseFixtures(relDir)
+				const tombRes = await verifier.execute({ root: tombRoot })
+				expect(tombRes.passed).toBe(false)
+				expect(tombRes.checks.root).toBe(false)
+
+				const targetDir = join(scratch.path, 'dangling-target')
+				const danglingRoot = join(scratch.path, 'dangling-root')
+				mkdirSync(targetDir, { recursive: true })
+				symlinkSync(targetDir, danglingRoot, process.platform === 'win32' ? 'junction' : 'dir')
+				rmSync(targetDir, { recursive: true, force: true })
+				const danglingRes = await verifier.execute({ root: danglingRoot })
+				expect(danglingRes.passed).toBe(false)
+				expect(danglingRes.checks.root).toBe(false)
+			} finally {
+				seal.close()
 			}
 		} finally {
 			scratch.destroy()

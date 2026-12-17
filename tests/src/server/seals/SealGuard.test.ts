@@ -853,6 +853,9 @@ describe('SealGuard exclusion vault and leak screening', () => {
 			/Refused symlinked seal vault database path/i,
 		)
 		expect(() => aliasGuard.ledgers([join(symVaultDir, 'looks.json')])).toThrow(
+			/Refused symlinked seal vault database path/i,
+		)
+		expect(() => directWarmed.ledgers([join(symVaultDir, 'looks.json')])).toThrow(
 			/Refused symlinked sealed look ledger/i,
 		)
 		expect(() => aliasGuard.digest).toThrow(/Refused symlinked seal vault database path/i)
@@ -924,6 +927,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 			expect(() => readerGuard.guard(join(realInputDir, 'benign.txt'))).toThrow(
 				/Refused symlinked/i,
 			)
+			expect(() => readerGuard.ledgers([])).toThrow(/Refused symlinked/i)
 			expect(() => readerGuard.digest).toThrow(/Refused symlinked/i)
 			expect(() => sideGuard.build({ sealed: [sealedTextFile], ledgers: [] })).toThrow(
 				/Refused symlinked/i,
@@ -932,10 +936,78 @@ describe('SealGuard exclusion vault and leak screening', () => {
 			// Dangling leaf sidecar symlink when target directory is removed
 			rmSync(sidecarTarget, { recursive: true, force: true })
 			expect(() => readerGuard.snapshot()).toThrow(/Refused symlinked/i)
+			expect(() => readerGuard.ledgers([])).toThrow(/Refused symlinked/i)
 			expect(() => sideGuard.build({ sealed: [sealedTextFile], ledgers: [] })).toThrow(
 				/Refused symlinked/i,
 			)
 			mkdirSync(sidecarTarget, { recursive: true })
 		}
+	})
+
+	it('refuses dangling symlinks and closed-vault key loss on SealGuard.ledgers()', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-r19-ledgers-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential proprietary benchmark record spanning eight words cleanly.',
+			'utf8',
+		)
+		const scratchTarget = join(tmp.path, 'dangling-target')
+		mkdirSync(scratchTarget, { recursive: true })
+
+		// Uncached SealGuard.ledgers([]) refuses dangling symlinks at dbPath, -wal, and keyPath
+		const symDbPath = join(tmp.path, 'sym-db.sqlite')
+		symlinkSync(scratchTarget, symDbPath, SYMLINK_DIR_TYPE)
+		rmSync(scratchTarget, { recursive: true, force: true })
+		const uncachedDbGuard = new SealGuard({
+			database: symDbPath,
+			key: join(tmp.path, 'sym-db.key'),
+			windows: [8],
+		})
+		disposers.push(() => uncachedDbGuard.close())
+		expect(() => uncachedDbGuard.ledgers([])).toThrow(/Refused symlinked/i)
+
+		mkdirSync(scratchTarget, { recursive: true })
+		const symWalBase = join(tmp.path, 'sym-wal.sqlite')
+		symlinkSync(scratchTarget, `${symWalBase}-wal`, SYMLINK_DIR_TYPE)
+		rmSync(scratchTarget, { recursive: true, force: true })
+		const uncachedWalGuard = new SealGuard({
+			database: symWalBase,
+			key: join(tmp.path, 'sym-wal.key'),
+			windows: [8],
+		})
+		disposers.push(() => uncachedWalGuard.close())
+		expect(() => uncachedWalGuard.ledgers([])).toThrow(/Refused symlinked/i)
+
+		mkdirSync(scratchTarget, { recursive: true })
+		const symKeyPath = join(tmp.path, 'sym-key.key')
+		symlinkSync(scratchTarget, symKeyPath, SYMLINK_DIR_TYPE)
+		rmSync(scratchTarget, { recursive: true, force: true })
+		const uncachedKeyGuard = new SealGuard({
+			database: join(tmp.path, 'sym-key.sqlite'),
+			key: symKeyPath,
+			windows: [8],
+		})
+		disposers.push(() => uncachedKeyGuard.close())
+		expect(() => uncachedKeyGuard.ledgers([])).toThrow(/Refused symlinked/i)
+
+		// Warmed SealGuard.ledgers([]) fails closed on dangling or missing keyPath
+		const warmDb = join(tmp.path, 'warm.sqlite')
+		const warmKey = join(tmp.path, 'warm.key')
+		const warmGuard = new SealGuard({ database: warmDb, key: warmKey, windows: [8] })
+		disposers.push(() => warmGuard.close())
+		warmGuard.build({ sealed: [sealedPath], ledgers: [] })
+		expect(warmGuard.snapshot().records).toBeGreaterThan(0)
+		expect(() => warmGuard.ledgers([])).not.toThrow()
+
+		mkdirSync(scratchTarget, { recursive: true })
+		rmSync(warmKey, { force: true })
+		symlinkSync(scratchTarget, warmKey, SYMLINK_DIR_TYPE)
+		rmSync(scratchTarget, { recursive: true, force: true })
+		expect(() => warmGuard.ledgers([])).toThrow(/Refused symlinked/i)
+		rmSync(warmKey, { recursive: true, force: true })
+		expect(() => warmGuard.ledgers([])).toThrow(/Seal HMAC key missing/i)
 	})
 })

@@ -21,7 +21,6 @@ import { createHash } from 'node:crypto'
 import {
 	cpSync,
 	existsSync,
-	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -601,19 +600,16 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 
 	async #checkWorkspaceRoot(rootPath: string, verbose: boolean): Promise<string> {
 		const resolved = resolve(rootPath)
+		assertNoSymlinkPath(resolved)
 		if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
 			throw new FoundryError(`Verification root "${rootPath}" does not exist as a directory.`, {
 				code: 'ARGUMENT',
 				context: { root: rootPath },
 			})
 		}
-		assertNoSymlinkPath(resolved)
 		const sovereignRoot = join(resolved, 'zone2a-sovereign')
-		if (
-			!existsSync(sovereignRoot) ||
-			lstatSync(sovereignRoot).isSymbolicLink() ||
-			!statSync(sovereignRoot).isDirectory()
-		) {
+		assertNoSymlinkPath(sovereignRoot, resolved)
+		if (!existsSync(sovereignRoot) || !statSync(sovereignRoot).isDirectory()) {
 			throw new FoundryError(
 				`Verification root "${rootPath}" is missing sovereign directory "zone2a-sovereign".`,
 				{ code: 'PUBLISH', context: { root: rootPath } },

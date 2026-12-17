@@ -7,7 +7,7 @@ import type {
 	FoundryOutputHandler,
 } from './types.js'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { existsSync } from 'node:fs'
+import { lstatSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
 	attempt,
@@ -318,8 +318,8 @@ export class FoundryCLI implements FoundryCLIInterface {
 		if (this.#cwd === process.cwd()) {
 			return undefined
 		}
-		const discovered = DEFAULT_SEAL_LEDGERS.map((entry) => resolve(this.#cwd, entry)).filter((p) =>
-			existsSync(p),
+		const discovered = DEFAULT_SEAL_LEDGERS.map((entry) => resolve(this.#cwd, entry)).filter(
+			(p) => attempt(() => lstatSync(p)).success,
 		)
 		return discovered
 	}

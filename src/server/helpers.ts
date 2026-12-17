@@ -2742,8 +2742,11 @@ export function resolveZonePaths(root: string, release: string): ZoneWorkspace {
 /** Locates the sovereign SQLite catalog path inside a release directory. */
 export function resolveSovereignCatalogPath(releaseDir: string): string {
 	const nested = resolve(releaseDir, 'catalog', 'sovereign-lake.sqlite')
+	assertNoSymlinkPath(nested, releaseDir)
 	if (existsSync(nested)) return nested
-	return resolve(releaseDir, 'sovereign-lake.sqlite')
+	const fallback = resolve(releaseDir, 'sovereign-lake.sqlite')
+	assertNoSymlinkPath(fallback, releaseDir)
+	return fallback
 }
 
 /** Parses and cryptographically reconciles `SHA256SUMS` against `manifest` and `attribution.csv` digests. */
@@ -3505,8 +3508,12 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		})
 	}
 	const rootDir = resolve(root)
+	assertNoSymlinkPath(rootDir)
 	mkdirSync(rootDir, { recursive: true })
 	const lockPath = resolve(rootDir, '.foundry-write.lock')
+	const reclaimPath = `${lockPath}.reclaim`
+	assertNoSymlinkPath(lockPath, rootDir)
+	assertNoSymlinkPath(reclaimPath, rootDir)
 	const token = randomUUID()
 	const payload = JSON.stringify({
 		owner,
@@ -3516,6 +3523,7 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 	})
 
 	for (const pass of ['initial', 'reclaimed'] as const) {
+		assertNoSymlinkPath(lockPath, rootDir)
 		const openOutcome = attempt(() => {
 			const fd = openSync(lockPath, 'wx')
 			try {
@@ -3527,6 +3535,7 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		})
 		if (openOutcome.success) {
 			return () => {
+				assertNoSymlinkPath(lockPath, rootDir)
 				if (!existsSync(lockPath)) return
 				const parsed = parseFoundryValue(readFileSync(lockPath, 'utf8'), isRecord)
 				if (parsed !== undefined && parsed['token'] === token) {
@@ -3542,6 +3551,7 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		}
 
 		// Pre-check lock staleness before creating a mutually exclusive .reclaim guard
+		assertNoSymlinkPath(lockPath, rootDir)
 		if (existsSync(lockPath)) {
 			const preRaw = attempt(() => readFileSync(lockPath, 'utf8'))
 			const preParsed = preRaw.success ? parseFoundryValue(preRaw.value, isRecord) : undefined
@@ -3570,7 +3580,7 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 			}
 		}
 
-		const reclaimPath = `${lockPath}.reclaim`
+		assertNoSymlinkPath(reclaimPath, rootDir)
 		const reclaimPayload = JSON.stringify({ pid: process.pid, token })
 		const guardAcquire = attempt(() => {
 			const fd = openSync(reclaimPath, 'wx')
@@ -3582,6 +3592,7 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 			}
 		})
 		if (!guardAcquire.success) {
+			assertNoSymlinkPath(reclaimPath, rootDir)
 			const recRaw = existsSync(reclaimPath)
 				? attempt(() => readFileSync(reclaimPath, 'utf8'))
 				: undefined
@@ -3630,6 +3641,7 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 		}
 
 		try {
+			assertNoSymlinkPath(lockPath, rootDir)
 			if (!existsSync(lockPath)) continue
 			const stalePath = `${lockPath}.stale-${token.slice(0, 8)}`
 			const renamed = attempt(() => {
@@ -3698,7 +3710,9 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 /** Recovers or cleans up an interrupted lake zone swap journal left under `root`. */
 export function recoverLakeZoneSwapJournal(root: string): boolean {
 	const rootDir = resolve(root)
+	assertNoSymlinkPath(rootDir)
 	const journalPath = resolve(rootDir, '.foundry-swap-journal.json')
+	assertNoSymlinkPath(journalPath, rootDir)
 	if (!existsSync(journalPath)) return false
 	try {
 		const parsed = parseFoundryValue(readFileSync(journalPath, 'utf8'), isRecord)
@@ -3773,29 +3787,33 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 			}
 		})
 		for (const shardPath of shardPaths) {
+			assertNoSymlinkPath(shardPath, rootDir)
 			if (existsSync(shardPath)) {
 				unlinkSync(shardPath)
 			}
 		}
-		if (sovereignDir !== undefined && existsSync(sovereignDir)) {
-			rmSync(sovereignDir, { recursive: true, force: true })
+		if (sovereignDir !== undefined) {
+			assertNoSymlinkPath(sovereignDir, rootDir)
+			if (existsSync(sovereignDir)) {
+				rmSync(sovereignDir, { recursive: true, force: true })
+			}
 		}
 		for (const catEntry of catalogEntries) {
 			for (const suffix of ['', '-wal', '-shm']) {
 				const liveFile = `${catEntry.liveBase}${suffix}`
 				const backupFile = `${catEntry.backupBase}${suffix}`
+				assertNoSymlinkPath(backupFile, rootDir)
+				assertNoSymlinkPath(liveFile, rootDir)
 				if (existsSync(backupFile)) {
-					assertNoSymlinkPath(backupFile, rootDir)
-					assertNoSymlinkPath(liveFile, rootDir)
 					mkdirSync(dirname(liveFile), { recursive: true })
 					cpSync(backupFile, liveFile, { force: true, dereference: false })
 				} else if (!catEntry.existed && existsSync(liveFile)) {
-					assertNoSymlinkPath(liveFile, rootDir)
 					rmSync(liveFile, { force: true })
 				}
 			}
 		}
 		rmSync(journalPath, { force: true })
+		assertNoSymlinkPath(stagingDir, rootDir)
 		if (existsSync(stagingDir)) {
 			rmSync(stagingDir, { recursive: true, force: true })
 		}
@@ -3812,6 +3830,7 @@ export function recoverLakeZoneSwapJournal(root: string): boolean {
 /** Commits staged sovereign, adapter, and stress zone artifacts atomically using a durable recovery journal. */
 export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 	const rootDir = resolve(plan.root)
+	assertNoSymlinkPath(rootDir)
 	mkdirSync(rootDir, { recursive: true })
 	const stagingRel = relative(rootDir, resolve(rootDir, plan.staging)).split(pathSep).join('/')
 	const backupRel = relative(rootDir, resolve(rootDir, plan.backup)).split(pathSep).join('/')
@@ -3878,11 +3897,15 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 					return rel
 				}),
 	)
-	const plannedCatalogs = zoneSpecs.map((spec) => ({
-		live: spec.catalog.liveRel,
-		backup: `${backupRel}/${spec.prefix}`,
-		existed: existsSync(spec.catalog.live),
-	}))
+	const plannedCatalogs = zoneSpecs.map((spec) => {
+		assertNoSymlinkPath(spec.catalog.live, rootDir)
+		return {
+			live: spec.catalog.liveRel,
+			backup: `${backupRel}/${spec.prefix}`,
+			existed: existsSync(spec.catalog.live),
+		}
+	})
+	assertNoSymlinkPath(journalPath, rootDir)
 	const journalPayload = JSON.stringify({
 		staging: stagingRel,
 		backup: backupRel,
@@ -3925,10 +3948,13 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 			]
 			const suffixStates = ['', '-wal', '-shm'].map((suffix) => {
 				const liveFile = `${spec.catalog.live}${suffix}`
+				const backupFile = resolve(containedBackup, `${spec.prefix}${suffix}`)
+				assertNoSymlinkPath(liveFile, rootDir)
+				assertNoSymlinkPath(backupFile, rootDir)
 				return {
 					liveFile,
 					exists: existsSync(liveFile),
-					backupFile: resolve(containedBackup, `${spec.prefix}${suffix}`),
+					backupFile,
 					isMain: suffix === '',
 				}
 			})
@@ -4097,13 +4123,16 @@ export function assertLakeWorkspaceStable(root: string, operation: 'publish' | '
 	assertNoSymlinkPath(rootDir)
 	const actionVerb = operation === 'publish' ? 'publishing' : 'exporting'
 	const gateContext = operation === 'publish' ? { gate: 'digest' } : undefined
-	if (existsSync(resolve(rootDir, '.foundry-swap-journal.json'))) {
+	const journalPath = resolve(rootDir, '.foundry-swap-journal.json')
+	assertNoSymlinkPath(journalPath, rootDir)
+	if (existsSync(journalPath)) {
 		throw new FoundryError(
 			`Interrupted lake zone swap journal present under "${rootDir}"; recover before ${actionVerb}.`,
 			{ code: 'CATALOG', ...(gateContext === undefined ? {} : { context: gateContext }) },
 		)
 	}
 	const lockPath = resolve(rootDir, '.foundry-write.lock')
+	assertNoSymlinkPath(lockPath, rootDir)
 	if (!existsSync(lockPath)) return
 	const rawOutcome = attempt(() => readFileSync(lockPath, 'utf8'))
 	const parsed = rawOutcome.success ? parseFoundryValue(rawOutcome.value, isRecord) : undefined

@@ -1,6 +1,6 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createFoundryInputStream } from '../../../src/bin/factories.js'
@@ -168,5 +168,15 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 		await expect(
 			collect(createFoundryInputStream(join(linkSymSrc, 'ok.zip')).iterate()),
 		).rejects.toThrow(/Refused symlinked/i)
+
+		// Stage 3 R19 regression: dangling input symlink refuses as symlink rather than missing file
+		const danglingTarget = join(tmp.path, 'dangling-in-target')
+		const danglingInput = join(tmp.path, 'dangling-input.ndjson')
+		mkdirSync(danglingTarget, { recursive: true })
+		symlinkSync(danglingTarget, danglingInput, process.platform === 'win32' ? 'junction' : 'dir')
+		rmSync(danglingTarget, { recursive: true, force: true })
+		await expect(collect(createFoundryInputStream(danglingInput).iterate())).rejects.toThrow(
+			/Refused symlinked path/i,
+		)
 	})
 })

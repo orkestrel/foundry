@@ -1403,6 +1403,46 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(batch270Docs.every((doc) => doc.chunk.count === 269)).toBe(true)
 		expect(new Set(batch270Docs.map((doc) => doc.digests.parent)).size).toBe(1)
 
+		// Multi-batch canonical_groups resolution (>256 distinct canonical groups with batch > 256 exercises Math.min(this.#batch, 256))
+		const multiGroupPipeline = new LakePipeline({ batch: 512 })
+		const batch260GroupInputs = Array.from({ length: 260 }, (_, idx) => ({
+			...buildRawLakeInputFixture({
+				key: `batch-group-${String(idx).padStart(4, '0')}`,
+				payload: `Distinct canonical group fiscal note ${String(idx).padStart(4, '0')} across regional accounts.`,
+			}),
+			source: sharedSource,
+			canonical: true,
+			parent: createHash('sha256').update(`batch-group-parent-${idx}`, 'utf8').digest('hex'),
+			chunk: { index: 0, count: 1 },
+		}))
+		const batch260GroupsRes = await multiGroupPipeline.ingest({
+			release: 'v1-batch-260-groups',
+			root: collisionRoot,
+			seal: r20Seal,
+			compress: false,
+			inputs: batch260GroupInputs,
+		})
+		expect(batch260GroupsRes.counts.sovereign).toBe(260)
+		const batch260GroupsCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(
+				collisionRoot,
+				'zone2a-sovereign',
+				'v1-batch-260-groups',
+				'catalog',
+				'sovereign-lake.sqlite',
+			),
+			readonly: true,
+		})
+		disposers.push(() => batch260GroupsCat.close())
+		batch260GroupsCat.open()
+		const batch260GroupDocs = batch260GroupsCat.query({ limit: 300 })
+		expect(batch260GroupDocs).toHaveLength(260)
+		expect(new Set(batch260GroupDocs.map((doc) => doc.digests.parent)).size).toBe(260)
+		expect(batch260GroupDocs.every((doc) => doc.chunk.index === 0 && doc.chunk.count === 1)).toBe(
+			true,
+		)
+
 		const rootCtrlErr = await pipeline
 			.ingest({
 				release: 'v1-ctrl',
@@ -1412,5 +1452,5 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(rootCtrlErr instanceof FoundryError && rootCtrlErr.code).toBe('ARGUMENT')
-	}, 30_000)
+	}, 60_000)
 })

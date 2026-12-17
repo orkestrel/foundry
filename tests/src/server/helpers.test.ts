@@ -15,7 +15,9 @@ import {
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
+import { attempt } from '@orkestrel/contract'
 import type { LakeReleaseManifest } from '@src/core'
+import { FoundryError } from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
@@ -1202,6 +1204,17 @@ describe('server helper utilities', () => {
 			year: false,
 			origins: ['none'],
 		})
+		const groundLenAttempt = attempt(() =>
+			checkFoundryGround({
+				source: `${'1 '.repeat(35_000)}end`,
+				operands: [1],
+			}),
+		)
+		expect(
+			!groundLenAttempt.success &&
+				groundLenAttempt.error instanceof FoundryError &&
+				groundLenAttempt.error.code,
+		).toBe('ARGUMENT')
 		expect(() =>
 			checkFoundryGround({
 				source: `${'1 '.repeat(35_000)}end`,
@@ -1311,6 +1324,15 @@ describe('server helper utilities', () => {
 		).toContain('year')
 		expect(
 			auditFoundryNumericSample({
+				source:
+					'| Metric | 2018 | 2019 |\n| --- | --- | --- |\n| Operating | 100 | 150 |\n| Tax | 20 | 30 |',
+				question: 'What was the increase in operating in 2019?',
+				operation: 'minus',
+				operands: [150, 20],
+			}).defects,
+		).toContain('year')
+		expect(
+			auditFoundryNumericSample({
 				source: '| USD\\|Q1 | USD\\|Q2 |\n| --- | --- |\n| 10 | 20 |',
 				question: 'Difference between columns?',
 				operation: 'minus',
@@ -1326,14 +1348,45 @@ describe('server helper utilities', () => {
 				operands: [200, 100],
 			}).defects,
 		).not.toContain('direction')
-		expect(() =>
+		const auditSourceLenAttempt = attempt(() =>
 			auditFoundryNumericSample({
 				source: `${'1 '.repeat(35_000)}end`,
 				question: 'Sum?',
 				operation: 'add',
 				operands: [1],
 			}),
-		).toThrow(/exceeded supported input length/i)
+		)
+		expect(
+			!auditSourceLenAttempt.success &&
+				auditSourceLenAttempt.error instanceof FoundryError &&
+				auditSourceLenAttempt.error.code,
+		).toBe('ARGUMENT')
+		const auditQuestionLenAttempt = attempt(() =>
+			auditFoundryNumericSample({
+				source: 'Revenue was 100.',
+				question: `${'1 '.repeat(35_000)}?`,
+				operation: 'add',
+				operands: [100],
+			}),
+		)
+		expect(
+			!auditQuestionLenAttempt.success &&
+				auditQuestionLenAttempt.error instanceof FoundryError &&
+				auditQuestionLenAttempt.error.code,
+		).toBe('ARGUMENT')
+		const auditCombinedPctLenAttempt = attempt(() =>
+			auditFoundryNumericSample({
+				source: `Revenue grew 15%. ${'a '.repeat(20_000)}`,
+				question: `What is 15% of ${'b '.repeat(15_000)}?`,
+				operation: 'multiply',
+				operands: [15, 100],
+			}),
+		)
+		expect(
+			!auditCombinedPctLenAttempt.success &&
+				auditCombinedPctLenAttempt.error instanceof FoundryError &&
+				auditCombinedPctLenAttempt.error.code,
+		).toBe('ARGUMENT')
 
 		// Prose negative proof: operand in prose alongside table does not falsely fire year defect
 		const proseValidAudit = auditFoundryNumericSample({

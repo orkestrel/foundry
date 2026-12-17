@@ -14,6 +14,7 @@ import {
 	isString,
 	optionalOption,
 	optionFaultToError,
+	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -155,57 +156,22 @@ export class GDriveClient implements DriveClientInterface {
 			timeout: uploadTimeout,
 			limit: this.#limit,
 		})
-		const parsed = parseFoundryValue(res.stdout, isRecord)
-		if (parsed === undefined || !isString(parsed['id']) || parsed['id'].trim().length === 0) {
-			throw new FoundryError(`Unexpected gdrive upload response for "${full}".`, {
-				code: 'PUBLISH',
-			})
-		}
-		const fileId = this.#requireSafeDriveId(parsed['id'], 'file')
-		if (!isString(parsed['name']) || parsed['name'].trim().length === 0) {
-			throw new FoundryError(`Unexpected gdrive upload response name for "${full}".`, {
-				code: 'PUBLISH',
-			})
-		}
-		const uploadedName = parsed['name']
-		if (uploadedName !== name) {
+		const uploaded = this.#parseUploadResponse(res.stdout, full, fileSize)
+		if (uploaded.name !== name) {
 			const renameRes = await this.#runner(
 				'gdrive',
-				this.#withGlobalFlags(['mutate', 'rename', fileId, name, '--json']),
+				this.#withGlobalFlags(['mutate', 'rename', uploaded.id, name, '--json']),
 				{
 					timeout: this.#timeout,
 					limit: this.#limit,
 				},
 			)
-			const renameParsed = parseFoundryValue(renameRes.stdout, isRecord)
-			if (
-				renameParsed === undefined ||
-				renameParsed['id'] !== fileId ||
-				renameParsed['name'] !== name
-			) {
-				throw new FoundryError(`Unexpected gdrive rename response for "${full}".`, {
-					code: 'PUBLISH',
-				})
-			}
-		}
-		const rawBytesCandidate = parsed['bytes'] ?? parsed['size']
-		const parsedBytes =
-			rawBytesCandidate === undefined || rawBytesCandidate === null || rawBytesCandidate === ''
-				? fileSize
-				: isSafeInteger(rawBytesCandidate) && rawBytesCandidate >= 0
-					? rawBytesCandidate
-					: isString(rawBytesCandidate) && /^\d+$/u.test(rawBytesCandidate)
-						? Number.parseInt(rawBytesCandidate, 10)
-						: undefined
-		if (parsedBytes === undefined || !Number.isSafeInteger(parsedBytes) || parsedBytes < 0) {
-			throw new FoundryError(`Unexpected gdrive upload response bytes for "${full}".`, {
-				code: 'PUBLISH',
-			})
+			await this.#verifyRenameResponse(renameRes.stdout, uploaded.id, name, full)
 		}
 		return Object.freeze({
-			id: fileId,
+			id: uploaded.id,
 			name,
-			bytes: parsedBytes,
+			bytes: uploaded.bytes,
 		})
 	}
 
@@ -304,17 +270,128 @@ export class GDriveClient implements DriveClientInterface {
 			timeout: this.#timeout,
 			limit: this.#limit,
 		})
-		const parsed = parseFoundryValue(res.stdout, isRecord)
-		const id =
-			parsed !== undefined && isString(parsed['id']) && parsed['id'].trim().length > 0
-				? this.#requireSafeDriveId(parsed['id'], 'folder')
-				: undefined
-		if (id === undefined) {
+		const id = this.#parseCreatedFolderId(res.stdout, segment)
+		return await this.#ensureSegments(segments, index + 1, id)
+	}
+
+	#parseCreatedFolderId(stdout: string, segment: string): string {
+		const trimmed = stdout.trim()
+		const jsonValue = parseJSON(trimmed)
+		if (jsonValue !== undefined) {
+			if (
+				!isRecord(jsonValue) ||
+				!isString(jsonValue['id']) ||
+				jsonValue['id'].trim().length === 0
+			) {
+				throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			return this.#requireSafeDriveId(jsonValue['id'], 'folder')
+		}
+		const match = /^Created folder:\s+(.+)\s+\(ID:\s+([^\s()]+)\)$/u.exec(trimmed)
+		if (match === null || match[1] !== segment || match[2] === undefined) {
 			throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
 				code: 'PUBLISH',
 			})
 		}
-		return await this.#ensureSegments(segments, index + 1, id)
+		return this.#requireSafeDriveId(match[2], 'folder')
+	}
+
+	#parseUploadResponse(
+		stdout: string,
+		full: string,
+		fileSize: number,
+	): { readonly id: string; readonly name: string; readonly bytes: number } {
+		const trimmed = stdout.trim()
+		const jsonValue = parseJSON(trimmed)
+		if (jsonValue !== undefined) {
+			if (
+				!isRecord(jsonValue) ||
+				!isString(jsonValue['id']) ||
+				jsonValue['id'].trim().length === 0
+			) {
+				throw new FoundryError(`Unexpected gdrive upload response for "${full}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			const fileId = this.#requireSafeDriveId(jsonValue['id'], 'file')
+			if (!isString(jsonValue['name']) || jsonValue['name'].trim().length === 0) {
+				throw new FoundryError(`Unexpected gdrive upload response name for "${full}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			const rawBytesCandidate = jsonValue['bytes'] ?? jsonValue['size']
+			const parsedBytes =
+				rawBytesCandidate === undefined || rawBytesCandidate === null || rawBytesCandidate === ''
+					? fileSize
+					: isSafeInteger(rawBytesCandidate) && rawBytesCandidate >= 0
+						? rawBytesCandidate
+						: isString(rawBytesCandidate) && /^\d+$/u.test(rawBytesCandidate)
+							? Number.parseInt(rawBytesCandidate, 10)
+							: undefined
+			if (parsedBytes === undefined || !Number.isSafeInteger(parsedBytes) || parsedBytes < 0) {
+				throw new FoundryError(`Unexpected gdrive upload response bytes for "${full}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			return { id: fileId, name: jsonValue['name'], bytes: parsedBytes }
+		}
+		const match = /^Uploaded:\s+(.+)\s+\(ID:\s+([^\s()]+)\)$/u.exec(trimmed)
+		if (match === null || match[1] === undefined || match[2] === undefined) {
+			throw new FoundryError(`Unexpected gdrive upload response for "${full}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		const uploadedName = match[1].trim()
+		if (uploadedName.length === 0) {
+			throw new FoundryError(`Unexpected gdrive upload response name for "${full}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		return {
+			id: this.#requireSafeDriveId(match[2], 'file'),
+			name: uploadedName,
+			bytes: fileSize,
+		}
+	}
+
+	async #verifyRenameResponse(
+		stdout: string,
+		fileId: string,
+		name: string,
+		full: string,
+	): Promise<void> {
+		const trimmed = stdout.trim()
+		const jsonValue = parseJSON(trimmed)
+		if (jsonValue !== undefined) {
+			if (!isRecord(jsonValue) || jsonValue['id'] !== fileId || jsonValue['name'] !== name) {
+				throw new FoundryError(`Unexpected gdrive rename response for "${full}".`, {
+					code: 'PUBLISH',
+				})
+			}
+			return
+		}
+		const match = /^Renamed to:\s+(.+)$/u.exec(trimmed)
+		if (match === null || match[1] !== name) {
+			throw new FoundryError(`Unexpected gdrive rename response for "${full}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		const infoRes = await this.#runner(
+			'gdrive',
+			this.#withGlobalFlags(['readonly', 'info', fileId, '--json']),
+			{
+				timeout: this.#timeout,
+				limit: this.#limit,
+			},
+		)
+		const infoParsed = parseFoundryValue(infoRes.stdout, isRecord)
+		if (infoParsed === undefined || infoParsed['id'] !== fileId || infoParsed['name'] !== name) {
+			throw new FoundryError(`Unexpected gdrive rename response for "${full}".`, {
+				code: 'PUBLISH',
+			})
+		}
 	}
 
 	#requireSafeDriveId(id: unknown, label: string): string {

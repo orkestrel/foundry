@@ -359,4 +359,134 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 		expect(() => new GDriveClient({ project: 'short' })).toThrow(/project/i)
 		expect(() => new GDriveClient({ project: 'bad:proj' })).toThrow(/project/i)
 	})
+
+	it('parses real plain-text gdrive mutate responses and fails closed on invalid or mismatched plain text', async () => {
+		const tmp = createScratch({ prefix: 'foundry-gd-text-' })
+		disposers.push(() => tmp.destroy())
+
+		const sameNameFile = join(tmp.path, 'manifest.json')
+		writeFileSync(sameNameFile, '{"ok":true}\n', 'utf8')
+		const renamedSrcFile = join(tmp.path, 'local-staged.json')
+		writeFileSync(renamedSrcFile, '{"renamed":true}\n', 'utf8')
+
+		const calls: Array<readonly string[]> = []
+		const plainTextClient = new GDriveClient({
+			project: 'orkestrel-data-lake',
+			async runner(_command, args) {
+				calls.push(args)
+				if (args[0] === 'readonly' && args[1] === 'ls') {
+					return { stdout: '[]\n', stderr: '' }
+				}
+				if (args[0] === 'mutate' && args[1] === 'mkdir') {
+					const name = args[2] ?? 'unknown'
+					return { stdout: `Created folder: ${name} (ID: fld_${name}_123)\n`, stderr: '' }
+				}
+				if (args[0] === 'mutate' && args[1] === 'upload') {
+					const localArg = args[2] ?? ''
+					const baseName = localArg.endsWith('manifest.json')
+						? 'manifest.json'
+						: 'local-staged.json'
+					const uploadedId = baseName === 'manifest.json' ? 'fil_same_123' : 'fil_renamed_456'
+					return { stdout: `Uploaded: ${baseName} (ID: ${uploadedId})\n`, stderr: '' }
+				}
+				if (args[0] === 'mutate' && args[1] === 'rename') {
+					const targetName = args[3] ?? ''
+					return { stdout: `Renamed to: ${targetName}\n`, stderr: '' }
+				}
+				if (args[0] === 'readonly' && args[1] === 'info') {
+					const fileId = args[2] ?? ''
+					return {
+						stdout: JSON.stringify({ id: fileId, name: 'final-manifest.json', size: '17' }),
+						stderr: '',
+					}
+				}
+				return { stdout: '', stderr: '' }
+			},
+		})
+
+		const createdFolder = await plainTextClient.mkdir('OrkestrelData/probe/sovereign')
+		expect(createdFolder).toBe('fld_sovereign_123')
+
+		const sameUpload = await plainTextClient.upload(sameNameFile, createdFolder, 'manifest.json')
+		expect(sameUpload).toStrictEqual({
+			id: 'fil_same_123',
+			name: 'manifest.json',
+			bytes: 12,
+		})
+		expect(calls.some((inv) => inv[0] === 'readonly' && inv[1] === 'info')).toBe(false)
+
+		const renamedUpload = await plainTextClient.upload(
+			renamedSrcFile,
+			createdFolder,
+			'final-manifest.json',
+		)
+		expect(renamedUpload).toStrictEqual({
+			id: 'fil_renamed_456',
+			name: 'final-manifest.json',
+			bytes: 17,
+		})
+		expect(
+			calls.some(
+				(inv) =>
+					inv[0] === 'readonly' &&
+					inv[1] === 'info' &&
+					inv[2] === 'fil_renamed_456' &&
+					inv.slice(-2).join(' ') === '--quota_project_id orkestrel-data-lake',
+			),
+		).toBe(true)
+
+		// Fail closed on wrong created folder name, unsafe ID in plain text, bad upload text, or mismatched info after rename
+		const wrongFolderClient = new GDriveClient({
+			async runner(_cmd, args) {
+				if (args[1] === 'ls') return { stdout: '[]', stderr: '' }
+				return { stdout: 'Created folder: wrong-name (ID: fld_ok_123)\n', stderr: '' }
+			},
+		})
+		await expect(wrongFolderClient.mkdir('expected-name')).rejects.toThrow(
+			/Failed to parse created Drive folder id/i,
+		)
+
+		const unsafePlainIdClient = new GDriveClient({
+			async runner(_cmd, args) {
+				if (args[1] === 'ls') return { stdout: '[]', stderr: '' }
+				if (args[1] === 'mkdir') {
+					return { stdout: 'Created folder: rel (ID: -bad-folder)\n', stderr: '' }
+				}
+				return { stdout: 'Uploaded: local.txt (ID: -bad-file)\n', stderr: '' }
+			},
+		})
+		await expect(unsafePlainIdClient.mkdir('rel')).rejects.toThrow(
+			/Invalid remote Drive folder identifier/i,
+		)
+		await expect(
+			unsafePlainIdClient.upload(sameNameFile, 'fld-ok', 'manifest.json'),
+		).rejects.toThrow(/Invalid remote Drive file identifier/i)
+
+		const badUploadTextClient = new GDriveClient({
+			async runner() {
+				return { stdout: 'Upload failed softly\n', stderr: '' }
+			},
+		})
+		await expect(
+			badUploadTextClient.upload(sameNameFile, 'fld-ok', 'manifest.json'),
+		).rejects.toThrow(/Unexpected gdrive upload response/i)
+
+		const mismatchedRenameInfoClient = new GDriveClient({
+			async runner(_cmd, args) {
+				if (args[1] === 'upload') {
+					return { stdout: 'Uploaded: local-staged.json (ID: fil_999)\n', stderr: '' }
+				}
+				if (args[1] === 'rename') {
+					return { stdout: 'Renamed to: final.json\n', stderr: '' }
+				}
+				return {
+					stdout: JSON.stringify({ id: 'fil_999', name: 'wrong-remote-name.json' }),
+					stderr: '',
+				}
+			},
+		})
+		await expect(
+			mismatchedRenameInfoClient.upload(renamedSrcFile, 'fld-ok', 'final.json'),
+		).rejects.toThrow(/Unexpected gdrive rename response/i)
+	})
 })

@@ -620,5 +620,35 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		)
 		frozenGuard.guard(join(tmp.path, 'safe-export', 'out.jsonl'))
 		expect(frozenPattern.lastIndex).toBe(0)
+
+		// SealGuard.digest reloads transparently when another process rebuilds the vault on disk
+		const extraSealedFile = join(tmp.path, 'extra-sealed.txt')
+		writeFileSync(
+			extraSealedFile,
+			'Additional sealed benchmark phrase appended by external rebuild process.',
+			'utf8',
+		)
+		const sharedDbPath = join(tmp.path, 'shared-vault.sqlite')
+		const sharedKeyPath = join(tmp.path, 'shared-vault.key')
+		const observerGuard = new SealGuard({
+			database: sharedDbPath,
+			key: sharedKeyPath,
+			windows: [8],
+		})
+		const writerGuard = new SealGuard({
+			database: sharedDbPath,
+			key: sharedKeyPath,
+			windows: [8],
+		})
+		disposers.push(() => observerGuard.close())
+		disposers.push(() => writerGuard.close())
+		const initialDigest = writerGuard.build({ sealed: [wideGapFile], ledgers: [] }).digest
+		expect(observerGuard.digest).toBe(initialDigest)
+		const rebuiltDigest = writerGuard.build({
+			sealed: [wideGapFile, extraSealedFile],
+			ledgers: [],
+		}).digest
+		expect(rebuiltDigest).not.toBe(initialDigest)
+		expect(observerGuard.digest).toBe(rebuiltDigest)
 	})
 })

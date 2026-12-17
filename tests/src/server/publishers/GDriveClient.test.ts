@@ -1,5 +1,5 @@
 import { createScratch } from '@orkestrel/test/server'
-import { mkdirSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { mkdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GDriveClient } from '@src/server'
@@ -173,5 +173,26 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 		})
 		const emptyBytesUpload = await emptyBytesClient.upload(payloadFile, 'fld-ok', 'small.txt')
 		expect(emptyBytesUpload.bytes).toBe(5)
+
+		const linkPath = join(scratch.path, 'sym-upload')
+		const linkTarget = process.platform === 'win32' ? subDir : payloadFile
+		const linkType = process.platform === 'win32' ? 'junction' : 'file'
+		symlinkSync(linkTarget, linkPath, linkType)
+		await expect(noSizeClient.upload(linkPath, 'fld-ok', 'sym.txt')).rejects.toThrow(
+			/Refusing to upload symlinked file/i,
+		)
+
+		const missingMimeClient = new GDriveClient({
+			async runner(_command, args) {
+				if (args[1] === 'ls') {
+					return {
+						stdout: JSON.stringify([{ id: 'fld-1', name: 'release-a' }]),
+						stderr: '',
+					}
+				}
+				return { stdout: '{}', stderr: '' }
+			},
+		})
+		await expect(missingMimeClient.mkdir('release-a')).rejects.toThrow(/missing mimeType/i)
 	})
 })

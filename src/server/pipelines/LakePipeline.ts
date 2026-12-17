@@ -24,10 +24,12 @@ import {
 	attempt,
 	defaultOption,
 	isBoolean,
+	isRecord,
 	isSafeInteger,
 	isString,
 	optionalOption,
 	optionFaultToError,
+	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
@@ -82,7 +84,11 @@ import {
 	writeJSONLineSync,
 	writeReleaseArtifacts,
 } from '../helpers.js'
-import { parseLakeSourceFormatValue } from '../parsers.js'
+import {
+	parseFoundryZoneValue,
+	parseLakeSourceFormatValue,
+	parseShardRowObject,
+} from '../parsers.js'
 import {
 	isCatalogBatchSize,
 	isLakeLicenceProof,
@@ -218,6 +224,7 @@ export class LakePipeline implements LakePipelineInterface {
 			const sovLocPath = resolve(tmpDir, 'sovereign-loc.ndjson')
 			const adpLocPath = resolve(tmpDir, 'adapter-loc.ndjson')
 			const strLocPath = resolve(tmpDir, 'stress-loc.ndjson')
+			const canonicalSpoolPath = resolve(tmpDir, 'canonical.ndjson')
 
 			const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>()
 			const shardPromises: Array<Promise<unknown>> = []
@@ -273,6 +280,11 @@ export class LakePipeline implements LakePipelineInterface {
 				openFds.add(strLocFd)
 				closers.push(() => {
 					if (openFds.delete(strLocFd)) closeSync(strLocFd)
+				})
+				const canonicalSpoolFd = openSync(canonicalSpoolPath, 'w')
+				openFds.add(canonicalSpoolFd)
+				closers.push(() => {
+					if (openFds.delete(canonicalSpoolFd)) closeSync(canonicalSpoolFd)
 				})
 
 				const writeOptsBase = {
@@ -358,6 +370,7 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -373,6 +386,7 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -391,6 +405,7 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -409,6 +424,7 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -424,6 +440,7 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -448,6 +465,7 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -466,6 +484,7 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							false,
+							raw,
 						)
 						continue
 					}
@@ -489,6 +508,7 @@ export class LakePipeline implements LakePipelineInterface {
 									raw.format,
 								),
 								true,
+								raw,
 							)
 							continue
 						}
@@ -513,6 +533,7 @@ export class LakePipeline implements LakePipelineInterface {
 									raw.format,
 								),
 								false,
+								raw,
 							)
 							continue
 						}
@@ -531,6 +552,7 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -548,6 +570,7 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -566,6 +589,7 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							false,
+							raw,
 						)
 						continue
 					}
@@ -596,6 +620,7 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
+							raw,
 						)
 						continue
 					}
@@ -648,8 +673,40 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
+							raw,
 						)
 						continue
+					}
+
+					const isCanonical = raw.canonical === true
+					const canonicalGroupKey = isCanonical
+						? JSON.stringify([sourceId, raw.parent !== undefined ? raw.parent : scrubbedRaw.key])
+						: undefined
+					if (isCanonical && canonicalGroupKey !== undefined) {
+						const rawParent = raw.parent ?? ''
+						const expectedCount = raw.chunk !== undefined ? raw.chunk.count : 1
+						const inputTainted =
+							raw.parent === undefined ||
+							raw.chunk === undefined ||
+							totalPIIReplacements > 0 ||
+							chunks.length !== 1
+								? 1
+								: 0
+						metricsDB
+							.prepare(
+								'INSERT INTO canonical_groups (group_key, source_id, doc_key, raw_parent, expected_count, observed_count, tainted) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(group_key) DO UPDATE SET expected_count = MAX(canonical_groups.expected_count, excluded.expected_count), tainted = MAX(canonical_groups.tainted, excluded.tainted)',
+							)
+							.execute([
+								canonicalGroupKey,
+								sourceId,
+								scrubbedRaw.key,
+								rawParent,
+								expectedCount,
+								inputTainted,
+							])
+						if (inputTainted === 1) {
+							this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
+						}
 					}
 
 					for (const chunk of chunks) {
@@ -667,6 +724,8 @@ export class LakePipeline implements LakePipelineInterface {
 									extracted.format,
 								),
 								false,
+								raw,
+								canonicalGroupKey,
 							)
 							continue
 						}
@@ -684,6 +743,8 @@ export class LakePipeline implements LakePipelineInterface {
 									extracted.format,
 								),
 								true,
+								raw,
+								canonicalGroupKey,
 							)
 							continue
 						}
@@ -748,6 +809,8 @@ export class LakePipeline implements LakePipelineInterface {
 									extracted.format,
 								),
 								true,
+								raw,
+								canonicalGroupKey,
 							)
 							continue
 						}
@@ -765,6 +828,9 @@ export class LakePipeline implements LakePipelineInterface {
 								) === true)
 						) {
 							this.#bumpMetric(metricsDB, 'duplicate', 1)
+							if (isCanonical) {
+								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
+							}
 							continue
 						}
 
@@ -772,11 +838,17 @@ export class LakePipeline implements LakePipelineInterface {
 							targetZone === 'sovereign' ? sovDedup : targetZone === 'adapter' ? adpDedup : strDedup
 						if (!zoneDedup.claim(assembled.document.id)) {
 							this.#bumpMetric(metricsDB, 'duplicate', 1)
+							if (isCanonical) {
+								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
+							}
 							continue
 						}
 						const dedupDecision = zoneDedup.classify(chunk.digest, chunk.text)
 						if (dedupDecision.duplicate) {
 							this.#bumpMetric(metricsDB, 'duplicate', 1)
+							if (isCanonical) {
+								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
+							}
 							continue
 						}
 
@@ -795,29 +867,76 @@ export class LakePipeline implements LakePipelineInterface {
 							...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
 						}
 
-						const sourceAcc =
-							targetZone === 'sovereign'
-								? sovSourceAcc
-								: targetZone === 'adapter'
-									? adpSourceAcc
-									: strSourceAcc
-						sourceAcc.record(sourceTemplate, scrubbedRaw.key, chunk.digest)
-
-						if (targetZone === 'sovereign') {
-							await sovChannel.push(assembled.shardRow)
-							writeJSONLineSync(sovSpoolFd, spoolPayload)
-							this.#bumpMetric(metricsDB, 'sovereign', 1)
-							this.#bumpMetric(metricsDB, 'sovereignTokens', tokenCount)
-						} else if (targetZone === 'adapter') {
-							await adpChannel.push(assembled.shardRow)
-							writeJSONLineSync(adpSpoolFd, spoolPayload)
-							this.#bumpMetric(metricsDB, 'adapter', 1)
+						if (isCanonical && canonicalGroupKey !== undefined) {
+							metricsDB
+								.prepare('INSERT OR IGNORE INTO canonical_sources (id, payload) VALUES (?, ?)')
+								.execute([sourceTemplate.id, JSON.stringify(sourceTemplate)])
+							metricsDB
+								.prepare(
+									'INSERT OR IGNORE INTO canonical_chunks (group_key, zone, chunk_index, record_id, doc_key, content_digest) VALUES (?, ?, ?, ?, ?, ?)',
+								)
+								.execute([
+									canonicalGroupKey,
+									targetZone,
+									assembled.document.chunk.index,
+									assembled.document.id,
+									scrubbedRaw.key,
+									chunk.digest,
+								])
+							if (targetZone === 'sovereign') {
+								metricsDB
+									.prepare(
+										'UPDATE canonical_groups SET observed_count = observed_count + 1 WHERE group_key = ?',
+									)
+									.execute([canonicalGroupKey])
+							} else {
+								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
+							}
+							writeJSONLineSync(canonicalSpoolFd, {
+								zone: targetZone,
+								groupKey: canonicalGroupKey,
+								sourceId: sourceTemplate.id,
+								shardRow: assembled.shardRow,
+								spoolPayload,
+							})
 						} else {
-							await strChannel.push(assembled.shardRow)
-							writeJSONLineSync(strSpoolFd, spoolPayload)
-							this.#bumpMetric(metricsDB, 'stress', 1)
+							const sourceAcc =
+								targetZone === 'sovereign'
+									? sovSourceAcc
+									: targetZone === 'adapter'
+										? adpSourceAcc
+										: strSourceAcc
+							sourceAcc.record(sourceTemplate, scrubbedRaw.key, chunk.digest)
+
+							if (targetZone === 'sovereign') {
+								await sovChannel.push(assembled.shardRow)
+								writeJSONLineSync(sovSpoolFd, spoolPayload)
+								this.#bumpMetric(metricsDB, 'sovereign', 1)
+								this.#bumpMetric(metricsDB, 'sovereignTokens', tokenCount)
+							} else if (targetZone === 'adapter') {
+								await adpChannel.push(assembled.shardRow)
+								writeJSONLineSync(adpSpoolFd, spoolPayload)
+								this.#bumpMetric(metricsDB, 'adapter', 1)
+							} else {
+								await strChannel.push(assembled.shardRow)
+								writeJSONLineSync(strSpoolFd, spoolPayload)
+								this.#bumpMetric(metricsDB, 'stress', 1)
+							}
 						}
 					}
+				}
+
+				if (openFds.delete(canonicalSpoolFd)) closeSync(canonicalSpoolFd)
+				const hasCanonicalSpooled =
+					metricsDB.prepare('SELECT 1 AS hit FROM canonical_chunks LIMIT 1').get() !== undefined
+				if (hasCanonicalSpooled) {
+					await this.#flushCanonicalSpool({
+						metricsDB,
+						canonicalSpoolPath,
+						channels: { sovereign: sovChannel, adapter: adpChannel, stress: strChannel },
+						spoolFds: { sovereign: sovSpoolFd, adapter: adpSpoolFd, stress: strSpoolFd },
+						sources: { sovereign: sovSourceAcc, adapter: adpSourceAcc, stress: strSourceAcc },
+					})
 				}
 
 				existingAdpCatalog?.close()
@@ -1053,8 +1172,252 @@ export class LakePipeline implements LakePipelineInterface {
 				detail TEXT,
 				date TEXT NOT NULL
 			) STRICT;
+			CREATE TABLE IF NOT EXISTS canonical_groups (
+				group_key TEXT PRIMARY KEY,
+				source_id TEXT NOT NULL,
+				doc_key TEXT NOT NULL,
+				raw_parent TEXT NOT NULL,
+				expected_count INTEGER NOT NULL,
+				observed_count INTEGER NOT NULL,
+				tainted INTEGER NOT NULL
+			) WITHOUT ROWID, STRICT;
+			CREATE TABLE IF NOT EXISTS canonical_chunks (
+				group_key TEXT NOT NULL,
+				zone TEXT NOT NULL,
+				chunk_index INTEGER NOT NULL,
+				record_id TEXT NOT NULL,
+				doc_key TEXT NOT NULL,
+				content_digest TEXT NOT NULL,
+				PRIMARY KEY (group_key, zone, chunk_index, record_id)
+			) WITHOUT ROWID, STRICT;
+			CREATE TABLE IF NOT EXISTS canonical_sources (
+				id TEXT PRIMARY KEY,
+				payload TEXT NOT NULL
+			) WITHOUT ROWID, STRICT;
+			CREATE TABLE IF NOT EXISTS tainted_raw_parents (
+				raw_parent TEXT PRIMARY KEY
+			) WITHOUT ROWID, STRICT;
+			CREATE TABLE IF NOT EXISTS resolved_parents (
+				group_key TEXT NOT NULL,
+				zone TEXT NOT NULL,
+				parent_digest TEXT NOT NULL,
+				PRIMARY KEY (group_key, zone)
+			) WITHOUT ROWID, STRICT;
 		`)
 		return db
+	}
+
+	#taintCanonicalGroup(
+		metricsDB: SQLiteDatabaseInterface,
+		rawParent: string | undefined,
+		groupKey?: string,
+	): void {
+		if (rawParent !== undefined && rawParent.length > 0) {
+			metricsDB
+				.prepare('INSERT OR IGNORE INTO tainted_raw_parents (raw_parent) VALUES (?)')
+				.execute([rawParent])
+		}
+		if (groupKey !== undefined) {
+			metricsDB
+				.prepare('UPDATE canonical_groups SET tainted = 1 WHERE group_key = ?')
+				.execute([groupKey])
+		}
+	}
+
+	#loadCanonicalSource(
+		sourceId: string,
+		stmtSource: ReturnType<SQLiteDatabaseInterface['prepare']>,
+		sourceCache: Map<string, LakeSource>,
+	): LakeSource {
+		const cached = sourceCache.get(sourceId)
+		if (cached !== undefined) return cached
+		const srcRow = stmtSource.get([sourceId])
+		const rawSrcPayload = readSQLiteString(srcRow, 'payload')
+		const parsed = this.#parseCanonicalSourceJSON(rawSrcPayload)
+		if (sourceCache.size >= 4096) sourceCache.clear()
+		sourceCache.set(sourceId, parsed)
+		return parsed
+	}
+
+	#parseCanonicalSourceJSON(sourcePayload: string): LakeSource {
+		const parsed = parseJSON(sourcePayload)
+		if (
+			!isRecord(parsed) ||
+			!isString(parsed['id']) ||
+			!isString(parsed['name']) ||
+			!isString(parsed['locator']) ||
+			!isString(parsed['digest']) ||
+			!isString(parsed['date']) ||
+			!isString(parsed['publisher']) ||
+			!isString(parsed['licence']) ||
+			!isString(parsed['evidence']) ||
+			typeof parsed['verified'] !== 'boolean'
+		) {
+			throw new FoundryError('Corrupt canonical source record in pipeline scratch store.', {
+				code: 'ARCHIVE',
+			})
+		}
+		const attribution = parsed['attribution']
+		const compilation = parsed['compilation']
+		return Object.freeze({
+			id: parsed['id'],
+			name: parsed['name'],
+			locator: parsed['locator'],
+			digest: parsed['digest'],
+			date: parsed['date'],
+			publisher: parsed['publisher'],
+			licence: parsed['licence'],
+			evidence: parsed['evidence'],
+			...(isString(attribution) ? { attribution } : {}),
+			...(isString(compilation) ? { compilation } : {}),
+			verified: parsed['verified'],
+		})
+	}
+
+	#resolveCanonicalParents(metricsDB: SQLiteDatabaseInterface): void {
+		const stmtInsert = metricsDB.prepare(
+			'INSERT OR REPLACE INTO resolved_parents (group_key, zone, parent_digest) VALUES (?, ?, ?)',
+		)
+		const stmtIsTaintedRaw = metricsDB.prepare(
+			'SELECT 1 AS hit FROM tainted_raw_parents WHERE raw_parent = ?',
+		)
+		const stmtChunks = metricsDB.prepare(
+			'SELECT chunk_index, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? AND zone = ? ORDER BY chunk_index ASC, record_id ASC',
+		)
+		const stmtZones = metricsDB.prepare(
+			'SELECT DISTINCT zone FROM canonical_chunks WHERE group_key = ?',
+		)
+		for (const groupRow of metricsDB
+			.prepare(
+				'SELECT group_key, source_id, raw_parent, expected_count, observed_count, tainted FROM canonical_groups',
+			)
+			.iterate()) {
+			const groupKey = readSQLiteString(groupRow, 'group_key')
+			const sourceId = readSQLiteString(groupRow, 'source_id')
+			const rawParent = readSQLiteString(groupRow, 'raw_parent')
+			const expectedCount = readSQLiteNumber(groupRow, 'expected_count')
+			const observedCount = readSQLiteNumber(groupRow, 'observed_count')
+			const tainted = readSQLiteNumber(groupRow, 'tainted')
+			const keepRawParent =
+				rawParent.length === 64 &&
+				tainted === 0 &&
+				observedCount === expectedCount &&
+				stmtIsTaintedRaw.get([rawParent]) === undefined
+			for (const zoneRow of stmtZones.iterate([groupKey])) {
+				const zoneName = readSQLiteString(zoneRow, 'zone')
+				if (zoneName === 'sovereign' && keepRawParent) {
+					stmtInsert.execute([groupKey, zoneName, rawParent])
+					continue
+				}
+				const hasher = createHash('sha256')
+				hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
+				for (const chunkRow of stmtChunks.iterate([groupKey, zoneName])) {
+					const chunkIndex = readSQLiteNumber(chunkRow, 'chunk_index')
+					const chunkKey = readSQLiteString(chunkRow, 'doc_key')
+					const contentDigest = readSQLiteString(chunkRow, 'content_digest')
+					hasher.update(`${String(chunkIndex)}:${chunkKey}:${contentDigest}\n`, 'utf8')
+				}
+				stmtInsert.execute([groupKey, zoneName, hasher.digest('hex')])
+			}
+		}
+	}
+
+	async #flushCanonicalSpool(params: {
+		readonly metricsDB: SQLiteDatabaseInterface
+		readonly canonicalSpoolPath: string
+		readonly channels: {
+			readonly sovereign: AsyncRowChannelInterface<LakeShardRow>
+			readonly adapter: AsyncRowChannelInterface<LakeShardRow>
+			readonly stress: AsyncRowChannelInterface<LakeShardRow>
+		}
+		readonly spoolFds: {
+			readonly sovereign: number
+			readonly adapter: number
+			readonly stress: number
+		}
+		readonly sources: {
+			readonly sovereign: SourceAccumulatorInterface
+			readonly adapter: SourceAccumulatorInterface
+			readonly stress: SourceAccumulatorInterface
+		}
+	}): Promise<void> {
+		this.#resolveCanonicalParents(params.metricsDB)
+		const stmtParent = params.metricsDB.prepare(
+			'SELECT parent_digest FROM resolved_parents WHERE group_key = ? AND zone = ?',
+		)
+		const stmtSource = params.metricsDB.prepare(
+			'SELECT payload FROM canonical_sources WHERE id = ?',
+		)
+		const sourceCache = new Map<string, LakeSource>()
+		for await (const rawBatch of iterateSpoolBatches(params.canonicalSpoolPath, this.#batch)) {
+			for (const entry of rawBatch) {
+				const zone = parseFoundryZoneValue(entry['zone'])
+				const groupKey = entry['groupKey']
+				const sourceId = entry['sourceId']
+				const parsedShardRow = parseShardRowObject(entry['shardRow'])
+				const spoolRaw = entry['spoolPayload']
+				const docRaw = isRecord(spoolRaw) ? spoolRaw['document'] : undefined
+				const digestsRaw = isRecord(docRaw) ? docRaw['digests'] : undefined
+				if (
+					zone === undefined ||
+					!isString(groupKey) ||
+					!isString(sourceId) ||
+					parsedShardRow === undefined ||
+					!isRecord(spoolRaw) ||
+					!isRecord(docRaw) ||
+					!isRecord(digestsRaw)
+				) {
+					throw new FoundryError('Invalid entry in canonical reclean spool.', { code: 'ARCHIVE' })
+				}
+				const parentRow = stmtParent.get([groupKey, zone])
+				const resolvedParent = readSQLiteString(parentRow, 'parent_digest')
+				if (resolvedParent.length !== 64) {
+					throw new FoundryError(`Missing resolved canonical parent digest for "${groupKey}".`, {
+						code: 'ARCHIVE',
+					})
+				}
+				const sourceTemplate = this.#loadCanonicalSource(sourceId, stmtSource, sourceCache)
+				const updatedShardRow: LakeShardRow = Object.freeze({
+					...parsedShardRow,
+					parent: resolvedParent,
+				})
+				const updatedSpoolPayload = {
+					...spoolRaw,
+					document: {
+						...docRaw,
+						digests: {
+							...digestsRaw,
+							parent: resolvedParent,
+						},
+					},
+				}
+				if (zone === 'sovereign') {
+					params.sources.sovereign.record(
+						sourceTemplate,
+						updatedShardRow.key,
+						updatedShardRow.content,
+					)
+					await params.channels.sovereign.push(updatedShardRow)
+					writeJSONLineSync(params.spoolFds.sovereign, updatedSpoolPayload)
+					this.#bumpMetric(params.metricsDB, 'sovereign', 1)
+					this.#bumpMetric(params.metricsDB, 'sovereignTokens', updatedShardRow.tokens)
+				} else if (zone === 'adapter') {
+					params.sources.adapter.record(
+						sourceTemplate,
+						updatedShardRow.key,
+						updatedShardRow.content,
+					)
+					await params.channels.adapter.push(updatedShardRow)
+					writeJSONLineSync(params.spoolFds.adapter, updatedSpoolPayload)
+					this.#bumpMetric(params.metricsDB, 'adapter', 1)
+				} else {
+					params.sources.stress.record(sourceTemplate, updatedShardRow.key, updatedShardRow.content)
+					await params.channels.stress.push(updatedShardRow)
+					writeJSONLineSync(params.spoolFds.stress, updatedSpoolPayload)
+					this.#bumpMetric(params.metricsDB, 'stress', 1)
+				}
+			}
+		}
 	}
 
 	#bumpMetric(db: SQLiteDatabaseInterface, name: string, delta: number): void {
@@ -1072,7 +1435,12 @@ export class LakePipeline implements LakePipelineInterface {
 		db: SQLiteDatabaseInterface,
 		entry: CatalogQuarantine,
 		countAsQuarantined: boolean,
+		raw?: LakeRawInput,
+		groupKey?: string,
 	): void {
+		if (raw?.canonical === true) {
+			this.#taintCanonicalGroup(db, raw.parent, groupKey)
+		}
 		db.prepare(
 			'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
 		).execute([

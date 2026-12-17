@@ -476,7 +476,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		for (const row of ctxLines) {
 			expect(String(row.text).length).toBeLessThanOrEqual(248)
 			expect(row.seal).toBe(seal.digest)
-			expect(row.provenance.source).toBeTruthy()
+			expect(row.provenance.source).toBe('unit-source')
 		}
 
 		// Dense 1-char/token split ceiling (<64 -> <= 62 UTF-8 bytes) and custom tokenizer enforcement

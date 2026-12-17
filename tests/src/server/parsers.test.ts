@@ -81,6 +81,16 @@ describe('strict server parsers', () => {
 
 		expect(parseShardRowObject({ ...validRow, record: 'not-a-digest' })).toBeUndefined()
 		expect(parseShardRowObject({ ...validRow, tokens: 0 })).toBeUndefined()
+		expect(parseShardRowObject({ ...validRow, raw_text: 'leaked@example.com' })).toBeUndefined()
+		expect(
+			parseShardRowObject({
+				...validRow,
+				chunk: { index: 0, count: 1, extra: 'leaked' },
+			}),
+		).toBeUndefined()
+		expect(
+			parseShardRowObject(JSON.parse(`${JSON.stringify(validRow).slice(0, -1)},"__proto__":1}`)),
+		).toBeUndefined()
 		expect(() => requireShardRow({ ...validRow, record: 'not-a-digest' }, 'bad.jsonl')).toThrow(
 			/Invalid LakeShardRow payload/i,
 		)

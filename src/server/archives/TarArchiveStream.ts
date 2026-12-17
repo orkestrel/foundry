@@ -72,8 +72,8 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 	#currentHeader: TarEntryHeader | undefined = undefined
 	#nextLongName: string | undefined = undefined
 	#nextLongLink: string | undefined = undefined
-	#nextPax: ReadonlyMap<string, string> | undefined = undefined
-	#globalPax: ReadonlyMap<string, string> | undefined = undefined
+	#nextPAX: ReadonlyMap<string, string> | undefined = undefined
+	#globalPAX: ReadonlyMap<string, string> | undefined = undefined
 
 	/** Creates a single-use TAR archive stream bound to `archivePath` and validated limits. */
 	constructor(archivePath: string, options?: TarArchiveStreamOptions) {
@@ -169,7 +169,10 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 		const readStream = createReadStream(this.#path, { highWaterMark: ioChunk })
 		const gunzip = createGunzip({ chunkSize: ioChunk })
 		const pass = new PassThrough()
-		const pipeResultPromise = settle(() => pipeline(readStream, gunzip, pass))
+		const abort = new AbortController()
+		const pipeResultPromise = settle(() =>
+			pipeline(readStream, gunzip, pass, { signal: abort.signal }),
+		)
 
 		try {
 			for await (const rawChunk of pass) {
@@ -216,7 +219,7 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 							parsed.category === 'K'
 						const paxSizeRaw = isMetadata
 							? undefined
-							: (this.#nextPax?.get('size') ?? this.#globalPax?.get('size'))
+							: (this.#nextPAX?.get('size') ?? this.#globalPAX?.get('size'))
 						if (paxSizeRaw !== undefined && !/^\d+$/u.test(paxSizeRaw)) {
 							throw new FoundryError(
 								`Malformed PAX size "${paxSizeRaw}" on tar entry "${parsed.name}".`,
@@ -269,7 +272,7 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 										code: 'ARCHIVE',
 									})
 								}
-								this.#nextPax = pax
+								this.#nextPAX = pax
 							} else if (hdr.category === 'g') {
 								const pax = parsePAXHeaderRecords(metaPayload)
 								if (pax === undefined) {
@@ -277,7 +280,7 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 										code: 'ARCHIVE',
 									})
 								}
-								const merged = new Map(this.#globalPax)
+								const merged = new Map(this.#globalPAX)
 								for (const [k, v] of pax) {
 									if (v.length === 0) {
 										merged.delete(k)
@@ -285,7 +288,7 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 										merged.set(k, v)
 									}
 								}
-								this.#globalPax = merged
+								this.#globalPAX = merged
 							} else if (hdr.category === 'L') {
 								const endZero = metaPayload.indexOf(0)
 								const nameSlice = endZero >= 0 ? metaPayload.subarray(0, endZero) : metaPayload
@@ -299,12 +302,12 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 						} else {
 							if (this.#entryPending) {
 								const finalPath =
-									this.#nextPax?.get('path') ??
+									this.#nextPAX?.get('path') ??
 									this.#nextLongName ??
-									this.#globalPax?.get('path') ??
+									this.#globalPAX?.get('path') ??
 									hdr.name
-								const finalLink = this.#nextPax?.get('linkpath') ?? this.#nextLongLink ?? hdr.link
-								this.#nextPax = undefined
+								const finalLink = this.#nextPAX?.get('linkpath') ?? this.#nextLongLink ?? hdr.link
+								this.#nextPAX = undefined
 								this.#nextLongName = undefined
 								this.#nextLongLink = undefined
 								this.#entryPending = false
@@ -452,6 +455,7 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 				{ code: 'ARCHIVE', cause: error },
 			)
 		} finally {
+			abort.abort()
 			readStream.destroy()
 			gunzip.destroy()
 			pass.destroy()

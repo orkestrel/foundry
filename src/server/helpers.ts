@@ -1609,8 +1609,7 @@ export function computeTableSignature(declarations: readonly DocumentDeclaration
 		(decl) =>
 			`${decl.form}|${decl.label}|${decl.column?.label ?? ''}|${String(decl.value)}|${decl.unit ?? ''}`,
 	)
-	keys.sort()
-	return createHash('sha256').update(keys.join('\n'), 'utf8').digest('hex')
+	return createHash('sha256').update(keys.toSorted().join('\n'), 'utf8').digest('hex')
 }
 
 /** Executes an external executable directly without a shell and captures bounded output. */

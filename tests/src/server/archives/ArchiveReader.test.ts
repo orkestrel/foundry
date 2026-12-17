@@ -3,6 +3,7 @@ import { createScratch } from '@orkestrel/test/server'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { isFoundryError } from '@src/core'
 import { ArchiveReader } from '@src/server'
 import { writeSyntheticTarGz, writeSyntheticZip } from '../../../setupServer.js'
 
@@ -172,5 +173,25 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 		await expect(collect(reader.stream(forgedStreamBombZip, { chunk: 16_384 }))).rejects.toThrow(
 			/exceeds maxEntryBytes or declared size/i,
 		)
+	})
+
+	it('wraps corrupt deflate errors in FoundryError ARCHIVE', async () => {
+		const tmp = createScratch({ prefix: 'foundry-arch-corrupt-' })
+		disposers.push(() => tmp.destroy())
+
+		const reader = new ArchiveReader()
+		const corruptDeflateZip = join(tmp.path, 'corrupt-deflate.zip')
+		writeSyntheticZip(
+			corruptDeflateZip,
+			[['docs/corrupt.txt', 'Audited ZIP payload content for deflate error wrapping check.']],
+			{ method: 8 },
+		)
+		const zipBytes = readFileSync(corruptDeflateZip)
+		zipBytes[55] = (zipBytes[55] ?? 0) ^ 0xff
+		writeFileSync(corruptDeflateZip, zipBytes)
+		const corruptOutcome = await collect(reader.extract(corruptDeflateZip)).catch(
+			(error: unknown) => error,
+		)
+		expect(isFoundryError(corruptOutcome) && corruptOutcome.code).toBe('ARCHIVE')
 	})
 })

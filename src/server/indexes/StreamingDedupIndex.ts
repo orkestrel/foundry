@@ -30,7 +30,7 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 	readonly #stmtInsertBand: SQLiteStatementInterface
 	readonly #stmtReadSig: SQLiteStatementInterface
 	readonly #stmtCountExact: SQLiteStatementInterface
-	readonly #stmtCountLsh: SQLiteStatementInterface
+	readonly #stmtCountLSH: SQLiteStatementInterface
 
 	/** Opens or creates the scratch SQLite tables backing streaming exact and MinHash deduplication. */
 	constructor(scratchDBPath: string) {
@@ -79,8 +79,10 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 		)
 		this.#stmtReadSig = this.#db.prepare('SELECT sig FROM lsh_sigs WHERE row_id = ?')
 		this.#stmtCountExact = this.#db.prepare('SELECT COUNT(*) AS cnt FROM exact_digests')
-		this.#stmtCountLsh = this.#db.prepare('SELECT COUNT(*) AS cnt FROM lsh_sigs')
+		this.#stmtCountLSH = this.#db.prepare('SELECT COUNT(*) AS cnt FROM lsh_sigs')
 	}
+
+	/** Returns the count of exact content digests recorded in the scratch table. */
 
 	/** Returns the count of distinct exact content digests recorded in the scratch index. */
 	get exact(): number {
@@ -89,7 +91,7 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 
 	/** Returns the count of MinHash LSH signatures indexed for near-duplicate screening. */
 	get near(): number {
-		return readSQLiteNumber(this.#stmtCountLsh.get(), 'cnt')
+		return readSQLiteNumber(this.#stmtCountLSH.get(), 'cnt')
 	}
 
 	/** Checks content digest and text shingles against the out-of-core dedup index. */

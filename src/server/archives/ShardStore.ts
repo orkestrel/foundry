@@ -91,9 +91,10 @@ export class ShardStore implements ShardStoreInterface {
 		const rawStream = createReadStream(full)
 		const decompress = isCompressed ? createZstdDecompress() : undefined
 		const pass = isCompressed ? new PassThrough() : undefined
+		const abort = isCompressed ? new AbortController() : undefined
 		const pipeResultPromise =
-			decompress !== undefined && pass !== undefined
-				? settle(() => pipeline(rawStream, decompress, pass))
+			decompress !== undefined && pass !== undefined && abort !== undefined
+				? settle(() => pipeline(rawStream, decompress, pass, { signal: abort.signal }))
 				: Promise.resolve({ success: true, value: undefined } as const)
 
 		const source = pass ?? rawStream
@@ -140,6 +141,7 @@ export class ShardStore implements ShardStoreInterface {
 				{ code: 'ARCHIVE', cause: error },
 			)
 		} finally {
+			abort?.abort()
 			rawStream.destroy()
 			decompress?.destroy()
 			pass?.destroy()

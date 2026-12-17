@@ -4,8 +4,12 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { computeCanonicalDigest } from '@src/core'
-import { CatalogStore, LakePipeline, SealGuard, ShardStore } from '@src/server'
-import { buildRawLakeInputFixture, generateLedgerDriftStream } from '../../../setupServer.js'
+import { CatalogStore, DrivePublisher, LakePipeline, SealGuard, ShardStore } from '@src/server'
+import {
+	buildRawLakeInputFixture,
+	createStubDriveClient,
+	generateLedgerDriftStream,
+} from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -871,5 +875,89 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			expect(row.digest).not.toBe(rawSourceDigest)
 		}
 		expect(readBackRows).toHaveLength(1)
+
+		// Stage 3 R12 regressions: US-Gov non-ASCII statute boundary ingestion and multi-chunk canonical parent tainting
+		const r12Root = join(tmp.path, 'r12-lake')
+		const rawLegacyParent = createHash('sha256').update('legacy-multi-parent', 'utf8').digest('hex')
+		const r12Res = await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1-r12',
+			root: r12Root,
+			compress: false,
+			seal,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'gov-curly',
+					identifier: 'LicenseRef-US-Gov-PD',
+					evidence: '\u201c17 U.S.C. \u00a7 105\u201d',
+					proof: 'statute',
+					attribution: undefined,
+					payload: 'Clean US Government work delimited by curly quotation marks cleanly.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'gov-dash',
+					identifier: 'LicenseRef-US-Gov-PD',
+					evidence: 'Public domain\u201417 U.S.C. 105',
+					proof: 'statute',
+					attribution: undefined,
+					payload: 'Clean US Government work preceded by Unicode em-dash boundary cleanly.',
+				}),
+				{
+					...buildRawLakeInputFixture({
+						key: 'multi-chunk-clean-first',
+						payload: 'Second chunk already clean from v1 without any direct PII tokens.',
+					}),
+					canonical: true,
+					parent: rawLegacyParent,
+					chunk: { index: 1, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'multi-chunk-pii-second',
+						payload: 'First chunk carries legacy SSN 123-45-6789 scrubbed in v2 pipeline.',
+					}),
+					canonical: true,
+					parent: rawLegacyParent,
+					chunk: { index: 0, count: 2 },
+				},
+			],
+		})
+		expect(r12Res.counts.sovereign).toBe(4)
+		const r12Dry = await new DrivePublisher({ client: createStubDriveClient() }).publish({
+			root: r12Root,
+			release: 'v1-r12',
+			seal,
+			dry: true,
+		})
+		expect(r12Dry.dry).toBe(true)
+
+		const r12Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(r12Root, 'zone2a-sovereign', 'v1-r12', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => r12Cat.close())
+		r12Cat.open()
+		const r12Docs = r12Cat.query({})
+		const multiDocs = r12Docs.filter((doc) => doc.key.startsWith('multi-chunk-'))
+		expect(multiDocs).toHaveLength(2)
+		expect(multiDocs[0]?.digests.parent).not.toBe(rawLegacyParent)
+		expect(multiDocs[1]?.digests.parent).not.toBe(rawLegacyParent)
+		expect(multiDocs[0]?.digests.parent).toBe(multiDocs[1]?.digests.parent)
+
+		const r12ShardPath = join(
+			r12Root,
+			'zone2a-sovereign',
+			'v1-r12',
+			r12Res.sovereign?.shards[0]?.path ?? '',
+		)
+		const multiShardRows: string[] = []
+		for await (const row of new ShardStore().read(r12ShardPath)) {
+			multiShardRows.push(row.key.startsWith('multi-chunk-') ? row.parent : '')
+		}
+		const multiShardParents = multiShardRows.filter((parentDigest) => parentDigest.length > 0)
+		expect(multiShardParents).toStrictEqual([
+			multiDocs[0]?.digests.parent,
+			multiDocs[0]?.digests.parent,
+		])
 	})
 })

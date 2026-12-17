@@ -804,4 +804,120 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.catch((err: unknown) => err)
 		expect(isFoundryError(rogueTableErr) && rogueTableErr.context?.['gate']).toBe('provenance')
 	})
+
+	it('refuses undeclared shard fields, duplicate JSON keys, unexpected schema objects, manifest PII, and location mismatches', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pub-r12-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Strictly sealed R12 benchmark sentence for chokepoint checks.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'r12-pub-1' })],
+			seal,
+			compress: false,
+		})
+		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
+		const shardFilePath = join(releaseDir, 'shards', 'sovereign-v1-00000.jsonl')
+		const manifestPath = join(releaseDir, 'manifest.json')
+		const origCatalogBytes = readFileSync(catalogDbPath)
+		const origShardBytes = readFileSync(shardFilePath)
+		const origManifestBytes = readFileSync(manifestPath)
+		const parsedRow = parseJSON(origShardBytes.toString('utf8').trim())
+		if (!isRecord(parsedRow)) {
+			throw new FoundryError('Expected valid R12 shard row fixture.', { code: 'PUBLISH' })
+		}
+
+		// Undeclared top-level shard property refuses at Gate 3
+		writeFileSync(
+			shardFilePath,
+			`${JSON.stringify({ ...parsedRow, raw_text: 'leak@example.com' })}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(releaseDir)
+		await expect(
+			new DrivePublisher({ client: createStubDriveClient() }).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+				dry: true,
+			}),
+		).rejects.toThrow(/Invalid LakeShardRow payload/i)
+
+		// Undeclared nested chunk property refuses at Gate 3
+		writeFileSync(
+			shardFilePath,
+			`${JSON.stringify({ ...parsedRow, chunk: { index: 0, count: 1, extra: 'leak' } })}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(releaseDir)
+		await expect(
+			new DrivePublisher({ client: createStubDriveClient() }).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+				dry: true,
+			}),
+		).rejects.toThrow(/Invalid LakeShardRow payload/i)
+
+		// Duplicate JSON key smuggling raw text behind a clean duplicate key refuses through raw byte digest parity
+		const canonicalLine = JSON.stringify(parsedRow)
+		const dupKeyLine = `{"text":"leak@example.com",${canonicalLine.slice(1)}`
+		writeFileSync(shardFilePath, `${dupKeyLine}\n`, 'utf8')
+		resignReleaseFixtures(releaseDir)
+		const dupKeyErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(dupKeyErr) && dupKeyErr.code).toBe('DIGEST')
+
+		// Unexpected column, view, and trigger on sovereign catalog refuse at Gate 3 provenance
+		writeFileSync(shardFilePath, origShardBytes)
+		for (const ddl of [
+			'ALTER TABLE records ADD COLUMN leaked TEXT;',
+			'CREATE VIEW rogue_view AS SELECT id FROM records;',
+			'CREATE TRIGGER rogue_trig AFTER INSERT ON sources BEGIN SELECT 1; END;',
+		]) {
+			writeFileSync(catalogDbPath, origCatalogBytes)
+			executeRawSQLite(catalogDbPath, ddl)
+			resignReleaseFixtures(releaseDir)
+			const schemaErr = await new DrivePublisher({ client: createStubDriveClient() })
+				.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+				.catch((err: unknown) => err)
+			expect(isFoundryError(schemaErr) && schemaErr.context?.['gate']).toBe('provenance')
+		}
+
+		// Catalog location offset mismatch refuses at Gate 3 digest
+		writeFileSync(catalogDbPath, origCatalogBytes)
+		executeRawSQLite(catalogDbPath, 'UPDATE records SET byte_length = byte_length + 1;')
+		resignReleaseFixtures(releaseDir)
+		const locErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(locErr) && locErr.context?.['gate']).toBe('digest')
+
+		// Manifest carrying unscrubbed PII refuses at Gate 3 provenance
+		writeFileSync(catalogDbPath, origCatalogBytes)
+		writeFileSync(manifestPath, origManifestBytes)
+		resignReleaseFixtures(releaseDir)
+		const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8'))
+		writeFileSync(
+			manifestPath,
+			JSON.stringify({
+				...manifestObj,
+				shards: [{ ...manifestObj.shards[0], id: 'sk-0123456789abcdef0123456789abcdef' }],
+			}),
+			'utf8',
+		)
+		const manifestPiiErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(manifestPiiErr) && manifestPiiErr.context?.['gate']).toBe('provenance')
+	})
 })

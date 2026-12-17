@@ -7,6 +7,7 @@ import type {
 	DrivePublisherOptions,
 	DrivePublishInput,
 	DrivePublishResult,
+	PublishSeenIndexInterface,
 	SealGuardInterface,
 } from '../types.js'
 import {
@@ -24,12 +25,16 @@ import {
 	settle,
 } from '@orkestrel/contract'
 import { createCSVWriter } from '@orkestrel/csv'
+import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { checkRowProvenance } from '@orkestrel/train'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { createZstdDecompress } from 'node:zlib'
 import {
 	classifyFoundryLicence,
 	FOUNDRY_APPLICATION_IDS,
@@ -239,8 +244,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 			path: catalogPath,
 			readonly: true,
 		})
-		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-publish-'))
-		const seenIndex = createPublishSeenIndex(resolve(scratchDir, 'seen.sqlite'))
+		const publishScratch = this.#openPublishScratch()
+		const publishSeen = publishScratch.index
 
 		const shardUploads: Array<{
 			readonly localPath: string
@@ -322,28 +327,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 							context: { gate: 'seal' },
 						})
 					}
-					const declaredTables = new Set([
-						'catalog_meta',
-						'sources',
-						'shards',
-						'records',
-						'record_token_counts',
-						'quarantine_events',
-						'tombstones',
-					])
-					for (const tableRow of rawCheckDB
-						.prepare(
-							"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-						)
-						.iterate()) {
-						const tableName = readSQLiteString(tableRow, 'name')
-						if (!declaredTables.has(tableName)) {
-							throw new FoundryError(
-								`Unexpected user table "${tableName}" inside sovereign release catalog.`,
-								{ code: 'SEAL', context: { gate: 'provenance', table: tableName } },
-							)
-						}
-					}
+					this.#verifyCatalogSchemaObjects(rawCheckDB)
 					const quarantineCount = readSQLiteNumber(
 						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
 						'cnt',
@@ -370,6 +354,24 @@ export class DrivePublisher implements DrivePublisherInterface {
 							})
 						}
 					}
+					for (const tcRow of rawCheckDB
+						.prepare('SELECT DISTINCT tokenizer FROM record_token_counts')
+						.iterate()) {
+						const tokenizerId = readSQLiteString(tcRow, 'tokenizer')
+						const tcScan = input.seal.scan(tokenizerId)
+						if (!tcScan.clean) {
+							throw new FoundryError(
+								'Sealed exclusion matched inside catalog record_token_counts tokenizer.',
+								{ code: 'SEAL', context: { gate: 'provenance', match: tcScan.match } },
+							)
+						}
+						if (scrubFoundryPII(tokenizerId, { modality: 'tabular' }).replacements > 0) {
+							throw new FoundryError(
+								'Unscrubbed PII detected inside catalog record_token_counts tokenizer.',
+								{ code: 'SEAL', context: { gate: 'provenance' } },
+							)
+						}
+					}
 					const trainableCount = readSQLiteNumber(
 						rawCheckDB.prepare('SELECT COUNT(*) AS cnt FROM trainable').get(),
 						'cnt',
@@ -388,6 +390,12 @@ export class DrivePublisher implements DrivePublisherInterface {
 					throw new FoundryError(
 						`Sealed exclusion matched in release artifact "${basename(manifestFile)}".`,
 						{ code: 'SEAL', context: { gate: 'provenance', match: manifestScan.match } },
+					)
+				}
+				if (scrubFoundryPII(manifestText, { modality: 'tabular' }).replacements > 0) {
+					throw new FoundryError(
+						`Unscrubbed PII detected in release artifact "${basename(manifestFile)}".`,
+						{ code: 'SEAL', context: { gate: 'provenance' } },
 					)
 				}
 				if (!existsSync(sumsFile)) {
@@ -430,10 +438,13 @@ export class DrivePublisher implements DrivePublisherInterface {
 				this.#executeGate('seal', 'SEAL', () => {
 					input.seal.guard(shardPath)
 				})
-				const rowsBefore = seenIndex.rows
+				const rowsBefore = publishSeen.rows
+				const canonicalShardHash = createHash('sha256')
+				const shardCursor = { line: 0, offset: 0, rawBytes: 0 }
 				await this.#executeAsyncGate('digest', 'ARCHIVE', async () => {
 					for await (const row of this.#shards.read(shardPath)) {
-						if (!seenIndex.claim(row.record, row.tokens)) {
+						shardCursor.line += 1
+						if (!publishSeen.claim(row.record, row.tokens)) {
 							throw new FoundryError(
 								`Duplicate shard record "${row.record}" encountered across shards.`,
 								{ code: 'PUBLISH', context: { gate: 'digest' } },
@@ -511,11 +522,18 @@ export class DrivePublisher implements DrivePublisherInterface {
 							row.domain,
 							row.language,
 							row.evidence,
+							catalogRecord.cluster,
 							catalogRecord.taxonomy.category,
 							...(row.attribution === undefined ? [] : [row.attribution]),
 							...(catalogRecord.taxonomy.subdomain.length === 0
 								? []
 								: [catalogRecord.taxonomy.subdomain]),
+							...(catalogRecord.digests.signature.length === 0
+								? []
+								: [catalogRecord.digests.signature]),
+							...(catalogRecord.tokens.tokenizer === undefined
+								? []
+								: [catalogRecord.tokens.tokenizer]),
 						]) {
 							const scan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(candidateText))
 							if (!scan.clean) {
@@ -538,16 +556,49 @@ export class DrivePublisher implements DrivePublisherInterface {
 							(row.attribution !== undefined &&
 								scrubFoundryPII(row.attribution).replacements > 0) ||
 							(catalogRecord.taxonomy.subdomain.length > 0 &&
-								scrubFoundryPII(catalogRecord.taxonomy.subdomain).replacements > 0)
+								scrubFoundryPII(catalogRecord.taxonomy.subdomain).replacements > 0) ||
+							scrubFoundryPII(catalogRecord.cluster, { modality: 'tabular' }).replacements > 0 ||
+							(catalogRecord.digests.signature.length > 0 &&
+								scrubFoundryPII(catalogRecord.digests.signature, { modality: 'tabular' })
+									.replacements > 0) ||
+							(catalogRecord.tokens.tokenizer !== undefined &&
+								scrubFoundryPII(catalogRecord.tokens.tokenizer, { modality: 'tabular' })
+									.replacements > 0)
 						) {
 							throw new FoundryError(
 								`Unscrubbed PII detected in shard "${shard.path}" record "${row.record}".`,
 								{ code: 'SEAL', context: { gate: 'provenance' } },
 							)
 						}
+						const canonicalLineBytes = UTF8_ENCODER.encode(`${JSON.stringify(row)}\n`)
+						if (
+							catalogRecord.location.line !== shardCursor.line ||
+							catalogRecord.location.offset !== shardCursor.offset ||
+							catalogRecord.location.length !== canonicalLineBytes.byteLength
+						) {
+							throw new FoundryError(
+								`Shard record "${row.record}" location metadata failed 1:1 catalog reconciliation.`,
+								{ code: 'PUBLISH', context: { gate: 'digest' } },
+							)
+						}
+						canonicalShardHash.update(canonicalLineBytes)
+						shardCursor.rawBytes += canonicalLineBytes.byteLength
+						shardCursor.offset += canonicalLineBytes.byteLength
+					}
+					const actualRaw = await this.#digestShardRawStream(shardPath)
+					if (
+						shardCursor.rawBytes !== shard.bytes.raw ||
+						canonicalShardHash.digest('hex') !== shard.digest.raw ||
+						actualRaw.bytes !== shard.bytes.raw ||
+						actualRaw.digest !== shard.digest.raw
+					) {
+						throw new FoundryError(
+							`Shard "${shard.path}" raw canonical byte stream mismatches manifest digest/size.`,
+							{ code: 'DIGEST', context: { gate: 'digest' } },
+						)
 					}
 				})
-				const shardRowCount = seenIndex.rows - rowsBefore
+				const shardRowCount = publishSeen.rows - rowsBefore
 				if (shardRowCount !== shard.rows) {
 					throw new FoundryError(
 						`Shard "${shard.id}" row count (${String(shardRowCount)}) mismatches manifest declaration (${String(shard.rows)}).`,
@@ -580,16 +631,15 @@ export class DrivePublisher implements DrivePublisherInterface {
 					context: { gate: 'digest' },
 				})
 			}
-			if (seenIndex.rows !== stats.rows || seenIndex.tokens !== stats.tokens) {
+			if (publishSeen.rows !== stats.rows || publishSeen.tokens !== stats.tokens) {
 				throw new FoundryError(
-					`Shard row parity failed: scanned ${String(seenIndex.rows)} (${String(seenIndex.tokens)} tokens), catalog expects ${String(stats.rows)} (${String(stats.tokens)} tokens).`,
+					`Shard row parity failed: scanned ${String(publishSeen.rows)} (${String(publishSeen.tokens)} tokens), catalog expects ${String(stats.rows)} (${String(stats.tokens)} tokens).`,
 					{ code: 'PUBLISH', context: { gate: 'digest' } },
 				)
 			}
 		} finally {
 			catalog.close()
-			seenIndex.close()
-			rmSync(scratchDir, { recursive: true, force: true })
+			publishScratch.dispose()
 		}
 
 		const catalogName = basename(catalogPath)
@@ -1104,6 +1154,246 @@ export class DrivePublisher implements DrivePublisherInterface {
 				code: 'PUBLISH',
 				context: { gate: 'digest' },
 			})
+		}
+	}
+
+	#verifyCatalogSchemaObjects(rawCheckDB: SQLiteDatabaseInterface): void {
+		const declaredColumns = new Map<string, readonly string[]>([
+			[
+				'catalog_meta',
+				[
+					'id',
+					'schema_version',
+					'zone',
+					'seal_index_digest',
+					'pii_version',
+					'hygiene_version',
+					'updated_at',
+				],
+			],
+			[
+				'sources',
+				[
+					'id',
+					'name',
+					'locator',
+					'digest',
+					'date',
+					'publisher',
+					'licence',
+					'evidence',
+					'attribution',
+					'compilation',
+					'verified',
+				],
+			],
+			[
+				'shards',
+				[
+					'id',
+					'release',
+					'zone',
+					'path',
+					'compression',
+					'rows',
+					'bytes_raw',
+					'bytes_compressed',
+					'sha256_raw',
+					'sha256_compressed',
+					'created',
+				],
+			],
+			[
+				'records',
+				[
+					'id',
+					'parent',
+					'source',
+					'key',
+					'cluster',
+					'licence',
+					'evidence',
+					'proof',
+					'attribution',
+					'zone',
+					'eligible',
+					'tier',
+					'revoked',
+					'seal_verified',
+					'seal_digest',
+					'seal_date',
+					'category',
+					'domain',
+					'subdomain',
+					'language',
+					'modality',
+					'structure',
+					'format',
+					'origin',
+					'generator',
+					'hygiene_status',
+					'hygiene_total',
+					'quality_score',
+					'pii_scrubbed',
+					'pii_replacements',
+					'decl_count',
+					'table_count',
+					'grouped_count',
+					'unreadable_count',
+					'foreign_count',
+					'interpret_coverage',
+					'signal_numeric',
+					'signal_threshold',
+					'signal_worked',
+					'density',
+					'content_sha256',
+					'parent_sha256',
+					'table_signature',
+					'shard',
+					'line_number',
+					'byte_offset',
+					'byte_length',
+					'char_count',
+					'chunk_index',
+					'chunk_count',
+					'token_count',
+					'token_mode',
+					'tokenizer',
+					'token_bucket',
+					'sample_key',
+				],
+			],
+			['record_token_counts', ['record', 'tokenizer', 'tokens', 'date']],
+			[
+				'quarantine_events',
+				['event_id', 'item_key', 'source', 'format', 'stage', 'reason', 'detail', 'date'],
+			],
+			['tombstones', ['tombstone_id', 'record', 'revocation', 'evidence', 'date']],
+		])
+		const declaredViews = new Set(['trainable'])
+		const declaredTriggers = new Set([
+			'trg_tombstones_no_update',
+			'trg_tombstones_no_delete',
+			'trg_tombstones_mark_revoked',
+		])
+		for (const masterRow of rawCheckDB
+			.prepare("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+			.iterate()) {
+			const objType = readSQLiteString(masterRow, 'type')
+			const objName = readSQLiteString(masterRow, 'name')
+			const tblName = readSQLiteString(masterRow, 'tbl_name')
+			if (objType === 'table') {
+				if (!declaredColumns.has(objName)) {
+					throw new FoundryError(
+						`Unexpected user table "${objName}" inside sovereign release catalog.`,
+						{ code: 'SEAL', context: { gate: 'provenance', table: objName } },
+					)
+				}
+			} else if (objType === 'view') {
+				if (!declaredViews.has(objName)) {
+					throw new FoundryError(
+						`Unexpected user view "${objName}" inside sovereign release catalog.`,
+						{ code: 'SEAL', context: { gate: 'provenance', view: objName } },
+					)
+				}
+			} else if (objType === 'trigger') {
+				if (!declaredTriggers.has(objName)) {
+					throw new FoundryError(
+						`Unexpected user trigger "${objName}" inside sovereign release catalog.`,
+						{ code: 'SEAL', context: { gate: 'provenance', trigger: objName } },
+					)
+				}
+			} else if (objType === 'index') {
+				if (!declaredColumns.has(tblName)) {
+					throw new FoundryError(
+						`Unexpected index "${objName}" on table "${tblName}" inside sovereign release catalog.`,
+						{ code: 'SEAL', context: { gate: 'provenance', index: objName } },
+					)
+				}
+			} else {
+				throw new FoundryError(
+					`Unexpected SQLite schema object "${objName}" (${objType}) inside sovereign release catalog.`,
+					{ code: 'SEAL', context: { gate: 'provenance' } },
+				)
+			}
+		}
+		for (const [tableName, expectedCols] of declaredColumns) {
+			const actualCols = rawCheckDB
+				.prepare(`PRAGMA table_info(${tableName})`)
+				.all()
+				.map((colRow) => readSQLiteString(colRow, 'name'))
+			const expectedSet = new Set(expectedCols)
+			if (
+				actualCols.length !== expectedCols.length ||
+				actualCols.some((colName) => !expectedSet.has(colName))
+			) {
+				throw new FoundryError(`Unexpected schema columns on catalog table "${tableName}".`, {
+					code: 'SEAL',
+					context: { gate: 'provenance', table: tableName },
+				})
+			}
+		}
+	}
+
+	#openPublishScratch(): {
+		readonly index: PublishSeenIndexInterface
+		readonly dispose: () => void
+	} {
+		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-publish-'))
+		try {
+			const index = createPublishSeenIndex(resolve(scratchDir, 'seen.sqlite'))
+			return Object.freeze({
+				index,
+				dispose() {
+					attempt(() => {
+						index.close()
+					})
+					attempt(() => {
+						rmSync(scratchDir, { recursive: true, force: true })
+					})
+				},
+			})
+		} catch (error) {
+			attempt(() => {
+				rmSync(scratchDir, { recursive: true, force: true })
+			})
+			throw error
+		}
+	}
+
+	async #digestShardRawStream(
+		shardPath: string,
+	): Promise<{ readonly digest: string; readonly bytes: number }> {
+		const full = resolve(shardPath)
+		const isCompressed = full.toLowerCase().endsWith('.zst')
+		const rawStream = createReadStream(full)
+		const decompress = isCompressed ? createZstdDecompress() : undefined
+		const pass = isCompressed ? new PassThrough() : undefined
+		const abort = isCompressed ? new AbortController() : undefined
+		const pipePromise =
+			decompress !== undefined && pass !== undefined && abort !== undefined
+				? settle(() => pipeline(rawStream, decompress, pass, { signal: abort.signal }))
+				: Promise.resolve({ success: true, value: undefined } as const)
+		const source = pass ?? rawStream
+		const hash = createHash('sha256')
+		const tally = { bytes: 0 }
+		try {
+			for await (const chunk of source) {
+				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+				hash.update(buf)
+				tally.bytes += buf.byteLength
+			}
+			const pipeOutcome = await pipePromise
+			if (!pipeOutcome.success) {
+				throw pipeOutcome.error
+			}
+			return Object.freeze({ digest: hash.digest('hex'), bytes: tally.bytes })
+		} finally {
+			abort?.abort()
+			rawStream.destroy()
+			decompress?.destroy()
+			pass?.destroy()
+			await pipePromise
 		}
 	}
 

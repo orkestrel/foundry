@@ -316,6 +316,45 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			`INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES ('${'d'.repeat(64)}', 'valid-statute-bracket', 'https://example.org/gov-ok2', '${'3'.repeat(64)}', '2026-12-16', 'USGov', 'LicenseRef-US-Gov-PD', '[17 U.S.C. § 105]', '', '', 1)`,
 		)
 
+		const curlyGovSource = Object.freeze({
+			...(await buildLakeSourceFixture('LicenseRef-US-Gov-PD', '\u201c17 U.S.C. \u00a7 105\u201d', {
+				name: 'usgov-curly',
+				locator: 'https://example.org/gov-curly',
+				digest: '5'.repeat(64),
+			})),
+		})
+		const dashGovSource = Object.freeze({
+			...(await buildLakeSourceFixture('LicenseRef-US-Gov-PD', 'Public domain\u201417 U.S.C. 105', {
+				name: 'usgov-dash',
+				locator: 'https://example.org/gov-dash',
+				digest: '6'.repeat(64),
+			})),
+		})
+		const curlyDoc = await buildLakeDocumentFixture(curlyGovSource.id, shard.id, {
+			key: 'gov-curly-doc',
+			licence: 'LicenseRef-US-Gov-PD',
+			evidence: '\u201c17 U.S.C. \u00a7 105\u201d',
+			proof: 'statute',
+			content: '7'.repeat(64),
+		})
+		const dashDoc = await buildLakeDocumentFixture(dashGovSource.id, shard.id, {
+			key: 'gov-dash-doc',
+			licence: 'LicenseRef-US-Gov-PD',
+			evidence: 'Public domain\u201417 U.S.C. 105',
+			proof: 'statute',
+			content: '8'.repeat(64),
+		})
+		const govInsert = reopenCat.insert({
+			sources: [curlyGovSource, dashGovSource],
+			shards: [shard],
+			documents: [curlyDoc, dashDoc],
+		})
+		expect(govInsert.inserted).toBe(2)
+		expect(reopenCat.source(curlyGovSource.id)?.evidence).toBe('\u201c 17 U.S.C. \u00a7 105\u201d')
+		expect(reopenCat.source(dashGovSource.id)?.evidence).toBe(
+			'Public domain\u2014 17 U.S.C. \u00a7 105',
+		)
+
 		const planDbPath = join(tmp.path, 'export-plan-310.sqlite')
 		const planCatalog = new CatalogStore({ zone: 'sovereign', path: planDbPath })
 		disposers.push(() => planCatalog.close())

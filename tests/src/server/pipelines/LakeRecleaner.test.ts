@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard } from '@src/server'
+import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard, ShardStore } from '@src/server'
 import {
 	buildRawLakeInputFixture,
 	createCommitDriftSealGuard,
@@ -453,5 +453,189 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(upgradedDocs).toHaveLength(1)
 		expect(upgradedDocs[0]?.digests.parent).not.toBe(rawLegacyParent)
 		piiV2Cat.close()
+	})
+
+	it('never republishes stale pre-scrub or partial v1 parent digests across multi-chunk recleans', async () => {
+		const tmp = createScratch({ prefix: 'foundry-rec-multi-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Audited multi-chunk sealed benchmark sentence exceeding eight words.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const recleaner = new LakeRecleaner({ shards: { compress: false } })
+
+		// 1. Partial PII across a 2-chunk document: SSN injected only into chunk 0 leaves chunk 1 free of PII
+		const piiMultiRoot = join(tmp.path, 'pii-multi-lake')
+		const longTwoChunkBody = `${Array.from({ length: 450 }, (_, step) => `Section one technical note ${String(step)} discussing balanced trees and lockfree queues.`).join(' ')}\n\n${Array.from({ length: 450 }, (_, step) => `Section two technical note ${String(step)} discussing deterministic checkpoint verification.`).join(' ')}`
+		const v1MultiRes = await pipeline.ingest({
+			release: 'v1',
+			root: piiMultiRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'multi-pii-doc', payload: longTwoChunkBody })],
+			seal,
+			compress: false,
+		})
+		expect(v1MultiRes.counts.sovereign).toBe(2)
+
+		const v1Dir = join(piiMultiRoot, 'zone2a-sovereign', 'v1')
+		const v1ShardPath = join(v1Dir, 'shards', 'sovereign-v1-00000.jsonl')
+		const v1CatPath = join(v1Dir, 'catalog', 'sovereign-lake.sqlite')
+		const v1Rows = readFileSync(v1ShardPath, 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line))
+		const rawMultiParent = createHash('sha256')
+			.update('legacy-multi-chunk-raw-parent', 'utf8')
+			.digest('hex')
+		const updatedRows = v1Rows.map((row) => {
+			if (row.chunk?.index === 0) {
+				const injectedText = `${String(row.text)} Legacy SSN 123-45-6789 before cleaner.`
+				const injectedContent = createHash('sha256').update(injectedText, 'utf8').digest('hex')
+				executeRawSQLite(
+					v1CatPath,
+					`UPDATE records SET content_sha256 = '${injectedContent}', parent_sha256 = '${rawMultiParent}' WHERE id = '${String(row.record)}';`,
+				)
+				return {
+					...row,
+					text: injectedText,
+					content: injectedContent,
+					parent: rawMultiParent,
+					characters: injectedText.length,
+				}
+			}
+			executeRawSQLite(
+				v1CatPath,
+				`UPDATE records SET parent_sha256 = '${rawMultiParent}' WHERE id = '${String(row.record)}';`,
+			)
+			return { ...row, parent: rawMultiParent }
+		})
+		writeFileSync(
+			v1ShardPath,
+			`${updatedRows.map((row) => JSON.stringify(row)).join('\n')}\n`,
+			'utf8',
+		)
+		resignReleaseFixtures(v1Dir)
+
+		const v2Multi = await recleaner.reclean({
+			root: piiMultiRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+		expect(v2Multi.diff.updated).toBe(1)
+		expect(v2Multi.diff.retained).toBe(1)
+		expect(v2Multi.diff.changes.pii).toBe(1)
+		const v2Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(piiMultiRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => v2Cat.close())
+		v2Cat.open()
+		const v2Docs = v2Cat.query({})
+		expect(v2Docs).toHaveLength(2)
+		expect(v2Docs[0]?.digests.parent).not.toBe(rawMultiParent)
+		expect(v2Docs[1]?.digests.parent).not.toBe(rawMultiParent)
+		expect(v2Docs[0]?.digests.parent).toBe(v2Docs[1]?.digests.parent)
+		for await (const shardRow of new ShardStore().read(
+			join(piiMultiRoot, 'zone2a-sovereign', 'v2', v2Multi.manifest.shards[0]?.path ?? ''),
+		)) {
+			expect(shardRow.parent).toBe(v2Docs[0]?.digests.parent)
+			expect(shardRow.parent).not.toBe(rawMultiParent)
+		}
+
+		// 2. Revoking chunk 0 forces surviving chunk 1 to recompute a post-revocation parent digest
+		const revRoot = join(tmp.path, 'rev-multi-lake')
+		const v1RevRes = await pipeline.ingest({
+			release: 'v1',
+			root: revRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'multi-rev-doc', payload: longTwoChunkBody })],
+			seal,
+			compress: false,
+		})
+		expect(v1RevRes.counts.sovereign).toBe(2)
+		const revCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(revRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+		})
+		revCat.open()
+		const revV1Docs = revCat.query({})
+		const revChunk0 = revV1Docs.find((doc) => doc.chunk.index === 0)
+		const v1SharedParent = revChunk0?.digests.parent ?? ''
+		revCat.revoke({
+			record: revChunk0?.id ?? '',
+			revocation: 'takedown',
+			evidence: 'Partial chunk takedown',
+			date: '2026-12-16',
+		})
+		revCat.close()
+
+		await recleaner.reclean({
+			root: revRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+		const revV2Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(revRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => revV2Cat.close())
+		revV2Cat.open()
+		const revSurviving = revV2Cat.query({})
+		expect(revSurviving).toHaveLength(1)
+		expect(revSurviving[0]?.digests.parent).not.toBe(v1SharedParent)
+
+		// 3. Stale manifest versions.pii forces fresh post-scrub parent computation across clean sibling chunks
+		const staleRoot = join(tmp.path, 'stale-pii-ver-lake')
+		await pipeline.ingest({
+			release: 'v1',
+			root: staleRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'multi-stale-doc', payload: longTwoChunkBody })],
+			seal,
+			compress: false,
+		})
+		const staleV1Dir = join(staleRoot, 'zone2a-sovereign', 'v1')
+		const staleManifest = JSON.parse(readFileSync(join(staleV1Dir, 'manifest.json'), 'utf8'))
+		const staleCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(staleV1Dir, 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		staleCat.open()
+		const staleOrigParent = staleCat.query({})[0]?.digests.parent ?? ''
+		staleCat.close()
+		writeFileSync(
+			join(staleV1Dir, 'manifest.json'),
+			JSON.stringify({ ...staleManifest, versions: { pii: '1.0.0', hygiene: '1.2.0' } }),
+			'utf8',
+		)
+		await recleaner.reclean({
+			root: staleRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+		const staleV2Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(staleRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => staleV2Cat.close())
+		staleV2Cat.open()
+		const staleV2Docs = staleV2Cat.query({})
+		expect(staleV2Docs).toHaveLength(2)
+		expect(staleV2Docs[0]?.digests.parent).not.toBe(staleOrigParent)
+		expect(staleV2Docs[0]?.digests.parent).toBe(staleV2Docs[1]?.digests.parent)
 	})
 })

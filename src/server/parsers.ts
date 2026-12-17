@@ -104,6 +104,34 @@ export function parseTokenModeValue(value: unknown): 'exact' | 'estimated' | und
 /** Parses one unknown JSON shard value into a frozen `LakeShardRow`, or returns `undefined`. */
 export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 	if (!isRecord(value)) return undefined
+	const declaredKeys = new Set([
+		'record',
+		'text',
+		'source',
+		'key',
+		'domain',
+		'category',
+		'language',
+		'modality',
+		'structure',
+		'format',
+		'origin',
+		'generator',
+		'date',
+		'licence',
+		'evidence',
+		'attribution',
+		'digest',
+		'content',
+		'parent',
+		'chunk',
+		'seal',
+		'characters',
+		'tokens',
+	])
+	if (Object.keys(value).some((prop) => !declaredKeys.has(prop))) {
+		return undefined
+	}
 	const record = value['record']
 	const text = value['text']
 	const source = value['source']
@@ -150,6 +178,7 @@ export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 		!isFoundryDigestString(parent) ||
 		!isFoundryDigestString(seal) ||
 		!isRecord(chunkRaw) ||
+		Object.keys(chunkRaw).some((prop) => prop !== 'index' && prop !== 'count') ||
 		!isSafeInteger(chunkRaw['index']) ||
 		chunkRaw['index'] < 0 ||
 		!isSafeInteger(chunkRaw['count']) ||

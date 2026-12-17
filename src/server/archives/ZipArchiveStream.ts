@@ -8,6 +8,7 @@ import type {
 	ZipCentralEntry,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	groupOption,
 	isSafeInteger,
@@ -137,11 +138,7 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 					entry.method === 0
 						? new Uint8Array(compressed)
 						: entry.method === 8
-							? new Uint8Array(
-									inflateRawSync(compressed, {
-										maxOutputLength: Math.min(this.#maxEntryBytes, Math.max(1, entry.raw)),
-									}),
-								)
+							? this.#inflateZipEntry(compressed, entry)
 							: undefined
 				if (rawBytes === undefined) {
 					throw new FoundryError(`Unsupported ZIP compression method ${String(entry.method)}.`, {
@@ -172,6 +169,21 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 		} finally {
 			closeSync(fd)
 		}
+	}
+
+	#inflateZipEntry(compressed: Buffer, entry: ZipCentralEntry): Uint8Array {
+		const inflated = attempt(() =>
+			inflateRawSync(compressed, {
+				maxOutputLength: Math.min(this.#maxEntryBytes, Math.max(1, entry.raw)),
+			}),
+		)
+		if (!inflated.success) {
+			throw new FoundryError(
+				`Corrupt compressed ZIP payload for "${entry.path}": ${inflated.error instanceof Error ? inflated.error.message : String(inflated.error)}`,
+				{ code: 'ARCHIVE', cause: inflated.error },
+			)
+		}
+		return new Uint8Array(inflated.value)
 	}
 
 	/** Streams regular-file payloads in bounded chunks (`O(1)` memory). */
@@ -299,8 +311,11 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 		})
 		const inflater = entry.method === 8 ? createInflateRaw({ chunkSize: ioChunk }) : undefined
 		const pass = new PassThrough()
+		const abort = new AbortController()
 		const pipePromise = settle(() =>
-			inflater === undefined ? pipeline(readStream, pass) : pipeline(readStream, inflater, pass),
+			inflater === undefined
+				? pipeline(readStream, pass, { signal: abort.signal })
+				: pipeline(readStream, inflater, pass, { signal: abort.signal }),
 		)
 		this.#entryBytes = 0
 		this.#entryCrc = 0
@@ -366,6 +381,7 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 				{ code: 'ARCHIVE', cause: error },
 			)
 		} finally {
+			abort.abort()
 			readStream.destroy()
 			inflater?.destroy()
 			pass.destroy()

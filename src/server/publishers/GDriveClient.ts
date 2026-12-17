@@ -6,6 +6,7 @@ import type {
 	GDriveClientOptions,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isArray,
 	isRecord,
@@ -15,7 +16,7 @@ import {
 	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
 import { FoundryError } from '@src/core'
@@ -100,7 +101,14 @@ export class GDriveClient implements DriveClientInterface {
 			throw new FoundryError(`Invalid local upload file path "${localPath}".`, { code: 'PUBLISH' })
 		}
 		const full = resolve(localPath)
-		if (!existsSync(full) || !statSync(full).isFile()) {
+		const statOutcome = attempt(() => lstatSync(full))
+		if (!statOutcome.success) {
+			throw new FoundryError(`Cannot upload missing or non-file "${full}".`, { code: 'PUBLISH' })
+		}
+		if (statOutcome.value.isSymbolicLink()) {
+			throw new FoundryError(`Refusing to upload symlinked file "${full}".`, { code: 'PUBLISH' })
+		}
+		if (!statOutcome.value.isFile()) {
 			throw new FoundryError(`Cannot upload missing or non-file "${full}".`, { code: 'PUBLISH' })
 		}
 		if (
@@ -116,7 +124,7 @@ export class GDriveClient implements DriveClientInterface {
 		) {
 			throw new FoundryError(`Invalid remote upload file name "${name}".`, { code: 'PUBLISH' })
 		}
-		const fileSize = statSync(full).size
+		const fileSize = statOutcome.value.size
 		const uploadTimeout = this.#scaleTimeout(fileSize)
 		const args = ['mutate', 'upload', full, '--parent', safeFolderId, '--json']
 		const res = await this.#runner('gdrive', args, {
@@ -295,15 +303,29 @@ export class GDriveClient implements DriveClientInterface {
 				code: 'PUBLISH',
 			})
 		}
-		const matches = items.flatMap((entry) =>
-			isRecord(entry) &&
-			entry['name'] === name &&
-			entry['mimeType'] === 'application/vnd.google-apps.folder' &&
-			isString(entry['id']) &&
-			entry['id'].trim().length > 0
-				? [this.#requireSafeDriveId(entry['id'], 'folder')]
-				: [],
-		)
+		const matches: string[] = []
+		for (const entry of items) {
+			if (!isRecord(entry)) {
+				throw new FoundryError('Drive CLI returned malformed folder entry JSON.', {
+					code: 'PUBLISH',
+				})
+			}
+			if (entry['name'] !== name) continue
+			if (!isString(entry['mimeType'])) {
+				throw new FoundryError(
+					`Malformed remote Drive entry "${name}" missing mimeType in folder lookup.`,
+					{ code: 'PUBLISH' },
+				)
+			}
+			if (entry['mimeType'] === 'application/vnd.google-apps.folder') {
+				if (!isString(entry['id']) || entry['id'].trim().length === 0) {
+					throw new FoundryError(`Malformed remote Drive folder "${name}" missing id.`, {
+						code: 'PUBLISH',
+					})
+				}
+				matches.push(this.#requireSafeDriveId(entry['id'], 'folder'))
+			}
+		}
 		if (matches.length > 1) {
 			throw new FoundryError(
 				`Ambiguous remote Drive folder "${name}": found ${String(matches.length)} matching folders.`,

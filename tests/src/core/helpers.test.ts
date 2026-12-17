@@ -37,6 +37,7 @@ import {
 	matchesFoundryScope,
 	measureMinHashSimilarity,
 	normalizeCanonicalText,
+	normalizeUSGovEvidence,
 	recordToProvenance,
 	recordToRow,
 	renderAttribution,
@@ -717,5 +718,19 @@ describe('foundry core helpers', () => {
 		expect(chunkOut.records).toHaveLength(2)
 		expect(new Set(chunkOut.records).size).toBe(2)
 		expect(chunkOut.tokens.verified).toBe(95)
+
+		// Stage 3 R12 regressions: US-Gov-PD non-ASCII boundary normalization parity & idempotence
+		for (const [rawEvidence, expectedNormalized] of [
+			['\u201c17 U.S.C. \u00a7 105\u201d', '\u201c 17 U.S.C. \u00a7 105\u201d'],
+			['Public domain\u201417 U.S.C. 105', 'Public domain\u2014 17 U.S.C. \u00a7 105'],
+			['Note:\u00a017 U.S.C. s. 105', 'Note:\u00a0 17 U.S.C. \u00a7 105'],
+			['(17 U.S.C. \u00a7 105)', '(17 U.S.C. \u00a7 105)'],
+			['\u03b117 U.S.C. \u00a7 105', '\u03b117 U.S.C. \u00a7 105'],
+			['217 U.S.C. \u00a7 105', '217 U.S.C. \u00a7 105'],
+		] as const) {
+			const normalizedOnce = normalizeUSGovEvidence('LicenseRef-US-Gov-PD', rawEvidence)
+			expect(normalizedOnce).toBe(expectedNormalized)
+			expect(normalizeUSGovEvidence('LicenseRef-US-Gov-PD', normalizedOnce)).toBe(normalizedOnce)
+		}
 	})
 })

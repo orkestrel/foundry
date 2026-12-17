@@ -91,6 +91,14 @@ export class SealGuard implements SealGuardInterface {
 	#key: Uint8Array | undefined = undefined
 	#digest: Digest = FOUNDRY_ZERO_DIGEST
 	#cache: SealGuardCache | undefined = undefined
+	#vaultState:
+		| {
+				readonly mtimeMs: number
+				readonly size: number
+				readonly ino: number
+				readonly dataVersion: number
+		  }
+		| undefined = undefined
 
 	/** Creates a local cryptographic guard backed by an exclusion SQLite vault and secret key. */
 	constructor(options: SealGuardOptions) {
@@ -131,6 +139,34 @@ export class SealGuard implements SealGuardInterface {
 
 	/** Exposes the active cryptographic seal index digest computed over suites, entities, and ledgers. */
 	get digest(): Digest {
+		if (this.#cache !== undefined) {
+			if (!existsSync(this.#dbPath)) {
+				this.close()
+			} else {
+				const dbStatOutcome = attempt(() => statSync(this.#dbPath))
+				const verOutcome =
+					this.#db !== undefined
+						? attempt(() =>
+								readSQLiteNumber(
+									this.#db?.prepare('PRAGMA data_version').get(),
+									'data_version',
+									-1,
+								),
+							)
+						: undefined
+				const dataVersion = verOutcome?.success === true ? verOutcome.value : -1
+				if (
+					!dbStatOutcome.success ||
+					this.#vaultState === undefined ||
+					dbStatOutcome.value.mtimeMs !== this.#vaultState.mtimeMs ||
+					dbStatOutcome.value.size !== this.#vaultState.size ||
+					dbStatOutcome.value.ino !== this.#vaultState.ino ||
+					dataVersion !== this.#vaultState.dataVersion
+				) {
+					this.close()
+				}
+			}
+		}
 		const snap = this.snapshot()
 		return snap.digest || this.#digest
 	}
@@ -621,6 +657,7 @@ export class SealGuard implements SealGuardInterface {
 			this.#key = undefined
 		}
 		this.#cache = undefined
+		this.#vaultState = undefined
 	}
 
 	#hashLedgers(
@@ -903,8 +940,20 @@ export class SealGuard implements SealGuardInterface {
 				files: loadedFileDigests,
 				snapshot,
 			})
+			const dbStat = statSync(this.#dbPath)
+			const dataVersion = readSQLiteNumber(
+				db.prepare('PRAGMA data_version').get(),
+				'data_version',
+				-1,
+			)
 			this.#cache = cache
 			this.#digest = storedDigest
+			this.#vaultState = Object.freeze({
+				mtimeMs: dbStat.mtimeMs,
+				size: dbStat.size,
+				ino: dbStat.ino,
+				dataVersion,
+			})
 			return cache
 		} catch (error) {
 			this.close()

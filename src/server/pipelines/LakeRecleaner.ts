@@ -1,6 +1,7 @@
 import type { LakeReleaseManifest } from '@src/core'
 import type {
 	LakeIngestResult,
+	LakeRawInput,
 	LakeRecleanerInterface,
 	LakeRecleanerOptions,
 	LakeRecleanInput,
@@ -18,7 +19,7 @@ import {
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { FoundryError, isFoundryError } from '@src/core'
+import { FOUNDRY_PII_VERSION, FoundryError, isFoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH } from '../constants.js'
@@ -378,17 +379,21 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				}
 			}
 
+			const rawInputs = iterateReleaseInputs({
+				shards: sourceManifest.shards,
+				sourceDir: sourceSovereignDir,
+				shardReader: this.#shards,
+				catalog: sourceCatalog,
+				scratch,
+			})
 			return await this.#pipeline.ingest({
 				release: input.release,
 				root: stageRoot,
 				version: sourceManifest.version + 1,
-				inputs: iterateReleaseInputs({
-					shards: sourceManifest.shards,
-					sourceDir: sourceSovereignDir,
-					shardReader: this.#shards,
-					catalog: sourceCatalog,
-					scratch,
-				}),
+				inputs:
+					sourceManifest.versions.pii === FOUNDRY_PII_VERSION
+						? rawInputs
+						: this.#stripStaleParents(rawInputs),
 				seal: input.seal,
 				...(input.tokenizer === undefined ? {} : { tokenizer: input.tokenizer }),
 				...(input.compress === undefined ? {} : { compress: input.compress }),
@@ -396,6 +401,27 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			})
 		} finally {
 			sourceCatalog.close()
+		}
+	}
+
+	async *#stripStaleParents(inputs: AsyncIterable<LakeRawInput>): AsyncGenerator<LakeRawInput> {
+		for await (const item of inputs) {
+			yield Object.freeze({
+				key: item.key,
+				source: item.source,
+				...(item.format === undefined ? {} : { format: item.format }),
+				...(item.encoding === undefined ? {} : { encoding: item.encoding }),
+				...(item.domain === undefined ? {} : { domain: item.domain }),
+				...(item.subdomain === undefined ? {} : { subdomain: item.subdomain }),
+				...(item.language === undefined ? {} : { language: item.language }),
+				...(item.structure === undefined ? {} : { structure: item.structure }),
+				...(item.origin === undefined ? {} : { origin: item.origin }),
+				...(item.generator === undefined ? {} : { generator: item.generator }),
+				...(item.canonical === undefined ? {} : { canonical: item.canonical }),
+				...(item.chunk === undefined ? {} : { chunk: item.chunk }),
+				payload: item.payload,
+				licence: item.licence,
+			})
 		}
 	}
 

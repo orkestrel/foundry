@@ -5,7 +5,7 @@ import { closeSync, openSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { FoundryError, isFoundryNonEmptyText } from '@src/core'
 import { writeAllSync } from '../helpers.js'
-import { isCatalogTimeout, isSafeReleaseName } from '../validators.js'
+import { isSafeReleaseName, isShardIndex } from '../validators.js'
 
 /**
  * Manages the open file descriptor and incremental SHA-256 hash of one active JSONL shard segment.
@@ -37,7 +37,7 @@ export class ShardSegment implements ShardSegmentInterface {
 			{
 				directory: requiredOption(isFoundryNonEmptyText),
 				prefix: requiredOption(isSafeReleaseName),
-				index: requiredOption(isCatalogTimeout),
+				index: requiredOption(isShardIndex),
 			},
 			{
 				door: 'ShardSegment',

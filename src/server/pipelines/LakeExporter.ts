@@ -1,5 +1,6 @@
 import type { Digest } from '@orkestrel/infer'
 import type {
+	ExportScratchIndexInterface,
 	LakeExporterInterface,
 	LakeExporterOptions,
 	LakeExportInput,
@@ -34,11 +35,11 @@ import {
 	buildExportProjectionSQL,
 	buildLakeFeedRow,
 	findNearestExistingAncestor,
+	measureExportTokens,
 	readReleaseManifestFile,
 	readSQLiteNumber,
 	readSQLiteString,
 	resolveContainedReleasePath,
-	resolveSovereignCatalogPath,
 	resolveSymlinkChain,
 	resolveZonePaths,
 	scoreExportSample,
@@ -164,7 +165,10 @@ export class LakeExporter implements LakeExporterInterface {
 		input.seal.guard(attributionFile)
 		verifyReleaseSumsLedger(paths.sovereign.directory, manifest)
 
-		const catalogPath = resolveSovereignCatalogPath(paths.sovereign.directory)
+		const catalogPath = resolveContainedReleasePath(
+			paths.sovereign.directory,
+			manifest.catalog.path,
+		)
 		input.seal.guard(catalogPath)
 		const catalog = new CatalogStore({
 			zone: 'sovereign',
@@ -239,35 +243,51 @@ export class LakeExporter implements LakeExporterInterface {
 					})
 				}
 				const built = buildExportProjectionSQL(input.query ?? {})
-				const batchRows: Array<{
-					readonly rank: string
-					readonly id: Digest
-					readonly shard: string
-					readonly tokens: number
-					readonly content: Digest
-					readonly licence: string
-				}> = []
-				for (const row of rawDb.prepare(built.sql).iterate(built.params)) {
-					const id = readSQLiteString(row, 'id')
-					const shard = readSQLiteString(row, 'shard')
-					const sample = readSQLiteNumber(row, 'sample_key')
-					const tokens = readSQLiteNumber(row, 'token_count')
-					const content = readSQLiteString(row, 'content_sha256')
-					const licence = readSQLiteString(row, 'licence')
-					batchRows.push({
-						rank: scoreExportSample(seed, sample, id),
-						id,
-						shard,
-						tokens,
-						content,
-						licence,
+				if (input.tokenizer !== undefined) {
+					await this.#populateTokenizedScratch({
+						rawDb,
+						sql: built.sql,
+						params: built.params,
+						seed,
+						scratchDir,
+						scratch,
+						shardRelativePathById,
+						releaseDir: paths.sovereign.directory,
+						seal: input.seal,
+						tokenizer: input.tokenizer,
+						...(input.context === undefined ? {} : { context: input.context }),
 					})
-					if (batchRows.length >= this.#batch) {
+				} else {
+					const batchRows: Array<{
+						readonly rank: string
+						readonly id: Digest
+						readonly shard: string
+						readonly tokens: number
+						readonly content: Digest
+						readonly licence: string
+					}> = []
+					for (const row of rawDb.prepare(built.sql).iterate(built.params)) {
+						const id = readSQLiteString(row, 'id')
+						const shard = readSQLiteString(row, 'shard')
+						const sample = readSQLiteNumber(row, 'sample_key')
+						const tokens = readSQLiteNumber(row, 'token_count')
+						const content = readSQLiteString(row, 'content_sha256')
+						const licence = readSQLiteString(row, 'licence')
+						batchRows.push({
+							rank: scoreExportSample(seed, sample, id),
+							id,
+							shard,
+							tokens,
+							content,
+							licence,
+						})
+						if (batchRows.length >= this.#batch) {
+							scratch.add(batchRows.splice(0, batchRows.length))
+						}
+					}
+					if (batchRows.length > 0) {
 						scratch.add(batchRows.splice(0, batchRows.length))
 					}
-				}
-				if (batchRows.length > 0) {
-					scratch.add(batchRows.splice(0, batchRows.length))
 				}
 			} finally {
 				rawDb.close()
@@ -292,9 +312,19 @@ export class LakeExporter implements LakeExporterInterface {
 								{ code: 'SEAL' },
 							)
 						}
-						if (row.tokens !== selected.tokens) {
+						const catalogRecord = catalog.record(row.record)
+						if (catalogRecord === undefined || catalogRecord.revoked || !catalogRecord.eligible) {
 							throw new FoundryError(
-								`Shard row "${row.record}" token count (${String(row.tokens)}) mismatches catalog (${String(selected.tokens)}).`,
+								`Export record "${row.record}" missing or revoked in sovereign catalog.`,
+								{ code: 'CATALOG' },
+							)
+						}
+						if (
+							row.tokens !== catalogRecord.tokens.count ||
+							(input.tokenizer === undefined && row.tokens !== selected.tokens)
+						) {
+							throw new FoundryError(
+								`Shard row "${row.record}" token count (${String(row.tokens)}) mismatches catalog (${String(catalogRecord.tokens.count)}).`,
 								{ code: 'DIGEST' },
 							)
 						}
@@ -314,13 +344,6 @@ export class LakeExporter implements LakeExporterInterface {
 							throw new FoundryError(
 								`Refusing non-sovereign licence "${row.licence}" while exporting record "${row.record}".`,
 								{ code: 'SEAL' },
-							)
-						}
-						const catalogRecord = catalog.record(row.record)
-						if (catalogRecord === undefined || catalogRecord.revoked || !catalogRecord.eligible) {
-							throw new FoundryError(
-								`Export record "${row.record}" missing or revoked in sovereign catalog.`,
-								{ code: 'CATALOG' },
 							)
 						}
 						const actualContent = createHash('sha256').update(row.text, 'utf8').digest('hex')
@@ -357,13 +380,25 @@ export class LakeExporter implements LakeExporterInterface {
 							input.context === undefined
 								? [buildLakeFeedRow(row)]
 								: await splitLakeFeedRow(row, input.context, input.tokenizer)
+						if (input.tokenizer !== undefined) {
+							const exactTokens = feedRows.reduce(
+								(sum, piece) => sum + Math.max(1, measureExportTokens(piece.text, input.tokenizer)),
+								0,
+							)
+							if (exactTokens !== selected.tokens) {
+								throw new FoundryError(
+									`Export record "${row.record}" tokenized length (${String(exactTokens)}) changed between budget selection and stream write.`,
+									{ code: 'DIGEST' },
+								)
+							}
+						}
 						for (const feedRow of feedRows) {
 							checkRowProvenance(feedRow.provenance)
 							const line = `${JSON.stringify(feedRow)}\n`
 							writeAllSync(exportFd, line)
 							hasher.update(line, 'utf8')
 						}
-						scratch.tally(row.tokens, feedRows.length)
+						scratch.tally(selected.tokens, feedRows.length)
 					}
 				}
 
@@ -395,6 +430,164 @@ export class LakeExporter implements LakeExporterInterface {
 			catalog.close()
 			scratch.close()
 			rmSync(scratchDir, { recursive: true, force: true })
+		}
+	}
+
+	async #populateTokenizedScratch(params: {
+		readonly rawDb: ReturnType<typeof createSQLiteDatabase>
+		readonly sql: string
+		readonly params: ReadonlyArray<string | number | bigint | Uint8Array | null>
+		readonly seed: number
+		readonly scratchDir: string
+		readonly scratch: ExportScratchIndexInterface
+		readonly shardRelativePathById: ReadonlyMap<string, string>
+		readonly releaseDir: string
+		readonly seal: LakeExportInput['seal']
+		readonly tokenizer: NonNullable<LakeExportInput['tokenizer']>
+		readonly context?: number
+	}): Promise<void> {
+		const tokenDbPath = resolve(params.scratchDir, 'tokenized-candidates.sqlite')
+		const tokenDb = createSQLiteDatabase({ path: tokenDbPath })
+		tokenDb.connect()
+		try {
+			tokenDb.execute(`
+				PRAGMA journal_mode = WAL;
+				PRAGMA synchronous = OFF;
+				PRAGMA temp_store = MEMORY;
+				CREATE TABLE raw_candidates (
+					id TEXT PRIMARY KEY,
+					rank TEXT NOT NULL,
+					shard TEXT NOT NULL,
+					content_sha256 TEXT NOT NULL,
+					licence TEXT NOT NULL,
+					exact_tokens INTEGER
+				) WITHOUT ROWID, STRICT;
+				CREATE INDEX idx_raw_candidates_shard ON raw_candidates (shard, id);
+			`)
+			const stmtInsert = tokenDb.prepare(
+				'INSERT INTO raw_candidates (id, rank, shard, content_sha256, licence, exact_tokens) VALUES (?, ?, ?, ?, ?, NULL)',
+			)
+			const stmtHas = tokenDb.prepare('SELECT 1 AS hit FROM raw_candidates WHERE id = ?')
+			const stmtUpdate = tokenDb.prepare('UPDATE raw_candidates SET exact_tokens = ? WHERE id = ?')
+			const insertBatch: Array<{
+				readonly id: Digest
+				readonly rank: string
+				readonly shard: string
+				readonly content: Digest
+				readonly licence: string
+			}> = []
+			for (const row of params.rawDb.prepare(params.sql).iterate(params.params)) {
+				const id = readSQLiteString(row, 'id')
+				insertBatch.push({
+					id,
+					rank: scoreExportSample(params.seed, readSQLiteNumber(row, 'sample_key'), id),
+					shard: readSQLiteString(row, 'shard'),
+					content: readSQLiteString(row, 'content_sha256'),
+					licence: readSQLiteString(row, 'licence'),
+				})
+				if (insertBatch.length >= this.#batch) {
+					const items = insertBatch.splice(0, insertBatch.length)
+					tokenDb.transact(() => {
+						for (const item of items) {
+							stmtInsert.execute([item.id, item.rank, item.shard, item.content, item.licence])
+						}
+					})
+				}
+			}
+			if (insertBatch.length > 0) {
+				const items = insertBatch.splice(0, insertBatch.length)
+				tokenDb.transact(() => {
+					for (const item of items) {
+						stmtInsert.execute([item.id, item.rank, item.shard, item.content, item.licence])
+					}
+				})
+			}
+
+			const shardIds = tokenDb
+				.prepare('SELECT DISTINCT shard FROM raw_candidates ORDER BY shard ASC')
+				.all()
+				.map((row) => readSQLiteString(row, 'shard'))
+			for (const shardId of shardIds) {
+				const relPath = params.shardRelativePathById.get(shardId)
+				if (relPath === undefined) {
+					throw new FoundryError(`Missing shard locator for "${shardId}".`, { code: 'ARCHIVE' })
+				}
+				const shardFile = resolveContainedReleasePath(params.releaseDir, relPath)
+				params.seal.guard(shardFile)
+				const updates: Array<{ readonly id: Digest; readonly tokens: number }> = []
+				for await (const row of this.#shards.read(shardFile)) {
+					if (stmtHas.get([row.record]) === undefined) continue
+					const feedRows =
+						params.context === undefined
+							? [buildLakeFeedRow(row)]
+							: await splitLakeFeedRow(row, params.context, params.tokenizer)
+					const exactTokens = feedRows.reduce(
+						(sum, piece) => sum + Math.max(1, measureExportTokens(piece.text, params.tokenizer)),
+						0,
+					)
+					updates.push({ id: row.record, tokens: exactTokens })
+					if (updates.length >= this.#batch) {
+						const items = updates.splice(0, updates.length)
+						tokenDb.transact(() => {
+							for (const item of items) {
+								stmtUpdate.execute([item.tokens, item.id])
+							}
+						})
+					}
+				}
+				if (updates.length > 0) {
+					const items = updates.splice(0, updates.length)
+					tokenDb.transact(() => {
+						for (const item of items) {
+							stmtUpdate.execute([item.tokens, item.id])
+						}
+					})
+				}
+			}
+
+			const missingRow = tokenDb
+				.prepare('SELECT id FROM raw_candidates WHERE exact_tokens IS NULL LIMIT 1')
+				.get()
+			if (missingRow !== undefined) {
+				throw new FoundryError(
+					`Export candidate "${readSQLiteString(missingRow, 'id')}" missing from release shards.`,
+					{ code: 'ARCHIVE' },
+				)
+			}
+
+			const forwardBatch: Array<{
+				readonly rank: string
+				readonly id: Digest
+				readonly shard: string
+				readonly tokens: number
+				readonly content: Digest
+				readonly licence: string
+			}> = []
+			for (const row of tokenDb
+				.prepare(
+					'SELECT rank, id, shard, exact_tokens, content_sha256, licence FROM raw_candidates',
+				)
+				.iterate()) {
+				forwardBatch.push({
+					rank: readSQLiteString(row, 'rank'),
+					id: readSQLiteString(row, 'id'),
+					shard: readSQLiteString(row, 'shard'),
+					tokens: readSQLiteNumber(row, 'exact_tokens'),
+					content: readSQLiteString(row, 'content_sha256'),
+					licence: readSQLiteString(row, 'licence'),
+				})
+				if (forwardBatch.length >= this.#batch) {
+					params.scratch.add(forwardBatch.splice(0, forwardBatch.length))
+				}
+			}
+			if (forwardBatch.length > 0) {
+				params.scratch.add(forwardBatch.splice(0, forwardBatch.length))
+			}
+		} finally {
+			tokenDb.close()
+			rmSync(tokenDbPath, { force: true })
+			rmSync(`${tokenDbPath}-wal`, { force: true })
+			rmSync(`${tokenDbPath}-shm`, { force: true })
 		}
 	}
 

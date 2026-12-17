@@ -6,7 +6,7 @@ import { FoundryError, isFoundryNonEmptyText } from '@src/core'
 import { readSQLiteNumber } from '../helpers.js'
 
 /**
- * Tracks distinct shard record digests and token sums during Gate 4 release publishing in scratch SQLite.
+ * Tracks distinct shard record digests and token sums during Gate 3 release publishing in scratch SQLite.
  *
  * @example
  * ```ts

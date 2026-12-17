@@ -1,5 +1,5 @@
 import { createScratch } from '@orkestrel/test/server'
-import { existsSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, SealGuard } from '@src/server'
@@ -572,5 +572,71 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(metaRes.counts.quarantined).toBe(2)
 		expect(metaRes.counts.seal).toBe(5)
 		expect(metaRes.counts.sovereign).toBe(1)
+
+		// Metadata PII scrubbing across key, locator, evidence, and attribution + write lock refusal
+		const piiMetaRoot = join(tmp.path, 'pii-meta-lake')
+		const metaPiiRes = await pipeline.ingest({
+			release: 'v-meta-pii',
+			root: piiMetaRoot,
+			compress: false,
+			seal,
+			inputs: [
+				{
+					key: 'doc-alice@example.com',
+					source: {
+						name: 'meta-pii-src',
+						locator: 'https://example.org/docs/tel: 415-555-2671',
+						publisher: 'Example Corp',
+						date: '2026-12-16',
+					},
+					format: 'text',
+					origin: 'human',
+					licence: {
+						identifier: 'MIT',
+						evidence: 'MIT Licence contact bob@example.org',
+						attribution: 'Copyright 2026 carol@example.org',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: 'Audited sovereign prose without body PII.',
+				},
+			],
+		})
+		expect(metaPiiRes.counts.sovereign).toBe(1)
+		expect(metaPiiRes.counts.pii).toBeGreaterThanOrEqual(4)
+		const metaAttrCsv = readFileSync(
+			join(piiMetaRoot, 'zone2a-sovereign', 'v-meta-pii', 'attribution.csv'),
+			'utf8',
+		)
+		expect(metaAttrCsv).not.toContain('bob@example.org')
+		expect(metaAttrCsv).not.toContain('carol@example.org')
+		expect(metaAttrCsv).toContain('[EMAIL]')
+		const metaCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(piiMetaRoot, 'zone2a-sovereign', 'v-meta-pii', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		metaCat.open()
+		const metaDocs = metaCat.query({})
+		expect(metaDocs[0]?.key).toBe('[EMAIL]')
+		expect(metaDocs[0]?.attribution).toContain('[EMAIL]')
+		expect(metaDocs[0]?.evidence).toContain('[EMAIL]')
+		expect(metaDocs[0]?.pii.replacements).toBeGreaterThanOrEqual(4)
+		metaCat.close()
+
+		writeFileSync(
+			join(piiMetaRoot, '.foundry-write.lock'),
+			JSON.stringify({ owner: 'other', token: 't', pid: 1, started: '2026-12-16T00:00:00.000Z' }),
+			'utf8',
+		)
+		await expect(
+			pipeline.ingest({
+				release: 'v-locked',
+				root: piiMetaRoot,
+				seal,
+				compress: false,
+				inputs: [buildRawLakeInputFixture({ key: 'locked-1' })],
+			}),
+		).rejects.toThrow(/Concurrent Foundry write lock/i)
 	})
 })

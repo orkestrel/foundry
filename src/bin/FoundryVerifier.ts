@@ -20,6 +20,7 @@ import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import {
 	cpSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -46,6 +47,7 @@ import {
 	createSealGuard,
 	readReleaseManifestFile,
 	verifyReleaseManifestChecksums,
+	verifyReleaseSumsLedger,
 } from '@src/server'
 import { createLocalDriveClient } from './factories.js'
 import {
@@ -595,20 +597,50 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			})
 		}
 		const sovereignRoot = join(resolved, 'zone2a-sovereign')
-		const checkedReleases: string[] = []
-		if (existsSync(sovereignRoot) && statSync(sovereignRoot).isDirectory()) {
-			const entries = readdirSync(sovereignRoot, { withFileTypes: true }).sort((a, b) =>
-				a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+		if (
+			!existsSync(sovereignRoot) ||
+			lstatSync(sovereignRoot).isSymbolicLink() ||
+			!statSync(sovereignRoot).isDirectory()
+		) {
+			throw new FoundryError(
+				`Verification root "${rootPath}" is missing sovereign directory "zone2a-sovereign".`,
+				{ code: 'PUBLISH', context: { root: rootPath } },
 			)
-			for (const entry of entries) {
-				if (!entry.isDirectory()) continue
-				const relDir = join(sovereignRoot, entry.name)
-				if (existsSync(join(relDir, 'manifest.json'))) {
-					const manifest = readReleaseManifestFile(relDir)
-					verifyReleaseManifestChecksums(relDir, manifest)
-					checkedReleases.push(manifest.release)
-				}
+		}
+		const checkedReleases: string[] = []
+		const entries = readdirSync(sovereignRoot, { withFileTypes: true }).sort((a, b) =>
+			a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+		)
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) {
+				throw new FoundryError(
+					`Refused symlinked release entry "${entry.name}" inside zone2a-sovereign.`,
+					{ code: 'SEAL', context: { release: entry.name } },
+				)
 			}
+			if (!entry.isDirectory()) {
+				throw new FoundryError(
+					`Unexpected non-directory entry "${entry.name}" inside zone2a-sovereign.`,
+					{ code: 'PUBLISH', context: { release: entry.name } },
+				)
+			}
+			const relDir = join(sovereignRoot, entry.name)
+			const manifest = readReleaseManifestFile(relDir)
+			if (manifest.release !== entry.name || manifest.zone !== 'sovereign' || !manifest.eligible) {
+				throw new FoundryError(
+					`Release directory "${entry.name}" manifest mismatches sovereign release metadata.`,
+					{ code: 'PUBLISH', context: { release: entry.name } },
+				)
+			}
+			verifyReleaseManifestChecksums(relDir, manifest)
+			verifyReleaseSumsLedger(relDir, manifest)
+			checkedReleases.push(manifest.release)
+		}
+		if (checkedReleases.length === 0) {
+			throw new FoundryError(
+				`Verification root "${rootPath}" contains zero sovereign releases under zone2a-sovereign.`,
+				{ code: 'PUBLISH', context: { root: rootPath } },
+			)
 		}
 		return verbose
 			? `inspected "${resolved}" (${String(checkedReleases.length)} sovereign releases verified)`

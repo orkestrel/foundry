@@ -137,6 +137,19 @@ await new GuideCommand({
 			expect(report.tests.filter((finding) => finding.spec === entry.spec)).toEqual([])
 		})
 
+		it('lists every test file on disk under ## Tests', () => {
+			const testsStart = guideText.indexOf('\n## Tests\n')
+			expect(testsStart).toBeGreaterThan(-1)
+			const testsBody = guideText.slice(testsStart)
+			const diskTests = Object.keys(files)
+				.filter((path) => path.startsWith('tests/') && path.endsWith('.test.ts'))
+				.sort()
+			expect(diskTests.length).toBeGreaterThan(0)
+			for (const testFile of diskTests) {
+				expect(testsBody).toContain(`(../${testFile})`)
+			}
+		})
+
 		it('records exact Return types in ## Methods instead of unknown', () => {
 			const methodsStart = guideText.indexOf('\n## Methods\n')
 			const testsStart = guideText.indexOf('\n## Tests\n')

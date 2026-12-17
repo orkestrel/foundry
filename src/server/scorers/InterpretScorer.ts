@@ -5,6 +5,8 @@ import {
 	attempt,
 	defaultOption,
 	isFiniteNumber,
+	isRecord,
+	isString,
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
@@ -64,6 +66,15 @@ export class InterpretScorer implements FoundryScorerInterface {
 
 	/** Scores prompt-first structural numeric and declaration coverage on a single record. */
 	score(record: FoundryRecord): FoundryScore {
+		if (
+			!isRecord(record) ||
+			!isString(record.completion) ||
+			(record.prompt !== undefined && !isString(record.prompt))
+		) {
+			throw new FoundryError('InterpretScorer requires a record with string completion.', {
+				code: 'ARGUMENT',
+			})
+		}
 		const input = record.prompt !== undefined ? record.prompt : record.completion
 		if (input.trim().length === 0 || input.length > this.#length) {
 			return failClosedInterpretScore()

@@ -20,7 +20,7 @@ import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createZstdDecompress } from 'node:zlib'
-import { FOUNDRY_SHARD_RAW_BYTES, FoundryError } from '@src/core'
+import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryError } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
 import { requireShardRow } from '../helpers.js'
 import { isShardLimit, isZstdLevel } from '../validators.js'
@@ -134,7 +134,7 @@ export class ShardStore implements ShardStoreInterface {
 				throw pipeOutcome.error
 			}
 		} catch (error) {
-			if (error instanceof FoundryError) throw error
+			if (isFoundryError(error)) throw error
 			throw new FoundryError(
 				`Failed streaming shard "${full}": ${error instanceof Error ? error.message : String(error)}`,
 				{ code: 'ARCHIVE', cause: error },

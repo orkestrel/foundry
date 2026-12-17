@@ -18,15 +18,19 @@ import { parseCSV } from '@orkestrel/csv'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
 import {
 	ArchiveReader,
+	acquireLakeWriteLock,
 	assembleChunkRecords,
 	attachSpoolEntryLocation,
 	buildCatalogQuerySQL,
+	buildCatalogWhereClause,
 	buildEmptySealBloom,
 	buildExportProjectionSQL,
 	buildFoundryIntake,
 	buildZoneCatalogDDL,
 	collectLayoutTables,
+	collectSealedFileGroups,
 	collectSealedFileTexts,
+	commitLakeZoneSwap,
 	computeFileDigestSync,
 	createAsyncRowChannel,
 	deriveSealBloomSeeds,
@@ -40,10 +44,12 @@ import {
 	foldSealTypography,
 	iterateSpoolBatches,
 	matchesSealBloomBit,
+	matchesSealEntityText,
 	matchesZoneReleaseShardName,
 	measureExportTokens,
 	normalizeSealEntity,
 	readZip64ExtraField,
+	recoverLakeZoneSwapJournal,
 	resolveContainedReleasePath,
 	resolveSymlinkChain,
 	resolveZonePaths,
@@ -728,5 +734,82 @@ describe('server helper utilities', () => {
 		expect(zones.sovereign.catalog).toContain('sovereign-lake.sqlite')
 		expect(zones.adapter.shards).toContain('shards')
 		expect(zones.stress.catalog).toContain('parser-stress.sqlite')
+
+		// R8 helpers: matchesSealEntityText, collectSealedFileGroups, buildCatalogWhereClause, locks & journal swap
+		expect(
+			matchesSealEntityText(foldSealTypography('ＡＡＰＬ&MSFT report'), {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 'aapl',
+			}),
+		).toBe(true)
+
+		const grpPath = join(tmp.path, 'sealed-groups.json')
+		writeFileSync(
+			grpPath,
+			JSON.stringify([{ text: 'first sealed item' }, { text: 'second sealed item' }]),
+			'utf8',
+		)
+		expect(collectSealedFileGroups(grpPath)).toHaveLength(2)
+
+		const clause = buildCatalogWhereClause(
+			{ domain: 'sec', limit: 10 },
+			{ zone: 'sovereign', revoked: true },
+		)
+		expect(clause.where).toContain('eligible = 1')
+		expect(clause.where).toContain('revoked = 0')
+		expect(clause.params).toStrictEqual(['sec'])
+		expect(clause.limit).toBe('LIMIT 10')
+
+		const lockRoot = join(tmp.path, 'lock-root')
+		const release = acquireLakeWriteLock(lockRoot, 'test-owner')
+		expect(() => acquireLakeWriteLock(lockRoot, 'second-owner')).toThrow(
+			/Concurrent Foundry write lock/i,
+		)
+		release()
+		release()
+		const releaseTwo = acquireLakeWriteLock(lockRoot, 'second-owner')
+		releaseTwo()
+
+		const swapRoot = join(tmp.path, 'swap-root')
+		const stagingDir = join(swapRoot, 'stage')
+		const backupDir = join(swapRoot, 'backup')
+		mkdirSync(join(stagingDir, 'shards'), { recursive: true })
+		mkdirSync(join(stagingDir, 'stress'), { recursive: true })
+		const liveStressCat = join(swapRoot, 'zone1-parser-stress', 'parser-stress.sqlite')
+		mkdirSync(join(swapRoot, 'zone1-parser-stress'), { recursive: true })
+		writeFileSync(liveStressCat, 'orig-cat', 'utf8')
+		const stagedStressCat = join(stagingDir, 'stress', 'parser-stress.sqlite')
+		writeFileSync(stagedStressCat, 'new-cat', 'utf8')
+		commitLakeZoneSwap({
+			root: swapRoot,
+			staging: stagingDir,
+			backup: backupDir,
+			stress: { catalog: { stage: stagedStressCat, live: liveStressCat } },
+		})
+		expect(readFileSync(liveStressCat, 'utf8')).toBe('new-cat')
+
+		// Interrupted journal recovery restores backup catalog and removes partial sovereign dir
+		const crashDir = join(swapRoot, 'zone2a-sovereign', 'v-crash')
+		mkdirSync(crashDir, { recursive: true })
+		writeFileSync(join(crashDir, 'partial.txt'), 'partial', 'utf8')
+		const crashStage = join(swapRoot, 'crash-stage')
+		mkdirSync(crashStage, { recursive: true })
+		const crashBackup = join(crashStage, 'parser-stress.sqlite')
+		writeFileSync(crashBackup, 'recovered-cat', 'utf8')
+		writeFileSync(
+			join(swapRoot, '.foundry-swap-journal.json'),
+			JSON.stringify({
+				staging: crashStage,
+				backup: crashStage,
+				shards: [],
+				sovereign: crashDir,
+				catalogs: [{ live: liveStressCat, backup: crashBackup, existed: true }],
+			}),
+			'utf8',
+		)
+		expect(recoverLakeZoneSwapJournal(swapRoot)).toBe(true)
+		expect(readFileSync(liveStressCat, 'utf8')).toBe('recovered-cat')
+		expect(() => readFileSync(join(crashDir, 'partial.txt'))).toThrow(/ENOENT/i)
 	})
 })

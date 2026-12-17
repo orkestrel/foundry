@@ -216,6 +216,8 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 			isString(rawSize) && /^\d+$/u.test(rawSize) ? Number.parseInt(rawSize, 10) : rawSize
 		if (
 			!isFoundryNonEmptyText(id) ||
+			id.trim() !== id ||
+			id.startsWith('-') ||
 			!isFoundryNonEmptyText(name) ||
 			!isSafeInteger(parsedBytes) ||
 			parsedBytes < 0

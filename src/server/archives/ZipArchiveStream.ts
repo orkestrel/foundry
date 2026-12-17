@@ -1,0 +1,364 @@
+import type {
+	ArchiveEntry,
+	ArchivePayload,
+	ArchiveStreamChunk,
+	ArchiveStreamOptions,
+	ZipArchiveStreamInterface,
+	ZipArchiveStreamOptions,
+	ZipCentralEntry,
+} from '../types.js'
+import {
+	isSafeInteger,
+	optionalOption,
+	optionFaultToError,
+	resolveOptions,
+	settle,
+} from '@orkestrel/contract'
+import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { crc32, createInflateRaw, inflateRawSync } from 'node:zlib'
+import { FoundryError, isFoundryError, isFoundryNonEmptyText } from '@src/core'
+import {
+	DEFAULT_ARCHIVE_ENTRIES,
+	DEFAULT_ARCHIVE_ENTRY_BYTES,
+	DEFAULT_ARCHIVE_RATIO_LIMIT,
+	DEFAULT_ARCHIVE_STREAM_CHUNK,
+	ZIP_LOCAL_SIGNATURE,
+} from '../constants.js'
+import { computeArchiveCRC32, readZipCentralDirectory } from '../helpers.js'
+import { isArchiveReaderLimits } from '../validators.js'
+
+/**
+ * Streams verified `.zip` and ZIP64 entries incrementally using per-instance `#` state across awaits and yields.
+ *
+ * @example
+ * ```ts
+ * import { ZipArchiveStream } from '@orkestrel/foundry/server'
+ *
+ * const stream = new ZipArchiveStream('/tmp/sample.zip', { limits: { entries: 64 } })
+ * typeof stream.stream // 'function'
+ * ```
+ */
+export class ZipArchiveStream implements ZipArchiveStreamInterface {
+	readonly #path: string
+	readonly #maxEntries: number
+	readonly #maxEntryBytes: number
+	readonly #maxTotalBytes: number
+	readonly #maxRatio: number
+	#started = false
+	#totalExtracted = 0
+	#entryBytes = 0
+	#entryCrc = 0
+
+	/** Creates a single-use ZIP archive stream bound to `archivePath` and validated limits. */
+	constructor(archivePath: string, options?: ZipArchiveStreamOptions) {
+		if (!isFoundryNonEmptyText(archivePath)) {
+			throw new FoundryError('ZIP archive stream requires a non-empty archive path.', {
+				code: 'ARCHIVE',
+			})
+		}
+		const resolved = resolveOptions(
+			options ?? {},
+			{
+				limits: optionalOption(isArchiveReaderLimits),
+			},
+			{
+				door: 'ZipArchiveStream',
+				refuse: (fault) =>
+					new FoundryError(optionFaultToError(fault).message, {
+						code: 'ARCHIVE',
+						context: { key: fault.key, reason: fault.reason },
+					}),
+			},
+		)
+		this.#path = resolve(archivePath)
+		this.#maxEntries = resolved.limits?.entries ?? DEFAULT_ARCHIVE_ENTRIES
+		this.#maxEntryBytes = resolved.limits?.entry ?? DEFAULT_ARCHIVE_ENTRY_BYTES
+		this.#maxTotalBytes = resolved.limits?.total ?? DEFAULT_ARCHIVE_ENTRY_BYTES * 8
+		this.#maxRatio = resolved.limits?.ratio ?? DEFAULT_ARCHIVE_RATIO_LIMIT
+	}
+
+	/** Lists validated non-directory member entries without extracting payloads. */
+	async *entries(): AsyncGenerator<ArchiveEntry> {
+		if (this.#started) {
+			throw new FoundryError(`ZipArchiveStream for "${this.#path}" cannot be iterated twice.`, {
+				code: 'ARCHIVE',
+			})
+		}
+		this.#started = true
+		const stats = statSync(this.#path)
+		const fd = openSync(this.#path, 'r')
+		try {
+			const validated = this.#readValidatedZipEntries(fd, stats.size)
+			for (const entry of validated) {
+				yield Object.freeze({
+					path: entry.path,
+					bytes: Object.freeze({ compressed: entry.compressed, raw: entry.raw }),
+				})
+			}
+		} finally {
+			closeSync(fd)
+		}
+	}
+
+	/** Materializes validated archive member payloads one entry at a time under `limits.entry`. */
+	async *iterate(): AsyncGenerator<ArchivePayload> {
+		if (this.#started) {
+			throw new FoundryError(`ZipArchiveStream for "${this.#path}" cannot be iterated twice.`, {
+				code: 'ARCHIVE',
+			})
+		}
+		this.#started = true
+		const stats = statSync(this.#path)
+		const fd = openSync(this.#path, 'r')
+		try {
+			const validated = this.#readValidatedZipEntries(fd, stats.size)
+			for (const entry of validated) {
+				const payloadOffset = this.#readZipPayloadOffset(fd, stats.size, entry)
+				const compressed = Buffer.allocUnsafe(entry.compressed)
+				if (entry.compressed > 0) {
+					const readBytes = readSync(fd, compressed, 0, entry.compressed, payloadOffset)
+					if (readBytes !== entry.compressed) {
+						throw new FoundryError(`Truncated ZIP payload for "${entry.path}".`, {
+							code: 'ARCHIVE',
+						})
+					}
+				}
+				const rawBytes =
+					entry.method === 0
+						? new Uint8Array(compressed)
+						: entry.method === 8
+							? new Uint8Array(
+									inflateRawSync(compressed, {
+										maxOutputLength: Math.min(this.#maxEntryBytes, Math.max(1, entry.raw)),
+									}),
+								)
+							: undefined
+				if (rawBytes === undefined) {
+					throw new FoundryError(`Unsupported ZIP compression method ${String(entry.method)}.`, {
+						code: 'ARCHIVE',
+					})
+				}
+				if (rawBytes.length !== entry.raw) {
+					throw new FoundryError(
+						`ZIP entry "${entry.path}" size mismatch: declared ${String(entry.raw)}, extracted ${String(rawBytes.length)}.`,
+						{ code: 'ARCHIVE' },
+					)
+				}
+				const actualCrc = computeArchiveCRC32(rawBytes)
+				if (actualCrc !== entry.crc32) {
+					throw new FoundryError(
+						`ZIP entry "${entry.path}" CRC-32 mismatch: expected ${entry.crc32.toString(16)}, got ${actualCrc.toString(16)}.`,
+						{ code: 'ARCHIVE' },
+					)
+				}
+				this.#totalExtracted += rawBytes.length
+				if (this.#totalExtracted > this.#maxTotalBytes) {
+					throw new FoundryError('Archive total extracted bytes exceeded cap.', {
+						code: 'ARCHIVE',
+					})
+				}
+				yield Object.freeze({ path: entry.path, bytes: rawBytes })
+			}
+		} finally {
+			closeSync(fd)
+		}
+	}
+
+	/** Streams regular-file payloads in bounded chunks (`O(1)` memory). */
+	async *stream(options?: ArchiveStreamOptions): AsyncGenerator<ArchiveStreamChunk> {
+		const chunkSize = options?.chunk ?? DEFAULT_ARCHIVE_STREAM_CHUNK
+		if (!isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 16 * 1024 * 1024) {
+			throw new FoundryError('Archive stream chunk size must sit between 1 byte and 16 MiB.', {
+				code: 'ARCHIVE',
+			})
+		}
+		if (this.#started) {
+			throw new FoundryError(`ZipArchiveStream for "${this.#path}" cannot be iterated twice.`, {
+				code: 'ARCHIVE',
+			})
+		}
+		this.#started = true
+		const validated = this.#readZipStreamPlans()
+		for (const item of validated) {
+			yield* this.#streamZipEntry(item.entry, item.payloadOffset, chunkSize)
+		}
+	}
+
+	#readZipStreamPlans(): ReadonlyArray<{
+		readonly entry: ZipCentralEntry
+		readonly payloadOffset: number
+	}> {
+		const stats = statSync(this.#path)
+		const fd = openSync(this.#path, 'r')
+		try {
+			const entries = this.#readValidatedZipEntries(fd, stats.size)
+			return entries.map((entry) => ({
+				entry,
+				payloadOffset: this.#readZipPayloadOffset(fd, stats.size, entry),
+			}))
+		} finally {
+			closeSync(fd)
+		}
+	}
+
+	#readValidatedZipEntries(fd: number, fileSize: number): readonly ZipCentralEntry[] {
+		const entries = readZipCentralDirectory(fd, fileSize, this.#maxEntries, this.#maxTotalBytes)
+		const declaredTotal = entries.reduce((sum, entry) => sum + entry.raw, 0)
+		if (declaredTotal > this.#maxTotalBytes) {
+			throw new FoundryError('Archive total extracted bytes exceeded cap.', { code: 'ARCHIVE' })
+		}
+		for (const entry of entries) {
+			if (entry.raw > this.#maxEntryBytes || entry.compressed > this.#maxEntryBytes) {
+				throw new FoundryError(`Entry "${entry.path}" exceeds maxEntryBytes.`, {
+					code: 'ARCHIVE',
+				})
+			}
+			if (
+				(entry.compressed === 0 && entry.raw > 0 && entry.method !== 0) ||
+				(entry.compressed > 0 && entry.raw > Math.max(65_536, entry.compressed * this.#maxRatio))
+			) {
+				throw new FoundryError(`Entry "${entry.path}" exceeds maxRatio bomb cap.`, {
+					code: 'ARCHIVE',
+				})
+			}
+		}
+		return entries
+	}
+
+	#readZipPayloadOffset(fd: number, fileSize: number, entry: ZipCentralEntry): number {
+		if (entry.offset < 0 || entry.offset + 30 > fileSize) {
+			throw new FoundryError(`Local ZIP header out of bounds for "${entry.path}".`, {
+				code: 'ARCHIVE',
+			})
+		}
+		const localHeader = Buffer.allocUnsafe(30)
+		if (readSync(fd, localHeader, 0, 30, entry.offset) !== 30) {
+			throw new FoundryError(`Truncated local ZIP header for "${entry.path}".`, {
+				code: 'ARCHIVE',
+			})
+		}
+		if (localHeader.readUInt32LE(0) !== ZIP_LOCAL_SIGNATURE) {
+			throw new FoundryError(`Malformed local ZIP header for "${entry.path}".`, {
+				code: 'ARCHIVE',
+			})
+		}
+		const localFlags = localHeader.readUInt16LE(6)
+		if ((entry.flags & 0x0001) !== 0 || (localFlags & 0x0001) !== 0) {
+			throw new FoundryError(`Refused encrypted ZIP archive entry "${entry.path}".`, {
+				code: 'ARCHIVE',
+				context: { path: entry.path },
+			})
+		}
+		const nameLen = localHeader.readUInt16LE(26)
+		const extraLen = localHeader.readUInt16LE(28)
+		const payloadOffset = entry.offset + 30 + nameLen + extraLen
+		if (payloadOffset < 0 || payloadOffset + entry.compressed > fileSize) {
+			throw new FoundryError(`ZIP payload slice out of bounds for "${entry.path}".`, {
+				code: 'ARCHIVE',
+			})
+		}
+		return payloadOffset
+	}
+
+	async *#streamZipEntry(
+		entry: ZipCentralEntry,
+		payloadOffset: number,
+		chunkSize: number,
+	): AsyncGenerator<ArchiveStreamChunk> {
+		if (entry.method !== 0 && entry.method !== 8) {
+			throw new FoundryError(`Unsupported ZIP compression method ${String(entry.method)}.`, {
+				code: 'ARCHIVE',
+			})
+		}
+		if (entry.compressed === 0) {
+			if (entry.raw !== 0 || entry.crc32 !== 0) {
+				throw new FoundryError(
+					`ZIP entry "${entry.path}" size or CRC-32 mismatches empty payload.`,
+					{ code: 'ARCHIVE' },
+				)
+			}
+			yield Object.freeze({ path: entry.path, bytes: new Uint8Array(0), done: true })
+			return
+		}
+
+		const ioChunk = Math.max(1024, chunkSize)
+		const readStream = createReadStream(this.#path, {
+			start: payloadOffset,
+			end: payloadOffset + entry.compressed - 1,
+			highWaterMark: ioChunk,
+		})
+		const inflater = entry.method === 8 ? createInflateRaw({ chunkSize: ioChunk }) : undefined
+		const pass = new PassThrough()
+		const pipePromise = settle(() =>
+			inflater === undefined ? pipeline(readStream, pass) : pipeline(readStream, inflater, pass),
+		)
+		this.#entryBytes = 0
+		this.#entryCrc = 0
+		const ratioCap = Math.max(65_536, entry.compressed * this.#maxRatio)
+		try {
+			for await (const rawChunk of pass) {
+				const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+				for (let offset = 0; offset < buf.length; offset += chunkSize) {
+					const end = Math.min(buf.length, offset + chunkSize)
+					const slice = buf.subarray(offset, end)
+					this.#entryBytes += slice.length
+					this.#totalExtracted += slice.length
+					this.#entryCrc = crc32(slice, this.#entryCrc)
+					if (this.#entryBytes > this.#maxEntryBytes || this.#entryBytes > entry.raw) {
+						throw new FoundryError(
+							`Entry "${entry.path}" exceeds maxEntryBytes or declared size.`,
+							{ code: 'ARCHIVE' },
+						)
+					}
+					if (this.#entryBytes > ratioCap) {
+						throw new FoundryError(`Entry "${entry.path}" exceeds maxRatio bomb cap.`, {
+							code: 'ARCHIVE',
+						})
+					}
+					if (this.#totalExtracted > this.#maxTotalBytes) {
+						throw new FoundryError('Archive total extracted bytes exceeded cap.', {
+							code: 'ARCHIVE',
+						})
+					}
+					yield Object.freeze({
+						path: entry.path,
+						bytes: new Uint8Array(slice),
+						done: false,
+					})
+				}
+			}
+			const pipeOutcome = await pipePromise
+			if (!pipeOutcome.success) {
+				throw pipeOutcome.error
+			}
+			const finalCrc = this.#entryCrc >>> 0
+			if (this.#entryBytes !== entry.raw) {
+				throw new FoundryError(
+					`ZIP entry "${entry.path}" size mismatch: declared ${String(entry.raw)}, extracted ${String(this.#entryBytes)}.`,
+					{ code: 'ARCHIVE' },
+				)
+			}
+			if (finalCrc !== entry.crc32) {
+				throw new FoundryError(
+					`ZIP entry "${entry.path}" CRC-32 mismatch: expected ${entry.crc32.toString(16)}, got ${finalCrc.toString(16)}.`,
+					{ code: 'ARCHIVE' },
+				)
+			}
+			yield Object.freeze({ path: entry.path, bytes: new Uint8Array(0), done: true })
+		} catch (error) {
+			if (isFoundryError(error)) throw error
+			throw new FoundryError(
+				`Failed streaming ZIP entry "${entry.path}": ${error instanceof Error ? error.message : String(error)}`,
+				{ code: 'ARCHIVE', cause: error },
+			)
+		} finally {
+			readStream.destroy()
+			inflater?.destroy()
+			pass.destroy()
+			await pipePromise
+		}
+	}
+}

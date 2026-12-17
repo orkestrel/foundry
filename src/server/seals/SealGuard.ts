@@ -48,7 +48,7 @@ import {
 } from '../constants.js'
 import {
 	buildEmptySealBloom,
-	collectSealedFileTexts,
+	collectSealedFileGroups,
 	computeFileDigestSync,
 	computeKeyedBufferHmac,
 	computeKeyedHmac,
@@ -58,6 +58,7 @@ import {
 	foldSealTypography,
 	initializeSealVaultSchema,
 	matchesSealBloomBit,
+	matchesSealEntityText,
 	normalizeSealEntity,
 	readSQLiteNumber,
 	readSQLiteString,
@@ -141,7 +142,11 @@ export class SealGuard implements SealGuardInterface {
 
 		if (!existsSync(this.#keyPath)) {
 			const secret = randomBytes(32)
-			writeFileSync(this.#keyPath, secret, { mode: 0o600 })
+			try {
+				writeFileSync(this.#keyPath, secret, { mode: 0o600 })
+			} finally {
+				secret.fill(0)
+			}
 		}
 		const chmodOutcome = attempt(() => chmodSync(this.#keyPath, 0o600))
 		if (!chmodOutcome.success) {
@@ -159,8 +164,11 @@ export class SealGuard implements SealGuardInterface {
 				`Foundry warning: unable to restrict permissions on "${this.#keyPath}": ${message}\n`,
 			)
 		}
-		const keyBytes = new Uint8Array(readFileSync(this.#keyPath))
+		const rawKey = readFileSync(this.#keyPath)
+		const keyBytes = new Uint8Array(rawKey)
+		rawKey.fill(0)
 		if (keyBytes.length < 16) {
+			keyBytes.fill(0)
 			throw new FoundryError(`Seal HMAC key at "${this.#keyPath}" is shorter than 16 bytes.`, {
 				code: 'SEAL',
 			})
@@ -202,23 +210,32 @@ export class SealGuard implements SealGuardInterface {
 				}
 				const fileDigest = computeFileDigestSync(filePath)
 				fileDigestPairs.push(fileDigest)
-				const texts = collectSealedFileTexts(filePath)
+				const recordGroups = collectSealedFileGroups(filePath)
 				const rawText = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(filePath))
 				const rawWords = extractNormalizedWords(foldSealTypography(rawText))
-				const wordLists = texts
-					.map((entryText) => extractNormalizedWords(foldSealTypography(entryText)))
-					.filter((words) => words.length > 0)
-				const hasSubstringProtection = wordLists.some(
-					(words) =>
-						words.length >= minWindow ||
-						(words.length >= 4 && words.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS),
-				)
-				if (wordLists.length === 0 || (rawWords.length >= minWindow && !hasSubstringProtection)) {
+				const groupWordLists = recordGroups
+					.map((group) =>
+						group
+							.map((entryText) => extractNormalizedWords(foldSealTypography(entryText)))
+							.filter((words) => words.length > 0),
+					)
+					.filter((group) => group.length > 0)
+				const allRecordsProtected =
+					groupWordLists.length > 0 &&
+					groupWordLists.every((group) =>
+						group.some(
+							(words) =>
+								words.length >= minWindow ||
+								(words.length >= 4 && words.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS),
+						),
+					)
+				if (groupWordLists.length === 0 || (rawWords.length >= minWindow && !allRecordsProtected)) {
 					throw new FoundryError(
 						`Sealed file "${filePath}" produced zero extractable shingles or phrases despite having ${String(rawWords.length)} words.`,
 						{ code: 'SEAL', context: { path: filePath } },
 					)
 				}
+				const wordLists = groupWordLists.flat()
 				for (const words of wordLists) {
 					recordHmacSet.add(computeKeyedHmac(keyBytes, words.join(' ')))
 					if (
@@ -266,6 +283,22 @@ export class SealGuard implements SealGuardInterface {
 					setSealBloomBit(bloom, bloomSeeds, '__mode__', 'single_entity')
 				}
 				entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${normalizedEntity}`))
+				if (/[/._-]/u.test(normalizedEntity)) {
+					const expanded = normalizedEntity
+						.replace(/[/._-]+/gu, ' ')
+						.replace(/\s+/gu, ' ')
+						.trim()
+					const expandedWords = expanded.split(' ').filter((word) => word.length > 0)
+					if (
+						expanded !== normalizedEntity &&
+						expandedWords.length >= 2 &&
+						expandedWords.length <= DEFAULT_SEAL_MAX_ENTITY_WORDS
+					) {
+						setSealBloomBit(bloom, bloomSeeds, expandedWords[0] ?? '', expandedWords[1] ?? '')
+						setSealBloomBit(bloom, bloomSeeds, '__mode__', 'multi_ticker')
+						entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${expanded}`))
+					}
+				}
 			}
 
 			const keyCheckHmac = computeKeyedHmac(keyBytes, DEFAULT_SEAL_KEY_CHECK_LABEL)
@@ -380,6 +413,12 @@ export class SealGuard implements SealGuardInterface {
 
 	/** Refuses forbidden paths and regular files whose SHA-256 digest matches the sealed vault. */
 	guard(targetPath: string): void {
+		if (!isString(targetPath) || targetPath.trim().length === 0) {
+			throw new FoundryError('SealGuard.guard() requires a non-empty target path.', {
+				code: 'SEAL',
+				context: { path: targetPath, reason: 'path' },
+			})
+		}
 		const cache = this.#ensureCache()
 		const resolved = resolve(targetPath)
 		const fsRoot = parse(resolved).root
@@ -413,8 +452,8 @@ export class SealGuard implements SealGuardInterface {
 				}
 			}
 		}
-		if (resolved !== undefined && existsSync(resolved)) {
-			const digestTarget = existsSync(resolved) ? realpathSync(resolved) : resolved
+		if (existsSync(resolved)) {
+			const digestTarget = realpathSync(resolved)
 			const stats = statSync(digestTarget)
 			if (!stats.isFile()) return
 			const digest = computeFileDigestSync(digestTarget)
@@ -500,6 +539,7 @@ export class SealGuard implements SealGuardInterface {
 			if (hasSingleEntity || hasMultiTicker) {
 				const entityHit = this.#scanEntities(
 					normalizedCandidate,
+					words,
 					cache,
 					hasSingleEntity,
 					hasMultiTicker,
@@ -622,8 +662,11 @@ export class SealGuard implements SealGuardInterface {
 				{ code: 'SEAL' },
 			)
 		}
-		const key = new Uint8Array(readFileSync(this.#keyPath))
+		const rawKey = readFileSync(this.#keyPath)
+		const key = new Uint8Array(rawKey)
+		rawKey.fill(0)
 		if (key.length < 16) {
+			key.fill(0)
 			throw new FoundryError(`Seal HMAC key invalid at "${this.#keyPath}".`, { code: 'SEAL' })
 		}
 		this.#key = key
@@ -872,129 +915,27 @@ export class SealGuard implements SealGuardInterface {
 
 	#scanEntities(
 		normalizedText: string,
+		words: readonly string[],
 		cache: SealGuardCache,
 		hasSingleEntity: boolean,
 		hasMultiTicker: boolean,
 	): SealCheckResult | undefined {
-		const lowerText = normalizedText.toLowerCase()
-		const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
-		const tokenWords: string[] = []
-		const baseTokenWords: string[] = []
-		for (const match of lowerText.matchAll(tokenPattern)) {
-			const rawToken = match[0]
-			const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
-			if (token.length === 0) continue
-			const hasApostrophe = token.includes("'")
-			const baseToken = !hasApostrophe
-				? token
-				: token.endsWith("'s") && token.length > 2
-					? token.slice(0, -2)
-					: token.endsWith("'") && token.length > 1
-						? token.slice(0, -1)
-						: token
-			if (hasMultiTicker) {
-				tokenWords.push(token)
-				baseTokenWords.push(baseToken)
-			}
-			if (hasSingleEntity) {
-				for (const variant of baseToken === token ? [token] : [token, baseToken]) {
-					if (this.#matchesSingleEntity(variant, cache)) {
-						return Object.freeze({
-							clean: false,
-							match: 'entity_hmac',
-							detail: 'sealed entity match',
-						})
-					}
-					if (/[/._-]/u.test(variant)) {
-						const dotted = variant.replace(/[/._-]+/gu, '.')
-						if (dotted !== variant && this.#matchesSingleEntity(dotted, cache)) {
-							return Object.freeze({
-								clean: false,
-								match: 'entity_hmac',
-								detail: 'sealed entity match',
-							})
-						}
-						for (const part of variant.split(/[/._-]+/u)) {
-							if (part.length === 0) continue
-							const firstCode = part.charCodeAt(0)
-							const digits =
-								firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
-									? part.replace(/^0+/u, '')
-									: undefined
-							if (
-								this.#matchesSingleEntity(part, cache) ||
-								(digits !== undefined &&
-									this.#matchesSingleEntity(`cik:${digits.length === 0 ? '0' : digits}`, cache))
-							) {
-								return Object.freeze({
-									clean: false,
-									match: 'entity_hmac',
-									detail: 'sealed entity match',
-								})
-							}
-						}
-					} else {
-						const firstCode = variant.charCodeAt(0)
-						if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
-							const digits = variant.replace(/^0+/u, '')
-							if (this.#matchesSingleEntity(`cik:${digits.length === 0 ? '0' : digits}`, cache)) {
-								return Object.freeze({
-									clean: false,
-									match: 'entity_hmac',
-									detail: 'sealed entity match',
-								})
-							}
-						}
-					}
-				}
-			}
-		}
-
-		if (hasSingleEntity && lowerText.includes('cik')) {
-			const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/gu
-			for (const match of lowerText.matchAll(cikPattern)) {
-				const digits = (match[1] ?? '').replace(/^0+/u, '')
-				if (this.#matchesSingleEntity(`cik:${digits.length === 0 ? '0' : digits}`, cache)) {
-					return Object.freeze({
-						clean: false,
-						match: 'entity_hmac',
-						detail: 'sealed entity match',
-					})
-				}
-			}
-		}
-
-		if (hasMultiTicker) {
-			const sequences = lowerText.includes("'") ? [tokenWords, baseTokenWords] : [tokenWords]
-			for (const sequence of sequences) {
-				for (let i = 0; i < sequence.length - 1; i += 1) {
-					if (
-						!matchesSealBloomBit(
-							cache.bloom.bytes,
-							cache.bloom.seeds,
-							sequence[i] ?? '',
-							sequence[i + 1] ?? '',
-						)
-					) {
-						continue
-					}
-					const limit = Math.min(DEFAULT_SEAL_MAX_ENTITY_WORDS, sequence.length - i)
-					for (let width = 2; width <= limit; width += 1) {
-						const entHmac = computeKeyedHmac(
-							cache.key,
-							`entity:${sequence.slice(i, i + width).join(' ')}`,
-						)
-						if (cache.entities.has(entHmac)) {
-							return Object.freeze({
-								clean: false,
-								match: 'entity_hmac',
-								detail: 'sealed entity match',
-							})
-						}
-					}
-				}
-			}
-		}
-		return undefined
+		const matched = matchesSealEntityText(normalizedText, {
+			singles: hasSingleEntity,
+			phrases: hasMultiTicker,
+			limit: DEFAULT_SEAL_MAX_ENTITY_WORDS,
+			words,
+			single: (candidate) => this.#matchesSingleEntity(candidate, cache),
+			pair: (first, second) =>
+				matchesSealBloomBit(cache.bloom.bytes, cache.bloom.seeds, first, second),
+			phrase: (phrase) => cache.entities.has(computeKeyedHmac(cache.key, `entity:${phrase}`)),
+		})
+		return matched
+			? Object.freeze({
+					clean: false,
+					match: 'entity_hmac',
+					detail: 'sealed entity match',
+				})
+			: undefined
 	}
 }

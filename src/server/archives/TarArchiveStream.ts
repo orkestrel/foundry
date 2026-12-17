@@ -9,6 +9,7 @@ import type {
 	TarEntryHeader,
 } from '../types.js'
 import {
+	attempt,
 	optionalOption,
 	optionFaultToError,
 	resolveOptions,
@@ -20,7 +21,7 @@ import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
-import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { FoundryError, isFoundryError, isFoundryNonEmptyText } from '@src/core'
 import {
 	DEFAULT_ARCHIVE_ENTRIES,
 	DEFAULT_ARCHIVE_ENTRY_BYTES,
@@ -143,9 +144,17 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 			})
 		}
 		this.#started = true
-		const compressedSize = statSync(this.#path).size
-		const readStream = createReadStream(this.#path, { highWaterMark: chunkSize })
-		const gunzip = createGunzip({ chunkSize })
+		const statOutcome = attempt(() => statSync(this.#path).size)
+		if (!statOutcome.success) {
+			throw new FoundryError(
+				`Failed opening tar archive "${this.#path}": ${statOutcome.error instanceof Error ? statOutcome.error.message : String(statOutcome.error)}`,
+				{ code: 'ARCHIVE', cause: statOutcome.error },
+			)
+		}
+		const compressedSize = statOutcome.value
+		const ioChunk = Math.max(1024, chunkSize)
+		const readStream = createReadStream(this.#path, { highWaterMark: ioChunk })
+		const gunzip = createGunzip({ chunkSize: ioChunk })
 		const pass = new PassThrough()
 		const pipeResultPromise = settle(() => pipeline(readStream, gunzip, pass))
 
@@ -249,7 +258,15 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 										code: 'ARCHIVE',
 									})
 								}
-								this.#globalPax = pax
+								const merged = new Map(this.#globalPax)
+								for (const [k, v] of pax) {
+									if (v.length === 0) {
+										merged.delete(k)
+									} else {
+										merged.set(k, v)
+									}
+								}
+								this.#globalPax = merged
 							} else if (hdr.category === 'L') {
 								const endZero = metaPayload.indexOf(0)
 								const nameSlice = endZero >= 0 ? metaPayload.subarray(0, endZero) : metaPayload
@@ -400,12 +417,17 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 			if (this.#queue.length > 0) {
 				throw new FoundryError('Truncated tar archive trailing header block.', { code: 'ARCHIVE' })
 			}
+			if (this.#mode !== 'done') {
+				throw new FoundryError('Truncated tar archive missing end-of-archive zero blocks.', {
+					code: 'ARCHIVE',
+				})
+			}
 			const pipeOutcome = await pipeResultPromise
 			if (!pipeOutcome.success) {
 				throw pipeOutcome.error
 			}
 		} catch (error) {
-			if (error instanceof FoundryError) throw error
+			if (isFoundryError(error)) throw error
 			throw new FoundryError(
 				`Failed streaming tar archive "${this.#path}": ${error instanceof Error ? error.message : String(error)}`,
 				{ code: 'ARCHIVE', cause: error },

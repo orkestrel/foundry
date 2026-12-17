@@ -80,7 +80,6 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 					readonly label: string
 					readonly decoder: TextDecoder
 					readonly parser: ReturnType<typeof createNDJSONParser>
-					readonly lineCounter: Float64Array
 				}
 			>()
 			for await (const item of reader.stream(this.#fullPath, { chunk: this.#chunk })) {
@@ -91,7 +90,6 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 						label: `${this.#rawPath}:${item.path}`,
 						decoder: new TextDecoder('utf-8', { fatal: true }),
 						parser: createNDJSONParser({ strict: true }),
-						lineCounter: new Float64Array(1),
 					})
 				if (existingState === undefined) {
 					activeEntries.set(item.path, state)
@@ -112,9 +110,8 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 						)
 					}
 					for (const record of parsedSlice.value) {
-						const lineNumber = (state.lineCounter[0] ?? 0) + 1
-						state.lineCounter[0] = lineNumber
-						yield requireLakeRawInputRecord(record, state.label, lineNumber)
+						this.#line += 1
+						yield requireLakeRawInputRecord(record, state.label, this.#line)
 					}
 				}
 				if (item.done) {
@@ -136,9 +133,8 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 						)
 					}
 					for (const record of tailParsed.value) {
-						const lineNumber = (state.lineCounter[0] ?? 0) + 1
-						state.lineCounter[0] = lineNumber
-						yield requireLakeRawInputRecord(record, state.label, lineNumber)
+						this.#line += 1
+						yield requireLakeRawInputRecord(record, state.label, this.#line)
 					}
 					activeEntries.delete(item.path)
 				}

@@ -27,7 +27,9 @@ import type {
 	LakeParquetFunction,
 	LakeRawInput,
 	LakeTokenizerFunction,
+	LakeZoneSwapPlan,
 	RecleanScratchIndexInterface,
+	SealEntityMatchOptions,
 	SealGuardInterface,
 	ShardRowLocation,
 	ShardStoreInterface,
@@ -67,18 +69,23 @@ import {
 } from '@orkestrel/pdf'
 import { extractNormalizedWords } from '@orkestrel/train'
 import { execute } from '@orkestrel/process/server'
-import { createHash, createHmac } from 'node:crypto'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import {
 	closeSync,
+	cpSync,
 	createReadStream,
 	existsSync,
 	fstatSync,
 	lstatSync,
+	mkdirSync,
 	openSync,
 	readFileSync,
 	readSync,
 	readlinkSync,
 	realpathSync,
+	renameSync,
+	rmSync,
+	unlinkSync,
 	writeFileSync,
 	writeSync,
 } from 'node:fs'
@@ -95,6 +102,8 @@ import {
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
 	isFoundryDigestString,
+	isFoundryError,
+	isFoundryNonEmptyText,
 	isLakeReleaseManifest,
 	isSafeRelativeManifestPath,
 	normalizeCanonicalText,
@@ -607,38 +616,45 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 	})
 }
 
-/** Builds a parameterized `SELECT` statement over `records` with strict limit and index alignment. */
-export function buildCatalogQuerySQL(
+/** Builds validated parameterized `WHERE`, `LIMIT`, and `OFFSET` fragments for `CatalogQuery` filters. */
+export function buildCatalogWhereClause(
 	filter: CatalogQuery,
-	zone: FoundryZone = 'sovereign',
+	options?: {
+		readonly label?: string
+		readonly zone?: FoundryZone
+		readonly revoked?: boolean
+	},
 ): {
-	readonly sql: string
+	readonly where: string
+	readonly limit: string
+	readonly offset: string
 	readonly params: readonly SQLiteValue[]
 } {
+	const label = options?.label ?? 'Catalog query'
 	if (
 		filter.limit !== undefined &&
 		(!isSafeInteger(filter.limit) || filter.limit < 1 || filter.limit > DEFAULT_CATALOG_BATCH_LIMIT)
 	) {
-		throw new FoundryError('Catalog query limit must be a positive safe integer.', {
+		throw new FoundryError(`${label} limit must be a positive safe integer.`, {
 			code: 'CATALOG',
 		})
 	}
 	if (filter.offset !== undefined && (!isSafeInteger(filter.offset) || filter.offset < 0)) {
-		throw new FoundryError('Catalog query offset must be a non-negative safe integer.', {
+		throw new FoundryError(`${label} offset must be a non-negative safe integer.`, {
 			code: 'CATALOG',
 		})
 	}
 	if (filter.ceiling !== undefined && (!isSafeInteger(filter.ceiling) || filter.ceiling < 0)) {
-		throw new FoundryError('Catalog query ceiling must be a non-negative safe integer.', {
+		throw new FoundryError(`${label} ceiling must be a non-negative safe integer.`, {
 			code: 'CATALOG',
 		})
 	}
 	const clauses: string[] = []
 	const params: SQLiteValue[] = []
-	if (zone === 'sovereign') {
+	if (options?.zone === 'sovereign') {
 		clauses.push('eligible = 1')
 	}
-	if (filter.revoked !== true) {
+	if (options?.revoked === true && filter.revoked !== true) {
 		clauses.push('revoked = 0')
 	}
 	if (filter.domain !== undefined) {
@@ -673,17 +689,29 @@ export function buildCatalogQuerySQL(
 		clauses.push('sample_key <= ?')
 		params.push(filter.ceiling)
 	}
-	const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-	const limitSql =
+	const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+	const limit =
 		filter.limit !== undefined
 			? `LIMIT ${String(filter.limit)}`
 			: filter.offset !== undefined
 				? 'LIMIT -1'
 				: ''
-	const offsetSql = filter.offset !== undefined ? `OFFSET ${String(filter.offset)}` : ''
+	const offset = filter.offset !== undefined ? `OFFSET ${String(filter.offset)}` : ''
+	return Object.freeze({ where, limit, offset, params: Object.freeze(params) })
+}
+
+/** Builds a parameterized `SELECT` statement over `records` with strict limit and index alignment. */
+export function buildCatalogQuerySQL(
+	filter: CatalogQuery,
+	zone: FoundryZone = 'sovereign',
+): {
+	readonly sql: string
+	readonly params: readonly SQLiteValue[]
+} {
+	const parts = buildCatalogWhereClause(filter, { label: 'Catalog query', zone, revoked: true })
 	return {
-		sql: `SELECT * FROM records ${whereSql} ORDER BY sample_key ASC, id ASC ${limitSql} ${offsetSql}`.trim(),
-		params,
+		sql: `SELECT * FROM records ${parts.where} ORDER BY sample_key ASC, id ASC ${parts.limit} ${parts.offset}`.trim(),
+		params: parts.params,
 	}
 }
 
@@ -692,69 +720,10 @@ export function buildExportProjectionSQL(filter: CatalogQuery): {
 	readonly sql: string
 	readonly params: readonly SQLiteValue[]
 } {
-	if (
-		filter.limit !== undefined &&
-		(!isSafeInteger(filter.limit) || filter.limit < 1 || filter.limit > DEFAULT_CATALOG_BATCH_LIMIT)
-	) {
-		throw new FoundryError('Export query limit must be a positive safe integer.', {
-			code: 'CATALOG',
-		})
-	}
-	if (filter.offset !== undefined && (!isSafeInteger(filter.offset) || filter.offset < 0)) {
-		throw new FoundryError('Export query offset must be a non-negative safe integer.', {
-			code: 'CATALOG',
-		})
-	}
-	if (filter.ceiling !== undefined && (!isSafeInteger(filter.ceiling) || filter.ceiling < 0)) {
-		throw new FoundryError('Export query ceiling must be a non-negative safe integer.', {
-			code: 'CATALOG',
-		})
-	}
-	const clauses: string[] = []
-	const params: SQLiteValue[] = []
-	if (filter.domain !== undefined) {
-		clauses.push('domain = ?')
-		params.push(filter.domain)
-	}
-	if (filter.category !== undefined) {
-		clauses.push('category = ?')
-		params.push(filter.category)
-	}
-	if (filter.language !== undefined) {
-		clauses.push('language = ?')
-		params.push(filter.language)
-	}
-	if (filter.modality !== undefined) {
-		clauses.push('modality = ?')
-		params.push(filter.modality)
-	}
-	if (filter.licence !== undefined) {
-		clauses.push('licence = ?')
-		params.push(filter.licence)
-	}
-	if (filter.bucket !== undefined) {
-		clauses.push('token_bucket = ?')
-		params.push(filter.bucket)
-	}
-	if (filter.density !== undefined) {
-		clauses.push('density = ?')
-		params.push(filter.density)
-	}
-	if (filter.ceiling !== undefined) {
-		clauses.push('sample_key <= ?')
-		params.push(filter.ceiling)
-	}
-	const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-	const limitSql =
-		filter.limit !== undefined
-			? `LIMIT ${String(filter.limit)}`
-			: filter.offset !== undefined
-				? 'LIMIT -1'
-				: ''
-	const offsetSql = filter.offset !== undefined ? `OFFSET ${String(filter.offset)}` : ''
+	const parts = buildCatalogWhereClause(filter, { label: 'Export query', revoked: false })
 	return {
-		sql: `SELECT id, shard, sample_key, token_count, content_sha256, licence FROM trainable ${whereSql} ORDER BY sample_key ASC, id ASC ${limitSql} ${offsetSql}`.trim(),
-		params,
+		sql: `SELECT id, shard, sample_key, token_count, content_sha256, licence FROM trainable ${parts.where} ORDER BY sample_key ASC, id ASC ${parts.limit} ${parts.offset}`.trim(),
+		params: parts.params,
 	}
 }
 
@@ -874,13 +843,17 @@ export function matchesSealBloomBit(
 	)
 }
 
-/** Folds curly apostrophes and Unicode hyphens/dashes into canonical ASCII forms before seal hashing. */
+/** Folds apostrophes, dashes, Unicode compatibility forms, and zero-width marks before seal hashing. */
 export function foldSealTypography(text: string): string {
 	if (!/[^\u0020-\u007e\r\n\t]/u.test(text)) return text
 	return text
-		.normalize('NFC')
-		.replace(/[\u2018\u2019\u02BC\u2032]/gu, "'")
-		.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/gu, '-')
+		.replace(
+			/(?:\u00AD|\u034F|\u180E|\u200B|\u200C|\u200D|\u200E|\u200F|\uFEFF|[\u202A-\u202E]|[\u2060-\u2069])/gu,
+			'',
+		)
+		.normalize('NFKC')
+		.replace(/[\u2018\u2019\u02BC\u2032\uFF07]/gu, "'")
+		.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/gu, '-')
 }
 
 /** Normalizes a ticker symbol, dotted share class, company phrase, or numeric SEC CIK into canonical entity tokens. */
@@ -909,6 +882,141 @@ export function normalizeSealEntity(rawEntity: string): string {
 		: single
 }
 
+/**
+ * Matches normalized tickers, possessives, share-class symbols, multi-word phrases, and SEC CIKs in one pass.
+ *
+ * @remarks Returns `true` as soon as a callback returns `true` for a matching single entity or phrase.
+ */
+export function matchesSealEntityText(
+	normalizedText: string,
+	options: SealEntityMatchOptions,
+): boolean {
+	if (!options.singles && !options.phrases) return false
+	const lowerText = normalizedText.toLowerCase()
+	const hasApostrophe = lowerText.includes("'")
+	const hasSplitPunct = /[/._-]/u.test(lowerText)
+	const hasTokenPunct = hasApostrophe || hasSplitPunct || lowerText.includes('&')
+	const collectMultiTokens = options.phrases && hasTokenPunct
+	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
+	const tokenWords: string[] = []
+	const baseTokenWords: string[] = []
+	const punctSplitBaseWords: string[] = []
+
+	if (options.singles || collectMultiTokens) {
+		for (const match of lowerText.matchAll(tokenPattern)) {
+			const rawToken = match[0]
+			const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
+			if (token.length === 0) continue
+			const baseToken = !token.includes("'")
+				? token
+				: token.endsWith("'s") && token.length > 2
+					? token.slice(0, -2)
+					: token.endsWith("'") && token.length > 1
+						? token.slice(0, -1)
+						: token
+			if (collectMultiTokens) {
+				tokenWords.push(token)
+				baseTokenWords.push(baseToken)
+				if (hasSplitPunct) {
+					for (const seg of baseToken.split(/[/._-]+/u)) {
+						if (seg.length === 0) continue
+						const baseSeg =
+							seg.endsWith("'s") && seg.length > 2
+								? seg.slice(0, -2)
+								: seg.endsWith("'") && seg.length > 1
+									? seg.slice(0, -1)
+									: seg
+						punctSplitBaseWords.push(baseSeg)
+					}
+				}
+			}
+			if (options.singles && options.single !== undefined) {
+				for (const variant of baseToken === token ? [token] : [token, baseToken]) {
+					if (options.single(variant)) return true
+					if (/[&/._-]/u.test(variant)) {
+						if (/[/._-]/u.test(variant)) {
+							const dotted = variant.replace(/[/._-]+/gu, '.')
+							if (dotted !== variant && options.single(dotted)) return true
+							for (const seg of variant.split(/[/._-]+/u)) {
+								if (seg.length === 0) continue
+								const baseSeg =
+									seg.endsWith("'s") && seg.length > 2
+										? seg.slice(0, -2)
+										: seg.endsWith("'") && seg.length > 1
+											? seg.slice(0, -1)
+											: seg
+								if (options.single(seg) || (baseSeg !== seg && options.single(baseSeg))) {
+									return true
+								}
+							}
+						}
+						for (const part of variant.split(/[&/._-]+/u)) {
+							if (part.length === 0) continue
+							const basePart =
+								part.endsWith("'s") && part.length > 2
+									? part.slice(0, -2)
+									: part.endsWith("'") && part.length > 1
+										? part.slice(0, -1)
+										: part
+							const firstCode = part.charCodeAt(0)
+							const digits =
+								firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
+									? part.replace(/^0+/u, '')
+									: undefined
+							if (
+								options.single(part) ||
+								(basePart !== part && options.single(basePart)) ||
+								(digits !== undefined &&
+									options.single(`cik:${digits.length === 0 ? '0' : digits}`))
+							) {
+								return true
+							}
+						}
+					} else {
+						const firstCode = variant.charCodeAt(0)
+						if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
+							const digits = variant.replace(/^0+/u, '')
+							if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) return true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if (options.singles && options.single !== undefined && lowerText.includes('cik')) {
+		const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/gu
+		for (const match of lowerText.matchAll(cikPattern)) {
+			const digits = (match[1] ?? '').replace(/^0+/u, '')
+			if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) return true
+		}
+	}
+
+	if (options.phrases && options.phrase !== undefined) {
+		const upperWidth = Math.max(2, options.limit ?? DEFAULT_SEAL_MAX_ENTITY_WORDS)
+		const normalizedWords = options.words ?? extractNormalizedWords(normalizedText)
+		const sequences: Array<readonly string[]> = [normalizedWords]
+		if (collectMultiTokens) {
+			sequences.push(tokenWords)
+			if (hasApostrophe) sequences.push(baseTokenWords)
+			if (hasSplitPunct) sequences.push(punctSplitBaseWords)
+		}
+		for (const sequence of sequences) {
+			for (let i = 0; i < sequence.length - 1; i += 1) {
+				if (options.pair !== undefined && !options.pair(sequence[i] ?? '', sequence[i + 1] ?? '')) {
+					continue
+				}
+				const limit = Math.min(upperWidth, sequence.length - i)
+				for (let width = 2; width <= limit; width += 1) {
+					if (options.phrase(sequence.slice(i, i + width).join(' '))) return true
+				}
+			}
+		}
+	}
+
+	return false
+}
+
 /** Extracts normalized tickers, possessives, share-class symbols, multi-word entity phrases, and SEC CIK tokens from text. */
 export function extractSealEntityCandidates(
 	text: string,
@@ -916,52 +1024,19 @@ export function extractSealEntityCandidates(
 ): readonly string[] {
 	const normalizedText = foldSealTypography(text)
 	const out = new Set<string>()
-	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
-	const tokenWords: string[] = []
-	const baseTokenWords: string[] = []
-	for (const match of normalizedText.matchAll(tokenPattern)) {
-		const token = match[0].replace(/^\$+/u, '').toLowerCase()
-		if (token.length === 0) continue
-		const baseToken =
-			token.endsWith("'s") && token.length > 2
-				? token.slice(0, -2)
-				: token.endsWith("'") && token.length > 1
-					? token.slice(0, -1)
-					: token
-		tokenWords.push(token)
-		baseTokenWords.push(baseToken)
-		for (const variant of baseToken === token ? [token] : [token, baseToken]) {
-			out.add(variant)
-			out.add(variant.replace(/[/._-]+/gu, '.'))
-			const parts = variant.split(/[/._-]+/u)
-			for (const part of parts) {
-				if (part.length === 0) continue
-				out.add(part)
-				if (/^\d{4,10}$/u.test(part)) {
-					const digits = part.replace(/^0+/u, '')
-					out.add(`cik:${digits.length === 0 ? '0' : digits}`)
-				}
-			}
-			if (parts.length === 1 && /^\d{4,10}$/u.test(variant)) {
-				const digits = variant.replace(/^0+/u, '')
-				out.add(`cik:${digits.length === 0 ? '0' : digits}`)
-			}
-		}
-	}
-	const upperWidth = Math.max(2, maxWords)
-	for (const sequence of [tokenWords, baseTokenWords, extractNormalizedWords(normalizedText)]) {
-		for (let i = 0; i < sequence.length; i += 1) {
-			const limit = Math.min(upperWidth, sequence.length - i)
-			for (let width = 2; width <= limit; width += 1) {
-				out.add(sequence.slice(i, i + width).join(' '))
-			}
-		}
-	}
-	const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/giu
-	for (const match of normalizedText.matchAll(cikPattern)) {
-		const digits = (match[1] ?? '').replace(/^0+/u, '')
-		out.add(`cik:${digits.length === 0 ? '0' : digits}`)
-	}
+	matchesSealEntityText(normalizedText, {
+		singles: true,
+		phrases: true,
+		limit: maxWords,
+		single: (candidate) => {
+			out.add(candidate)
+			return false
+		},
+		phrase: (phrase) => {
+			out.add(phrase)
+			return false
+		},
+	})
 	return Object.freeze([...out])
 }
 
@@ -1022,8 +1097,8 @@ export function extractSealedRecordStrings(
 	return Object.freeze(collected)
 }
 
-/** Collects candidate text payloads from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
-export function collectSealedFileTexts(filePath: string): readonly string[] {
+/** Collects candidate text payloads grouped per record from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
+export function collectSealedFileGroups(filePath: string): ReadonlyArray<readonly string[]> {
 	const rawBytes = readFileSync(filePath)
 	if (rawBytes.includes(0)) {
 		throw new FoundryError(`Sealed file "${filePath}" contains NUL bytes and cannot be screened.`, {
@@ -1039,16 +1114,53 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 		})
 	}
 	const raw = decodedOutcome.value.trim()
-	if (raw.length === 0) return []
-	const texts: string[] = []
+	if (raw.length === 0) return Object.freeze([])
 	if (raw.startsWith('[') || raw.startsWith('{')) {
 		const docOutcome = attempt(() => parseJSON(raw))
-		if (docOutcome.success && (isArray(docOutcome.value) || isRecord(docOutcome.value))) {
-			texts.push(...extractSealedRecordStrings(docOutcome.value))
-			if (texts.length > 0) return Object.freeze(texts)
+		if (docOutcome.success && isArray(docOutcome.value)) {
+			const groups = docOutcome.value
+				.map((entry) => extractSealedRecordStrings(entry))
+				.filter((group) => group.length > 0)
+			if (groups.length > 0) return Object.freeze(groups)
+		} else if (docOutcome.success && isRecord(docOutcome.value)) {
+			const doc = docOutcome.value
+			const hasPrimary = SEAL_PRIMARY_TEXT_KEYS.some(
+				(key) => isString(doc[key]) && doc[key].trim().length > 0,
+			)
+			if (hasPrimary) {
+				const extracted = extractSealedRecordStrings(doc)
+				if (extracted.length > 0) return Object.freeze([extracted])
+			} else {
+				const groups: Array<readonly string[]> = []
+				const rootLeafs: string[] = []
+				for (const [key, value] of Object.entries(doc)) {
+					if (isArray(value)) {
+						for (const element of value) {
+							const extracted = extractSealedRecordStrings(element)
+							if (extracted.length > 0) groups.push(extracted)
+						}
+					} else if (isRecord(value)) {
+						const extracted = extractSealedRecordStrings(value)
+						if (extracted.length > 0) groups.push(extracted)
+					} else if (
+						isString(value) &&
+						value.trim().length >= 3 &&
+						!SEAL_IGNORED_METADATA_KEYS.includes(key)
+					) {
+						rootLeafs.push(value)
+					}
+				}
+				if (rootLeafs.length > 0) {
+					groups.unshift(
+						Object.freeze([...rootLeafs, ...(rootLeafs.length > 1 ? [rootLeafs.join('\n')] : [])]),
+					)
+				}
+				if (groups.length > 0) return Object.freeze(groups)
+			}
 		}
 	}
 	const parser = createNDJSONParser({ strict: false })
+	const groups: Array<readonly string[]> = []
 	const plainLines: string[] = []
 	for (const line of raw.split(/\r?\n/u)) {
 		const trimmed = line.trim()
@@ -1057,26 +1169,27 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 			const lineOutcome = attempt(() => parseJSON(trimmed))
 			if (lineOutcome.success) {
 				const extracted = extractSealedRecordStrings(lineOutcome.value)
-				if (extracted.length > 0) {
-					texts.push(...extracted)
-				} else {
-					texts.push(trimmed)
-				}
+				groups.push(extracted.length > 0 ? extracted : Object.freeze([trimmed]))
 			} else {
 				const parsedLines = parser.parse(`${trimmed}\n`)
 				for (const entry of parsedLines) {
-					texts.push(...extractSealedRecordStrings(entry))
+					const extracted = extractSealedRecordStrings(entry)
+					if (extracted.length > 0) groups.push(extracted)
 				}
 			}
 		} else {
-			texts.push(trimmed)
 			plainLines.push(trimmed)
 		}
 	}
-	if (plainLines.length > 1) {
-		texts.push(raw)
+	if (plainLines.length > 0) {
+		groups.push(Object.freeze(plainLines.length > 1 ? [...plainLines, raw] : [...plainLines]))
 	}
-	return Object.freeze(texts)
+	return Object.freeze(groups)
+}
+
+/** Collects flattened candidate text payloads from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
+export function collectSealedFileTexts(filePath: string): readonly string[] {
+	return Object.freeze(collectSealedFileGroups(filePath).flat())
 }
 
 /** Initializes the isolated schema and `PRAGMA application_id` on `seal-exclusions.sqlite`. */
@@ -1450,7 +1563,7 @@ export async function executeExternalCommand(
 		}
 		return { stdout: result.stdout, stderr: result.stderr }
 	} catch (error) {
-		if (error instanceof FoundryError) throw error
+		if (isFoundryError(error)) throw error
 		throw new FoundryError(
 			`External command "${command}" failed to launch: ${error instanceof Error ? error.message : String(error)}`,
 			{ code: 'PUBLISH', cause: error },
@@ -2752,7 +2865,7 @@ export async function* iterateSpoolBatches(
 			yield buffer.splice(0, buffer.length)
 		}
 	} catch (error) {
-		if (error instanceof FoundryError) throw error
+		if (isFoundryError(error)) throw error
 		throw new FoundryError(
 			`Failed parsing pipeline spool "${spoolPath}": ${error instanceof Error ? error.message : String(error)}`,
 			{ code: 'ARCHIVE', cause: error },
@@ -3213,4 +3326,204 @@ export function buildLakeRecleanDiff(params: {
 			after: params.tokensAfter,
 		}),
 	})
+}
+
+/** Acquires an exclusive process write lock file under `root` and returns an idempotent token-checked releaser. */
+export function acquireLakeWriteLock(root: string, owner: string): () => void {
+	if (!isFoundryNonEmptyText(root) || !isFoundryNonEmptyText(owner)) {
+		throw new FoundryError('Foundry write lock requires non-empty root and owner labels.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const rootDir = resolve(root)
+	mkdirSync(rootDir, { recursive: true })
+	const lockPath = resolve(rootDir, '.foundry-write.lock')
+	const token = randomUUID()
+	const payload = JSON.stringify({
+		owner,
+		token,
+		pid: process.pid,
+		started: new Date().toISOString(),
+	})
+	const openOutcome = attempt(() => {
+		const fd = openSync(lockPath, 'wx')
+		try {
+			writeAllSync(fd, payload)
+		} finally {
+			closeSync(fd)
+		}
+	})
+	if (!openOutcome.success) {
+		throw new FoundryError(
+			`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+			{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+		)
+	}
+	return () => {
+		if (!existsSync(lockPath)) return
+		const parsed = attempt(() => parseJSON(readFileSync(lockPath, 'utf8')))
+		if (parsed.success && isRecord(parsed.value) && parsed.value['token'] === token) {
+			rmSync(lockPath, { force: true })
+		}
+	}
+}
+
+/** Recovers or cleans up an interrupted lake zone swap journal left under `root`. */
+export function recoverLakeZoneSwapJournal(root: string): boolean {
+	const rootDir = resolve(root)
+	const journalPath = resolve(rootDir, '.foundry-swap-journal.json')
+	if (!existsSync(journalPath)) return false
+	try {
+		const parsed = parseJSON(readFileSync(journalPath, 'utf8'))
+		if (
+			!isRecord(parsed) ||
+			!isString(parsed['staging']) ||
+			!isString(parsed['backup']) ||
+			!isArray(parsed['shards']) ||
+			!isArray(parsed['catalogs'])
+		) {
+			throw new FoundryError(`Malformed lake zone swap journal at "${journalPath}".`, {
+				code: 'CATALOG',
+			})
+		}
+		for (const shardItem of parsed['shards']) {
+			if (isString(shardItem) && existsSync(shardItem)) {
+				unlinkSync(shardItem)
+			}
+		}
+		if (isString(parsed['sovereign']) && existsSync(parsed['sovereign'])) {
+			rmSync(parsed['sovereign'], { recursive: true, force: true })
+		}
+		for (const catItem of parsed['catalogs']) {
+			if (!isRecord(catItem) || !isString(catItem['live']) || !isString(catItem['backup'])) {
+				throw new FoundryError(`Malformed catalog journal entry in "${journalPath}".`, {
+					code: 'CATALOG',
+				})
+			}
+			const liveBase = catItem['live']
+			const backupBase = catItem['backup']
+			const existed = catItem['existed'] === true
+			for (const suffix of ['', '-wal', '-shm']) {
+				const liveFile = `${liveBase}${suffix}`
+				const backupFile = `${backupBase}${suffix}`
+				if (existsSync(backupFile)) {
+					mkdirSync(dirname(liveFile), { recursive: true })
+					cpSync(backupFile, liveFile, { force: true })
+				} else if (!existed && existsSync(liveFile)) {
+					rmSync(liveFile, { force: true })
+				}
+			}
+		}
+		rmSync(journalPath, { force: true })
+		if (parsed['staging'].length > 0 && existsSync(parsed['staging'])) {
+			rmSync(parsed['staging'], { recursive: true, force: true })
+		}
+		return true
+	} catch (error) {
+		if (isFoundryError(error)) throw error
+		throw new FoundryError(
+			`Unable to recover interrupted lake zone swap journal "${journalPath}": ${error instanceof Error ? error.message : String(error)}`,
+			{ code: 'CATALOG', cause: error },
+		)
+	}
+}
+
+/** Commits staged sovereign, adapter, and stress zone artifacts atomically using a durable recovery journal. */
+export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
+	const rootDir = resolve(plan.root)
+	mkdirSync(rootDir, { recursive: true })
+	const journalPath = resolve(rootDir, '.foundry-swap-journal.json')
+	const journalTmpPath = `${journalPath}.tmp-${randomUUID().slice(0, 8)}`
+	const zoneSpecs = [
+		...(plan.adapter === undefined ? [] : [{ prefix: 'adapter-lake.sqlite', ...plan.adapter }]),
+		...(plan.stress === undefined ? [] : [{ prefix: 'parser-stress.sqlite', ...plan.stress }]),
+	]
+	const plannedShardTargets = zoneSpecs.flatMap((spec) =>
+		spec.shards === undefined
+			? []
+			: spec.shards.names.map((name) => resolve(spec.shards?.live ?? '', name)),
+	)
+	const plannedCatalogs = zoneSpecs.map((spec) => ({
+		live: spec.catalog.live,
+		backup: resolve(plan.backup, spec.prefix),
+		existed: existsSync(spec.catalog.live),
+	}))
+	const journalPayload = JSON.stringify({
+		staging: plan.staging,
+		backup: plan.backup,
+		shards: plannedShardTargets,
+		catalogs: plannedCatalogs,
+		...(plan.sovereign === undefined ? {} : { sovereign: plan.sovereign.live }),
+	})
+	writeFileSync(journalTmpPath, journalPayload, 'utf8')
+	renameSync(journalTmpPath, journalPath)
+
+	const rollbacks: Array<() => void> = []
+	try {
+		for (const spec of zoneSpecs) {
+			if (spec.shards !== undefined && spec.shards.names.length > 0) {
+				mkdirSync(spec.shards.live, { recursive: true })
+				for (const name of spec.shards.names) {
+					const destPath = resolve(spec.shards.live, name)
+					renameSync(resolve(spec.shards.stage, name), destPath)
+					rollbacks.push(() => {
+						if (existsSync(destPath)) unlinkSync(destPath)
+					})
+				}
+			}
+			mkdirSync(dirname(spec.catalog.live), { recursive: true })
+			mkdirSync(plan.backup, { recursive: true })
+			for (const suffix of ['', '-wal', '-shm']) {
+				const liveFile = `${spec.catalog.live}${suffix}`
+				if (existsSync(liveFile)) {
+					const backupFile = resolve(plan.backup, `${spec.prefix}${suffix}`)
+					renameSync(liveFile, backupFile)
+					rollbacks.push(() => {
+						if (existsSync(backupFile)) {
+							mkdirSync(dirname(liveFile), { recursive: true })
+							renameSync(backupFile, liveFile)
+						}
+					})
+				} else if (suffix === '') {
+					rollbacks.push(() => {
+						if (existsSync(liveFile)) unlinkSync(liveFile)
+					})
+				}
+			}
+			renameSync(spec.catalog.stage, spec.catalog.live)
+		}
+
+		if (plan.sovereign !== undefined) {
+			const liveSovDir = plan.sovereign.live
+			mkdirSync(dirname(liveSovDir), { recursive: true })
+			renameSync(plan.sovereign.stage, liveSovDir)
+			rollbacks.push(() => {
+				rmSync(liveSovDir, { recursive: true, force: true })
+			})
+		}
+
+		rmSync(journalPath, { force: true })
+	} catch (swapError) {
+		const failures: string[] = []
+		for (const undo of [...rollbacks].reverse()) {
+			const outcome = attempt(undo)
+			if (!outcome.success) {
+				failures.push(
+					outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
+				)
+			}
+		}
+		if (failures.length > 0) {
+			throw new FoundryError(
+				`Zone swap rollback incomplete; backups preserved in "${plan.staging}": ${failures.join('; ')}`,
+				{
+					code: 'CATALOG',
+					cause: swapError,
+					context: { preserveTmpDir: true, backupDir: plan.staging },
+				},
+			)
+		}
+		rmSync(journalPath, { force: true })
+		throw swapError
+	}
 }

@@ -183,6 +183,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const manifestFile = this.#executeGate('seal', 'PUBLISH', () =>
 			resolveContainedReleasePath(releaseDir, 'manifest.json'),
 		)
+		const expectedManifestDigest = this.#executeGate('digest', 'PUBLISH', () =>
+			computeFileDigestSync(manifestFile),
+		)
 		const sumsFile = this.#executeGate('seal', 'PUBLISH', () =>
 			resolveContainedReleasePath(releaseDir, manifest.sums),
 		)
@@ -722,6 +725,15 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 
 		this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+		const currentManifestDigest = this.#executeGate('digest', 'DIGEST', () =>
+			computeFileDigestSync(manifestFile),
+		)
+		if (currentManifestDigest !== expectedManifestDigest) {
+			throw new FoundryError(
+				'Local manifest.json changed between Gate 2 validation and Gate 4 upload.',
+				{ code: 'DIGEST', context: { gate: 'digest' } },
+			)
+		}
 
 		await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.upload(manifestFile, releaseFolderId, 'manifest.json'),
@@ -745,10 +757,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const remoteManifestDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.digest(manifestRemoteEntry.id, manifestBytes),
 		)
-		const localManifestDigest = this.#executeGate('digest', 'PUBLISH', () =>
-			computeFileDigestSync(manifestFile),
-		)
-		if (remoteManifestDigest !== localManifestDigest) {
+		if (remoteManifestDigest !== expectedManifestDigest) {
 			throw new FoundryError('Remote SHA-256 digest verification failed for manifest.json.', {
 				code: 'PUBLISH',
 				context: { gate: 'publish' },

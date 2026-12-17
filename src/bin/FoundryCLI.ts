@@ -29,9 +29,10 @@ import {
 	DEFAULT_SEAL_LEDGERS,
 	isDriveClientInterface,
 	readReleaseManifestFile,
-	resolveSovereignCatalogPath,
+	resolveContainedReleasePath,
 	resolveZonePaths,
 	verifyReleaseManifestChecksums,
+	verifyReleaseSumsLedger,
 } from '@src/server'
 import { FOUNDRY_EXIT_CLEAN } from './constants.js'
 import { FoundryInputStream } from './FoundryInputStream.js'
@@ -372,6 +373,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 			})
 		}
 		verifyReleaseManifestChecksums(input.sovereignDirectory, manifest)
+		verifyReleaseSumsLedger(input.sovereignDirectory, manifest)
 		if (input.sealDigest !== undefined && manifest.seal !== input.sealDigest) {
 			throw new FoundryError(
 				`Manifest seal digest mismatch: expected ${input.sealDigest}, found ${manifest.seal}.`,
@@ -407,8 +409,11 @@ export class FoundryCLI implements FoundryCLIInterface {
 		})
 
 		const catalogPath =
-			input.zone === 'sovereign'
-				? resolveSovereignCatalogPath(paths.sovereign.directory)
+			manifestChecked.manifest !== undefined
+				? resolveContainedReleasePath(
+						paths.sovereign.directory,
+						manifestChecked.manifest.catalog.path,
+					)
 				: input.zone === 'adapter'
 					? paths.adapter.catalog
 					: paths.stress.catalog

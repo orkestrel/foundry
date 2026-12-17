@@ -586,5 +586,31 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 				budget: 10_000,
 			}),
 		).rejects.toThrow(/inside immutable sovereign zone/i)
+
+		// Tokenizer budget enforcement: catalog estimate (~40 tokens) < real 1-char tokenizer (~160 tokens)
+		const overBudgetOut = join(tmp.path, 'out', 'over-budget-char.jsonl')
+		const excludedByTokBudget = await exporter.export({
+			root: denseCtxRoot,
+			release: 'v1-dense',
+			out: overBudgetOut,
+			seal,
+			budget: 80,
+			tokenizer: (text) => Array.from({ length: text.length }, (_, idx) => idx + 1),
+		})
+		expect(excludedByTokBudget.rows).toBe(0)
+		expect(excludedByTokBudget.tokens).toBe(0)
+		expect(readFileSync(overBudgetOut, 'utf8')).toBe('')
+
+		const exactTokOut = join(tmp.path, 'out', 'exact-char-budget.jsonl')
+		const exactTokBudget = await exporter.export({
+			root: denseCtxRoot,
+			release: 'v1-dense',
+			out: exactTokOut,
+			seal,
+			budget: denseText.length,
+			tokenizer: (text) => Array.from({ length: text.length }, (_, idx) => idx + 1),
+		})
+		expect(exactTokBudget.rows).toBe(1)
+		expect(exactTokBudget.tokens).toBe(denseText.length)
 	}, 30_000)
 })

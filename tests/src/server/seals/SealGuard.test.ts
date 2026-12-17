@@ -55,7 +55,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		})
 		expect(snapshot.files).toBe(2)
 		expect(snapshot.records).toBe(5)
-		expect(snapshot.entities).toBe(6)
+		expect(snapshot.entities).toBe(7)
 		expect(guard.digest).toBe(snapshot.digest)
 		expect(() => Reflect.construct(SealGuard, [{ windows: [] }])).toThrow(FoundryError)
 
@@ -428,5 +428,76 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(
 			guard.scan('Unrelated benign ticker NVDAX and MoodysCorp financials remain clean.').clean,
 		).toBe(true)
+	})
+
+	it('catches hyphenated/dash-joined multi-word entities, Unicode obfuscation, ampersands, partly protected suites, and empty guards', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-r8-' })
+		disposers.push(() => tmp.destroy())
+
+		const partlyProtectedJson = join(tmp.path, 'partly-protected.json')
+		writeFileSync(
+			partlyProtectedJson,
+			JSON.stringify([
+				{ text: 'Ten normalized words total exceeding the minimum eight-word shingle window.' },
+				{ short: 'alpha beta' },
+			]),
+			'utf8',
+		)
+		const partialGuard = new SealGuard({
+			database: join(tmp.path, 'partial-seal.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+			windows: [8],
+		})
+		disposers.push(() => partialGuard.close())
+		expect(() => partialGuard.build({ sealed: [partlyProtectedJson], ledgers: [] })).toThrow(
+			/zero extractable shingles or phrases/i,
+		)
+
+		const validSealed = join(tmp.path, 'valid-sealed.txt')
+		writeFileSync(
+			validSealed,
+			'Consolidated covenant compliance disclosure exceeding eight words for seal validation.',
+			'utf8',
+		)
+		const guard = new SealGuard({
+			database: join(tmp.path, 'seal-r8.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+			windows: [8],
+		})
+		disposers.push(() => guard.close())
+		guard.build({
+			sealed: [validSealed],
+			ledgers: [],
+			tickers: ['AAPL', 'AT&T', "Moody's", 'BRK.A', 'Coca-Cola', 'Berkshire Hathaway', 'S&P 500'],
+		})
+
+		for (const leakSample of [
+			'Berkshire Hathaway-owned railroad subsidiary',
+			'Berkshire Hathaway\u2014whose float grew',
+			'Berkshire-Hathaway shareholder letter',
+			'non-Berkshire Hathaway reinsurance unit',
+			'Coca-Cola-branded beverage bottle',
+			'Coca Cola bottlers reported steady margin',
+			'non-Coca-Cola soft drink revenue',
+			'AT&T-branded wireless promotion',
+			"Moody's-rated municipal tranche",
+			'AAPL&MSFT technology weighting comparison',
+			'BRK.A-linked derivative contract',
+			'BRK A class shares outperformed',
+			'S&P 500-linked index fund note',
+			'Quarterly \uFB01nance from \uFF21\uFF21\uFF30\uFF2C desk',
+			'\uFF22\uFF45\uFF52\uFF4B\uFF53\uFF48\uFF49\uFF52\uFF45 \uFF28\uFF41\uFF54\uFF48\uFF41\uFF57\uFF41\uFF59 report',
+			'Be\u00ADrkshire Hathaway insurance subsidiary',
+			'Co\u200Bca-Cola bottler filing',
+			'AA\u200BPL revenue note',
+		]) {
+			expect(guard.scan(leakSample).clean, `expected leak hit for "${leakSample}"`).toBe(false)
+		}
+
+		expect(
+			guard.scan('Consider mathematical relation at t = 0 and moodysCorp metrics.').clean,
+		).toBe(true)
+		expect(() => guard.guard('')).toThrow(/non-empty target path/i)
+		expect(() => guard.guard('   ')).toThrow(/non-empty target path/i)
 	})
 })

@@ -35,17 +35,7 @@ import { parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { checkRowProvenance } from '@orkestrel/train'
 import { randomUUID } from 'node:crypto'
-import {
-	closeSync,
-	cpSync,
-	existsSync,
-	mkdirSync,
-	openSync,
-	readdirSync,
-	renameSync,
-	rmSync,
-	unlinkSync,
-} from 'node:fs'
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, rmSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -70,11 +60,13 @@ import {
 	createStreamingDedupIndex,
 } from '../factories.js'
 import {
+	acquireLakeWriteLock,
 	assembleChunkRecords,
 	attachSpoolEntryLocation,
 	buildFoundryIntake,
 	buildLakeFeedRow,
 	buildQuarantineRecord,
+	commitLakeZoneSwap,
 	computeFileDigestSync,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
@@ -85,6 +77,7 @@ import {
 	matchesZoneReleaseShardName,
 	readSQLiteNumber,
 	readSQLiteString,
+	recoverLakeZoneSwapJournal,
 	requireCatalogField,
 	resolveZonePaths,
 	writeJsonLineSync,
@@ -179,478 +172,398 @@ export class LakePipeline implements LakePipelineInterface {
 			)
 		}
 		const releaseVersion = input.version ?? 1
-
 		const paths = resolveZonePaths(input.root, input.release)
-		if (
-			existsSync(paths.sovereign.directory) ||
-			(existsSync(paths.adapter.shards) &&
-				readdirSync(paths.adapter.shards).some((n) =>
-					matchesZoneReleaseShardName(n, 'adapter', input.release),
-				)) ||
-			(existsSync(paths.stress.shards) &&
-				readdirSync(paths.stress.shards).some((n) =>
-					matchesZoneReleaseShardName(n, 'stress', input.release),
-				))
-		) {
-			throw new FoundryError(
-				`Release "${input.release}" already exists under "${input.root}"; immutable releases cannot be overwritten.`,
-				{ code: 'PUBLISH', context: { release: input.release } },
-			)
-		}
-
-		const beforeLedgers = input.seal.ledgers(input.ledgers)
-		const sealDigest = input.seal.digest
-		const intake = buildFoundryIntake()
-		const nowIso = new Date().toISOString()
-
-		const runNonce = `${String(Date.now())}-${randomUUID().slice(0, 8)}`
-		const tmpDir = resolve(paths.stress.directory, `.tmp-ingest-${input.release}-${runNonce}`)
-		const sovereignStageDir = resolve(
-			dirname(paths.sovereign.directory),
-			`.tmp-${input.release}-${runNonce}`,
-		)
-		const sovereignStageShardsDir = resolve(sovereignStageDir, 'shards')
-		const adapterStageShardsDir = resolve(tmpDir, 'adapter-shards')
-		const stressStageShardsDir = resolve(tmpDir, 'stress-shards')
-		const sovereignStageCatalogPath = resolve(sovereignStageDir, 'catalog', 'sovereign-lake.sqlite')
-
-		const sovSpoolPath = resolve(tmpDir, 'sovereign.ndjson')
-		const adpSpoolPath = resolve(tmpDir, 'adapter.ndjson')
-		const strSpoolPath = resolve(tmpDir, 'stress.ndjson')
-		const sovLocPath = resolve(tmpDir, 'sovereign-loc.ndjson')
-		const adpLocPath = resolve(tmpDir, 'adapter-loc.ndjson')
-		const strLocPath = resolve(tmpDir, 'stress-loc.ndjson')
-
-		const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>()
-		const shardPromises: Array<Promise<unknown>> = []
-		const closers: Array<() => void> = []
-		const locatorGuardCache = new Map<string, boolean>()
-
+		const releaseLock = acquireLakeWriteLock(input.root, `ingest:${input.release}`)
 		try {
-			mkdirSync(tmpDir, { recursive: true })
-			mkdirSync(sovereignStageShardsDir, { recursive: true })
-			mkdirSync(adapterStageShardsDir, { recursive: true })
-			mkdirSync(stressStageShardsDir, { recursive: true })
-
-			const sovChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
-			const adpChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
-			const strChannel = createAsyncRowChannel<LakeShardRow>({ limit: DEFAULT_CHANNEL_HIGH_WATER })
-			activeChannels.add(sovChannel)
-			activeChannels.add(adpChannel)
-			activeChannels.add(strChannel)
-
-			const openFds = new Set<number>()
-			const sovSpoolFd = openSync(sovSpoolPath, 'w')
-			openFds.add(sovSpoolFd)
-			closers.push(() => {
-				if (openFds.delete(sovSpoolFd)) closeSync(sovSpoolFd)
-			})
-			const adpSpoolFd = openSync(adpSpoolPath, 'w')
-			openFds.add(adpSpoolFd)
-			closers.push(() => {
-				if (openFds.delete(adpSpoolFd)) closeSync(adpSpoolFd)
-			})
-			const strSpoolFd = openSync(strSpoolPath, 'w')
-			openFds.add(strSpoolFd)
-			closers.push(() => {
-				if (openFds.delete(strSpoolFd)) closeSync(strSpoolFd)
-			})
-			const sovLocFd = openSync(sovLocPath, 'w')
-			openFds.add(sovLocFd)
-			closers.push(() => {
-				if (openFds.delete(sovLocFd)) closeSync(sovLocFd)
-			})
-			const adpLocFd = openSync(adpLocPath, 'w')
-			openFds.add(adpLocFd)
-			closers.push(() => {
-				if (openFds.delete(adpLocFd)) closeSync(adpLocFd)
-			})
-			const strLocFd = openSync(strLocPath, 'w')
-			openFds.add(strLocFd)
-			closers.push(() => {
-				if (openFds.delete(strLocFd)) closeSync(strLocFd)
-			})
-
-			const writeOptsBase = {
-				release: input.release,
-				...(input.compress === undefined ? {} : { compress: input.compress }),
-			}
-			const sovShardPromise = this.#shards
-				.write(sovereignStageShardsDir, sovChannel.iterate(), {
-					...writeOptsBase,
-					zone: 'sovereign',
-					prefix: `sovereign-${input.release}`,
-					locate: (loc) => writeJsonLineSync(sovLocFd, loc),
-				})
-				.catch((error: unknown) => {
-					sovChannel.fail(error)
-					throw error
-				})
-			const adpShardPromise = this.#shards
-				.write(adapterStageShardsDir, adpChannel.iterate(), {
-					...writeOptsBase,
-					zone: 'adapter',
-					prefix: `adapter-${input.release}`,
-					locate: (loc) => writeJsonLineSync(adpLocFd, loc),
-				})
-				.catch((error: unknown) => {
-					adpChannel.fail(error)
-					throw error
-				})
-			const strShardPromise = this.#shards
-				.write(stressStageShardsDir, strChannel.iterate(), {
-					...writeOptsBase,
-					zone: 'stress',
-					prefix: `stress-${input.release}`,
-					locate: (loc) => writeJsonLineSync(strLocFd, loc),
-				})
-				.catch((error: unknown) => {
-					strChannel.fail(error)
-					throw error
-				})
-			sovShardPromise.then(undefined, () => undefined)
-			adpShardPromise.then(undefined, () => undefined)
-			strShardPromise.then(undefined, () => undefined)
-			shardPromises.push(sovShardPromise, adpShardPromise, strShardPromise)
-
-			const sovDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-sovereign.sqlite'))
-			closers.push(() => sovDedup.close())
-			const adpDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-adapter.sqlite'))
-			closers.push(() => adpDedup.close())
-			const strDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-stress.sqlite'))
-			closers.push(() => strDedup.close())
-			const sovSourceAcc = createSourceAccumulator(resolve(tmpDir, 'sov-sources.sqlite'))
-			closers.push(() => sovSourceAcc.close())
-			const adpSourceAcc = createSourceAccumulator(resolve(tmpDir, 'adp-sources.sqlite'))
-			closers.push(() => adpSourceAcc.close())
-			const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
-			closers.push(() => strSourceAcc.close())
-			const metricsDb = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
-			closers.push(() => metricsDb.close())
-			const existingAdpCatalog = existsSync(paths.adapter.catalog)
-				? new CatalogStore({ zone: 'adapter', path: paths.adapter.catalog, readonly: true })
-				: undefined
-			if (existingAdpCatalog !== undefined) {
-				closers.push(() => existingAdpCatalog.close())
-			}
-			const existingStrCatalog = existsSync(paths.stress.catalog)
-				? new CatalogStore({ zone: 'stress', path: paths.stress.catalog, readonly: true })
-				: undefined
-			if (existingStrCatalog !== undefined) {
-				closers.push(() => existingStrCatalog.close())
-			}
-			existingAdpCatalog?.open()
-			existingStrCatalog?.open()
-			for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
-				if (!isString(raw.key) || raw.key.trim().length === 0) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(raw, 'key', 'invalid_record_key', nowIso, undefined, raw.format),
-						true,
-					)
-					continue
-				}
-				if (!isString(raw.source.name) || raw.source.name.trim().length === 0) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'source',
-							'invalid_source_name',
-							nowIso,
-							undefined,
-							raw.format,
-						),
-						true,
-					)
-					continue
-				}
-				if (raw.domain !== undefined && (!isString(raw.domain) || raw.domain.trim().length === 0)) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'taxonomy',
-							'invalid_empty_domain',
-							nowIso,
-							undefined,
-							raw.format,
-						),
-						true,
-					)
-					continue
-				}
-				if (
-					raw.language !== undefined &&
-					(!isString(raw.language) || raw.language.trim().length === 0)
-				) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'taxonomy',
-							'invalid_empty_language',
-							nowIso,
-							undefined,
-							raw.format,
-						),
-						true,
-					)
-					continue
-				}
-				if (!isLakeLicenceProof(raw.licence.proof)) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'licence',
-							'licence_missing_proof',
-							nowIso,
-							raw.licence.identifier,
-							raw.format,
-						),
-						true,
-					)
-					continue
-				}
-
-				const licenceClass = classifyFoundryLicence({
-					identifier: raw.licence.identifier,
-					evidence: raw.licence.evidence,
-					...(raw.licence.attribution === undefined
-						? {}
-						: { attribution: raw.licence.attribution }),
-					verified: raw.licence.verified === true,
-				})
-				if (licenceClass.zone === 'quarantine') {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'licence',
-							licenceClass.reason ?? 'licence_quarantined',
-							nowIso,
-							raw.licence.identifier,
-							raw.format,
-						),
-						true,
-					)
-					continue
-				}
-
-				const matchedMetaSeal = this.#findMetadataSealMatch(input.seal, raw)
-				if (matchedMetaSeal !== undefined) {
-					this.#bumpMetric(metricsDb, 'seal', 1)
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'seal',
-							matchedMetaSeal.match ?? 'seal_match',
-							nowIso,
-							matchedMetaSeal.detail,
-							raw.format,
-						),
-						false,
-					)
-					continue
-				}
-
-				if (licenceClass.zone === 'sovereign') {
-					const isFileUrl = /^file:/iu.test(raw.source.locator)
-					const isUrlLocator =
-						!isFileUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
-					const guardTargetOutcome = isFileUrl
-						? attempt(() => fileURLToPath(raw.source.locator))
-						: ({ success: true, value: raw.source.locator } as const)
-					if (!guardTargetOutcome.success) {
-						this.#stageQuarantine(
-							metricsDb,
-							buildQuarantineRecord(
-								raw,
-								'locator',
-								'invalid_file_locator',
-								nowIso,
-								raw.source.locator,
-								raw.format,
-							),
-							true,
-						)
-						continue
-					}
-					if (
-						!isUrlLocator &&
-						!this.#passesLocatorGuard(
-							input.seal,
-							raw.source.locator,
-							guardTargetOutcome.value,
-							locatorGuardCache,
-						)
-					) {
-						this.#bumpMetric(metricsDb, 'seal', 1)
-						this.#stageQuarantine(
-							metricsDb,
-							buildQuarantineRecord(
-								raw,
-								'seal',
-								'forbidden_locator_path',
-								nowIso,
-								raw.source.locator,
-								raw.format,
-							),
-							false,
-						)
-						continue
-					}
-				}
-
-				const extracted = await extractRawInputContent(raw, intake)
-				if (!extracted.ok) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							extracted.stage,
-							extracted.reason,
-							nowIso,
-							extracted.detail,
-							extracted.format,
-						),
-						true,
-					)
-					continue
-				}
-
-				const initialNormalized = normalizeCanonicalText(extracted.text)
-				if (initialNormalized.length === 0) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'normalize',
-							'extract_empty',
-							nowIso,
-							undefined,
-							extracted.format,
-						),
-						true,
-					)
-					continue
-				}
-
-				const preScrubSeal = input.seal.scan(initialNormalized)
-				if (!preScrubSeal.clean) {
-					this.#bumpMetric(metricsDb, 'seal', 1)
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'seal',
-							preScrubSeal.match ?? 'seal_match',
-							nowIso,
-							preScrubSeal.detail,
-							extracted.format,
-						),
-						false,
-					)
-					continue
-				}
-
-				const normalizedEvidence = normalizeUSGovEvidence(
-					raw.licence.identifier.trim(),
-					raw.licence.evidence,
+			recoverLakeZoneSwapJournal(input.root)
+			if (
+				existsSync(paths.sovereign.directory) ||
+				(existsSync(paths.adapter.shards) &&
+					readdirSync(paths.adapter.shards).some((n) =>
+						matchesZoneReleaseShardName(n, 'adapter', input.release),
+					)) ||
+				(existsSync(paths.stress.shards) &&
+					readdirSync(paths.stress.shards).some((n) =>
+						matchesZoneReleaseShardName(n, 'stress', input.release),
+					))
+			) {
+				throw new FoundryError(
+					`Release "${input.release}" already exists under "${input.root}"; immutable releases cannot be overwritten.`,
+					{ code: 'PUBLISH', context: { release: input.release } },
 				)
-				const normalizedRaw =
-					normalizedEvidence === raw.licence.evidence
-						? raw
-						: Object.freeze({
-								...raw,
-								licence: Object.freeze({ ...raw.licence, evidence: normalizedEvidence }),
-							})
+			}
 
-				if (raw.source.date !== undefined && !isFoundryDateString(raw.source.date)) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'source',
-							'invalid_source_date',
-							nowIso,
-							raw.source.date,
-							extracted.format,
-						),
-						true,
-					)
-					continue
+			const beforeLedgers = input.seal.ledgers(input.ledgers)
+			const sealDigest = input.seal.digest
+			const intake = buildFoundryIntake()
+			const nowIso = new Date().toISOString()
+
+			const runNonce = `${String(Date.now())}-${randomUUID().slice(0, 8)}`
+			const tmpDir = resolve(resolve(input.root), `.tmp-ingest-${input.release}-${runNonce}`)
+			const sovereignStageDir = resolve(
+				dirname(paths.sovereign.directory),
+				`.tmp-${input.release}-${runNonce}`,
+			)
+			const sovereignStageShardsDir = resolve(sovereignStageDir, 'shards')
+			const adapterStageShardsDir = resolve(tmpDir, 'adapter-shards')
+			const stressStageShardsDir = resolve(tmpDir, 'stress-shards')
+			const sovereignStageCatalogPath = resolve(
+				sovereignStageDir,
+				'catalog',
+				'sovereign-lake.sqlite',
+			)
+
+			const sovSpoolPath = resolve(tmpDir, 'sovereign.ndjson')
+			const adpSpoolPath = resolve(tmpDir, 'adapter.ndjson')
+			const strSpoolPath = resolve(tmpDir, 'stress.ndjson')
+			const sovLocPath = resolve(tmpDir, 'sovereign-loc.ndjson')
+			const adpLocPath = resolve(tmpDir, 'adapter-loc.ndjson')
+			const strLocPath = resolve(tmpDir, 'stress-loc.ndjson')
+
+			const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>()
+			const shardPromises: Array<Promise<unknown>> = []
+			const closers: Array<() => void> = []
+			const locatorGuardCache = new Map<string, boolean>()
+
+			try {
+				mkdirSync(tmpDir, { recursive: true })
+				mkdirSync(sovereignStageShardsDir, { recursive: true })
+				mkdirSync(adapterStageShardsDir, { recursive: true })
+				mkdirSync(stressStageShardsDir, { recursive: true })
+
+				const sovChannel = createAsyncRowChannel<LakeShardRow>({
+					limit: DEFAULT_CHANNEL_HIGH_WATER,
+				})
+				const adpChannel = createAsyncRowChannel<LakeShardRow>({
+					limit: DEFAULT_CHANNEL_HIGH_WATER,
+				})
+				const strChannel = createAsyncRowChannel<LakeShardRow>({
+					limit: DEFAULT_CHANNEL_HIGH_WATER,
+				})
+				activeChannels.add(sovChannel)
+				activeChannels.add(adpChannel)
+				activeChannels.add(strChannel)
+
+				const openFds = new Set<number>()
+				const sovSpoolFd = openSync(sovSpoolPath, 'w')
+				openFds.add(sovSpoolFd)
+				closers.push(() => {
+					if (openFds.delete(sovSpoolFd)) closeSync(sovSpoolFd)
+				})
+				const adpSpoolFd = openSync(adpSpoolPath, 'w')
+				openFds.add(adpSpoolFd)
+				closers.push(() => {
+					if (openFds.delete(adpSpoolFd)) closeSync(adpSpoolFd)
+				})
+				const strSpoolFd = openSync(strSpoolPath, 'w')
+				openFds.add(strSpoolFd)
+				closers.push(() => {
+					if (openFds.delete(strSpoolFd)) closeSync(strSpoolFd)
+				})
+				const sovLocFd = openSync(sovLocPath, 'w')
+				openFds.add(sovLocFd)
+				closers.push(() => {
+					if (openFds.delete(sovLocFd)) closeSync(sovLocFd)
+				})
+				const adpLocFd = openSync(adpLocPath, 'w')
+				openFds.add(adpLocFd)
+				closers.push(() => {
+					if (openFds.delete(adpLocFd)) closeSync(adpLocFd)
+				})
+				const strLocFd = openSync(strLocPath, 'w')
+				openFds.add(strLocFd)
+				closers.push(() => {
+					if (openFds.delete(strLocFd)) closeSync(strLocFd)
+				})
+
+				const writeOptsBase = {
+					release: input.release,
+					...(input.compress === undefined ? {} : { compress: input.compress }),
 				}
+				const sovShardPromise = this.#shards
+					.write(sovereignStageShardsDir, sovChannel.iterate(), {
+						...writeOptsBase,
+						zone: 'sovereign',
+						prefix: `sovereign-${input.release}`,
+						locate: (loc) => writeJsonLineSync(sovLocFd, loc),
+					})
+					.catch((error: unknown) => {
+						sovChannel.fail(error)
+						throw error
+					})
+				const adpShardPromise = this.#shards
+					.write(adapterStageShardsDir, adpChannel.iterate(), {
+						...writeOptsBase,
+						zone: 'adapter',
+						prefix: `adapter-${input.release}`,
+						locate: (loc) => writeJsonLineSync(adpLocFd, loc),
+					})
+					.catch((error: unknown) => {
+						adpChannel.fail(error)
+						throw error
+					})
+				const strShardPromise = this.#shards
+					.write(stressStageShardsDir, strChannel.iterate(), {
+						...writeOptsBase,
+						zone: 'stress',
+						prefix: `stress-${input.release}`,
+						locate: (loc) => writeJsonLineSync(strLocFd, loc),
+					})
+					.catch((error: unknown) => {
+						strChannel.fail(error)
+						throw error
+					})
+				sovShardPromise.then(undefined, () => undefined)
+				adpShardPromise.then(undefined, () => undefined)
+				strShardPromise.then(undefined, () => undefined)
+				shardPromises.push(sovShardPromise, adpShardPromise, strShardPromise)
 
-				const sourceDigest = await computeCanonicalDigest({
-					locator: normalizedRaw.source.locator,
-					key: normalizedRaw.key,
-					text: extracted.text,
-				})
-				const sourceId = await computeCanonicalDigest({
-					name: normalizedRaw.source.name,
-					locator: normalizedRaw.source.locator,
-					licence: normalizedRaw.licence.identifier.trim(),
-					evidence: normalizedEvidence,
-					attribution: normalizedRaw.licence.attribution ?? '',
-				})
-				const sourceTemplate: LakeSource = Object.freeze({
-					id: sourceId,
-					name: normalizedRaw.source.name,
-					locator: normalizedRaw.source.locator,
-					digest: sourceDigest,
-					date: normalizedRaw.source.date ?? nowIso.slice(0, 10),
-					publisher: normalizedRaw.source.publisher ?? normalizedRaw.source.name,
-					licence: normalizedRaw.licence.identifier.trim(),
-					evidence: normalizedEvidence,
-					...(normalizedRaw.licence.attribution === undefined
-						? {}
-						: { attribution: normalizedRaw.licence.attribution }),
-					...(normalizedRaw.licence.compilation === undefined
-						? {}
-						: { compilation: normalizedRaw.licence.compilation }),
-					verified: normalizedRaw.licence.verified === true,
-				})
-
-				const isTabular = extracted.format === 'csv' || extracted.format === 'tsv'
-				const piiResult = scrubFoundryPII(initialNormalized, {
-					...(isTabular ? { modality: 'tabular' } : {}),
-				})
-				if (piiResult.replacements > 0) {
-					this.#bumpMetric(metricsDb, 'pii', piiResult.replacements)
+				const sovDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-sovereign.sqlite'))
+				closers.push(() => sovDedup.close())
+				const adpDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-adapter.sqlite'))
+				closers.push(() => adpDedup.close())
+				const strDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-stress.sqlite'))
+				closers.push(() => strDedup.close())
+				const sovSourceAcc = createSourceAccumulator(resolve(tmpDir, 'sov-sources.sqlite'))
+				closers.push(() => sovSourceAcc.close())
+				const adpSourceAcc = createSourceAccumulator(resolve(tmpDir, 'adp-sources.sqlite'))
+				closers.push(() => adpSourceAcc.close())
+				const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
+				closers.push(() => strSourceAcc.close())
+				const metricsDb = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
+				closers.push(() => metricsDb.close())
+				const existingAdpCatalog = existsSync(paths.adapter.catalog)
+					? new CatalogStore({ zone: 'adapter', path: paths.adapter.catalog, readonly: true })
+					: undefined
+				if (existingAdpCatalog !== undefined) {
+					closers.push(() => existingAdpCatalog.close())
 				}
-
-				const chunks = await chunkFoundryText(piiResult.text)
-				if (chunks.length === 0) {
-					this.#stageQuarantine(
-						metricsDb,
-						buildQuarantineRecord(
-							raw,
-							'chunk',
-							'extract_empty',
-							nowIso,
-							undefined,
-							extracted.format,
-						),
-						true,
-					)
-					continue
+				const existingStrCatalog = existsSync(paths.stress.catalog)
+					? new CatalogStore({ zone: 'stress', path: paths.stress.catalog, readonly: true })
+					: undefined
+				if (existingStrCatalog !== undefined) {
+					closers.push(() => existingStrCatalog.close())
 				}
+				existingAdpCatalog?.open()
+				existingStrCatalog?.open()
+				for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
+					if (!isString(raw.key) || raw.key.trim().length === 0) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'key',
+								'invalid_record_key',
+								nowIso,
+								undefined,
+								raw.format,
+							),
+							true,
+						)
+						continue
+					}
+					if (!isString(raw.source.name) || raw.source.name.trim().length === 0) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'source',
+								'invalid_source_name',
+								nowIso,
+								undefined,
+								raw.format,
+							),
+							true,
+						)
+						continue
+					}
+					if (
+						raw.domain !== undefined &&
+						(!isString(raw.domain) || raw.domain.trim().length === 0)
+					) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'taxonomy',
+								'invalid_empty_domain',
+								nowIso,
+								undefined,
+								raw.format,
+							),
+							true,
+						)
+						continue
+					}
+					if (
+						raw.language !== undefined &&
+						(!isString(raw.language) || raw.language.trim().length === 0)
+					) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'taxonomy',
+								'invalid_empty_language',
+								nowIso,
+								undefined,
+								raw.format,
+							),
+							true,
+						)
+						continue
+					}
+					if (!isLakeLicenceProof(raw.licence.proof)) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'licence',
+								'licence_missing_proof',
+								nowIso,
+								raw.licence.identifier,
+								raw.format,
+							),
+							true,
+						)
+						continue
+					}
 
-				for (const chunk of chunks) {
-					const sealScan = input.seal.scan(chunk.text)
-					if (!sealScan.clean) {
+					const licenceClass = classifyFoundryLicence({
+						identifier: raw.licence.identifier,
+						evidence: raw.licence.evidence,
+						...(raw.licence.attribution === undefined
+							? {}
+							: { attribution: raw.licence.attribution }),
+						verified: raw.licence.verified === true,
+					})
+					if (licenceClass.zone === 'quarantine') {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'licence',
+								licenceClass.reason ?? 'licence_quarantined',
+								nowIso,
+								raw.licence.identifier,
+								raw.format,
+							),
+							true,
+						)
+						continue
+					}
+
+					const matchedMetaSeal = this.#findMetadataSealMatch(input.seal, raw)
+					if (matchedMetaSeal !== undefined) {
 						this.#bumpMetric(metricsDb, 'seal', 1)
 						this.#stageQuarantine(
 							metricsDb,
 							buildQuarantineRecord(
 								raw,
 								'seal',
-								sealScan.match ?? 'seal_match',
+								matchedMetaSeal.match ?? 'seal_match',
 								nowIso,
-								sealScan.detail,
+								matchedMetaSeal.detail,
+								raw.format,
+							),
+							false,
+						)
+						continue
+					}
+
+					if (licenceClass.zone === 'sovereign') {
+						const isFileUrl = /^file:/iu.test(raw.source.locator)
+						const isUrlLocator =
+							!isFileUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
+						const guardTargetOutcome = isFileUrl
+							? attempt(() => fileURLToPath(raw.source.locator))
+							: ({ success: true, value: raw.source.locator } as const)
+						if (!guardTargetOutcome.success) {
+							this.#stageQuarantine(
+								metricsDb,
+								buildQuarantineRecord(
+									raw,
+									'locator',
+									'invalid_file_locator',
+									nowIso,
+									raw.source.locator,
+									raw.format,
+								),
+								true,
+							)
+							continue
+						}
+						if (
+							!isUrlLocator &&
+							!this.#passesLocatorGuard(
+								input.seal,
+								raw.source.locator,
+								guardTargetOutcome.value,
+								locatorGuardCache,
+							)
+						) {
+							this.#bumpMetric(metricsDb, 'seal', 1)
+							this.#stageQuarantine(
+								metricsDb,
+								buildQuarantineRecord(
+									raw,
+									'seal',
+									'forbidden_locator_path',
+									nowIso,
+									raw.source.locator,
+									raw.format,
+								),
+								false,
+							)
+							continue
+						}
+					}
+
+					const extracted = await extractRawInputContent(raw, intake)
+					if (!extracted.ok) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								extracted.stage,
+								extracted.reason,
+								nowIso,
+								extracted.detail,
+								extracted.format,
+							),
+							true,
+						)
+						continue
+					}
+
+					const initialNormalized = normalizeCanonicalText(extracted.text)
+					if (initialNormalized.length === 0) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'normalize',
+								'extract_empty',
+								nowIso,
+								undefined,
+								extracted.format,
+							),
+							true,
+						)
+						continue
+					}
+
+					const preScrubSeal = input.seal.scan(initialNormalized)
+					if (!preScrubSeal.clean) {
+						this.#bumpMetric(metricsDb, 'seal', 1)
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'seal',
+								preScrubSeal.match ?? 'seal_match',
+								nowIso,
+								preScrubSeal.detail,
 								extracted.format,
 							),
 							false,
@@ -658,356 +571,459 @@ export class LakePipeline implements LakePipelineInterface {
 						continue
 					}
 
-					const hygiene = evaluateChunkHygiene(chunk.text, extracted.format)
-					if (licenceClass.zone === 'sovereign' && hygiene.status === 'quarantined') {
-						this.#stageQuarantine(
-							metricsDb,
-							buildQuarantineRecord(
-								raw,
-								'hygiene',
-								'hygiene_quarantined',
-								nowIso,
-								`findings=${String(hygiene.total)}`,
-								extracted.format,
-							),
-							true,
-						)
-						continue
-					}
-
-					const targetZone =
-						licenceClass.zone === 'sovereign' && hygiene.status !== 'clean'
-							? 'stress'
-							: licenceClass.zone
-					const targetEligible = targetZone === 'sovereign'
-
-					const exactTokens =
-						input.tokenizer !== undefined
-							? Math.max(1, input.tokenizer.instance.encode(chunk.text).length)
-							: undefined
-					const tokenCount = exactTokens ?? Math.max(1, Math.ceil(chunk.text.length / 4))
-					const tokenMode = exactTokens !== undefined ? 'exact' : 'estimated'
-
-					const [chunkLayout] = parseLayoutProvenance(
-						extracted.format === 'code' ? chunk.text.slice(0, 8192) : chunk.text,
+					const normalizedEvidence = normalizeUSGovEvidence(
+						raw.licence.identifier.trim(),
+						raw.licence.evidence,
 					)
-					const signals = evaluateChunkSignals(raw, extracted.format, chunk.text, chunkLayout)
-					const assembled = await assembleChunkRecords({
-						raw: normalizedRaw,
-						sourceRecord: sourceTemplate,
-						format: extracted.format,
-						zone: targetZone,
-						eligible: targetEligible,
-						sealedDigest: sealDigest,
-						cleanedText: chunk.text,
-						chunkIndex: chunk.index,
-						chunkCount: chunk.count,
-						chunkDigest: chunk.digest,
-						parentDigest: sourceDigest,
-						piiReplacements: piiResult.replacements,
-						hygiene,
-						signals,
-						tokenCount,
-						tokenMode,
-						...(input.tokenizer === undefined ? {} : { tokenizerDigest: input.tokenizer.digest }),
-						nowIso,
-					})
-
-					const provenanceCheck = attempt(() => {
-						checkRowProvenance(buildLakeFeedRow(assembled.shardRow).provenance)
-					})
-					if (!provenanceCheck.success) {
-						this.#stageQuarantine(
-							metricsDb,
-							buildQuarantineRecord(
-								raw,
-								'provenance',
-								'provenance_refused',
-								nowIso,
-								provenanceCheck.error instanceof Error
-									? provenanceCheck.error.message
-									: String(provenanceCheck.error),
-								extracted.format,
-							),
-							true,
-						)
-						continue
-					}
-
-					if (
-						(targetZone === 'adapter' &&
-							existingAdpCatalog?.has(assembled.document.id, assembled.document.digests.content) ===
-								true) ||
-						(targetZone === 'stress' &&
-							existingStrCatalog?.has(assembled.document.id, assembled.document.digests.content) ===
-								true)
-					) {
-						this.#bumpMetric(metricsDb, 'duplicate', 1)
-						continue
-					}
-
-					const zoneDedup =
-						targetZone === 'sovereign' ? sovDedup : targetZone === 'adapter' ? adpDedup : strDedup
-					if (!zoneDedup.claim(assembled.document.id)) {
-						this.#bumpMetric(metricsDb, 'duplicate', 1)
-						continue
-					}
-					const dedupDecision = zoneDedup.classify(chunk.digest, chunk.text)
-					if (dedupDecision.duplicate) {
-						this.#bumpMetric(metricsDb, 'duplicate', 1)
-						continue
-					}
-
-					const tokenEntry: LakeTokenCount | undefined =
-						input.tokenizer === undefined
+					const keyPii = scrubFoundryPII(raw.key, { modality: 'tabular' })
+					const locatorPii = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
+					const evidencePii = scrubFoundryPII(normalizedEvidence, { modality: 'tabular' })
+					const attributionPii =
+						raw.licence.attribution === undefined
 							? undefined
-							: Object.freeze({
-									record: assembled.document.id,
-									tokenizer: input.tokenizer.digest,
-									tokens: tokenCount,
-									date: nowIso,
-								})
-					const spoolPayload = {
-						document: assembled.document,
-						characters: chunk.text.length,
-						...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
+							: scrubFoundryPII(raw.licence.attribution, { modality: 'tabular' })
+					const metaPiiReplacements =
+						keyPii.replacements +
+						locatorPii.replacements +
+						evidencePii.replacements +
+						(attributionPii?.replacements ?? 0)
+					if (metaPiiReplacements > 0) {
+						this.#bumpMetric(metricsDb, 'pii', metaPiiReplacements)
+					}
+					const scrubbedRaw: LakeRawInput = Object.freeze({
+						...raw,
+						key: keyPii.text,
+						source: Object.freeze({
+							...raw.source,
+							locator: locatorPii.text,
+						}),
+						licence: Object.freeze({
+							...raw.licence,
+							evidence: evidencePii.text,
+							...(attributionPii === undefined ? {} : { attribution: attributionPii.text }),
+						}),
+					})
+
+					if (raw.source.date !== undefined && !isFoundryDateString(raw.source.date)) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								scrubbedRaw,
+								'source',
+								'invalid_source_date',
+								nowIso,
+								raw.source.date,
+								extracted.format,
+							),
+							true,
+						)
+						continue
 					}
 
-					const sourceAcc =
-						targetZone === 'sovereign'
-							? sovSourceAcc
-							: targetZone === 'adapter'
-								? adpSourceAcc
-								: strSourceAcc
-					sourceAcc.record(sourceTemplate, normalizedRaw.key, chunk.digest)
+					const sourceDigest = await computeCanonicalDigest({
+						locator: scrubbedRaw.source.locator,
+						key: scrubbedRaw.key,
+						text: extracted.text,
+					})
+					const sourceId = await computeCanonicalDigest({
+						name: scrubbedRaw.source.name,
+						locator: scrubbedRaw.source.locator,
+						licence: scrubbedRaw.licence.identifier.trim(),
+						evidence: scrubbedRaw.licence.evidence,
+						attribution: scrubbedRaw.licence.attribution ?? '',
+					})
+					const sourceTemplate: LakeSource = Object.freeze({
+						id: sourceId,
+						name: scrubbedRaw.source.name,
+						locator: scrubbedRaw.source.locator,
+						digest: sourceDigest,
+						date: scrubbedRaw.source.date ?? nowIso.slice(0, 10),
+						publisher: scrubbedRaw.source.publisher ?? scrubbedRaw.source.name,
+						licence: scrubbedRaw.licence.identifier.trim(),
+						evidence: scrubbedRaw.licence.evidence,
+						...(scrubbedRaw.licence.attribution === undefined
+							? {}
+							: { attribution: scrubbedRaw.licence.attribution }),
+						...(scrubbedRaw.licence.compilation === undefined
+							? {}
+							: { compilation: scrubbedRaw.licence.compilation }),
+						verified: scrubbedRaw.licence.verified === true,
+					})
 
-					if (targetZone === 'sovereign') {
-						await sovChannel.push(assembled.shardRow)
-						writeJsonLineSync(sovSpoolFd, spoolPayload)
-						this.#bumpMetric(metricsDb, 'sovereign', 1)
-						this.#bumpMetric(metricsDb, 'sovereignTokens', tokenCount)
-					} else if (targetZone === 'adapter') {
-						await adpChannel.push(assembled.shardRow)
-						writeJsonLineSync(adpSpoolFd, spoolPayload)
-						this.#bumpMetric(metricsDb, 'adapter', 1)
-					} else {
-						await strChannel.push(assembled.shardRow)
-						writeJsonLineSync(strSpoolFd, spoolPayload)
-						this.#bumpMetric(metricsDb, 'stress', 1)
+					const isTabular = extracted.format === 'csv' || extracted.format === 'tsv'
+					const piiResult = scrubFoundryPII(initialNormalized, {
+						...(isTabular ? { modality: 'tabular' } : {}),
+					})
+					if (piiResult.replacements > 0) {
+						this.#bumpMetric(metricsDb, 'pii', piiResult.replacements)
 					}
-				}
-			}
 
-			existingAdpCatalog?.close()
-			existingStrCatalog?.close()
+					const chunks = await chunkFoundryText(piiResult.text)
+					if (chunks.length === 0) {
+						this.#stageQuarantine(
+							metricsDb,
+							buildQuarantineRecord(
+								raw,
+								'chunk',
+								'extract_empty',
+								nowIso,
+								undefined,
+								extracted.format,
+							),
+							true,
+						)
+						continue
+					}
 
-			for (const fd of [sovSpoolFd, adpSpoolFd, strSpoolFd]) {
-				if (openFds.delete(fd)) closeSync(fd)
-			}
+					for (const chunk of chunks) {
+						const sealScan = input.seal.scan(chunk.text)
+						if (!sealScan.clean) {
+							this.#bumpMetric(metricsDb, 'seal', 1)
+							this.#stageQuarantine(
+								metricsDb,
+								buildQuarantineRecord(
+									raw,
+									'seal',
+									sealScan.match ?? 'seal_match',
+									nowIso,
+									sealScan.detail,
+									extracted.format,
+								),
+								false,
+							)
+							continue
+						}
 
-			for (const channel of [sovChannel, adpChannel, strChannel]) {
-				if (activeChannels.delete(channel)) channel.close()
-			}
+						const hygiene = evaluateChunkHygiene(chunk.text, extracted.format)
+						if (licenceClass.zone === 'sovereign' && hygiene.status === 'quarantined') {
+							this.#stageQuarantine(
+								metricsDb,
+								buildQuarantineRecord(
+									raw,
+									'hygiene',
+									'hygiene_quarantined',
+									nowIso,
+									`findings=${String(hygiene.total)}`,
+									extracted.format,
+								),
+								true,
+							)
+							continue
+						}
 
-			const [sovShardsRes, adpShardsRes, strShardsRes] = await Promise.all([
-				sovShardPromise,
-				adpShardPromise,
-				strShardPromise,
-			])
+						const targetZone =
+							licenceClass.zone === 'sovereign' && hygiene.status !== 'clean'
+								? 'stress'
+								: licenceClass.zone
+						const targetEligible = targetZone === 'sovereign'
 
-			for (const fd of [sovLocFd, adpLocFd, strLocFd]) {
-				if (openFds.delete(fd)) closeSync(fd)
-			}
+						const exactTokens =
+							input.tokenizer !== undefined
+								? Math.max(1, input.tokenizer.instance.encode(chunk.text).length)
+								: undefined
+						const tokenCount = exactTokens ?? Math.max(1, Math.ceil(chunk.text.length / 4))
+						const tokenMode = exactTokens !== undefined ? 'exact' : 'estimated'
 
-			const sovCount = this.#readMetric(metricsDb, 'sovereign')
-			const sovTokens = this.#readMetric(metricsDb, 'sovereignTokens')
-			const adpCount = this.#readMetric(metricsDb, 'adapter')
-			const strCount = this.#readMetric(metricsDb, 'stress')
-			const quarantinedCount = this.#readMetric(metricsDb, 'quarantined')
-			const stagedQuarantineCount = this.#readMetric(metricsDb, 'quarantinesStaged')
-			const duplicateCount = this.#readMetric(metricsDb, 'duplicate')
-			const sealCount = this.#readMetric(metricsDb, 'seal')
-			const piiCount = this.#readMetric(metricsDb, 'pii')
-
-			const versionUpdate = {
-				seal: sealDigest,
-				versions: { pii: FOUNDRY_PII_VERSION, hygiene: FOUNDRY_HYGIENE_VERSION },
-			}
-
-			const sovereignManifest: LakeReleaseManifest | undefined =
-				sovCount > 0
-					? await this.#stageSovereignRelease(
-							sovereignStageDir,
-							sovereignStageCatalogPath,
-							sovSpoolPath,
-							sovLocPath,
-							sovSourceAcc,
-							sovShardsRes.shards,
-							releaseVersion,
-							input.release,
-							sealDigest,
-							versionUpdate,
+						const [chunkLayout] = parseLayoutProvenance(
+							extracted.format === 'code' ? chunk.text.slice(0, 8192) : chunk.text,
+						)
+						const signals = evaluateChunkSignals(raw, extracted.format, chunk.text, chunkLayout)
+						const assembled = await assembleChunkRecords({
+							raw: scrubbedRaw,
+							sourceRecord: sourceTemplate,
+							format: extracted.format,
+							zone: targetZone,
+							eligible: targetEligible,
+							sealedDigest: sealDigest,
+							cleanedText: chunk.text,
+							chunkIndex: chunk.index,
+							chunkCount: chunk.count,
+							chunkDigest: chunk.digest,
+							parentDigest: sourceDigest,
+							piiReplacements: piiResult.replacements + metaPiiReplacements,
+							hygiene,
+							signals,
+							tokenCount,
+							tokenMode,
+							...(input.tokenizer === undefined ? {} : { tokenizerDigest: input.tokenizer.digest }),
 							nowIso,
-							sovCount,
-							sovTokens,
-						)
-					: undefined
-
-			const adpStageCatalogPath = resolve(tmpDir, 'adapter.sqlite')
-			const strStageCatalogPath = resolve(tmpDir, 'parser-stress.sqlite')
-			if (adpCount > 0) {
-				this.#copySQLiteSnapshot(paths.adapter.catalog, adpStageCatalogPath)
-				const adpCatalog = new CatalogStore({ zone: 'adapter', path: adpStageCatalogPath })
-				try {
-					adpCatalog.open()
-					await this.#flushZoneCatalog(
-						adpCatalog,
-						adpSpoolPath,
-						adpLocPath,
-						adpSourceAcc,
-						adpShardsRes.shards,
-					)
-					adpCatalog.stamp(versionUpdate)
-					adpCatalog.compact()
-				} finally {
-					adpCatalog.close()
-				}
-			}
-
-			if (strCount > 0 || stagedQuarantineCount > 0) {
-				this.#copySQLiteSnapshot(paths.stress.catalog, strStageCatalogPath)
-				const stressCatalog = new CatalogStore({ zone: 'stress', path: strStageCatalogPath })
-				try {
-					stressCatalog.open()
-					if (strCount > 0) {
-						await this.#flushZoneCatalog(
-							stressCatalog,
-							strSpoolPath,
-							strLocPath,
-							strSourceAcc,
-							strShardsRes.shards,
-						)
-					}
-					if (stagedQuarantineCount > 0) {
-						this.#flushStagedQuarantines(metricsDb, stressCatalog)
-					}
-					stressCatalog.stamp(versionUpdate)
-					stressCatalog.compact()
-				} finally {
-					stressCatalog.close()
-				}
-			}
-
-			if (input.seal.digest !== sealDigest) {
-				throw new FoundryError('Seal digest changed while ingest was in flight.', {
-					code: 'SEAL',
-				})
-			}
-			input.seal.ledgers(input.ledgers, beforeLedgers)
-
-			const backupDir = resolve(tmpDir, 'swap-backups')
-			const swapRollbacks: Array<() => void> = []
-			try {
-				if (adpCount > 0) {
-					mkdirSync(paths.adapter.shards, { recursive: true })
-					for (const shard of adpShardsRes.shards) {
-						const name = basename(shard.path)
-						const destPath = resolve(paths.adapter.shards, name)
-						renameSync(resolve(adapterStageShardsDir, name), destPath)
-						swapRollbacks.push(() => {
-							if (existsSync(destPath)) unlinkSync(destPath)
 						})
+
+						const provenanceCheck = attempt(() => {
+							checkRowProvenance(buildLakeFeedRow(assembled.shardRow).provenance)
+						})
+						if (!provenanceCheck.success) {
+							this.#stageQuarantine(
+								metricsDb,
+								buildQuarantineRecord(
+									raw,
+									'provenance',
+									'provenance_refused',
+									nowIso,
+									provenanceCheck.error instanceof Error
+										? provenanceCheck.error.message
+										: String(provenanceCheck.error),
+									extracted.format,
+								),
+								true,
+							)
+							continue
+						}
+
+						if (
+							(targetZone === 'adapter' &&
+								existingAdpCatalog?.has(
+									assembled.document.id,
+									assembled.document.digests.content,
+								) === true) ||
+							(targetZone === 'stress' &&
+								existingStrCatalog?.has(
+									assembled.document.id,
+									assembled.document.digests.content,
+								) === true)
+						) {
+							this.#bumpMetric(metricsDb, 'duplicate', 1)
+							continue
+						}
+
+						const zoneDedup =
+							targetZone === 'sovereign' ? sovDedup : targetZone === 'adapter' ? adpDedup : strDedup
+						if (!zoneDedup.claim(assembled.document.id)) {
+							this.#bumpMetric(metricsDb, 'duplicate', 1)
+							continue
+						}
+						const dedupDecision = zoneDedup.classify(chunk.digest, chunk.text)
+						if (dedupDecision.duplicate) {
+							this.#bumpMetric(metricsDb, 'duplicate', 1)
+							continue
+						}
+
+						const tokenEntry: LakeTokenCount | undefined =
+							input.tokenizer === undefined
+								? undefined
+								: Object.freeze({
+										record: assembled.document.id,
+										tokenizer: input.tokenizer.digest,
+										tokens: tokenCount,
+										date: nowIso,
+									})
+						const spoolPayload = {
+							document: assembled.document,
+							characters: chunk.text.length,
+							...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
+						}
+
+						const sourceAcc =
+							targetZone === 'sovereign'
+								? sovSourceAcc
+								: targetZone === 'adapter'
+									? adpSourceAcc
+									: strSourceAcc
+						sourceAcc.record(sourceTemplate, scrubbedRaw.key, chunk.digest)
+
+						if (targetZone === 'sovereign') {
+							await sovChannel.push(assembled.shardRow)
+							writeJsonLineSync(sovSpoolFd, spoolPayload)
+							this.#bumpMetric(metricsDb, 'sovereign', 1)
+							this.#bumpMetric(metricsDb, 'sovereignTokens', tokenCount)
+						} else if (targetZone === 'adapter') {
+							await adpChannel.push(assembled.shardRow)
+							writeJsonLineSync(adpSpoolFd, spoolPayload)
+							this.#bumpMetric(metricsDb, 'adapter', 1)
+						} else {
+							await strChannel.push(assembled.shardRow)
+							writeJsonLineSync(strSpoolFd, spoolPayload)
+							this.#bumpMetric(metricsDb, 'stress', 1)
+						}
 					}
-					this.#swapZoneCatalog(
-						paths.adapter.catalog,
-						adpStageCatalogPath,
-						backupDir,
-						'adapter.sqlite',
-						swapRollbacks,
-					)
+				}
+
+				existingAdpCatalog?.close()
+				existingStrCatalog?.close()
+
+				for (const fd of [sovSpoolFd, adpSpoolFd, strSpoolFd]) {
+					if (openFds.delete(fd)) closeSync(fd)
+				}
+
+				for (const channel of [sovChannel, adpChannel, strChannel]) {
+					if (activeChannels.delete(channel)) channel.close()
+				}
+
+				const [sovShardsRes, adpShardsRes, strShardsRes] = await Promise.all([
+					sovShardPromise,
+					adpShardPromise,
+					strShardPromise,
+				])
+
+				for (const fd of [sovLocFd, adpLocFd, strLocFd]) {
+					if (openFds.delete(fd)) closeSync(fd)
+				}
+
+				const sovCount = this.#readMetric(metricsDb, 'sovereign')
+				const sovTokens = this.#readMetric(metricsDb, 'sovereignTokens')
+				const adpCount = this.#readMetric(metricsDb, 'adapter')
+				const strCount = this.#readMetric(metricsDb, 'stress')
+				const quarantinedCount = this.#readMetric(metricsDb, 'quarantined')
+				const stagedQuarantineCount = this.#readMetric(metricsDb, 'quarantinesStaged')
+				const duplicateCount = this.#readMetric(metricsDb, 'duplicate')
+				const sealCount = this.#readMetric(metricsDb, 'seal')
+				const piiCount = this.#readMetric(metricsDb, 'pii')
+
+				const versionUpdate = {
+					seal: sealDigest,
+					versions: { pii: FOUNDRY_PII_VERSION, hygiene: FOUNDRY_HYGIENE_VERSION },
+				}
+
+				const sovereignManifest: LakeReleaseManifest | undefined =
+					sovCount > 0
+						? await this.#stageSovereignRelease(
+								sovereignStageDir,
+								sovereignStageCatalogPath,
+								sovSpoolPath,
+								sovLocPath,
+								sovSourceAcc,
+								sovShardsRes.shards,
+								releaseVersion,
+								input.release,
+								sealDigest,
+								versionUpdate,
+								nowIso,
+								sovCount,
+								sovTokens,
+							)
+						: undefined
+
+				const adpStageCatalogPath = resolve(tmpDir, 'adapter.sqlite')
+				const strStageCatalogPath = resolve(tmpDir, 'parser-stress.sqlite')
+				if (adpCount > 0) {
+					this.#copySQLiteSnapshot(paths.adapter.catalog, adpStageCatalogPath)
+					const adpCatalog = new CatalogStore({ zone: 'adapter', path: adpStageCatalogPath })
+					try {
+						adpCatalog.open()
+						await this.#flushZoneCatalog(
+							adpCatalog,
+							adpSpoolPath,
+							adpLocPath,
+							adpSourceAcc,
+							adpShardsRes.shards,
+						)
+						adpCatalog.stamp(versionUpdate)
+						adpCatalog.compact()
+					} finally {
+						adpCatalog.close()
+					}
 				}
 
 				if (strCount > 0 || stagedQuarantineCount > 0) {
-					if (strCount > 0) {
-						mkdirSync(paths.stress.shards, { recursive: true })
-						for (const shard of strShardsRes.shards) {
-							const name = basename(shard.path)
-							const destPath = resolve(paths.stress.shards, name)
-							renameSync(resolve(stressStageShardsDir, name), destPath)
-							swapRollbacks.push(() => {
-								if (existsSync(destPath)) unlinkSync(destPath)
-							})
+					this.#copySQLiteSnapshot(paths.stress.catalog, strStageCatalogPath)
+					const stressCatalog = new CatalogStore({ zone: 'stress', path: strStageCatalogPath })
+					try {
+						stressCatalog.open()
+						if (strCount > 0) {
+							await this.#flushZoneCatalog(
+								stressCatalog,
+								strSpoolPath,
+								strLocPath,
+								strSourceAcc,
+								strShardsRes.shards,
+							)
 						}
+						if (stagedQuarantineCount > 0) {
+							this.#flushStagedQuarantines(metricsDb, stressCatalog)
+						}
+						stressCatalog.stamp(versionUpdate)
+						stressCatalog.compact()
+					} finally {
+						stressCatalog.close()
 					}
-					this.#swapZoneCatalog(
-						paths.stress.catalog,
-						strStageCatalogPath,
-						backupDir,
-						'parser-stress.sqlite',
-						swapRollbacks,
-					)
 				}
 
-				if (sovereignManifest !== undefined) {
-					mkdirSync(dirname(paths.sovereign.directory), { recursive: true })
-					renameSync(sovereignStageDir, paths.sovereign.directory)
-					swapRollbacks.push(() => {
-						rmSync(paths.sovereign.directory, { recursive: true, force: true })
+				if (input.seal.digest !== sealDigest) {
+					throw new FoundryError('Seal digest changed while ingest was in flight.', {
+						code: 'SEAL',
 					})
 				}
-			} catch (swapError) {
-				const rollbackFailures = this.#rollbackSwaps(swapRollbacks)
-				if (rollbackFailures.length > 0) {
-					throw new FoundryError(
-						`Zone swap rollback incomplete; backups preserved in "${tmpDir}": ${rollbackFailures.join('; ')}`,
-						{
-							code: 'CATALOG',
-							cause: swapError,
-							context: { preserveTmpDir: true, backupDir: tmpDir },
-						},
-					)
+				input.seal.ledgers(input.ledgers, beforeLedgers)
+
+				const backupDir = resolve(tmpDir, 'swap-backups')
+				commitLakeZoneSwap({
+					root: input.root,
+					staging: tmpDir,
+					backup: backupDir,
+					...(sovereignManifest === undefined
+						? {}
+						: { sovereign: { stage: sovereignStageDir, live: paths.sovereign.directory } }),
+					...(adpCount > 0
+						? {
+								adapter: {
+									catalog: { stage: adpStageCatalogPath, live: paths.adapter.catalog },
+									shards: {
+										stage: adapterStageShardsDir,
+										live: paths.adapter.shards,
+										names: adpShardsRes.shards.map((shard) => basename(shard.path)),
+									},
+								},
+							}
+						: {}),
+					...(strCount > 0 || stagedQuarantineCount > 0
+						? {
+								stress: {
+									catalog: { stage: strStageCatalogPath, live: paths.stress.catalog },
+									...(strCount > 0
+										? {
+												shards: {
+													stage: stressStageShardsDir,
+													live: paths.stress.shards,
+													names: strShardsRes.shards.map((shard) => basename(shard.path)),
+												},
+											}
+										: {}),
+								},
+							}
+						: {}),
+				})
+				for (const closeFn of [...closers].reverse()) {
+					attempt(closeFn)
 				}
-				throw swapError
-			}
-			for (const closeFn of [...closers].reverse()) {
-				attempt(closeFn)
-			}
-			rmSync(sovereignStageDir, { recursive: true, force: true })
-			rmSync(tmpDir, { recursive: true, force: true })
-			return Object.freeze({
-				release: input.release,
-				...(sovereignManifest === undefined ? {} : { sovereign: sovereignManifest }),
-				counts: Object.freeze({
-					sovereign: sovCount,
-					adapter: adpCount,
-					stress: strCount,
-					quarantined: quarantinedCount,
-					duplicate: duplicateCount,
-					seal: sealCount,
-					pii: piiCount,
-				}),
-			})
-		} catch (error) {
-			if (activeChannels.size > 0) {
-				for (const channel of activeChannels) {
-					channel.fail(error)
-				}
-				activeChannels.clear()
-				await Promise.allSettled(shardPromises)
-			}
-			for (const closeFn of [...closers].reverse()) {
-				attempt(closeFn)
-			}
-			const preserveTmp = isFoundryError(error) && error.context?.['preserveTmpDir'] === true
-			if (!preserveTmp) {
 				rmSync(sovereignStageDir, { recursive: true, force: true })
 				rmSync(tmpDir, { recursive: true, force: true })
+				return Object.freeze({
+					release: input.release,
+					...(sovereignManifest === undefined ? {} : { sovereign: sovereignManifest }),
+					counts: Object.freeze({
+						sovereign: sovCount,
+						adapter: adpCount,
+						stress: strCount,
+						quarantined: quarantinedCount,
+						duplicate: duplicateCount,
+						seal: sealCount,
+						pii: piiCount,
+					}),
+				})
+			} catch (error) {
+				if (activeChannels.size > 0) {
+					for (const channel of activeChannels) {
+						channel.fail(error)
+					}
+					activeChannels.clear()
+					await Promise.allSettled(shardPromises)
+				}
+				for (const closeFn of [...closers].reverse()) {
+					attempt(closeFn)
+				}
+				const preserveTmp = isFoundryError(error) && error.context?.['preserveTmpDir'] === true
+				if (!preserveTmp) {
+					rmSync(sovereignStageDir, { recursive: true, force: true })
+					rmSync(tmpDir, { recursive: true, force: true })
+				}
+				throw error
+			} finally {
+				for (const closeFn of [...closers].reverse()) {
+					attempt(closeFn)
+				}
 			}
-			throw error
 		} finally {
-			for (const closeFn of [...closers].reverse()) {
-				attempt(closeFn)
-			}
+			releaseLock()
 		}
 	}
 
@@ -1017,48 +1033,6 @@ export class LakePipeline implements LakePipelineInterface {
 				cpSync(`${srcPath}${suffix}`, `${destPath}${suffix}`, { force: true })
 			}
 		}
-	}
-
-	#swapZoneCatalog(
-		livePath: string,
-		stagePath: string,
-		backupDir: string,
-		prefix: string,
-		rollbacks: Array<() => void>,
-	): void {
-		mkdirSync(dirname(livePath), { recursive: true })
-		mkdirSync(backupDir, { recursive: true })
-		for (const suffix of ['', '-wal', '-shm']) {
-			const liveFile = `${livePath}${suffix}`
-			if (existsSync(liveFile)) {
-				const backupFile = resolve(backupDir, `${prefix}${suffix}`)
-				renameSync(liveFile, backupFile)
-				rollbacks.push(() => {
-					if (existsSync(backupFile)) {
-						mkdirSync(dirname(liveFile), { recursive: true })
-						renameSync(backupFile, liveFile)
-					}
-				})
-			} else if (suffix === '') {
-				rollbacks.push(() => {
-					if (existsSync(liveFile)) unlinkSync(liveFile)
-				})
-			}
-		}
-		renameSync(stagePath, livePath)
-	}
-
-	#rollbackSwaps(rollbacks: ReadonlyArray<() => void>): readonly string[] {
-		const failures: string[] = []
-		for (const undo of [...rollbacks].reverse()) {
-			const outcome = attempt(undo)
-			if (!outcome.success) {
-				failures.push(
-					outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
-				)
-			}
-		}
-		return Object.freeze(failures)
 	}
 
 	#openMetricsScratch(scratchPath: string): SQLiteDatabaseInterface {

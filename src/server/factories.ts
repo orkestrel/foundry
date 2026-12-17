@@ -33,6 +33,8 @@ import type {
 	TarArchiveStreamInterface,
 	TarArchiveStreamOptions,
 	TarByteQueueInterface,
+	ZipArchiveStreamInterface,
+	ZipArchiveStreamOptions,
 } from './types.js'
 import { ArchiveReader } from './archives/ArchiveReader.js'
 import { ShardSegment } from './archives/ShardSegment.js'
@@ -40,6 +42,7 @@ import { ShardStore } from './archives/ShardStore.js'
 import { ShardWriter } from './archives/ShardWriter.js'
 import { TarArchiveStream } from './archives/TarArchiveStream.js'
 import { TarByteQueue } from './archives/TarByteQueue.js'
+import { ZipArchiveStream } from './archives/ZipArchiveStream.js'
 import { CatalogStore } from './catalogs/CatalogStore.js'
 import { ExportScratchIndex } from './indexes/ExportScratchIndex.js'
 import { PublishSeenIndex } from './indexes/PublishSeenIndex.js'
@@ -139,7 +142,7 @@ export function createExportScratchIndex(scratchDbPath: string): ExportScratchIn
 	return new ExportScratchIndex(scratchDbPath)
 }
 
-/** Creates an out-of-core SQLite set tracking shard records during Gate 4 release publishing. */
+/** Creates an out-of-core SQLite set tracking shard records during Gate 3 release publishing. */
 export function createPublishSeenIndex(scratchDbPath: string): PublishSeenIndexInterface {
 	return new PublishSeenIndex(scratchDbPath)
 }
@@ -160,4 +163,12 @@ export function createTarArchiveStream(
 	options?: TarArchiveStreamOptions,
 ): TarArchiveStreamInterface {
 	return new TarArchiveStream(archivePath, options)
+}
+
+/** Creates a streaming ZIP archive decoder bound to `archivePath` and safety caps. */
+export function createZipArchiveStream(
+	archivePath: string,
+	options?: ZipArchiveStreamOptions,
+): ZipArchiveStreamInterface {
+	return new ZipArchiveStream(archivePath, options)
 }

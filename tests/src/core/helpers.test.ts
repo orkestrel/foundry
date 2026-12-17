@@ -595,5 +595,52 @@ describe('foundry core helpers', () => {
 		expect(intlOut.text).not.toContain('42 68 55 00')
 		expect(intlOut.text).not.toContain('9374 4000')
 		expect(intlOut.text).not.toContain('5555-0199')
+
+		expect(
+			classifyFoundryLicence({
+				identifier: 'LicenseRef-US-Gov-PD',
+				evidence: '117 U.S.C. 105 unrelated section',
+				verified: true,
+			}).zone,
+		).toBe('quarantine')
+		expect(
+			classifyFoundryLicence({
+				identifier: 'LicenseRef-US-Gov-PD',
+				evidence: 'A17 U.S.C. 105 unrelated',
+				verified: true,
+			}).zone,
+		).toBe('quarantine')
+		expect(
+			classifyFoundryLicence({
+				identifier: 'LicenseRef-US-Gov-PD',
+				evidence: '(17 U.S.C. s. 105) work',
+				verified: true,
+			}).zone,
+		).toBe('sovereign')
+
+		const truncHeaderPem = [
+			'-----BEGIN RSA PRIVATE KEY-----',
+			'Proc-Type: 4,ENCRYPTED',
+			'DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF',
+			'',
+			'MIIEpAIBAAKCAQEA1234567890abcdef',
+			'',
+			'Clean prose after blank line.',
+		].join('\r\n')
+		const truncOut = scrubFoundryPII(truncHeaderPem)
+		expect(truncOut.secrets).toBe(1)
+		expect(truncOut.text).toContain('Clean prose after blank line.')
+		expect(truncOut.text).not.toContain('MIIEpAIBAAKCAQEA')
+
+		const orphanTailPem = [
+			'Clean lead prose.',
+			'MIIBOwIBAAJBAK6R8j2P9w==',
+			'-----END PRIVATE KEY-----',
+		].join('\r\n')
+		const orphanOut = scrubFoundryPII(orphanTailPem)
+		expect(orphanOut.secrets).toBe(1)
+		expect(orphanOut.text).toContain('Clean lead prose.')
+		expect(orphanOut.text).not.toContain('MIIBOwIBAAJBAK6R8j2P9w==')
+		expect(orphanOut.text).not.toContain('-----END PRIVATE KEY-----')
 	})
 })

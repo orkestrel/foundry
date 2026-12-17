@@ -1054,13 +1054,10 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		const finalLine =
 			lineIps === 0
 				? afterProsePhone
-				: afterProsePhone.replace(
-						FOUNDRY_PROSE_IP_PII_PATTERN,
-						(match, offset: number, whole: string) => {
-							const before = whole.slice(Math.max(0, offset - 2), offset)
-							return FOUNDRY_VERSION_PREFIX_PATTERN.test(before) ? match : '[IP]'
-						},
-					)
+				: afterProsePhone.replace(ipRegex, (match, offset: number, whole: string) => {
+						const before = whole.slice(Math.max(0, offset - 2), offset)
+						return FOUNDRY_VERSION_PREFIX_PATTERN.test(before) ? match : '[IP]'
+					})
 		emails += lineEmails
 		ssns += lineSsns
 		phones += lineLabeledPhones + lineProsePhones

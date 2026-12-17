@@ -526,5 +526,36 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 				seal,
 			}),
 		).rejects.toThrow(/Remote SHA-256 digest verification failed/i)
+
+		// Detect manifest.json TOCTOU tamper strictly before Gate 4 uploads manifest.json
+		const manifestPath = join(releaseDir, 'manifest.json')
+		const origManifest = readFileSync(manifestPath, 'utf8')
+		const baseClient = createStubDriveClient()
+		const uploadedNames: string[] = []
+		await expect(
+			new DrivePublisher({
+				client: {
+					...baseClient,
+					mkdir: baseClient.mkdir.bind(baseClient),
+					list: baseClient.list.bind(baseClient),
+					read: baseClient.read.bind(baseClient),
+					digest: baseClient.digest.bind(baseClient),
+					async upload(localPath: string, folderId: string, name: string) {
+						uploadedNames.push(name)
+						const res = await baseClient.upload(localPath, folderId, name)
+						if (name === 'SHA256SUMS') {
+							writeFileSync(manifestPath, `${origManifest}\n`, 'utf8')
+						}
+						return res
+					},
+				},
+			}).publish({
+				root: lakeRoot,
+				release: 'v1',
+				seal,
+			}),
+		).rejects.toThrow(/Local manifest\.json changed/i)
+		expect(uploadedNames).not.toContain('manifest.json')
+		writeFileSync(manifestPath, origManifest, 'utf8')
 	})
 })

@@ -19,6 +19,7 @@ import {
 	createSourceAccumulator,
 	createStreamingDedupIndex,
 	createTarArchiveStream,
+	createZipArchiveStream,
 	isDriveClientInterface,
 	isSealGuardInterface,
 } from '@src/server'
@@ -26,6 +27,7 @@ import {
 	createStubDriveClient,
 	createStubGDriveRunner,
 	writeSyntheticTarGz,
+	writeSyntheticZip,
 } from '../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -61,6 +63,9 @@ describe('server factory constructors', () => {
 		const tgzPath = join(tmp.path, 'fac.tar.gz')
 		writeSyntheticTarGz(tgzPath, [['fac.txt', 'ok']])
 		const tarStream = createTarArchiveStream(tgzPath)
+		const zipPath = join(tmp.path, 'fac.zip')
+		writeSyntheticZip(zipPath, [['fac.txt', 'ok']])
+		const zipStream = createZipArchiveStream(zipPath)
 		const dedup = createStreamingDedupIndex(join(tmp.path, 'dedup.sqlite'))
 		disposers.push(() => dedup.close())
 		const exportIdx = createExportScratchIndex(join(tmp.path, 'export-idx.sqlite'))
@@ -83,6 +88,7 @@ describe('server factory constructors', () => {
 		expect(isDriveClientInterface(gdrive)).toBe(true)
 		expect(seg.id).toBe('sov-00000')
 		expect(typeof tarStream.iterate).toBe('function')
+		expect(typeof zipStream.stream).toBe('function')
 		expect(typeof publisher.publish).toBe('function')
 		expect(dedup.exact).toBe(0)
 		expect(dedup.near).toBe(0)

@@ -20,6 +20,7 @@ import {
 	isSafeReleaseName,
 	isSealGuardInterface,
 	isSealWindowWidth,
+	isShardIndex,
 	isShardLimit,
 	isShardStoreOptions,
 	isTarByteQueue,
@@ -109,5 +110,9 @@ describe('server type guards and option validators', () => {
 			}),
 		).toBe(true)
 		expect(isDriveClientInterface(createGDriveClient())).toBe(true)
+		expect(isShardIndex(0)).toBe(true)
+		expect(isShardIndex(12)).toBe(true)
+		expect(isShardIndex(-1)).toBe(false)
+		expect(isShardIndex(1.5)).toBe(false)
 	})
 })

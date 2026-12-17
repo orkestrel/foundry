@@ -1,6 +1,6 @@
 import { createScratch } from '@orkestrel/test/server'
 import { parseJSON } from '@orkestrel/contract'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createSealGuard } from '@src/server'
@@ -446,6 +446,18 @@ describe('FoundryCLI', () => {
 				'--json',
 			])
 			expect(isolatedExit).toBe(FOUNDRY_EXIT_CLEAN)
+
+			// Audit must refuse tampered attribution.csv or SHA256SUMS even without --database
+			const attrFile = join(scratch.path, 'lake', 'zone2a-sovereign', 'v-iso', 'attribution.csv')
+			const origAttr = readFileSync(attrFile, 'utf8')
+			writeFileSync(attrFile, `${origAttr}#tamper\n`, 'utf8')
+			expect(await cli.execute(['audit', '--root', 'lake', '--release', 'v-iso'])).toBe(
+				FOUNDRY_EXIT_REFUSAL,
+			)
+			writeFileSync(attrFile, origAttr, 'utf8')
+			expect(await cli.execute(['audit', '--root', 'lake', '--release', 'v-iso'])).toBe(
+				FOUNDRY_EXIT_CLEAN,
+			)
 		} finally {
 			process.chdir(prevCwd)
 			scratch.destroy()

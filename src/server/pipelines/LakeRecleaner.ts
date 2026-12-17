@@ -19,18 +19,21 @@ import {
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { FoundryError } from '@src/core'
+import { FoundryError, isFoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH } from '../constants.js'
 import { createRecleanScratchIndex } from '../factories.js'
 import {
+	acquireLakeWriteLock,
 	buildLakeRecleanDiff,
+	commitLakeZoneSwap,
 	computeFileDigestSync,
 	iterateReleaseInputs,
 	matchesZoneReleaseShardName,
 	readReleaseManifestFile,
-	resolveSovereignCatalogPath,
+	recoverLakeZoneSwapJournal,
+	resolveContainedReleasePath,
 	resolveZonePaths,
 	verifyReleaseManifestChecksums,
 } from '../helpers.js'
@@ -103,59 +106,64 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		const beforeLedgers = input.seal.ledgers(input.ledgers)
 		const sourcePaths = resolveZonePaths(input.root, input.source)
 		const targetPaths = resolveZonePaths(input.root, input.release)
-		if (
-			existsSync(targetPaths.sovereign.directory) ||
-			(existsSync(targetPaths.stress.shards) &&
-				readdirSync(targetPaths.stress.shards).some((entry) =>
-					matchesZoneReleaseShardName(entry, 'stress', input.release),
-				))
-		) {
-			throw new FoundryError(
-				`Target release "${input.release}" already exists at "${targetPaths.sovereign.directory}".`,
-				{ code: 'PUBLISH' },
+		const releaseLock = acquireLakeWriteLock(input.root, `reclean:${input.release}`)
+		try {
+			recoverLakeZoneSwapJournal(input.root)
+			if (
+				existsSync(targetPaths.sovereign.directory) ||
+				(existsSync(targetPaths.stress.shards) &&
+					readdirSync(targetPaths.stress.shards).some((entry) =>
+						matchesZoneReleaseShardName(entry, 'stress', input.release),
+					))
+			) {
+				throw new FoundryError(
+					`Target release "${input.release}" already exists at "${targetPaths.sovereign.directory}".`,
+					{ code: 'PUBLISH' },
+				)
+			}
+
+			const sourceManifest = readReleaseManifestFile(sourcePaths.sovereign.directory)
+			verifyReleaseManifestChecksums(sourcePaths.sovereign.directory, sourceManifest, {
+				allowRevokedCatalog: true,
+			})
+			const sourceCatalogPath = resolveContainedReleasePath(
+				sourcePaths.sovereign.directory,
+				sourceManifest.catalog.path,
 			)
-		}
 
-		const sourceManifest = readReleaseManifestFile(sourcePaths.sovereign.directory)
-		verifyReleaseManifestChecksums(sourcePaths.sovereign.directory, sourceManifest, {
-			allowRevokedCatalog: true,
-		})
-		const sourceCatalogPath = resolveSovereignCatalogPath(sourcePaths.sovereign.directory)
+			const tmpDir = resolve(
+				resolve(input.root),
+				`.tmp-reclean-${input.release}-${String(Date.now())}-${randomUUID().slice(0, 8)}`,
+			)
+			const stageRoot = resolve(tmpDir, 'stage-root')
+			const stagePaths = resolveZonePaths(stageRoot, input.release)
+			const backupDir = resolve(tmpDir, 'swap-backups')
+			mkdirSync(stageRoot, { recursive: true })
+			const scratch = createRecleanScratchIndex(resolve(tmpDir, 'reclean-scratch.sqlite'))
 
-		const tmpDir = resolve(
-			targetPaths.stress.directory,
-			`.tmp-reclean-${input.release}-${String(Date.now())}-${randomUUID().slice(0, 8)}`,
-		)
-		mkdirSync(tmpDir, { recursive: true })
-		const scratch = createRecleanScratchIndex(resolve(tmpDir, 'reclean-scratch.sqlite'))
-
-		const sourceCatalog = new CatalogStore({
-			zone: 'sovereign',
-			path: sourceCatalogPath,
-			readonly: true,
-		})
-		const nowIso = new Date().toISOString()
-		const stressBackupDir = resolve(tmpDir, 'stress-backup')
-		const hadStressCatalog = existsSync(targetPaths.stress.catalog)
-		if (hadStressCatalog) {
-			mkdirSync(stressBackupDir, { recursive: true })
-			for (const suffix of ['', '-wal', '-shm']) {
-				const liveFile = `${targetPaths.stress.catalog}${suffix}`
-				if (existsSync(liveFile)) {
-					cpSync(liveFile, resolve(stressBackupDir, `parser-stress.sqlite${suffix}`), {
-						force: true,
-					})
+			const sourceCatalog = new CatalogStore({
+				zone: 'sovereign',
+				path: sourceCatalogPath,
+				readonly: true,
+			})
+			const nowIso = new Date().toISOString()
+			if (existsSync(targetPaths.stress.catalog)) {
+				mkdirSync(dirname(stagePaths.stress.catalog), { recursive: true })
+				for (const suffix of ['', '-wal', '-shm']) {
+					const liveFile = `${targetPaths.stress.catalog}${suffix}`
+					if (existsSync(liveFile)) {
+						cpSync(liveFile, `${stagePaths.stress.catalog}${suffix}`, { force: true })
+					}
 				}
 			}
-		}
 
-		try {
 			try {
 				const ingestResult = await this.#ingestRecleanedRows(
 					sourceCatalog,
 					sourceCatalogPath,
 					sourceManifest,
 					sourcePaths.sovereign.directory,
+					stageRoot,
 					input,
 					scratch,
 					nowIso,
@@ -173,7 +181,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				if (scratch.revoked > 0) {
 					const stressCatalog = new CatalogStore({
 						zone: 'stress',
-						path: targetPaths.stress.catalog,
+						path: stagePaths.stress.catalog,
 					})
 					try {
 						stressCatalog.open()
@@ -186,9 +194,13 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					}
 				}
 
+				const stageCatalogPath = resolveContainedReleasePath(
+					stagePaths.sovereign.directory,
+					ingestResult.sovereign.catalog.path,
+				)
 				const targetCatalog = new CatalogStore({
 					zone: 'sovereign',
-					path: targetPaths.sovereign.catalog,
+					path: stageCatalogPath,
 					readonly: true,
 				})
 				try {
@@ -208,6 +220,41 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				const versionedManifest = ingestResult.sovereign
 				input.seal.ledgers(input.ledgers, beforeLedgers)
 				const comparison = scratch.summary()
+
+				const stageStressShardNames = existsSync(stagePaths.stress.shards)
+					? readdirSync(stagePaths.stress.shards).filter((name) =>
+							matchesZoneReleaseShardName(name, 'stress', input.release),
+						)
+					: []
+				commitLakeZoneSwap({
+					root: input.root,
+					staging: tmpDir,
+					backup: backupDir,
+					sovereign: {
+						stage: stagePaths.sovereign.directory,
+						live: targetPaths.sovereign.directory,
+					},
+					...(existsSync(stagePaths.stress.catalog)
+						? {
+								stress: {
+									catalog: {
+										stage: stagePaths.stress.catalog,
+										live: targetPaths.stress.catalog,
+									},
+									...(stageStressShardNames.length > 0
+										? {
+												shards: {
+													stage: stagePaths.stress.shards,
+													live: targetPaths.stress.shards,
+													names: stageStressShardNames,
+												},
+											}
+										: {}),
+								},
+							}
+						: {}),
+				})
+
 				const diff = buildLakeRecleanDiff({
 					scanned: scratch.scanned,
 					retained: comparison.retained,
@@ -223,38 +270,33 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					tokensAfter: versionedManifest.totals.tokens,
 				})
 
+				scratch.close()
+				rmSync(tmpDir, { recursive: true, force: true })
 				return Object.freeze({
 					release: input.release,
 					manifest: versionedManifest,
 					diff,
 				})
 			} catch (error) {
-				rmSync(targetPaths.sovereign.directory, { recursive: true, force: true })
-				if (existsSync(targetPaths.stress.shards)) {
-					for (const shardFile of readdirSync(targetPaths.stress.shards)) {
-						if (
-							matchesZoneReleaseShardName(shardFile, 'stress', input.release) ||
-							(shardFile.startsWith(`.stress-${input.release}-`) && shardFile.endsWith('.tmp'))
-						) {
-							rmSync(resolve(targetPaths.stress.shards, shardFile), { force: true })
+				scratch.close()
+				const preserveTmp = isFoundryError(error) && error.context?.['preserveTmpDir'] === true
+				if (!preserveTmp) {
+					if (existsSync(targetPaths.stress.shards)) {
+						for (const shardFile of readdirSync(targetPaths.stress.shards)) {
+							if (
+								matchesZoneReleaseShardName(shardFile, 'stress', input.release) ||
+								(shardFile.startsWith(`.stress-${input.release}-`) && shardFile.endsWith('.tmp'))
+							) {
+								rmSync(resolve(targetPaths.stress.shards, shardFile), { force: true })
+							}
 						}
 					}
-				}
-				for (const suffix of ['', '-wal', '-shm']) {
-					const liveFile = `${targetPaths.stress.catalog}${suffix}`
-					const backupFile = resolve(stressBackupDir, `parser-stress.sqlite${suffix}`)
-					if (hadStressCatalog && existsSync(backupFile)) {
-						mkdirSync(dirname(liveFile), { recursive: true })
-						cpSync(backupFile, liveFile, { force: true })
-					} else {
-						rmSync(liveFile, { force: true })
-					}
+					rmSync(tmpDir, { recursive: true, force: true })
 				}
 				throw error
 			}
 		} finally {
-			scratch.close()
-			rmSync(tmpDir, { recursive: true, force: true })
+			releaseLock()
 		}
 	}
 
@@ -263,6 +305,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		sourceCatalogPath: string,
 		sourceManifest: LakeReleaseManifest,
 		sourceSovereignDir: string,
+		stageRoot: string,
 		input: LakeRecleanInput,
 		scratch: RecleanScratchIndexInterface,
 		nowIso: string,
@@ -351,7 +394,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 
 			return await this.#pipeline.ingest({
 				release: input.release,
-				root: input.root,
+				root: stageRoot,
 				version: sourceManifest.version + 1,
 				inputs: iterateReleaseInputs({
 					shards: sourceManifest.shards,

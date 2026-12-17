@@ -1,9 +1,11 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createTarArchiveStream, TarArchiveStream, TarByteQueue } from '@src/server'
-import { writeSyntheticTarGz } from '../../../setupServer.js'
+import { buildTarFrame, writeSyntheticTarGz } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -74,5 +76,55 @@ describe('TarArchiveStream incremental streaming TAR decoder', () => {
 		await expect(collect(createTarArchiveStream(bigTarPath).stream({ chunk: 0 }))).rejects.toThrow(
 			/chunk size/i,
 		)
+
+		const tinyChunks = await collect(createTarArchiveStream(paxPath).stream({ chunk: 1 }))
+		expect(Buffer.concat(tinyChunks.map((c) => Buffer.from(c.bytes))).toString('utf8')).toBe(
+			'pax payload',
+		)
+		const subMinChunks = await collect(createTarArchiveStream(paxPath).stream({ chunk: 32 }))
+		expect(Buffer.concat(subMinChunks.map((c) => Buffer.from(c.bytes))).toString('utf8')).toBe(
+			'pax payload',
+		)
+
+		// Missing end-of-archive zero blocks must fail closed
+		const noEndPath = join(tmp.path, 'missing-eof.tar.gz')
+		const rawEntry = Buffer.from('hello', 'utf8')
+		const paddedEntry = Buffer.alloc(512, 0)
+		rawEntry.copy(paddedEntry, 0)
+		writeFileSync(
+			noEndPath,
+			gzipSync(Buffer.concat([buildTarFrame('hello.txt', rawEntry, '0', false), paddedEntry])),
+		)
+		await expect(collect(createTarArchiveStream(noEndPath).iterate())).rejects.toThrow(
+			/end-of-archive zero blocks/i,
+		)
+
+		// Sequential global PAX ('g') headers merge keys per POSIX.1-2001
+		const mergedGlobalPath = join(tmp.path, 'merged-global-pax.tar.gz')
+		const paxOne = Buffer.from('23 path=global/hit.txt\n', 'utf8')
+		const paxOnePad = Buffer.alloc(Math.ceil(paxOne.length / 512) * 512, 0)
+		paxOne.copy(paxOnePad, 0)
+		const paxTwo = Buffer.from('19 comment=ignored\n', 'utf8')
+		const paxTwoPad = Buffer.alloc(Math.ceil(paxTwo.length / 512) * 512, 0)
+		paxTwo.copy(paxTwoPad, 0)
+		const entryBody = Buffer.from('ok', 'utf8')
+		const entryPad = Buffer.alloc(512, 0)
+		entryBody.copy(entryPad, 0)
+		writeFileSync(
+			mergedGlobalPath,
+			gzipSync(
+				Buffer.concat([
+					buildTarFrame('./PaxHeaders/global', paxOne, 'g', false),
+					paxOnePad,
+					buildTarFrame('./PaxHeaders/global', paxTwo, 'g', false),
+					paxTwoPad,
+					buildTarFrame('fallback.txt', entryBody, '0', false),
+					entryPad,
+					Buffer.alloc(1024, 0),
+				]),
+			),
+		)
+		const mergedItems = await collect(createTarArchiveStream(mergedGlobalPath).iterate())
+		expect(mergedItems.map((item) => item.entry.path)).toStrictEqual(['global/hit.txt'])
 	})
 })

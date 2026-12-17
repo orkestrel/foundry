@@ -817,3 +817,68 @@ export interface PublishSeenIndexInterface {
 	/** Releases the temporary publish seen SQLite database. */
 	close(): void
 }
+
+/** Configures streaming safety limits for a single-use `ZipArchiveStream` instance. */
+export interface ZipArchiveStreamOptions {
+	readonly limits?: ArchiveReaderOptions['limits']
+}
+
+/** Streams verified ZIP and ZIP64 archive members and payloads in bounded memory. */
+export interface ZipArchiveStreamInterface {
+	/** Lists validated non-directory member entries without extracting payloads. */
+	entries(): AsyncGenerator<ArchiveEntry>
+	/** Materializes validated archive member payloads one entry at a time under `limits.entry`. */
+	iterate(): AsyncGenerator<ArchivePayload>
+	/** Streams regular-file payloads in bounded chunks (`O(1)` memory). */
+	stream(options?: ArchiveStreamOptions): AsyncGenerator<ArchiveStreamChunk>
+}
+
+/** Describes staged zone artifacts and backup paths for one journaled atomic lake zone swap. */
+export interface LakeZoneSwapPlan {
+	readonly root: string
+	readonly staging: string
+	readonly backup: string
+	readonly sovereign?: {
+		readonly stage: string
+		readonly live: string
+	}
+	readonly adapter?: {
+		readonly catalog: {
+			readonly stage: string
+			readonly live: string
+		}
+		readonly shards: {
+			readonly stage: string
+			readonly live: string
+			readonly names: readonly string[]
+		}
+	}
+	readonly stress?: {
+		readonly catalog: {
+			readonly stage: string
+			readonly live: string
+		}
+		readonly shards?: {
+			readonly stage: string
+			readonly live: string
+			readonly names: readonly string[]
+		}
+	}
+}
+
+/**
+ * Configures single-pass seal entity matching callbacks and word-window bounds.
+ *
+ * @remarks `singles` toggles single-token/CIK matching; `phrases` toggles multi-word matching;
+ * `limit` bounds maximum multi-word entity length; `words` supplies precomputed normalized words;
+ * `single`, `pair`, and `phrase` receive candidate tokens, bigrams, and phrases respectively.
+ */
+export interface SealEntityMatchOptions {
+	readonly singles: boolean
+	readonly phrases: boolean
+	readonly limit?: number
+	readonly words?: readonly string[]
+	readonly single?: (candidate: string) => boolean
+	readonly pair?: (first: string, second: string) => boolean
+	readonly phrase?: (phrase: string) => boolean
+}

@@ -310,9 +310,12 @@ export function writeSyntheticZip(
 	const flags = options?.encrypted === true ? 0x0001 : 0x0000
 	const locals: Buffer[] = []
 	const centrals: Buffer[] = []
-	const offsetState = { offset: 0 }
+	let offset = 0
 
-	for (const [name, content] of entries) {
+	for (let idx = 0; idx < entries.length; idx += 1) {
+		const item = entries[idx]
+		if (item === undefined) continue
+		const [name, content] = item
 		const nameBuf = Buffer.from(name, 'utf8')
 		const rawBuf = Buffer.from(content, 'utf8')
 		const compBuf = method === 0 ? rawBuf : deflateRawSync(rawBuf)
@@ -338,7 +341,7 @@ export function writeSyntheticZip(
 			zip64Extra.writeUInt16LE(24, 2)
 			zip64Extra.writeBigUInt64LE(BigInt(declaredRaw), 4)
 			zip64Extra.writeBigUInt64LE(BigInt(declaredComp), 12)
-			zip64Extra.writeBigUInt64LE(BigInt(offsetState.offset), 20)
+			zip64Extra.writeBigUInt64LE(BigInt(offset), 20)
 		}
 
 		const extraLen = options?.zip64 === true ? zip64Extra.length : 0
@@ -353,7 +356,7 @@ export function writeSyntheticZip(
 		central.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : declaredRaw, 24)
 		central.writeUInt16LE(nameBuf.length, 28)
 		central.writeUInt16LE(extraLen, 30)
-		central.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : offsetState.offset, 42)
+		central.writeUInt32LE(options?.zip64 === true ? 0xffff_ffff : offset, 42)
 		nameBuf.copy(central, 46)
 		if (options?.zip64 === true) {
 			zip64Extra.copy(central, 46 + nameBuf.length)
@@ -361,12 +364,12 @@ export function writeSyntheticZip(
 
 		locals.push(localHdr, compBuf)
 		centrals.push(central)
-		offsetState.offset += localHdr.length + compBuf.length
+		offset += localHdr.length + compBuf.length
 	}
 
 	const cdBuf = Buffer.concat(centrals)
 	if (options?.zip64 === true) {
-		const zip64EocdOffset = offsetState.offset + cdBuf.length
+		const zip64EocdOffset = offset + cdBuf.length
 		const zip64Eocd = Buffer.alloc(56)
 		zip64Eocd.writeUInt32LE(0x06064b50, 0)
 		zip64Eocd.writeBigUInt64LE(44n, 4)
@@ -375,7 +378,7 @@ export function writeSyntheticZip(
 		zip64Eocd.writeBigUInt64LE(BigInt(entries.length), 24)
 		zip64Eocd.writeBigUInt64LE(BigInt(entries.length), 32)
 		zip64Eocd.writeBigUInt64LE(BigInt(cdBuf.length), 40)
-		zip64Eocd.writeBigUInt64LE(BigInt(offsetState.offset), 48)
+		zip64Eocd.writeBigUInt64LE(BigInt(offset), 48)
 
 		const zip64Loc = Buffer.alloc(20)
 		zip64Loc.writeUInt32LE(0x07064b50, 0)
@@ -400,7 +403,7 @@ export function writeSyntheticZip(
 	eocd.writeUInt16LE(entries.length, 8)
 	eocd.writeUInt16LE(entries.length, 10)
 	eocd.writeUInt32LE(cdBuf.length, 12)
-	eocd.writeUInt32LE(offsetState.offset, 16)
+	eocd.writeUInt32LE(offset, 16)
 	eocd.writeUInt16LE(commentBuf.length, 20)
 	if (commentBuf.length > 0) {
 		commentBuf.copy(eocd, 22)
@@ -477,13 +480,11 @@ export function buildTarFrame(
 	Buffer.from('ustar\0', 'utf8').copy(header, 257)
 	Buffer.from('00', 'utf8').copy(header, 263)
 
-	const sumState = { total: 0 }
-	const cursor = { index: 0 }
-	while (cursor.index < 512) {
-		sumState.total += header[cursor.index] ?? 0
-		cursor.index += 1
+	let checksumTotal = 0
+	for (let idx = 0; idx < 512; idx += 1) {
+		checksumTotal += header[idx] ?? 0
 	}
-	const checksum = corruptChecksum ? sumState.total ^ 0x55 : sumState.total
+	const checksum = corruptChecksum ? checksumTotal ^ 0x55 : checksumTotal
 	Buffer.from(`${checksum.toString(8).padStart(6, '0')}\0 `, 'utf8').copy(header, 148)
 	return header
 }
@@ -527,13 +528,11 @@ export function createStubDriveClient(options?: {
 	}> = []
 	const readLog: Array<{ readonly id: string; readonly bytes?: number }> = []
 	const digestLog: Array<{ readonly id: string; readonly bytes?: number }> = []
-	const counter = { nextFolder: 1, nextFile: 1 }
 
 	if (options?.preseeded !== undefined) {
 		for (const [folderPath, entries] of Object.entries(options.preseeded)) {
 			const normalized = folderPath.replace(/^\/+|\/+$/gu, '')
-			const fId = `folder-${String(counter.nextFolder)}`
-			counter.nextFolder += 1
+			const fId = `folder-${String(folderIds.size + 1)}`
 			folderIds.set(normalized, fId)
 			filesByFolder.set(fId, [...entries])
 		}
@@ -556,8 +555,7 @@ export function createStubDriveClient(options?: {
 			const normalized = path.replace(/^\/+|\/+$/gu, '')
 			const existing = folderIds.get(normalized)
 			if (existing !== undefined) return existing
-			const createdId = `folder-${String(counter.nextFolder)}`
-			counter.nextFolder += 1
+			const createdId = `folder-${String(folderIds.size + 1)}`
 			folderIds.set(normalized, createdId)
 			filesByFolder.set(createdId, [])
 			return createdId
@@ -565,8 +563,7 @@ export function createStubDriveClient(options?: {
 		async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
 			const raw = readFileSync(localPath)
 			const bytes = raw.length
-			const fileId = `file-${String(counter.nextFile)}`
-			counter.nextFile += 1
+			const fileId = `file-${String(fileNames.size + 1)}`
 			const entry: DriveRemoteEntry = Object.freeze({ id: fileId, name, bytes })
 			rawBytesByFileId.set(fileId, raw)
 			fileNames.set(fileId, name)
@@ -626,7 +623,6 @@ export function createStubGDriveRunner(options?: {
 		Array<{ readonly id: string; readonly name: string; readonly size: number }>
 	>()
 	const fileContentById = new Map<string, Buffer>()
-	const idCounter = { folder: 1, file: 1 }
 
 	return {
 		invocations,
@@ -670,8 +666,11 @@ export function createStubGDriveRunner(options?: {
 				const name = args[2] ?? 'folder'
 				const parentFlagIdx = args.indexOf('--parent')
 				const parentId = parentFlagIdx >= 0 ? (args[parentFlagIdx + 1] ?? 'root') : 'root'
-				const id = `dir-${String(idCounter.folder)}`
-				idCounter.folder += 1
+				const folderTotal = [...foldersByParent.values()].reduce(
+					(sum, entries) => sum + entries.length,
+					0,
+				)
+				const id = `dir-${String(folderTotal + 1)}`
 				const existing = foldersByParent.get(parentId) ?? []
 				existing.push({ id, name })
 				foldersByParent.set(parentId, existing)
@@ -688,8 +687,7 @@ export function createStubGDriveRunner(options?: {
 				const uploadedName = basename(localPath)
 				const raw = readFileSync(localPath)
 				const size = raw.length
-				const id = `file-${String(idCounter.file)}`
-				idCounter.file += 1
+				const id = `file-${String(fileContentById.size + 1)}`
 				fileContentById.set(id, raw)
 				const list = filesByFolder.get(parentId) ?? []
 				list.push({ id, name: uploadedName, size })

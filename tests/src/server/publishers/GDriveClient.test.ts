@@ -116,5 +116,36 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 		const noSizeClient = new GDriveClient({ runner: noSizeStub.runner })
 		const uploadedFallback = await noSizeClient.upload(payloadFile, 'fld-z', 'small.txt')
 		expect(uploadedFallback.bytes).toBe(5)
+
+		await expect(noSizeClient.list('')).rejects.toThrow(/Invalid remote Drive folder identifier/i)
+		await expect(noSizeClient.list('--all')).rejects.toThrow(
+			/Invalid remote Drive folder identifier/i,
+		)
+		await expect(noSizeClient.upload(payloadFile, '', 'small.txt')).rejects.toThrow(
+			/Invalid remote Drive folder identifier/i,
+		)
+		await expect(noSizeClient.upload(payloadFile, '--parent', 'small.txt')).rejects.toThrow(
+			/Invalid remote Drive folder identifier/i,
+		)
+
+		const badIdClient = new GDriveClient({
+			async runner(_command, args) {
+				if (args[1] === 'ls') {
+					return {
+						stdout: JSON.stringify([
+							{ id: '-bad-folder', name: 'rel', mimeType: 'application/vnd.google-apps.folder' },
+						]),
+						stderr: '',
+					}
+				}
+				return { stdout: JSON.stringify({ id: '-bad-created', name: 'rel' }), stderr: '' }
+			},
+		})
+		await expect(badIdClient.mkdir('rel')).rejects.toThrow(
+			/Invalid remote Drive folder identifier/i,
+		)
+		await expect(badIdClient.upload(payloadFile, 'fld-ok', 'small.txt')).rejects.toThrow(
+			/Invalid remote Drive file identifier/i,
+		)
 	})
 })

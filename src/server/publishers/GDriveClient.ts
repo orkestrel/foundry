@@ -105,7 +105,10 @@ export class GDriveClient implements DriveClientInterface {
 			limit: this.#limit,
 		})
 		const parsed = parseJSON(res.stdout)
-		const id = isRecord(parsed) && isFoundryNonEmptyText(parsed['id']) ? parsed['id'] : undefined
+		const id =
+			isRecord(parsed) && isFoundryNonEmptyText(parsed['id'])
+				? this.#requireSafeDriveId(parsed['id'], 'folder')
+				: undefined
 		if (id === undefined) {
 			throw new FoundryError(`Failed to parse created Drive folder id for "${segment}".`, {
 				code: 'PUBLISH',
@@ -116,6 +119,7 @@ export class GDriveClient implements DriveClientInterface {
 
 	/** Uploads one local file into a target Drive folder and renames it when remote name differs. */
 	async upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry> {
+		const safeFolderId = this.#requireSafeDriveId(folderId, 'folder')
 		const full = resolve(localPath)
 		if (!existsSync(full)) {
 			throw new FoundryError(`Cannot upload missing file "${full}".`, { code: 'PUBLISH' })
@@ -132,7 +136,7 @@ export class GDriveClient implements DriveClientInterface {
 		}
 		const fileSize = statSync(full).size
 		const uploadTimeout = this.#scaleTimeout(fileSize)
-		const args = ['mutate', 'upload', full, '--parent', folderId, '--json']
+		const args = ['mutate', 'upload', full, '--parent', safeFolderId, '--json']
 		const res = await this.#runner('gdrive', args, {
 			timeout: uploadTimeout,
 			limit: this.#limit,
@@ -143,7 +147,7 @@ export class GDriveClient implements DriveClientInterface {
 				code: 'PUBLISH',
 			})
 		}
-		const fileId = parsed['id']
+		const fileId = this.#requireSafeDriveId(parsed['id'], 'file')
 		const uploadedName = isFoundryNonEmptyText(parsed['name']) ? parsed['name'] : basename(full)
 		if (uploadedName !== name) {
 			await this.#runner('gdrive', ['mutate', 'rename', fileId, name, '--json'], {
@@ -161,28 +165,31 @@ export class GDriveClient implements DriveClientInterface {
 
 	/** Lists validated file entries inside `folderId`, failing closed on malformed JSON output. */
 	async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
-		const res = await this.#runner('gdrive', ['readonly', 'ls', folderId, '--max', '0', '--json'], {
-			timeout: this.#timeout,
-			limit: this.#limit,
-		})
+		const safeFolderId = this.#requireSafeDriveId(folderId, 'folder')
+		const res = await this.#runner(
+			'gdrive',
+			['readonly', 'ls', safeFolderId, '--max', '0', '--json'],
+			{
+				timeout: this.#timeout,
+				limit: this.#limit,
+			},
+		)
 		return Object.freeze(requireGDriveEntries(res.stdout))
 	}
 
 	/** Downloads and reads UTF-8 text of remote file `fileId` through a bounded temporary directory. */
 	async read(fileId: string, bytes?: number): Promise<string> {
-		if (!isFoundryNonEmptyText(fileId) || fileId.startsWith('-')) {
-			throw new FoundryError('Invalid remote Drive file identifier.', { code: 'PUBLISH' })
-		}
+		const safeFileId = this.#requireSafeDriveId(fileId, 'file')
 		const timeout = this.#scaleTimeout(bytes)
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-read-'))
 		const outPath = resolve(scratchDir, 'payload.txt')
 		try {
-			await this.#runner('gdrive', ['readonly', 'download', fileId, '--out', outPath], {
+			await this.#runner('gdrive', ['readonly', 'download', safeFileId, '--out', outPath], {
 				timeout,
 				limit: this.#limit,
 			})
 			if (!existsSync(outPath)) {
-				throw new FoundryError(`Drive download did not materialize file for "${fileId}".`, {
+				throw new FoundryError(`Drive download did not materialize file for "${safeFileId}".`, {
 					code: 'PUBLISH',
 				})
 			}
@@ -194,19 +201,17 @@ export class GDriveClient implements DriveClientInterface {
 
 	/** Computes the SHA-256 hex digest of remote file `fileId` in bounded memory. */
 	async digest(fileId: string, bytes?: number): Promise<Digest> {
-		if (!isFoundryNonEmptyText(fileId) || fileId.startsWith('-')) {
-			throw new FoundryError('Invalid remote Drive file identifier.', { code: 'PUBLISH' })
-		}
+		const safeFileId = this.#requireSafeDriveId(fileId, 'file')
 		const timeout = this.#scaleTimeout(bytes)
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-digest-'))
 		const outPath = resolve(scratchDir, 'payload.bin')
 		try {
-			await this.#runner('gdrive', ['readonly', 'download', fileId, '--out', outPath], {
+			await this.#runner('gdrive', ['readonly', 'download', safeFileId, '--out', outPath], {
 				timeout,
 				limit: this.#limit,
 			})
 			if (!existsSync(outPath)) {
-				throw new FoundryError(`Drive download did not materialize file for "${fileId}".`, {
+				throw new FoundryError(`Drive download did not materialize file for "${safeFileId}".`, {
 					code: 'PUBLISH',
 				})
 			}
@@ -216,16 +221,24 @@ export class GDriveClient implements DriveClientInterface {
 		}
 	}
 
+	#requireSafeDriveId(id: unknown, label: string): string {
+		if (!isFoundryNonEmptyText(id) || id.trim() !== id || id.startsWith('-')) {
+			throw new FoundryError(`Invalid remote Drive ${label} identifier.`, { code: 'PUBLISH' })
+		}
+		return id
+	}
+
 	#scaleTimeout(bytes?: number): number {
 		if (bytes === undefined || bytes <= 0) return this.#timeout
 		return Math.max(this.#timeout, Math.min(86_400_000, Math.ceil(bytes / (256 * 1024)) * 1000))
 	}
 
 	async #findFolderId(name: string, parent: string | undefined): Promise<string | undefined> {
+		const safeParent = parent === undefined ? undefined : this.#requireSafeDriveId(parent, 'folder')
 		const args = [
 			'readonly',
 			'ls',
-			...(parent === undefined ? [] : [parent]),
+			...(safeParent === undefined ? [] : [safeParent]),
 			'--max',
 			'0',
 			'--json',
@@ -260,7 +273,7 @@ export class GDriveClient implements DriveClientInterface {
 				entry['mimeType'] === 'application/vnd.google-apps.folder' &&
 				isFoundryNonEmptyText(entry['id'])
 			) {
-				matches.push(entry['id'])
+				matches.push(this.#requireSafeDriveId(entry['id'], 'folder'))
 			}
 		}
 		if (matches.length > 1) {
@@ -269,9 +282,6 @@ export class GDriveClient implements DriveClientInterface {
 				{ code: 'PUBLISH', context: { name, count: matches.length } },
 			)
 		}
-		for (const id of matches) {
-			return id
-		}
-		return undefined
+		return matches[0]
 	}
 }

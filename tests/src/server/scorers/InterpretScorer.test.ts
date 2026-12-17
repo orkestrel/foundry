@@ -1,4 +1,6 @@
+import { attempt, parseJSON } from '@orkestrel/contract'
 import { describe, expect, it } from 'vitest'
+import { isFoundryError } from '@src/core'
 import { FOUNDRY_INTERPRET_CONFIG, InterpretScorer } from '@src/server'
 import { buildFoundryRecordFixture } from '../../../setup.js'
 
@@ -38,5 +40,18 @@ describe('InterpretScorer structural numeric evaluator', () => {
 			await buildFoundryRecordFixture('x'.repeat(500), { prompt: 'x'.repeat(500) }),
 		)
 		expect(oversizeRes.metrics['interpret.refused']).toBe(1)
+
+		for (const malformed of [
+			parseJSON('null'),
+			parseJSON('{}'),
+			parseJSON('{"completion":123}'),
+			parseJSON('{"completion":"ok","prompt":42}'),
+		]) {
+			const outcome = attempt(() => Reflect.apply(scorer.score, scorer, [malformed]))
+			expect(outcome.success).toBe(false)
+			expect(
+				!outcome.success && isFoundryError(outcome.error) ? outcome.error.code : undefined,
+			).toBe('ARGUMENT')
+		}
 	})
 })

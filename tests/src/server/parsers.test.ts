@@ -120,6 +120,12 @@ describe('strict server parsers', () => {
 		expect(() =>
 			requireGDriveEntries(JSON.stringify([{ id: 'f-missing-size', name: 'manifest.json' }])),
 		).toThrow(/missing required id, name, or byte size/i)
+		expect(
+			parseGDriveEntryList(JSON.stringify([{ id: '-flag-id', name: 'manifest.json', size: 12 }])),
+		).toBeUndefined()
+		expect(
+			parseGDriveEntryList(JSON.stringify([{ id: ' id-ws', name: 'manifest.json', size: 12 }])),
+		).toBeUndefined()
 	})
 
 	it('validates tar header checksums, strings, octal sizes, and PAX extended headers', () => {

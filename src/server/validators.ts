@@ -94,6 +94,20 @@ export function isShardLimit(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 1
 }
 
+/**
+ * Checks whether an unknown value is a valid zero-based shard segment index.
+ *
+ * @example
+ * ```ts
+ * import { isShardIndex } from '@orkestrel/foundry/server'
+ *
+ * isShardIndex(0) // true
+ * ```
+ */
+export function isShardIndex(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 0
+}
+
 /** Checks whether an unknown value is a valid Zstandard compression level (`1..22`). */
 export function isZstdLevel(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 1 && value <= 22

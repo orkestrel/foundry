@@ -1,8 +1,11 @@
 import { createScratch } from '@orkestrel/test/server'
 import { parseJSON } from '@orkestrel/contract'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { createLakePipeline, createSealGuard } from '@src/server'
 import { FoundryVerifier } from '../../../src/bin/FoundryVerifier.js'
+import { buildRawLakeInputFixture } from '../../setupServer.js'
 
 describe('FoundryVerifier', () => {
 	it('refuses invalid constructor options through resolveOptions', () => {
@@ -26,13 +29,55 @@ describe('FoundryVerifier', () => {
 		expect(result.details.release).toContain('manifest-last')
 	})
 
-	it('inspects an existing root non-destructively and refuses missing roots', async () => {
+	it('inspects a real sovereign root non-destructively and refuses missing, empty, symlinked, or tampered roots', async () => {
 		const scratch = createScratch({ prefix: 'foundry-verifier-root-' })
 		try {
 			const verifier = new FoundryVerifier()
-			const validResult = await verifier.execute({ root: scratch.path, verbose: false })
-			expect(validResult.passed).toBe(true)
-			expect(validResult.checks.root).toBe(true)
+			const emptyResult = await verifier.execute({ root: scratch.path, verbose: false })
+			expect(emptyResult.passed).toBe(false)
+			expect(emptyResult.checks.root).toBe(false)
+
+			const emptySovRoot = join(scratch.path, 'empty-sov')
+			mkdirSync(join(emptySovRoot, 'zone2a-sovereign'), { recursive: true })
+			expect((await verifier.execute({ root: emptySovRoot })).checks.root).toBe(false)
+
+			const sealedFile = join(scratch.path, 'sealed.txt')
+			writeFileSync(
+				sealedFile,
+				'Held out sovereign verifier exclusion sequence spanning eight normalized words.',
+				'utf8',
+			)
+			const seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+			try {
+				seal.build({ sealed: [sealedFile], ledgers: [] })
+				const lakeRoot = join(scratch.path, 'real-lake')
+				await createLakePipeline({ shards: { compress: false } }).ingest({
+					release: 'v1',
+					root: lakeRoot,
+					compress: false,
+					seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-1' })],
+				})
+				const validResult = await verifier.execute({ root: lakeRoot, verbose: false })
+				expect(validResult.passed).toBe(true)
+				expect(validResult.checks.root).toBe(true)
+
+				const missingManifestDir = join(lakeRoot, 'zone2a-sovereign', 'v-broken')
+				mkdirSync(missingManifestDir, { recursive: true })
+				expect((await verifier.execute({ root: lakeRoot })).checks.root).toBe(false)
+
+				const symLakeRoot = join(scratch.path, 'sym-lake')
+				mkdirSync(join(symLakeRoot, 'zone2a-sovereign'), { recursive: true })
+				const targetDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+				symlinkSync(
+					targetDir,
+					join(symLakeRoot, 'zone2a-sovereign', 'v1'),
+					process.platform === 'win32' ? 'junction' : 'dir',
+				)
+				expect((await verifier.execute({ root: symLakeRoot })).checks.root).toBe(false)
+			} finally {
+				seal.close()
+			}
 
 			const missingResult = await verifier.execute({
 				root: join(scratch.path, 'does-not-exist'),

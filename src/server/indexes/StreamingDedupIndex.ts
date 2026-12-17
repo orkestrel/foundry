@@ -119,10 +119,11 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 			const sigRow = this.#stmtReadSig.get([candidateId])
 			const blob = sigRow?.['sig']
 			if (blob instanceof Uint8Array && blob.byteLength === sig.byteLength) {
+				const aligned = blob.byteOffset % 4 === 0 ? blob : Uint8Array.from(blob)
 				const prevWords = new Uint32Array(
-					blob.buffer,
-					blob.byteOffset,
-					Math.floor(blob.byteLength / 4),
+					aligned.buffer,
+					aligned.byteOffset,
+					Math.floor(aligned.byteLength / 4),
 				)
 				if (measureMinHashSimilarity(sig, prevWords) >= DEFAULT_MINHASH_THRESHOLD) {
 					return { duplicate: true, cause: 'near', detail: `row=${String(candidateId)}` }

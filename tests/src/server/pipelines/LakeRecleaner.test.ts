@@ -110,6 +110,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		disposers.push(() => stressCatalog.close())
 		stressCatalog.open()
 		expect(stressCatalog.quarantines(10).some((q) => q.stage === 'tombstone')).toBe(true)
+		stressCatalog.close()
 
 		const proseDoc = [...v2Catalog.iterate({})].find((doc) => doc.key === 'prose-updated')
 		if (proseDoc === undefined) {
@@ -326,5 +327,17 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			ledgers: [retryLedger],
 		})
 		expect(recovered.manifest.totals.rows).toBe(1)
+		const stressDbRetry = join(retryRoot, 'zone1-parser-stress', 'parser-stress.sqlite')
+		expect(existsSync(stressDbRetry)).toBe(false)
+
+		await expect(
+			recleaner.reclean({
+				root: retryRoot,
+				source: 'v1-src',
+				release: 'v2-retry',
+				seal,
+				ledgers: [retryLedger],
+			}),
+		).rejects.toThrow(/already exists/i)
 	})
 })

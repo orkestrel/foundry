@@ -17,7 +17,7 @@ import {
 	isSafeInteger,
 	isString,
 } from '@orkestrel/contract'
-import { isFoundryDigestString, isSafeRelativeManifestPath } from '@src/core'
+import { isFoundryDigestString } from '@src/core'
 
 import { DEFAULT_CATALOG_BATCH_LIMIT, FOUNDRY_INTERPRET_LENGTH } from './constants.js'
 
@@ -44,11 +44,6 @@ export function isValidInterpretLength(value: unknown): value is number {
 /** Checks whether an unknown value is a safe release identifier without traversal tokens. */
 export function isSafeReleaseName(value: unknown): value is string {
 	return isString(value) && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u.test(value)
-}
-
-/** Checks whether an unknown value is a safe normalized relative path. */
-export function isSafeRelativePath(value: unknown): value is string {
-	return isSafeRelativeManifestPath(value)
 }
 
 /** Checks whether an unknown value is a traversal-free archive member path. */

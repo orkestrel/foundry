@@ -258,6 +258,33 @@ describe('FoundryCLI', () => {
 			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({ verb: 'verify', passed: true })
 			expect(diag).toStrictEqual([])
 
+			const duplicatePublishCode = await cli.execute([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v2',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--key',
+				'seal/seal.key',
+				'--resume',
+			])
+			expect(duplicatePublishCode).toBe(FOUNDRY_EXIT_REFUSAL)
+
+			const badTimeoutCode = await cli.execute([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v2',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--timeout',
+				'0',
+			])
+			expect(badTimeoutCode).toBe(FOUNDRY_EXIT_USAGE)
+
 			const missingPublishCode = await cli.execute([
 				'publish',
 				'--root',

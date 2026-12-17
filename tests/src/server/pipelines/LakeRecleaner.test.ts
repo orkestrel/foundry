@@ -32,11 +32,14 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			release: 'v1',
 			root: lakeRoot,
 			inputs: [
-				buildRawLakeInputFixture({
-					key: 'html-retained',
-					format: 'html',
-					payload: '<p>Revenue rose 15 percent in fiscal 2025 cleanly.</p>',
-				}),
+				{
+					...buildRawLakeInputFixture({
+						key: 'html-retained',
+						format: 'html',
+						payload: '<p>Revenue rose 15 percent in fiscal 2025 cleanly.</p>',
+					}),
+					subdomain: 'equities',
+				},
 				buildRawLakeInputFixture({
 					key: 'prose-updated',
 					format: 'text',
@@ -84,6 +87,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(v2Result.manifest.totals.rows).toBe(2)
 		expect(v2Result.diff.scanned).toBe(3)
 		expect(v2Result.diff.retained).toBe(2)
+		expect(v2Result.diff.dropped.revoked).toBe(1)
 
 		const v2Catalog = new CatalogStore({
 			zone: 'sovereign',
@@ -93,6 +97,8 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		disposers.push(() => v2Catalog.close())
 		v2Catalog.open()
 		expect(v2Catalog.stats().revoked).toBe(0)
+		const retainedDoc = v2Catalog.query({}).find((doc) => doc.key === 'html-retained')
+		expect(retainedDoc?.taxonomy.subdomain).toBe('equities')
 		expect(v2Catalog.query({}).some((doc) => doc.key === 'prose-revoked')).toBe(false)
 
 		const stressCatalog = new CatalogStore({

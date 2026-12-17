@@ -153,6 +153,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					readonly id: Digest
 					readonly source: Digest
 					readonly proof: LakeLicenceProof
+					readonly subdomain: string
 					readonly content: Digest
 					readonly tables: number
 					readonly revoked: boolean
@@ -162,6 +163,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 						id: doc.id,
 						source: doc.source,
 						proof: doc.proof,
+						subdomain: doc.taxonomy.subdomain,
 						content: doc.digests.content,
 						tables: doc.metrics.tables,
 						revoked: doc.revoked,
@@ -180,11 +182,11 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 						)
 					}
 					if (batchBuffer.length >= this.#batch) {
-						scratch.insertBatch(batchBuffer.splice(0, batchBuffer.length))
+						scratch.add(batchBuffer.splice(0, batchBuffer.length))
 					}
 				}
 				if (batchBuffer.length > 0) {
-					scratch.insertBatch(batchBuffer.splice(0, batchBuffer.length))
+					scratch.add(batchBuffer.splice(0, batchBuffer.length))
 				}
 			} finally {
 				sourceCatalog.close()
@@ -241,7 +243,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					if (prev === undefined || prev.revoked) {
 						compare.promoted += 1
 					} else {
-						scratch.markSeenNew(doc.id)
+						scratch.mark(doc.id)
 						if (prev.content === doc.digests.content) {
 							compare.retained += 1
 						} else {
@@ -280,6 +282,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				quarantined: ingestResult.counts.quarantined,
 				sealDropped: ingestResult.counts.seal,
 				duplicateDropped: ingestResult.counts.duplicate,
+				revokedDropped: carriedRevocations.length,
 				piiChanges: tallies.piiChanges,
 				tableChanges: compare.tableChanges,
 				tokensBefore: tallies.tokensBefore,

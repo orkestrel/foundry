@@ -30,7 +30,7 @@ node dist/bin/main.js ingest --root tmp/lake --release v1 --inputs path/to/corpu
 node dist/bin/main.js audit --root tmp/lake --release v1 --database tmp/seal/seal-exclusions.sqlite
 node dist/bin/main.js reclean --root tmp/lake --source v1 --release v2 --database tmp/seal/seal-exclusions.sqlite
 node dist/bin/main.js export --root tmp/lake --release v2 --out tmp/feeds/kiln-v2.jsonl --database tmp/seal/seal-exclusions.sqlite --budget 500000 --seed 42
-node dist/bin/main.js publish --root tmp/lake --release v2 --database tmp/seal/seal-exclusions.sqlite --dry
+node dist/bin/main.js publish --root tmp/lake --release v2 --database tmp/seal/seal-exclusions.sqlite --timeout 900000 --dry
 ```
 
 ## Development
@@ -40,4 +40,5 @@ npm install
 npm run check
 npm run lint:check
 npm test
+npm run test:guides
 ```

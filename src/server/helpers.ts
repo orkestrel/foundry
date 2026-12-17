@@ -28,8 +28,10 @@ import type {
 	LakeRawInput,
 	PublishSeenIndex,
 	RecleanScratchIndex,
+	SealGuardInterface,
 	ShardRowLocation,
 	ShardStoreInterface,
+	SourceAccumulatorInterface,
 	StreamingDedupIndex,
 	TarArchiveItem,
 	ZipCentralEntry,
@@ -110,6 +112,7 @@ import {
 	DEFAULT_SEAL_BLOOM_BYTES,
 	DEFAULT_SEAL_BLOOM_SEED_LABEL,
 	PDF_MAGIC_PREFIX,
+	SEAL_IGNORED_METADATA_KEYS,
 	TAR_BLOCK_BYTES,
 	ZIP_CENTRAL_SIGNATURE,
 	ZIP_EOCD_SIGNATURE,
@@ -633,9 +636,14 @@ export function buildExportProjectionSQL(filter: CatalogQuery): {
 	}
 }
 
-/** Computes a keyed HMAC-SHA256 hex digest using the local workstation seal key. */
+/** Computes a keyed HMAC-SHA256 hex digest over UTF-8 text using the local workstation seal key. */
 export function computeKeyedHmac(key: Uint8Array, value: string): string {
 	return createHmac('sha256', key).update(value, 'utf8').digest('hex')
+}
+
+/** Computes a keyed HMAC-SHA256 hex digest over raw binary bytes using the local workstation seal key. */
+export function computeKeyedBufferHmac(key: Uint8Array, data: Uint8Array): string {
+	return createHmac('sha256', key).update(data).digest('hex')
 }
 
 /** Streams a local file in fixed 1 MiB chunks to compute its SHA-256 digest without 2 GiB caps. */
@@ -807,19 +815,17 @@ export function extractSealedRecordStrings(
 	if (primaryParts.length > 0) {
 		out.push(primaryParts.join('\n'))
 	}
+	const singlePrimary = primaryParts.length === 1 ? primaryParts[0] : undefined
 	for (const [key, value] of Object.entries(record)) {
 		if (isArray(value) || isRecord(value)) {
 			extractSealedRecordStrings(value, out, seen, depth + 1)
 			continue
 		}
 		if (
-			primaryParts.length === 0 &&
 			isString(value) &&
 			value.trim().length >= 3 &&
-			key !== 'id' &&
-			key !== 'sha256' &&
-			key !== 'digest' &&
-			key !== 'date'
+			!SEAL_IGNORED_METADATA_KEYS.has(key) &&
+			value !== singlePrimary
 		) {
 			out.push(value)
 		}
@@ -895,6 +901,7 @@ export function initializeSealVaultSchema(db: SQLiteDatabaseInterface): void {
 			bloom_bytes INTEGER NOT NULL,
 			normalizer_version INTEGER NOT NULL,
 			key_check_hmac TEXT NOT NULL,
+			bloom_hmac TEXT NOT NULL,
 			bloom BLOB NOT NULL
 		) STRICT;
 		CREATE TABLE IF NOT EXISTS sealed_file_digests (
@@ -1158,6 +1165,78 @@ export function readZipCentralDirectory(
 	return out
 }
 
+/** Accumulates decompressed chunks in O(N) total copy time for streaming tar parsing. */
+export function createTarByteQueue(): {
+	readonly length: number
+	push(chunk: Buffer): void
+	take(count: number): Buffer | undefined
+	skip(count: number): boolean
+} {
+	const chunks: Buffer[] = []
+	const state = { offset: 0, total: 0 }
+	return {
+		get length(): number {
+			return state.total
+		},
+		push(chunk: Buffer): void {
+			if (chunk.length === 0) return
+			chunks.push(chunk)
+			state.total += chunk.length
+		},
+		take(count: number): Buffer | undefined {
+			if (state.total < count) return undefined
+			if (count === 0) return Buffer.alloc(0)
+			const head = chunks[0]
+			if (head !== undefined && head.length - state.offset >= count) {
+				const slice = head.subarray(state.offset, state.offset + count)
+				state.offset += count
+				state.total -= count
+				if (state.offset >= head.length) {
+					chunks.shift()
+					state.offset = 0
+				}
+				return slice
+			}
+			const out = Buffer.allocUnsafe(count)
+			const cursor = { written: 0 }
+			while (cursor.written < count) {
+				const current = chunks[0]
+				if (current === undefined) break
+				const avail = current.length - state.offset
+				const needed = count - cursor.written
+				const takeNow = Math.min(avail, needed)
+				current.copy(out, cursor.written, state.offset, state.offset + takeNow)
+				cursor.written += takeNow
+				state.offset += takeNow
+				state.total -= takeNow
+				if (state.offset >= current.length) {
+					chunks.shift()
+					state.offset = 0
+				}
+			}
+			return out
+		},
+		skip(count: number): boolean {
+			if (state.total < count) return false
+			const remState = { rem: count }
+			while (remState.rem > 0) {
+				const current = chunks[0]
+				if (current === undefined) break
+				const avail = current.length - state.offset
+				const step = Math.min(avail, remState.rem)
+				state.offset += step
+				state.total -= step
+				remState.rem -= step
+				if (state.offset >= current.length) {
+					chunks.shift()
+					state.offset = 0
+				}
+			}
+			return true
+		},
+	}
+}
+
 /** Streams a `.tar.gz` archive block-by-block with checksum validation, PAX, GNU longname, and zip-bomb caps. */
 export async function* iterateTarArchiveEntries(
 	archivePath: string,
@@ -1179,8 +1258,8 @@ export async function* iterateTarArchiveEntries(
 		}
 	})
 
+	const queue = createTarByteQueue()
 	const parserState: {
-		buffer: Buffer
 		mode: 'header' | 'payload' | 'padding'
 		zeroBlocks: number
 		totalDecompressed: number
@@ -1192,7 +1271,6 @@ export async function* iterateTarArchiveEntries(
 		nextPax: ReadonlyMap<string, string> | undefined
 		globalPax: ReadonlyMap<string, string> | undefined
 	} = {
-		buffer: Buffer.alloc(0),
 		mode: 'header',
 		zeroBlocks: 0,
 		totalDecompressed: 0,
@@ -1219,14 +1297,12 @@ export async function* iterateTarArchiveEntries(
 					{ code: 'ARCHIVE' },
 				)
 			}
-			parserState.buffer =
-				parserState.buffer.length === 0 ? chunkBuf : Buffer.concat([parserState.buffer, chunkBuf])
+			queue.push(chunkBuf)
 
 			while (true) {
 				if (parserState.mode === 'header') {
-					if (parserState.buffer.length < TAR_BLOCK_BYTES) break
-					const headerBlock = parserState.buffer.subarray(0, TAR_BLOCK_BYTES)
-					parserState.buffer = parserState.buffer.subarray(TAR_BLOCK_BYTES)
+					const headerBlock = queue.take(TAR_BLOCK_BYTES)
+					if (headerBlock === undefined) break
 					if (headerBlock.every((byte) => byte === 0)) {
 						parserState.zeroBlocks += 1
 						if (parserState.zeroBlocks >= 2) {
@@ -1266,9 +1342,10 @@ export async function* iterateTarArchiveEntries(
 
 				if (parserState.mode === 'payload') {
 					const hdr = parserState.currentHeader
-					if (hdr === undefined || parserState.buffer.length < hdr.size) break
-					const payload = new Uint8Array(parserState.buffer.subarray(0, hdr.size))
-					parserState.buffer = parserState.buffer.subarray(hdr.size)
+					if (hdr === undefined) break
+					const payloadBuf = queue.take(hdr.size)
+					if (payloadBuf === undefined) break
+					const payload = new Uint8Array(payloadBuf)
 					parserState.mode = parserState.padBytes > 0 ? 'padding' : 'header'
 
 					if (hdr.typeFlag === 'x') {
@@ -1337,8 +1414,7 @@ export async function* iterateTarArchiveEntries(
 				}
 
 				if (parserState.mode === 'padding') {
-					if (parserState.buffer.length < parserState.padBytes) break
-					parserState.buffer = parserState.buffer.subarray(parserState.padBytes)
+					if (!queue.skip(parserState.padBytes)) break
 					parserState.padBytes = 0
 					parserState.mode = 'header'
 				}
@@ -1927,12 +2003,56 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 	return candidate
 }
 
-/** Writes `SHA256SUMS`, `attribution.csv`, and `manifest.json` strictly last inside a release root. */
+/** Streams `attribution.csv`, `SHA256SUMS`, and `manifest.json` strictly last inside a release root. */
 export function writeReleaseArtifacts(
 	releaseDir: string,
 	manifest: LakeReleaseManifest,
-	sources: readonly LakeSource[],
+	sources: Iterable<LakeSource>,
 ): void {
+	const attrPath = resolveContainedReleasePath(releaseDir, manifest.attribution)
+	const attrFd = openSync(attrPath, 'w')
+	const headerLine = 'source,locator,publisher,licence,evidence,attribution,compilation\n'
+	const attrState = { wroteHeader: false }
+	const csvBatch: Array<Readonly<Record<string, string>>> = []
+	try {
+		for (const src of sources) {
+			csvBatch.push({
+				source: src.name,
+				locator: src.locator,
+				publisher: src.publisher,
+				licence: src.licence,
+				evidence: src.evidence,
+				attribution: src.attribution ?? '',
+				compilation: src.compilation ?? '',
+			})
+			if (csvBatch.length >= 500) {
+				const rendered = renderCSV(csvBatch.splice(0, csvBatch.length))
+				if (!attrState.wroteHeader) {
+					writeSync(attrFd, rendered, undefined, 'utf8')
+					attrState.wroteHeader = true
+				} else {
+					const nlIdx = rendered.indexOf('\n')
+					writeSync(attrFd, nlIdx >= 0 ? rendered.slice(nlIdx + 1) : rendered, undefined, 'utf8')
+				}
+			}
+		}
+		if (csvBatch.length > 0) {
+			const rendered = renderCSV(csvBatch.splice(0, csvBatch.length))
+			if (!attrState.wroteHeader) {
+				writeSync(attrFd, rendered, undefined, 'utf8')
+				attrState.wroteHeader = true
+			} else {
+				const nlIdx = rendered.indexOf('\n')
+				writeSync(attrFd, nlIdx >= 0 ? rendered.slice(nlIdx + 1) : rendered, undefined, 'utf8')
+			}
+		} else if (!attrState.wroteHeader) {
+			writeSync(attrFd, headerLine, undefined, 'utf8')
+		}
+	} finally {
+		closeSync(attrFd)
+	}
+
+	const attrDigest = computeFileDigestSync(attrPath)
 	const sumLines: string[] = []
 	for (const shard of manifest.shards) {
 		resolveContainedReleasePath(releaseDir, shard.path)
@@ -1941,30 +2061,63 @@ export function writeReleaseArtifacts(
 	}
 	resolveContainedReleasePath(releaseDir, manifest.catalog.path)
 	sumLines.push(`${manifest.catalog.digest}  ${manifest.catalog.path}`)
+	sumLines.push(`${attrDigest}  ${manifest.attribution}`)
 
 	const sumsPath = resolveContainedReleasePath(releaseDir, manifest.sums)
 	writeFileSync(sumsPath, `${sumLines.join('\n')}\n`, 'utf8')
 
-	const uniqueSources = new Map<string, LakeSource>()
-	for (const src of sources) {
-		if (!uniqueSources.has(src.id)) uniqueSources.set(src.id, src)
-	}
-	const attributionRows = [...uniqueSources.values()]
-		.sort((a, b) => a.name.localeCompare(b.name))
-		.map((src) => ({
-			source: src.name,
-			locator: src.locator,
-			publisher: src.publisher,
-			licence: src.licence,
-			evidence: src.evidence,
-			attribution: src.attribution ?? '',
-			compilation: src.compilation ?? '',
-		}))
-	const attrPath = resolveContainedReleasePath(releaseDir, manifest.attribution)
-	writeFileSync(attrPath, renderCSV(attributionRows), 'utf8')
-
 	const manifestPath = resolveContainedReleasePath(releaseDir, 'manifest.json')
 	writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+}
+
+/** Streams a local metadata/attribution text file in bounded windows to check `SealGuard` exclusions. */
+export function streamSealScanFile(filePath: string, seal: SealGuardInterface): void {
+	const full = resolve(filePath)
+	const fd = openSync(full, 'r')
+	const buf = Buffer.allocUnsafe(64 * 1024)
+	const state = { carry: '' }
+	try {
+		while (true) {
+			const bytesRead = readSync(fd, buf, 0, buf.length, null)
+			if (bytesRead === 0) break
+			const chunk = state.carry + buf.subarray(0, bytesRead).toString('utf8')
+			const lastNl = chunk.lastIndexOf('\n')
+			if (lastNl >= 0) {
+				const block = chunk.slice(0, lastNl + 1)
+				state.carry = chunk.slice(lastNl + 1)
+				const scan = seal.scan(block)
+				if (!scan.clean) {
+					throw new FoundryError(`Sealed exclusion matched inside file "${filePath}".`, {
+						code: 'SEAL',
+						context: { gate: 'provenance', match: scan.match },
+					})
+				}
+			} else {
+				state.carry = chunk
+				if (state.carry.length > 256 * 1024) {
+					const scan = seal.scan(state.carry)
+					if (!scan.clean) {
+						throw new FoundryError(`Sealed exclusion matched inside file "${filePath}".`, {
+							code: 'SEAL',
+							context: { gate: 'provenance', match: scan.match },
+						})
+					}
+					state.carry = state.carry.slice(-512)
+				}
+			}
+		}
+		if (state.carry.length > 0) {
+			const scan = seal.scan(state.carry)
+			if (!scan.clean) {
+				throw new FoundryError(`Sealed exclusion matched inside file "${filePath}".`, {
+					code: 'SEAL',
+					context: { gate: 'provenance', match: scan.match },
+				})
+			}
+		}
+	} finally {
+		closeSync(fd)
+	}
 }
 
 /** Builds a deterministically keyed `LakeDocument` (excluding location) paired with a `LakeShardRow`. */
@@ -2773,6 +2926,110 @@ export async function* iterateExpandedRawInputs(
 	}
 }
 
+/** Opens an out-of-core SQLite accumulator tracking per-source metadata and rolling SHA-256 digests. */
+export function createSourceAccumulator(scratchDbPath: string): SourceAccumulatorInterface {
+	const db = createSQLiteDatabase({ path: scratchDbPath })
+	db.connect()
+	db.execute(`
+		PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = OFF;
+		PRAGMA temp_store = MEMORY;
+		CREATE TABLE IF NOT EXISTS source_acc (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			locator TEXT NOT NULL,
+			publisher TEXT NOT NULL,
+			date TEXT NOT NULL,
+			licence TEXT NOT NULL,
+			evidence TEXT NOT NULL,
+			attribution TEXT,
+			compilation TEXT,
+			verified INTEGER NOT NULL,
+			digest TEXT NOT NULL
+		) WITHOUT ROWID, STRICT;
+	`)
+	const stmtGet = db.prepare('SELECT digest FROM source_acc WHERE id = ?')
+	const stmtInsert = db.prepare(
+		'INSERT INTO source_acc (id, name, locator, publisher, date, licence, evidence, attribution, compilation, verified, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+	)
+	const stmtUpdate = db.prepare('UPDATE source_acc SET digest = ? WHERE id = ?')
+	const stmtIter = db.prepare(
+		'SELECT id, name, locator, publisher, date, licence, evidence, attribution, compilation, verified, digest FROM source_acc ORDER BY name ASC, id ASC',
+	)
+	const state = { total: 0 }
+	return {
+		record(source: LakeSource, key: string, chunkDigest: Digest): void {
+			const existing = stmtGet.get([source.id])
+			const prevDigest = existing === undefined ? '' : readSQLiteString(existing, 'digest')
+			const nextDigest = createHash('sha256')
+				.update(`${prevDigest}\0${key}\0${chunkDigest}\n`, 'utf8')
+				.digest('hex')
+			if (existing === undefined) {
+				stmtInsert.execute([
+					source.id,
+					source.name,
+					source.locator,
+					source.publisher,
+					source.date,
+					source.licence,
+					source.evidence,
+					source.attribution ?? null,
+					source.compilation ?? null,
+					source.verified ? 1 : 0,
+					nextDigest,
+				])
+				state.total += 1
+			} else {
+				stmtUpdate.execute([nextDigest, source.id])
+			}
+		},
+		*iterate(): IterableIterator<LakeSource> {
+			for (const row of stmtIter.iterate()) {
+				yield rowToLakeSource(row)
+			}
+		},
+		get count(): number {
+			return state.total
+		},
+		close(): void {
+			db.close()
+		},
+	}
+}
+
+/** Validates one decoded location spool object into an immutable `ShardRowLocation`. */
+export function parseSpoolLocation(entry: Readonly<Record<string, unknown>>): ShardRowLocation {
+	const record = entry['record']
+	const shard = entry['shard']
+	const line = entry['line']
+	const offset = entry['offset']
+	const length = entry['length']
+	if (
+		!isFoundryDigestString(record) ||
+		!isString(shard) ||
+		shard.length === 0 ||
+		!isSafeInteger(line) ||
+		line < 1 ||
+		!isSafeInteger(offset) ||
+		offset < 0 ||
+		!isSafeInteger(length) ||
+		length <= 0
+	) {
+		throw new FoundryError(`Invalid location spool entry "${String(record)}".`, { code: 'ARCHIVE' })
+	}
+	return Object.freeze({ record, shard, line, offset, length })
+}
+
+/** Streams `ShardRowLocation` batches lazily from a location NDJSON spool file. */
+export async function* iterateLocationBatches(
+	locPath: string,
+	batchSize: number,
+): AsyncGenerator<readonly ShardRowLocation[]> {
+	for await (const rawBatch of iterateSpoolBatches(locPath, batchSize)) {
+		yield rawBatch.map(parseSpoolLocation)
+	}
+}
+
 /** Opens an out-of-core SQLite scratch index tracking prior release records, proofs, and revocations. */
 export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratchIndex {
 	const db = createSQLiteDatabase({ path: scratchDbPath })
@@ -2785,6 +3042,7 @@ export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratch
 			id TEXT PRIMARY KEY,
 			source_id TEXT NOT NULL,
 			proof TEXT NOT NULL,
+			subdomain TEXT NOT NULL,
 			content_sha256 TEXT NOT NULL,
 			table_count INTEGER NOT NULL,
 			revoked INTEGER NOT NULL,
@@ -2792,21 +3050,21 @@ export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratch
 		) WITHOUT ROWID, STRICT;
 	`)
 	const stmtInsert = db.prepare(
-		'INSERT OR IGNORE INTO prev_records (id, source_id, proof, content_sha256, table_count, revoked) VALUES (?, ?, ?, ?, ?, ?)',
+		'INSERT OR IGNORE INTO prev_records (id, source_id, proof, subdomain, content_sha256, table_count, revoked) VALUES (?, ?, ?, ?, ?, ?, ?)',
 	)
 	const stmtLookup = db.prepare(
-		'SELECT source_id, proof, content_sha256, table_count, revoked FROM prev_records WHERE id = ?',
+		'SELECT source_id, proof, subdomain, content_sha256, table_count, revoked FROM prev_records WHERE id = ?',
 	)
 	const stmtMark = db.prepare('UPDATE prev_records SET seen_new = 1 WHERE id = ?')
-	const stmtMissing = db.prepare('SELECT COUNT(*) AS missing FROM prev_records WHERE seen_new = 0')
 	return {
-		insertBatch(rows): void {
+		add(rows): void {
 			db.transact(() => {
 				for (const row of rows) {
 					stmtInsert.execute([
 						row.id,
 						row.source,
 						row.proof,
+						row.subdomain,
 						row.content,
 						row.tables,
 						row.revoked ? 1 : 0,
@@ -2820,16 +3078,14 @@ export function createRecleanScratchIndex(scratchDbPath: string): RecleanScratch
 			return Object.freeze({
 				source: readSQLiteString(row, 'source_id'),
 				proof: parseLakeLicenceProof(row['proof']),
+				subdomain: readSQLiteString(row, 'subdomain'),
 				content: readSQLiteString(row, 'content_sha256'),
 				tables: readSQLiteNumber(row, 'table_count'),
 				revoked: readSQLiteNumber(row, 'revoked') === 1,
 			})
 		},
-		markSeenNew(id: Digest): void {
+		mark(id: Digest): void {
 			stmtMark.execute([id])
-		},
-		countMissingPrev(): number {
-			return readSQLiteNumber(stmtMissing.get(), 'missing')
 		},
 		close(): void {
 			db.close()
@@ -2872,28 +3128,31 @@ export function createExportScratchIndex(scratchDbPath: string): ExportScratchIn
 	const stmtListShards = db.prepare('SELECT DISTINCT shard FROM selected_docs ORDER BY shard ASC')
 	const stmtLookupSelected = db.prepare('SELECT content_sha256 FROM selected_docs WHERE id = ?')
 	return {
-		insertCandidates(rows): void {
+		add(rows): void {
 			db.transact(() => {
 				for (const row of rows) {
 					stmtInsertCandidate.execute([row.rank, row.id, row.shard, row.tokens, row.content])
 				}
 			})
 		},
-		selectWithinBudget(budget: number): {
-			readonly selectedCount: number
+		select(budget: number): {
+			readonly rows: number
 			readonly tokens: number
 		} {
-			const tally = { selectedCount: 0, tokens: 0 }
+			const tally = { rows: 0, tokens: 0 }
 			db.transact(() => {
 				for (const row of stmtIterOrdered.iterate()) {
-					if (tally.tokens >= budget && tally.selectedCount > 0) break
 					const id = readSQLiteString(row, 'id')
 					const shard = readSQLiteString(row, 'shard')
 					const tokens = readSQLiteNumber(row, 'tokens')
 					const content = readSQLiteString(row, 'content_sha256')
+					if (tally.tokens + tokens > budget) {
+						if (tally.rows > 0) continue
+					}
 					stmtInsertSelected.execute([id, shard, tokens, content])
-					tally.selectedCount += 1
+					tally.rows += 1
 					tally.tokens += tokens
+					if (tally.tokens >= budget) break
 				}
 			})
 			return Object.freeze(tally)
@@ -2901,7 +3160,7 @@ export function createExportScratchIndex(scratchDbPath: string): ExportScratchIn
 		shards(): readonly string[] {
 			return stmtListShards.all().map((row) => readSQLiteString(row, 'shard'))
 		},
-		lookupSelected(id: Digest): { readonly content: Digest } | undefined {
+		get(id: Digest): { readonly content: Digest } | undefined {
 			const row = stmtLookupSelected.get([id])
 			if (row === undefined) return undefined
 			return Object.freeze({ content: readSQLiteString(row, 'content_sha256') })
@@ -2978,6 +3237,7 @@ export async function* iterateReleaseInputs(params: {
 				}),
 				format: row.format,
 				domain: row.domain,
+				...(prev.subdomain.length === 0 ? {} : { subdomain: prev.subdomain }),
 				language: row.language,
 				structure: row.structure,
 				origin: row.origin,
@@ -3009,6 +3269,7 @@ export function buildLakeRecleanDiff(params: {
 	readonly quarantined: number
 	readonly sealDropped: number
 	readonly duplicateDropped: number
+	readonly revokedDropped: number
 	readonly piiChanges: number
 	readonly tableChanges: number
 	readonly tokensBefore: number
@@ -3023,6 +3284,7 @@ export function buildLakeRecleanDiff(params: {
 		dropped: Object.freeze({
 			seal: params.sealDropped,
 			duplicate: params.duplicateDropped,
+			revoked: params.revokedDropped,
 		}),
 		changes: Object.freeze({
 			pii: params.piiChanges,

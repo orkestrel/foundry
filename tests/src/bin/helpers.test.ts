@@ -11,10 +11,17 @@ import {
 	errorToExitCode,
 	formatCLIError,
 	formatCLIOutput,
-	parseLakeRawInputLine,
 	refuseBinOptionFault,
 	renderFoundryUsage,
+	requireIntegerFlag,
+	requireStringFlag,
 	streamFoundryInputs,
+	validateBooleanFlag,
+	validateFoundryCLIArgs,
+	validateOptionalIntegerFlag,
+	validateOptionalStringFlag,
+	validateReleaseFlag,
+	validateRepeatedStringFlag,
 } from '../../../src/bin/helpers.js'
 import {
 	createServerScratchDir,
@@ -123,12 +130,7 @@ describe('CLI and verifier helpers', () => {
 		}
 	})
 
-	it('refuses invalid input lines, missing files, and unsupported extensions', async () => {
-		expect(() => parseLakeRawInputLine('{bad', 'bad.jsonl', 1)).toThrow(/Expected JSON object/u)
-		expect(() => parseLakeRawInputLine('{"key":"x"}', 'bad.jsonl', 2)).toThrow(
-			/Malformed LakeRawInput fields/u,
-		)
-
+	it('refuses missing files and unsupported archive extensions', async () => {
 		const scratch = createServerScratchDir('foundry-bin-bad-stream-')
 		try {
 			const txtPath = join(scratch.path, 'notes.txt')
@@ -141,6 +143,109 @@ describe('CLI and verifier helpers', () => {
 		} finally {
 			scratch.dispose()
 		}
+	})
+
+	it('validates CLI flag decoders, repeatable flags, publish timeout/resume, and strict verb options', () => {
+		expect(requireStringFlag('  v1  ', 'release')).toBe('v1')
+		expect(() => requireStringFlag('', 'release')).toThrow(UsageError)
+		expect(validateOptionalStringFlag(undefined, 'key')).toBeUndefined()
+		expect(() => validateOptionalStringFlag('   ', 'key')).toThrow(/Invalid value/u)
+
+		expect(validateRepeatedStringFlag(undefined, 'inputs')).toStrictEqual([])
+		expect(validateRepeatedStringFlag(['a.jsonl, b.jsonl', 'c.zip'], 'inputs', true)).toStrictEqual(
+			['a.jsonl', 'b.jsonl', 'c.zip'],
+		)
+		expect(() => validateRepeatedStringFlag(undefined, 'inputs', true)).toThrow(
+			/Missing required flag --inputs/u,
+		)
+		expect(() => validateRepeatedStringFlag(['a.jsonl,,b.jsonl'], 'inputs')).toThrow(
+			/Invalid empty entry/u,
+		)
+
+		expect(validateBooleanFlag(true, 'dry')).toBe(true)
+		expect(() => validateBooleanFlag('true', 'dry')).toThrow(/Invalid boolean flag/u)
+
+		expect(requireIntegerFlag('1024', 'budget', { min: 1 })).toBe(1024)
+		expect(() => requireIntegerFlag('0', 'budget', { min: 1 })).toThrow(/at least 1/u)
+		expect(() => requireIntegerFlag('abc', 'budget')).toThrow(/Invalid integer flag/u)
+		expect(validateOptionalIntegerFlag(undefined, 'seed', { min: 0 })).toBeUndefined()
+		expect(() => validateReleaseFlag('../escape', 'release')).toThrow(/Invalid release identifier/u)
+
+		expect(validateFoundryCLIArgs(['--help'])).toStrictEqual({ help: true, json: false })
+		expect(validateFoundryCLIArgs(['seal', '-h', '--json'])).toStrictEqual({
+			help: true,
+			json: true,
+			verb: 'seal',
+		})
+
+		const published = validateFoundryCLIArgs([
+			'publish',
+			'--root',
+			'lake',
+			'--release',
+			'v1',
+			'--database',
+			'seal.sqlite',
+			'--timeout',
+			'900000',
+			'--resume',
+		])
+		expect(published).toMatchObject({
+			help: false,
+			verb: 'publish',
+			timeout: 900_000,
+			resume: true,
+		})
+		expect(() =>
+			validateFoundryCLIArgs([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v1',
+				'--database',
+				'seal.sqlite',
+				'--timeout',
+				'0',
+			]),
+		).toThrow(/at least 1/u)
+		expect(() =>
+			validateFoundryCLIArgs([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v1',
+				'--database',
+				'seal.sqlite',
+				'--timeout',
+				'3600001',
+			]),
+		).toThrow(/at most 3600000/u)
+		expect(() => validateFoundryCLIArgs([])).toThrow(/No subcommand provided/u)
+		expect(() => validateFoundryCLIArgs(['bogus'])).toThrow(/Unknown subcommand/u)
+		expect(() => validateFoundryCLIArgs(['verify', 'extra'])).toThrow(
+			/Unexpected positional argument/u,
+		)
+		expect(() => validateFoundryCLIArgs(['seal', '--dry'])).toThrow(
+			/Subcommand "seal" does not accept --dry/u,
+		)
+		expect(() =>
+			validateFoundryCLIArgs([
+				'reclean',
+				'--root',
+				'lake',
+				'--source',
+				'v1',
+				'--release',
+				'v1',
+				'--database',
+				'seal.sqlite',
+			]),
+		).toThrow(/Target --release must differ from --source/u)
+		expect(() =>
+			validateFoundryCLIArgs(['audit', '--root', 'lake', '--release', 'v1', '--key', 'seal.key']),
+		).toThrow(/requires --database/u)
 	})
 
 	it('records folders and upload ordering in the in-memory Drive client', async () => {

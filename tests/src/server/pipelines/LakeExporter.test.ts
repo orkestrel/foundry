@@ -69,6 +69,59 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		expect(res1.rows).toBe(3)
 		expect(res1.digest).toBe(res2.digest)
 		expect(readFileSync(out1, 'utf8')).toBe(readFileSync(out2, 'utf8'))
+
+		const boundedOut = join(tmp.path, 'out', 'bounded.jsonl')
+		const capped = await exporter.export({
+			root: lakeRoot,
+			release: 'v1',
+			out: boundedOut,
+			seal,
+			budget: Math.max(1, res1.tokens - 1),
+			seed: 42,
+		})
+		expect(capped.tokens).toBeLessThanOrEqual(res1.tokens - 1)
+		expect(capped.rows).toBeLessThan(3)
+	})
+
+	it('refuses look ledger drift before atomic export rename leaves any output file', async () => {
+		const tmp = createServerScratchDir('foundry-exp-ledger-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		const ledgerPath = join(tmp.path, 'looks.json')
+		writeFileSync(
+			sealedPath,
+			'Sealed exclusion record text used to test ledger check before rename.',
+		)
+		writeFileSync(ledgerPath, '[]', 'utf8')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [buildRawLakeInputFixture({ key: 'row-ledger' })],
+			seal,
+			compress: false,
+		})
+
+		const outPath = join(tmp.path, 'out', 'atomic-refused.jsonl')
+		writeFileSync(ledgerPath, JSON.stringify([{ suite: 'tamper' }]), 'utf8')
+		const exporter = new LakeExporter()
+		await expect(
+			exporter.export({
+				root: lakeRoot,
+				release: 'v1',
+				out: outPath,
+				seal,
+				budget: 1000,
+				ledgers: [ledgerPath],
+			}),
+		).rejects.toThrow(/drifted from seal snapshot hash/i)
+		expect(existsSync(outPath)).toBe(false)
 	})
 
 	it('refuses tampered shards, removes temp output files cleanly, and guards forbidden paths', async () => {

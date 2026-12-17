@@ -186,4 +186,83 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(res.counts.sovereign).toBe(0)
 		expect(res.counts.quarantined).toBe(1)
 	})
+
+	it('normalizes US-Gov-PD citations, guards file:// locators, keys attribution in sourceId, and blocks multi-zone release reuse', async () => {
+		const tmp = createServerScratchDir('foundry-pipe-r2-')
+		disposers.push(() => tmp.dispose())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed corpus phrase exceeding eight words minimum threshold.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ shards: { compress: false } })
+		const res = await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'gov-1',
+					locator: 'https://example.org/shared/item',
+					identifier: 'LicenseRef-US-Gov-PD',
+					evidence: '17 U.S.C. s. 105 Federal Public Domain Report',
+					attribution: 'Agency Alpha',
+					payload: 'Federal economic census table released for sovereign training use cleanly.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'gov-2',
+					locator: 'https://example.org/shared/item',
+					identifier: 'LicenseRef-US-Gov-PD',
+					evidence: '17 U.S.C. § 105 Federal Public Domain Addendum',
+					attribution: 'Agency Beta',
+					payload: 'Distinct agency addendum covering regional freight statistics cleanly.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'bad-file-url',
+					locator: `file://${join(tmp.path, 'holdout', 'secret.txt').replace(/\\/gu, '/')}`,
+					payload: 'Candidate delivered via file:// holdout URL must fail closed.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+
+		expect(res.counts.sovereign).toBe(2)
+		expect(res.counts.seal).toBe(1)
+
+		const sovCatalog = new CatalogStore({
+			zone: 'sovereign',
+			path: join(lakeRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => sovCatalog.close())
+		sovCatalog.open()
+		expect(sovCatalog.sources()).toHaveLength(2)
+
+		await pipeline.ingest({
+			release: 'v-adapter-only',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'gpl-only',
+					identifier: 'GPL-3.0-only',
+					evidence: 'COPYING',
+					payload: 'Adapter copyleft paragraph written for local adapter fine-tuning only.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+		await expect(
+			pipeline.ingest({
+				release: 'v-adapter-only',
+				root: lakeRoot,
+				inputs: [buildRawLakeInputFixture({ key: 'reuse-fail' })],
+				seal,
+				compress: false,
+			}),
+		).rejects.toThrow(/already exists.*immutable releases cannot be overwritten/i)
+	})
 })

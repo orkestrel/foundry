@@ -15,7 +15,6 @@ import {
 	isLakeLicenceProof,
 	isLakeParquetFunction,
 	isSafeArchiveMember,
-	isSafeRelativePath,
 	isSafeReleaseName,
 	isSealGuardInterface,
 	isSealWindowWidth,
@@ -48,8 +47,6 @@ describe('server type guards and option validators', () => {
 		expect(isValidInterpretLength(100_000)).toBe(false)
 		expect(isSafeReleaseName('v1.2-sovereign')).toBe(true)
 		expect(isSafeReleaseName('../escape')).toBe(false)
-		expect(isSafeRelativePath('shards/sovereign-00000.jsonl.zst')).toBe(true)
-		expect(isSafeRelativePath('../escape.json')).toBe(false)
 		expect(isSafeArchiveMember('docs/a.txt')).toBe(true)
 		expect(isSafeArchiveMember('../../etc/passwd')).toBe(false)
 		expect(isSafeArchiveMember('C:\\windows\\system32')).toBe(false)

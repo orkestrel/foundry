@@ -14,7 +14,7 @@ import type {
 	LakeParquetFunction,
 	LakePipelineInterface,
 	LakePipelineOptions,
-	ShardRowLocation,
+	SourceAccumulatorInterface,
 } from '../types.js'
 import {
 	defaultOption,
@@ -26,15 +26,25 @@ import {
 } from '@orkestrel/contract'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
 import { checkRowProvenance } from '@orkestrel/train'
-import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, renameSync, rmSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import {
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+} from 'node:fs'
+import { basename, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
 	chunkFoundryText,
 	classifyFoundryLicence,
 	computeCanonicalDigest,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
+	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FoundryError,
 	isFoundryError,
 	normalizeCanonicalText,
@@ -51,11 +61,13 @@ import {
 	buildQuarantineRecord,
 	computeFileDigestSync,
 	createAsyncRowChannel,
+	createSourceAccumulator,
 	createStreamingDedupIndex,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
 	extractRawInputContent,
 	iterateExpandedRawInputs,
+	iterateLocationBatches,
 	iterateSpoolBatches,
 	resolveZonePaths,
 	writeJsonLineSync,
@@ -125,9 +137,17 @@ export class LakePipeline implements LakePipelineInterface {
 		}
 
 		const paths = resolveZonePaths(input.root, input.release)
-		if (existsSync(paths.sovereignDir)) {
+		if (
+			existsSync(paths.sovereignDir) ||
+			(existsSync(paths.adapterShardsDir) &&
+				readdirSync(paths.adapterShardsDir).some((n) =>
+					n.startsWith(`adapter-${input.release}-`),
+				)) ||
+			(existsSync(paths.stressShardsDir) &&
+				readdirSync(paths.stressShardsDir).some((n) => n.startsWith(`stress-${input.release}-`)))
+		) {
 			throw new FoundryError(
-				`Release "${input.release}" already exists at "${paths.sovereignDir}"; immutable releases cannot be overwritten.`,
+				`Release "${input.release}" already exists under "${input.root}"; immutable releases cannot be overwritten.`,
 				{ code: 'PUBLISH', context: { release: input.release } },
 			)
 		}
@@ -144,13 +164,20 @@ export class LakePipeline implements LakePipelineInterface {
 			`.tmp-${input.release}-${runNonce}`,
 		)
 		const sovereignStageShardsDir = resolve(sovereignStageDir, 'shards')
+		const adapterStageShardsDir = resolve(tmpDir, 'adapter-shards')
+		const stressStageShardsDir = resolve(tmpDir, 'stress-shards')
 		const sovereignStageCatalogPath = resolve(sovereignStageDir, 'catalog', 'sovereign-lake.sqlite')
 		mkdirSync(tmpDir, { recursive: true })
 		mkdirSync(sovereignStageShardsDir, { recursive: true })
+		mkdirSync(adapterStageShardsDir, { recursive: true })
+		mkdirSync(stressStageShardsDir, { recursive: true })
 
 		const sovSpoolPath = resolve(tmpDir, 'sovereign.ndjson')
 		const adpSpoolPath = resolve(tmpDir, 'adapter.ndjson')
 		const strSpoolPath = resolve(tmpDir, 'stress.ndjson')
+		const sovLocPath = resolve(tmpDir, 'sovereign-loc.ndjson')
+		const adpLocPath = resolve(tmpDir, 'adapter-loc.ndjson')
+		const strLocPath = resolve(tmpDir, 'stress-loc.ndjson')
 
 		const sovChannel = createAsyncRowChannel<LakeShardRow>(DEFAULT_CHANNEL_HIGH_WATER)
 		const adpChannel = createAsyncRowChannel<LakeShardRow>(DEFAULT_CHANNEL_HIGH_WATER)
@@ -160,6 +187,9 @@ export class LakePipeline implements LakePipelineInterface {
 			sov: { fd: openSync(sovSpoolPath, 'w'), closed: false },
 			adp: { fd: openSync(adpSpoolPath, 'w'), closed: false },
 			str: { fd: openSync(strSpoolPath, 'w'), closed: false },
+			sovLoc: { fd: openSync(sovLocPath, 'w'), closed: false },
+			adpLoc: { fd: openSync(adpLocPath, 'w'), closed: false },
+			strLoc: { fd: openSync(strLocPath, 'w'), closed: false },
 		}
 
 		const writeOptsBase = {
@@ -171,33 +201,42 @@ export class LakePipeline implements LakePipelineInterface {
 				...writeOptsBase,
 				zone: 'sovereign',
 				prefix: `sovereign-${input.release}`,
+				locate: (loc) => writeJsonLineSync(spoolFds.sovLoc.fd, loc),
 			})
 			.catch((error: unknown) => {
 				sovChannel.fail(error)
 				throw error
 			})
 		const adpShardPromise = this.#shards
-			.write(paths.adapterShardsDir, adpChannel.iterate(), {
+			.write(adapterStageShardsDir, adpChannel.iterate(), {
 				...writeOptsBase,
 				zone: 'adapter',
 				prefix: `adapter-${input.release}`,
+				locate: (loc) => writeJsonLineSync(spoolFds.adpLoc.fd, loc),
 			})
 			.catch((error: unknown) => {
 				adpChannel.fail(error)
 				throw error
 			})
 		const strShardPromise = this.#shards
-			.write(paths.stressShardsDir, strChannel.iterate(), {
+			.write(stressStageShardsDir, strChannel.iterate(), {
 				...writeOptsBase,
 				zone: 'stress',
 				prefix: `stress-${input.release}`,
+				locate: (loc) => writeJsonLineSync(spoolFds.strLoc.fd, loc),
 			})
 			.catch((error: unknown) => {
 				strChannel.fail(error)
 				throw error
 			})
+		sovShardPromise.then(undefined, () => undefined)
+		adpShardPromise.then(undefined, () => undefined)
+		strShardPromise.then(undefined, () => undefined)
 
 		const dedupIndex = createStreamingDedupIndex(resolve(tmpDir, 'dedup-scratch.sqlite'))
+		const sovSourceAcc = createSourceAccumulator(resolve(tmpDir, 'sov-sources.sqlite'))
+		const adpSourceAcc = createSourceAccumulator(resolve(tmpDir, 'adp-sources.sqlite'))
+		const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
 		const locatorGuardCache = new Map<string, boolean>()
 		const counters = {
 			sovereign: 0,
@@ -210,18 +249,6 @@ export class LakePipeline implements LakePipelineInterface {
 			pii: 0,
 			quarantinesWritten: 0,
 		}
-		const sovSourceHashers = new Map<
-			Digest,
-			{ readonly template: LakeSource; readonly hasher: ReturnType<typeof createHash> }
-		>()
-		const adpSourceHashers = new Map<
-			Digest,
-			{ readonly template: LakeSource; readonly hasher: ReturnType<typeof createHash> }
-		>()
-		const strSourceHashers = new Map<
-			Digest,
-			{ readonly template: LakeSource; readonly hasher: ReturnType<typeof createHash> }
-		>()
 		const quarantineBuffer: CatalogQuarantine[] = []
 		const stressCatalog = new CatalogStore({
 			zone: 'stress',
@@ -279,13 +306,16 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 
 				if (licenceClass.zone === 'sovereign') {
-					const isUrlLocator = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
+					const isFileUrl = /^file:\/\//iu.test(raw.source.locator)
+					const isUrlLocator =
+						!isFileUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
+					const guardTarget = isFileUrl ? fileURLToPath(raw.source.locator) : raw.source.locator
 					if (!isUrlLocator) {
 						const cached = locatorGuardCache.get(raw.source.locator)
 						const allowed = { ok: cached ?? true }
 						if (cached === undefined) {
 							try {
-								input.seal.guard(raw.source.locator)
+								input.seal.guard(guardTarget)
 								locatorGuardCache.set(raw.source.locator, true)
 							} catch (error) {
 								if (isFoundryError(error) && error.code === 'SEAL') {
@@ -375,33 +405,46 @@ export class LakePipeline implements LakePipelineInterface {
 					continue
 				}
 
+				const normalizedEvidence =
+					raw.licence.identifier.trim() === 'LicenseRef-US-Gov-PD'
+						? raw.licence.evidence.replace(FOUNDRY_US_GOV_STATUTE_PATTERN, '17 U.S.C. § 105')
+						: raw.licence.evidence
+				const normalizedRaw =
+					normalizedEvidence === raw.licence.evidence
+						? raw
+						: Object.freeze({
+								...raw,
+								licence: Object.freeze({ ...raw.licence, evidence: normalizedEvidence }),
+							})
+
 				const sourceDigest = await computeCanonicalDigest({
-					locator: raw.source.locator,
-					key: raw.key,
+					locator: normalizedRaw.source.locator,
+					key: normalizedRaw.key,
 					text: extracted.text,
 				})
 				const sourceId = await computeCanonicalDigest({
-					name: raw.source.name,
-					locator: raw.source.locator,
-					licence: raw.licence.identifier.trim(),
-					evidence: raw.licence.evidence,
+					name: normalizedRaw.source.name,
+					locator: normalizedRaw.source.locator,
+					licence: normalizedRaw.licence.identifier.trim(),
+					evidence: normalizedEvidence,
+					attribution: normalizedRaw.licence.attribution ?? '',
 				})
 				const sourceTemplate: LakeSource = Object.freeze({
 					id: sourceId,
-					name: raw.source.name,
-					locator: raw.source.locator,
+					name: normalizedRaw.source.name,
+					locator: normalizedRaw.source.locator,
 					digest: sourceDigest,
-					date: raw.source.date ?? nowIso.slice(0, 10),
-					publisher: raw.source.publisher ?? raw.source.name,
-					licence: raw.licence.identifier.trim(),
-					evidence: raw.licence.evidence,
-					...(raw.licence.attribution === undefined
+					date: normalizedRaw.source.date ?? nowIso.slice(0, 10),
+					publisher: normalizedRaw.source.publisher ?? normalizedRaw.source.name,
+					licence: normalizedRaw.licence.identifier.trim(),
+					evidence: normalizedEvidence,
+					...(normalizedRaw.licence.attribution === undefined
 						? {}
-						: { attribution: raw.licence.attribution }),
-					...(raw.licence.compilation === undefined
+						: { attribution: normalizedRaw.licence.attribution }),
+					...(normalizedRaw.licence.compilation === undefined
 						? {}
-						: { compilation: raw.licence.compilation }),
-					verified: raw.licence.verified === true,
+						: { compilation: normalizedRaw.licence.compilation }),
+					verified: normalizedRaw.licence.verified === true,
 				})
 
 				const isTabular = extracted.format === 'csv' || extracted.format === 'tsv'
@@ -493,7 +536,7 @@ export class LakePipeline implements LakePipelineInterface {
 					)
 					const signals = evaluateChunkSignals(raw, extracted.format, chunk.text, chunkLayout)
 					const assembled = await assembleChunkRecords({
-						raw,
+						raw: normalizedRaw,
 						sourceRecord: sourceTemplate,
 						format: extracted.format,
 						zone: targetZone,
@@ -534,23 +577,13 @@ export class LakePipeline implements LakePipelineInterface {
 						...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
 					}
 
-					const sourceMap =
+					const sourceAcc =
 						targetZone === 'sovereign'
-							? sovSourceHashers
+							? sovSourceAcc
 							: targetZone === 'adapter'
-								? adpSourceHashers
-								: strSourceHashers
-					const existingSourceAcc = sourceMap.get(sourceTemplate.id)
-					if (existingSourceAcc !== undefined) {
-						existingSourceAcc.hasher.update(`${raw.key}\0${chunk.digest}\n`, 'utf8')
-					} else {
-						const createdAcc = {
-							template: sourceTemplate,
-							hasher: createHash('sha256'),
-						}
-						createdAcc.hasher.update(`${raw.key}\0${chunk.digest}\n`, 'utf8')
-						sourceMap.set(sourceTemplate.id, createdAcc)
-					}
+								? adpSourceAcc
+								: strSourceAcc
+					sourceAcc.record(sourceTemplate, normalizedRaw.key, chunk.digest)
 
 					if (targetZone === 'sovereign') {
 						await sovChannel.push(assembled.shardRow)
@@ -569,7 +602,14 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 			}
 
-			for (const handle of [spoolFds.sov, spoolFds.adp, spoolFds.str]) {
+			for (const handle of [
+				spoolFds.sov,
+				spoolFds.adp,
+				spoolFds.str,
+				spoolFds.sovLoc,
+				spoolFds.adpLoc,
+				spoolFds.strLoc,
+			]) {
 				if (!handle.closed) {
 					closeSync(handle.fd)
 					handle.closed = true
@@ -592,10 +632,6 @@ export class LakePipeline implements LakePipelineInterface {
 				versions: { pii: FOUNDRY_PII_VERSION, hygiene: FOUNDRY_HYGIENE_VERSION },
 			}
 
-			const sovSources = this.#finalizeSources(sovSourceHashers)
-			const adpSources = this.#finalizeSources(adpSourceHashers)
-			const strSources = this.#finalizeSources(strSourceHashers)
-
 			const manifestResult: { value: LakeReleaseManifest | undefined } = { value: undefined }
 			if (counters.sovereign > 0) {
 				const sovCatalog = new CatalogStore({
@@ -607,9 +643,9 @@ export class LakePipeline implements LakePipelineInterface {
 					await this.#flushZoneCatalog(
 						sovCatalog,
 						sovSpoolPath,
-						sovSources,
+						sovLocPath,
+						sovSourceAcc,
 						sovShardsRes.shards,
-						sovShardsRes.locations,
 					)
 					sovCatalog.stamp(versionUpdate)
 					sovCatalog.compact()
@@ -651,7 +687,7 @@ export class LakePipeline implements LakePipelineInterface {
 					sums: 'SHA256SUMS',
 					attribution: 'attribution.csv',
 				})
-				writeReleaseArtifacts(sovereignStageDir, manifest, sovSources)
+				writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
 				input.seal.ledgers(input.ledgers, beforeLedgers)
 				mkdirSync(dirname(paths.sovereignDir), { recursive: true })
 				renameSync(sovereignStageDir, paths.sovereignDir)
@@ -659,6 +695,11 @@ export class LakePipeline implements LakePipelineInterface {
 			}
 
 			if (counters.adapter > 0) {
+				mkdirSync(paths.adapterShardsDir, { recursive: true })
+				for (const shard of adpShardsRes.shards) {
+					const name = basename(shard.path)
+					renameSync(resolve(adapterStageShardsDir, name), resolve(paths.adapterShardsDir, name))
+				}
 				const adpCatalog = new CatalogStore({
 					zone: 'adapter',
 					path: paths.adapterCatalogPath,
@@ -668,9 +709,9 @@ export class LakePipeline implements LakePipelineInterface {
 					await this.#flushZoneCatalog(
 						adpCatalog,
 						adpSpoolPath,
-						adpSources,
+						adpLocPath,
+						adpSourceAcc,
 						adpShardsRes.shards,
-						adpShardsRes.locations,
 					)
 					adpCatalog.stamp(versionUpdate)
 					adpCatalog.compact()
@@ -680,6 +721,13 @@ export class LakePipeline implements LakePipelineInterface {
 			}
 
 			if (counters.stress > 0 || quarantineBuffer.length > 0 || counters.quarantinesWritten > 0) {
+				if (counters.stress > 0) {
+					mkdirSync(paths.stressShardsDir, { recursive: true })
+					for (const shard of strShardsRes.shards) {
+						const name = basename(shard.path)
+						renameSync(resolve(stressStageShardsDir, name), resolve(paths.stressShardsDir, name))
+					}
+				}
 				try {
 					if (!stateFlags.stressOpen) {
 						stressCatalog.open()
@@ -689,9 +737,9 @@ export class LakePipeline implements LakePipelineInterface {
 						await this.#flushZoneCatalog(
 							stressCatalog,
 							strSpoolPath,
-							strSources,
+							strLocPath,
+							strSourceAcc,
 							strShardsRes.shards,
-							strShardsRes.locations,
 						)
 					}
 					if (quarantineBuffer.length > 0) {
@@ -732,7 +780,14 @@ export class LakePipeline implements LakePipelineInterface {
 			}
 			throw error
 		} finally {
-			for (const handle of [spoolFds.sov, spoolFds.adp, spoolFds.str]) {
+			for (const handle of [
+				spoolFds.sov,
+				spoolFds.adp,
+				spoolFds.str,
+				spoolFds.sovLoc,
+				spoolFds.adpLoc,
+				spoolFds.strLoc,
+			]) {
 				if (!handle.closed) {
 					closeSync(handle.fd)
 					handle.closed = true
@@ -743,6 +798,9 @@ export class LakePipeline implements LakePipelineInterface {
 				stateFlags.stressOpen = false
 			}
 			dedupIndex.close()
+			sovSourceAcc.close()
+			adpSourceAcc.close()
+			strSourceAcc.close()
 			rmSync(sovereignStageDir, { recursive: true, force: true })
 			rmSync(tmpDir, { recursive: true, force: true })
 		}
@@ -768,51 +826,60 @@ export class LakePipeline implements LakePipelineInterface {
 		}
 	}
 
-	#finalizeSources(
-		accumulators: ReadonlyMap<
-			Digest,
-			{ readonly template: LakeSource; readonly hasher: ReturnType<typeof createHash> }
-		>,
-	): readonly LakeSource[] {
-		const finalized: LakeSource[] = []
-		for (const entry of accumulators.values()) {
-			finalized.push(
-				Object.freeze({
-					...entry.template,
-					digest: entry.hasher.digest('hex'),
-				}),
-			)
-		}
-		return Object.freeze(finalized)
-	}
-
 	async #flushZoneCatalog(
 		catalog: CatalogStore,
 		spoolPath: string,
-		sources: readonly LakeSource[],
+		locPath: string,
+		sources: SourceAccumulatorInterface,
 		shards: readonly LakeShard[],
-		locations: readonly ShardRowLocation[],
 	): Promise<void> {
-		const cursor = { offset: 0, seededMeta: false }
+		const sourceBatch: LakeSource[] = []
+		const state = { seededShards: false, scannedRows: 0 }
+		for (const src of sources.iterate()) {
+			sourceBatch.push(src)
+			if (sourceBatch.length >= this.#batch) {
+				catalog.insert({
+					sources: sourceBatch.splice(0, sourceBatch.length),
+					shards: state.seededShards ? [] : shards,
+					documents: [],
+				})
+				state.seededShards = true
+			}
+		}
+		if (sourceBatch.length > 0 || !state.seededShards) {
+			catalog.insert({
+				sources: sourceBatch.splice(0, sourceBatch.length),
+				shards: state.seededShards ? [] : shards,
+				documents: [],
+			})
+			state.seededShards = true
+		}
+
+		const locIter = iterateLocationBatches(locPath, this.#batch)
 		for await (const rawBatch of iterateSpoolBatches(spoolPath, this.#batch)) {
+			const locStep = await locIter.next()
+			const locBatch = locStep.done ? undefined : locStep.value
+			if (locBatch === undefined || locBatch.length !== rawBatch.length) {
+				throw new FoundryError(
+					`Spool batch size (${String(rawBatch.length)}) mismatches shard location batch.`,
+					{ code: 'ARCHIVE' },
+				)
+			}
 			const documents: LakeDocument[] = []
 			const counts: LakeTokenCount[] = []
-			for (const entry of rawBatch) {
-				const loc = locations[cursor.offset]
-				cursor.offset += 1
+			for (const [idx, entry] of rawBatch.entries()) {
+				const loc = locBatch[idx]
 				if (loc === undefined) {
-					throw new FoundryError(
-						`Spool exceeded written shard locations count (${String(locations.length)}).`,
-						{ code: 'ARCHIVE' },
-					)
+					throw new FoundryError('Missing aligned shard location entry.', { code: 'ARCHIVE' })
 				}
 				const hydrated = attachSpoolEntryLocation(entry, loc)
 				documents.push(hydrated.document)
 				if (hydrated.count !== undefined) counts.push(hydrated.count)
+				state.scannedRows += 1
 			}
 			const insertResult = catalog.insert({
-				sources: cursor.seededMeta ? [] : sources,
-				shards: cursor.seededMeta ? [] : shards,
+				sources: [],
+				shards: [],
 				documents,
 				...(counts.length === 0 ? {} : { counts }),
 			})
@@ -822,16 +889,12 @@ export class LakePipeline implements LakePipelineInterface {
 					{ code: 'CATALOG' },
 				)
 			}
-			cursor.seededMeta = true
 		}
-		if (cursor.offset !== locations.length) {
-			throw new FoundryError(
-				`Spool row count (${String(cursor.offset)}) does not match shard locations (${String(locations.length)}).`,
-				{ code: 'ARCHIVE' },
-			)
-		}
-		if (!cursor.seededMeta && (sources.length > 0 || shards.length > 0)) {
-			catalog.insert({ sources, shards, documents: [] })
+		const trailingLoc = await locIter.next()
+		if (!trailingLoc.done && trailingLoc.value.length > 0) {
+			throw new FoundryError('Location spool contains extra trailing shard entries.', {
+				code: 'ARCHIVE',
+			})
 		}
 	}
 }

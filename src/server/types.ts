@@ -125,22 +125,39 @@ export interface CatalogStats {
 export interface CatalogStoreInterface {
 	readonly zone: FoundryZone
 	readonly path: string
+	/** Connects to the SQLite catalog database and enforces zone isolation. */
 	open(): void
+	/** Closes the underlying SQLite connection safely. */
 	close(): void
+	/** Reclaims deleted SQLite space and refreshes query statistics. */
 	compact(): void
+	/** Reads the current catalog metadata row, or returns undefined before initialization. */
 	meta(): CatalogMeta | undefined
+	/** Updates the catalog seal snapshot digest and cleaner versions. */
 	stamp(update: CatalogMetaUpdate): void
+	/** Retrieves one stored source entry by digest, if present. */
 	source(id: Digest): LakeSource | undefined
+	/** Lists every stored source entry ordered by name and digest. */
 	sources(): readonly LakeSource[]
+	/** Retrieves one stored shard entry by identifier, if present. */
 	shard(id: string): LakeShard | undefined
+	/** Lists every stored shard entry sorted by path and identifier. */
 	shards(): readonly LakeShard[]
+	/** Retrieves one stored document entry by digest, if present. */
 	record(id: Digest): LakeDocument | undefined
+	/** Returns all documents matching the supplied axis filters. */
 	query(filter: CatalogQuery): readonly LakeDocument[]
+	/** Streams documents matching the supplied axis filters incrementally. */
 	iterate(filter: CatalogQuery): IterableIterator<LakeDocument>
+	/** Writes sources, shards, documents, and token counts atomically. */
 	insert(batch: CatalogInsertBatch): CatalogInsertResult
+	/** Lists recorded quarantine events up to the requested limit. */
 	quarantines(limit?: number): readonly CatalogQuarantine[]
+	/** Appends one batch of quarantine event records atomically. */
 	quarantine(events: readonly CatalogQuarantine[]): number
+	/** Marks one stored document as revoked with audit provenance. */
 	revoke(tombstone: CatalogTombstone): boolean
+	/** Computes row, token, licence, and revocation totals across the catalog. */
 	stats(): CatalogStats
 }
 
@@ -180,14 +197,20 @@ export interface SealCheckResult {
 /** Guards against accidental sealed evaluation contamination in cleaned shards and cloud exports. */
 export interface SealGuardInterface {
 	readonly digest: Digest
+	/** Hashes sealed files, ledgers, and tickers into the local seal vault. */
 	build(input: SealBuildInput): SealSnapshot
+	/** Reads and verifies the stored seal index metadata and Bloom filter. */
 	snapshot(): SealSnapshot
+	/** Refuses any forbidden path pattern or SHA-256 sealed-file digest match. */
 	guard(targetPath: string): void
+	/** Screens candidate text against exact, windowed shingle, and entity HMAC sets. */
 	scan(candidate: string): SealCheckResult
+	/** Verifies sealed look ledgers against recorded hashes and optional look limits. */
 	ledgers(
 		paths?: readonly string[],
 		before?: Readonly<Record<string, string | undefined>>,
 	): Readonly<Record<string, string | undefined>>
+	/** Closes the underlying seal vault database connection. */
 	close(): void
 }
 
@@ -218,7 +241,9 @@ export interface ArchiveReaderOptions {
 
 /** Lists and inspects entries safely from ZIP/ZIP64 and tar.gz archives. */
 export interface ArchiveReaderInterface {
+	/** Reads and validates archive headers without extracting payloads to disk. */
 	list(archivePath: string): Promise<readonly ArchiveEntry[]>
+	/** Streams verified archive member payloads under ratio and size bounds. */
 	extract(archivePath: string): AsyncGenerator<ArchivePayload>
 }
 
@@ -229,7 +254,8 @@ export interface ShardStoreOptions {
 	readonly level?: number
 }
 
-/** Configures per-write sharded JSONL/JSONL.ZST output sizing and determinism. */
+/** Configures per-write sharded JSONL/JSONL.ZST output sizing and determinism.
+ * @remarks Pass `locate` to stream per-row offsets incrementally without retaining a full heap array. */
 export interface ShardWriteOptions {
 	readonly release: string
 	readonly zone: FoundryZone
@@ -237,6 +263,7 @@ export interface ShardWriteOptions {
 	readonly limit?: number
 	readonly compress?: boolean
 	readonly level?: number
+	readonly locate?: (location: ShardRowLocation) => void
 }
 
 /** Maps a written row digest to its shard id, line number, byte offset, and byte length. */
@@ -256,11 +283,13 @@ export interface ShardWriteResult {
 
 /** Streams deterministic shard files with native Node `zstd` compression and SHA-256 tallies. */
 export interface ShardStoreInterface {
+	/** Writes rotated JSONL or Zstandard shard files and computes SHA-256 tallies. */
 	write(
 		directory: string,
 		rows: AsyncIterable<LakeShardRow> | Iterable<LakeShardRow>,
 		options: ShardWriteOptions,
 	): Promise<ShardWriteResult>
+	/** Streams and validates rows from one shard file lazily. */
 	read(shardPath: string): AsyncGenerator<LakeShardRow>
 }
 
@@ -336,6 +365,7 @@ export interface LakeIngestResult {
 
 /** Routes raw heterogeneous corpus records into clean zone-isolated shards and SQLite catalogs. */
 export interface LakePipelineInterface {
+	/** Cleans, screens, and persists raw corpus entries into isolated zone catalogs and shards. */
 	ingest(input: LakeIngestInput): Promise<LakeIngestResult>
 }
 
@@ -365,6 +395,7 @@ export interface LakeRecleanResult {
 
 /** Re-cleans an existing release under upgraded cleaners, parser versions, and seal digest into `v(N+1)`. */
 export interface LakeRecleanerInterface {
+	/** Upgrades a sovereign release into an immutable next version under active seals. */
 	reclean(input: LakeRecleanInput): Promise<LakeRecleanResult>
 }
 
@@ -397,6 +428,7 @@ export interface LakeExportResult {
 
 /** Materializes deterministic curriculum slices from `sovereign-lake.sqlite` into `kiln` JSONL feeds. */
 export interface LakeExporterInterface {
+	/** Writes a deterministic seeded JSONL slice bounded by the requested token budget. */
 	export(input: LakeExportInput): Promise<LakeExportResult>
 }
 
@@ -423,8 +455,11 @@ export interface GdriveClientOptions {
 
 /** Abstracts Google Drive folder creation, file upload, and verification without mocking globals. */
 export interface DriveClientInterface {
+	/** Creates or resolves a remote Google Drive folder hierarchy and returns its identifier. */
 	mkdir(path: string): Promise<string>
+	/** Transfers one local artifact into the target folder under an explicit name. */
 	upload(localPath: string, folderId: string, name: string): Promise<DriveRemoteEntry>
+	/** Lists files stored directly inside one remote folder with byte sizes. */
 	list(folderId: string): Promise<readonly DriveRemoteEntry[]>
 }
 
@@ -440,6 +475,7 @@ export interface DrivePublishInput {
 	readonly seal: SealGuardInterface
 	readonly prefix?: string
 	readonly dry?: boolean
+	readonly resume?: boolean
 	readonly ledgers?: readonly string[]
 }
 
@@ -456,6 +492,7 @@ export interface DrivePublishResult {
 
 /** Enforces the 4-gate zero-leak chokepoint before uploading immutable sovereign releases to Drive. */
 export interface DrivePublisherInterface {
+	/** Validates all four release gates and uploads or dry-checks the release. */
 	publish(input: DrivePublishInput): Promise<DrivePublishResult>
 }
 
@@ -485,9 +522,13 @@ export interface ZipCentralEntry {
 
 /** Coordinates bounded producer-consumer row streaming with error propagation. */
 export interface AsyncRowChannel<T> {
+	/** Enqueues one item onto the bounded channel, waiting for consumer capacity. */
 	push(value: T): Promise<void>
+	/** Signals end-of-stream cleanly after all queued items flush. */
 	close(): void
+	/** Aborts the channel immediately and propagates the supplied failure. */
 	fail(error: unknown): void
+	/** Consumes queued items asynchronously until closed or aborted. */
 	iterate(): AsyncGenerator<T>
 }
 
@@ -504,31 +545,11 @@ export interface ZoneWorkspacePaths {
 	readonly stressCatalogPath: string
 }
 
-/** Holds verified in-memory HMAC sets and keyed Bloom index loaded from `seal-exclusions.sqlite`. */
-export interface SealVaultIndex {
-	readonly digest: Digest
-	readonly created: string
-	readonly filesCount: number
-	readonly recordsCount: number
-	readonly shinglesCount: number
-	readonly entitiesCount: number
-	readonly ledgers: Readonly<Record<string, string | undefined>>
-	readonly windows: readonly number[]
-	readonly bloomBytes: number
-	readonly normalizerVersion: number
-	readonly keyCheckHmac: string
-	readonly fileDigests: ReadonlyMap<string, string>
-	readonly recordHmacs: ReadonlySet<string>
-	readonly shingleHmacs: ReadonlySet<string>
-	readonly entityHmacs: ReadonlySet<string>
-	readonly bloom: Uint8Array
-	readonly bloomSeeds: readonly [number, number, number, number]
-}
-
 /** Classifies exact and near duplicates using an out-of-core SQLite scratch index. */
 export interface StreamingDedupIndex {
 	readonly exactCount: number
 	readonly lshCount: number
+	/** Checks content digest and text shingles against the out-of-core dedup index. */
 	classify(
 		contentDigestHex: string,
 		text: string,
@@ -537,39 +558,58 @@ export interface StreamingDedupIndex {
 		readonly cause?: 'exact' | 'near'
 		readonly detail?: string
 	}
+	/** Records a document digest if unseen and returns whether it was newly stored. */
 	claim(id: Digest): boolean
+	/** Releases the temporary deduplication SQLite database. */
+	close(): void
+}
+
+/** Tracks per-source rolling SHA-256 digests and attribution metadata out-of-core in scratch SQLite. */
+export interface SourceAccumulatorInterface {
+	/** Accumulates one document digest into its parent source rolling hash. */
+	record(source: LakeSource, key: string, chunkDigest: Digest): void
+	/** Streams finalized unique source rows with aggregated digests. */
+	iterate(): IterableIterator<LakeSource>
+	readonly count: number
+	/** Releases the temporary source accumulator SQLite database. */
 	close(): void
 }
 
 /** Provides an out-of-core SQLite scratch index tracking prior release lineage, diffs, and revocations. */
 export interface RecleanScratchIndex {
-	insertBatch(
+	/** Inserts prior-release document metadata rows into scratch storage. */
+	add(
 		rows: ReadonlyArray<{
 			readonly id: Digest
 			readonly source: Digest
 			readonly proof: LakeLicenceProof
+			readonly subdomain: string
 			readonly content: Digest
 			readonly tables: number
 			readonly revoked: boolean
 		}>,
 	): void
+	/** Retrieves stored prior-release metadata for one document digest. */
 	lookup(id: Digest):
 		| {
 				readonly source: Digest
 				readonly proof: LakeLicenceProof
+				readonly subdomain: string
 				readonly content: Digest
 				readonly tables: number
 				readonly revoked: boolean
 		  }
 		| undefined
-	markSeenNew(id: Digest): void
-	countMissingPrev(): number
+	/** Marks one prior document digest as visited during reclean comparison. */
+	mark(id: Digest): void
+	/** Releases the temporary reclean scratch SQLite database. */
 	close(): void
 }
 
 /** Provides an out-of-core SQLite scratch sorter and selector for curriculum export projection. */
 export interface ExportScratchIndex {
-	insertCandidates(
+	/** Inserts deterministic ranked candidate export rows into scratch storage. */
+	add(
 		rows: ReadonlyArray<{
 			readonly rank: string
 			readonly id: Digest
@@ -578,15 +618,21 @@ export interface ExportScratchIndex {
 			readonly content: Digest
 		}>,
 	): void
-	selectWithinBudget(budget: number): { readonly selectedCount: number; readonly tokens: number }
+	/** Marks top ranked rows whose token sum fits within the budget. */
+	select(budget: number): { readonly rows: number; readonly tokens: number }
+	/** Lists distinct shard paths touched by the selected export rows. */
 	shards(): readonly string[]
-	lookupSelected(id: Digest): { readonly content: Digest } | undefined
+	/** Retrieves expected digest metadata for one selected document digest. */
+	get(id: Digest): { readonly content: Digest } | undefined
+	/** Releases the temporary export scratch SQLite database. */
 	close(): void
 }
 
 /** Provides an out-of-core SQLite deduplication tracker reconciling shard records against catalog totals. */
 export interface PublishSeenIndex {
+	/** Records a scanned shard record digest and returns whether it is unique. */
 	claim(id: Digest): boolean
 	readonly count: number
+	/** Releases the temporary publish seen SQLite database. */
 	close(): void
 }

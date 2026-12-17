@@ -65,6 +65,13 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 		const gnuOut = await collectAsyncItems(reader.extract(gnuTar))
 		expect(gnuOut[0]?.path).toBe(paxLongPath)
 		expect(Buffer.from(gnuOut[0]?.bytes ?? []).toString('utf8')).toBe('gnu payload ok')
+
+		const largeTar = join(tmp.path, 'large.tar.gz')
+		const largePayload = 'sovereign-chunk-'.repeat(12_000)
+		writeSyntheticTarGz(largeTar, [['large/payload.txt', largePayload]])
+		const largeOut = await collectAsyncItems(reader.extract(largeTar))
+		expect(largeOut).toHaveLength(1)
+		expect(Buffer.from(largeOut[0]?.bytes ?? []).toString('utf8')).toBe(largePayload)
 	})
 
 	it('rejects path traversal, CRC-32 mismatches, tar header corruption, and entry bomb bounds', async () => {

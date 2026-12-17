@@ -52,7 +52,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 			tickers: ['ACMEX', 'BRK.A', '0000320193'],
 		})
 		expect(snapshot.files).toBe(2)
-		expect(snapshot.records).toBe(3)
+		expect(snapshot.records).toBe(5)
 		expect(snapshot.entities).toBe(3)
 		expect(guard.digest).toBe(snapshot.digest)
 		expect(() => Reflect.construct(SealGuard, [{ windows: [] }])).toThrow(FoundryError)
@@ -145,5 +145,51 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		const corruptBloomGuard = new SealGuard({ database: dbPath, key: keyPath, windows: [8, 13] })
 		disposers.push(() => corruptBloomGuard.close())
 		expect(() => corruptBloomGuard.scan('Any candidate text.')).toThrow(/Bloom filter is corrupt/i)
+	})
+
+	it('verifies bloom_hmac, table row integrity on reopen, non-primary string fields, and seal file paths', () => {
+		const tmp = createServerScratchDir('foundry-seal-hmac-')
+		disposers.push(() => tmp.dispose())
+
+		const dbPath = join(tmp.path, 'seal.sqlite')
+		const keyPath = join(tmp.path, 'seal.key')
+		const sealedPath = join(tmp.path, 'sealed.jsonl')
+		writeFileSync(
+			sealedPath,
+			`${JSON.stringify({
+				prompt: 'Primary prompt text kept completely disjoint from distractors.',
+				distractor: 'Unlisted secret distractor clause alpha bravo charlie delta echo foxtrot.',
+			})}\n`,
+		)
+
+		const writer = new SealGuard({ database: dbPath, key: keyPath, windows: [8] })
+		writer.build({ sealed: [sealedPath], ledgers: [], tickers: ['ORCL'] })
+		expect(
+			writer.scan('Candidate contains unlisted secret distractor clause alpha bravo charlie delta.')
+				.clean,
+		).toBe(false)
+		for (const blocked of [
+			join(tmp.path, 'seal.sqlite'),
+			join(tmp.path, 'seal-exclusions.sqlite-wal'),
+			join(tmp.path, 'seal.key'),
+			join(tmp.path, 'seal.json'),
+		]) {
+			expect(() => writer.guard(blocked)).toThrow(/Refused restricted path/i)
+		}
+		writer.close()
+
+		const hmacDbPath = join(tmp.path, 'seal-bad-hmac.sqlite')
+		const hmacWriter = new SealGuard({ database: hmacDbPath, key: keyPath, windows: [8] })
+		hmacWriter.build({ sealed: [sealedPath], ledgers: [], tickers: ['ORCL'] })
+		hmacWriter.close()
+		executeRawSQLite(hmacDbPath, "UPDATE seal_snapshot SET bloom_hmac = 'ff' WHERE id = 1")
+		const badHmacGuard = new SealGuard({ database: hmacDbPath, key: keyPath, windows: [8] })
+		disposers.push(() => badHmacGuard.close())
+		expect(() => badHmacGuard.scan('benign candidate')).toThrow(/Bloom|integrity|HMAC/i)
+
+		executeRawSQLite(dbPath, 'DELETE FROM sealed_record_hmacs')
+		const deletedRowGuard = new SealGuard({ database: dbPath, key: keyPath, windows: [8] })
+		disposers.push(() => deletedRowGuard.close())
+		expect(() => deletedRowGuard.scan('benign candidate')).toThrow(/integrity|digest|count/i)
 	})
 })

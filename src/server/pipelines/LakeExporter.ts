@@ -181,17 +181,17 @@ export class LakeExporter implements LakeExporterInterface {
 						content,
 					})
 					if (batchRows.length >= this.#batch) {
-						scratch.insertCandidates(batchRows.splice(0, batchRows.length))
+						scratch.add(batchRows.splice(0, batchRows.length))
 					}
 				}
 				if (batchRows.length > 0) {
-					scratch.insertCandidates(batchRows.splice(0, batchRows.length))
+					scratch.add(batchRows.splice(0, batchRows.length))
 				}
 			} finally {
 				rawDb.close()
 			}
 
-			const selection = scratch.selectWithinBudget(input.budget)
+			const selection = scratch.select(input.budget)
 			for (const shardId of scratch.shards()) {
 				const relPath = shardRelativePathById.get(shardId)
 				if (relPath === undefined) {
@@ -200,7 +200,7 @@ export class LakeExporter implements LakeExporterInterface {
 				const shardFile = resolveContainedReleasePath(paths.sovereignDir, relPath)
 				input.seal.guard(shardFile)
 				for await (const row of this.#shards.read(shardFile)) {
-					const selected = scratch.lookupSelected(row.record)
+					const selected = scratch.get(row.record)
 					if (selected === undefined) continue
 					if (row.seal !== sealDigest) {
 						throw new FoundryError(
@@ -241,17 +241,17 @@ export class LakeExporter implements LakeExporterInterface {
 				}
 			}
 
-			if (exportedStats.rows !== selection.selectedCount) {
+			if (exportedStats.rows !== selection.rows) {
 				throw new FoundryError(
-					`Export row parity failed: selected ${String(selection.selectedCount)}, wrote ${String(exportedStats.rows)}.`,
+					`Export row parity failed: selected ${String(selection.rows)}, wrote ${String(exportedStats.rows)}.`,
 					{ code: 'ARCHIVE' },
 				)
 			}
 
+			input.seal.ledgers(input.ledgers, beforeLedgers)
 			closeSync(exportFd)
 			exportedStats.closed = true
 			renameSync(tmpOut, outPath)
-			input.seal.ledgers(input.ledgers, beforeLedgers)
 			return Object.freeze({
 				out: outPath,
 				release: input.release,

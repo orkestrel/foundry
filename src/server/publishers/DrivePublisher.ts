@@ -6,6 +6,7 @@ import type {
 	DrivePublishResult,
 } from '../types.js'
 import {
+	attempt,
 	isBoolean,
 	isString,
 	lazyOption,
@@ -18,17 +19,24 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
-import { FOUNDRY_APPLICATION_IDS, FOUNDRY_SOVEREIGN_LICENCES, FoundryError } from '@src/core'
+import {
+	FOUNDRY_APPLICATION_IDS,
+	FOUNDRY_SOVEREIGN_LICENCES,
+	FoundryError,
+	isFoundryError,
+} from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_TIMEOUT, DEFAULT_DRIVE_RELEASE_PREFIX } from '../constants.js'
 import {
 	buildLakeFeedRow,
+	computeFileDigestSync,
 	createPublishSeenIndex,
 	readReleaseManifestFile,
 	readSQLiteNumber,
 	resolveContainedReleasePath,
 	resolveZonePaths,
+	streamSealScanFile,
 	verifyReleaseManifestChecksums,
 } from '../helpers.js'
 import { isDriveClientInterface, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
@@ -66,58 +74,89 @@ export class DrivePublisher implements DrivePublisherInterface {
 		if (!isSafeReleaseName(input.release)) {
 			throw new FoundryError(`Invalid release identifier "${String(input.release)}".`, {
 				code: 'ARGUMENT',
+				context: { gate: 'argument' },
 			})
 		}
 		if (!isString(input.root) || input.root.trim().length === 0) {
 			throw new FoundryError('DrivePublisher requires a non-empty root directory.', {
 				code: 'ARGUMENT',
+				context: { gate: 'argument' },
 			})
 		}
 		if (!isSealGuardInterface(input.seal)) {
 			throw new FoundryError('DrivePublisher requires a valid SealGuardInterface.', {
 				code: 'SEAL',
+				context: { gate: 'seal' },
 			})
 		}
 		if (input.dry !== undefined && !isBoolean(input.dry)) {
 			throw new FoundryError('DrivePublisher dry option must be boolean.', {
 				code: 'ARGUMENT',
+				context: { gate: 'argument' },
+			})
+		}
+		if (input.resume !== undefined && !isBoolean(input.resume)) {
+			throw new FoundryError('DrivePublisher resume option must be boolean.', {
+				code: 'ARGUMENT',
+				context: { gate: 'argument' },
 			})
 		}
 
 		// Gate 1: Seal snapshot freshness, look-ledger parity, and path prohibition
-		const beforeLedgers = input.seal.ledgers(input.ledgers)
+		const beforeLedgers = this.#runGate('seal', () => input.seal.ledgers(input.ledgers))
 		const sealDigest = input.seal.digest
-		input.seal.snapshot()
+		this.#runGate('seal', () => {
+			input.seal.snapshot()
+		})
 		const paths = resolveZonePaths(input.root, input.release)
 		const releaseDir = paths.sovereignDir
-		input.seal.guard(releaseDir)
+		this.#runGate('seal', () => {
+			input.seal.guard(releaseDir)
+		})
 
 		// Gate 2: Manifest, sovereign zone, licence allowlist, SHA256SUMS, and catalog consistency
-		const manifest = readReleaseManifestFile(releaseDir)
+		const manifestOutcome = attempt(() => readReleaseManifestFile(releaseDir))
+		if (!manifestOutcome.success) {
+			if (isFoundryError(manifestOutcome.error)) {
+				const gate = /forbidden shard zone/iu.test(manifestOutcome.error.message)
+					? 'argument'
+					: 'seal'
+				throw new FoundryError(manifestOutcome.error.message, {
+					code: manifestOutcome.error.code,
+					context: { ...manifestOutcome.error.context, gate },
+					cause: manifestOutcome.error,
+				})
+			}
+			throw manifestOutcome.error
+		}
+		const manifest = manifestOutcome.value
 		if (manifest.release !== input.release) {
 			throw new FoundryError(
 				`Manifest release "${manifest.release}" does not match requested "${input.release}".`,
-				{ code: 'PUBLISH' },
+				{ code: 'PUBLISH', context: { gate: 'argument' } },
 			)
 		}
 		if (manifest.zone !== 'sovereign' || !manifest.eligible) {
 			throw new FoundryError(
 				`Refusing non-sovereign release "${input.release}" (zone=${manifest.zone}).`,
-				{ code: 'SEAL' },
+				{ code: 'SEAL', context: { gate: 'argument' } },
 			)
 		}
 		if (manifest.seal !== sealDigest) {
 			throw new FoundryError(
 				`Stale seal digest on release "${input.release}": expected ${sealDigest}, found ${manifest.seal}.`,
-				{ code: 'SEAL' },
+				{ code: 'SEAL', context: { gate: 'seal' } },
 			)
 		}
 		if (manifest.shards.length === 0 || manifest.totals.rows <= 0) {
 			throw new FoundryError(`Refusing empty sovereign release "${input.release}".`, {
 				code: 'PUBLISH',
+				context: { gate: 'argument' },
 			})
 		}
-		verifyReleaseManifestChecksums(releaseDir, manifest)
+		this.#runGate('digest', () => {
+			verifyReleaseManifestChecksums(releaseDir, manifest)
+		})
 
 		const manifestFile = resolveContainedReleasePath(releaseDir, 'manifest.json')
 		const sumsFile = resolveContainedReleasePath(releaseDir, manifest.sums)
@@ -125,7 +164,16 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const catalogPath = resolveContainedReleasePath(releaseDir, manifest.catalog.path)
 
 		if (!existsSync(sumsFile)) {
-			throw new FoundryError(`Missing release checksum ledger "${sumsFile}".`, { code: 'PUBLISH' })
+			throw new FoundryError(`Missing release checksum ledger "${sumsFile}".`, {
+				code: 'PUBLISH',
+				context: { gate: 'digest' },
+			})
+		}
+		if (!existsSync(attributionFile)) {
+			throw new FoundryError(`Missing release attribution file "${attributionFile}".`, {
+				code: 'PUBLISH',
+				context: { gate: 'digest' },
+			})
 		}
 		const sumEntries = new Map<string, string>()
 		for (const rawLine of readFileSync(sumsFile, 'utf8').split(/\r?\n/u)) {
@@ -134,6 +182,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			if (match === null) {
 				throw new FoundryError(`Malformed line in SHA256SUMS: "${rawLine}".`, {
 					code: 'DIGEST',
+					context: { gate: 'digest' },
 				})
 			}
 			const digest = match[1] ?? ''
@@ -142,6 +191,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			if (sumEntries.has(relTarget)) {
 				throw new FoundryError(`Duplicate entry "${relTarget}" in SHA256SUMS.`, {
 					code: 'DIGEST',
+					context: { gate: 'digest' },
 				})
 			}
 			sumEntries.set(relTarget, digest)
@@ -149,6 +199,14 @@ export class DrivePublisher implements DrivePublisherInterface {
 		if (sumEntries.get(manifest.catalog.path) !== manifest.catalog.digest) {
 			throw new FoundryError('SHA256SUMS catalog digest mismatch against manifest.', {
 				code: 'DIGEST',
+				context: { gate: 'digest' },
+			})
+		}
+		const actualAttrDigest = computeFileDigestSync(attributionFile)
+		if (sumEntries.get(manifest.attribution) !== actualAttrDigest) {
+			throw new FoundryError('SHA256SUMS attribution.csv digest mismatch.', {
+				code: 'DIGEST',
+				context: { gate: 'digest' },
 			})
 		}
 		for (const shard of manifest.shards) {
@@ -156,18 +214,20 @@ export class DrivePublisher implements DrivePublisherInterface {
 			if (sumEntries.get(shard.path) !== expected) {
 				throw new FoundryError(
 					`SHA256SUMS shard "${shard.path}" digest mismatch against manifest.`,
-					{ code: 'DIGEST' },
+					{ code: 'DIGEST', context: { gate: 'digest' } },
 				)
 			}
 		}
-		if (sumEntries.size !== manifest.shards.length + 1) {
+		if (sumEntries.size !== manifest.shards.length + 2) {
 			throw new FoundryError(
-				`SHA256SUMS entry count (${String(sumEntries.size)}) mismatches declared release artifacts (${String(manifest.shards.length + 1)}).`,
-				{ code: 'DIGEST' },
+				`SHA256SUMS entry count (${String(sumEntries.size)}) mismatches declared release artifacts (${String(manifest.shards.length + 2)}).`,
+				{ code: 'DIGEST', context: { gate: 'digest' } },
 			)
 		}
 
-		input.seal.guard(catalogPath)
+		this.#runGate('seal', () => {
+			input.seal.guard(catalogPath)
+		})
 		const sovereignSet = new Set<string>(FOUNDRY_SOVEREIGN_LICENCES)
 		const catalog = new CatalogStore({
 			zone: 'sovereign',
@@ -189,31 +249,32 @@ export class DrivePublisher implements DrivePublisherInterface {
 			if (stats.zone !== 'sovereign') {
 				throw new FoundryError(`Refusing catalog zone "${stats.zone}" for upload.`, {
 					code: 'CATALOG',
+					context: { gate: 'argument' },
 				})
 			}
 			if (stats.seal !== sealDigest) {
 				throw new FoundryError(
 					`Catalog seal digest mismatch: expected ${sealDigest}, got ${stats.seal}.`,
-					{ code: 'SEAL' },
+					{ code: 'SEAL', context: { gate: 'seal' } },
 				)
 			}
 			if (stats.revoked !== 0) {
 				throw new FoundryError(
 					`Refusing release containing ${String(stats.revoked)} revoked records.`,
-					{ code: 'SEAL' },
+					{ code: 'SEAL', context: { gate: 'provenance' } },
 				)
 			}
 			if (stats.rows !== manifest.totals.rows || stats.tokens !== manifest.totals.tokens) {
 				throw new FoundryError(
 					`Catalog totals (rows=${String(stats.rows)}, tokens=${String(stats.tokens)}) mismatch manifest totals.`,
-					{ code: 'PUBLISH' },
+					{ code: 'PUBLISH', context: { gate: 'digest' } },
 				)
 			}
 			for (const stat of stats.licences) {
 				if (!sovereignSet.has(stat.licence)) {
 					throw new FoundryError(
 						`Disallowed non-sovereign licence "${stat.licence}" inside sovereign catalog.`,
-						{ code: 'SEAL' },
+						{ code: 'SEAL', context: { gate: 'provenance' } },
 					)
 				}
 			}
@@ -232,6 +293,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 				if (appId !== FOUNDRY_APPLICATION_IDS.sovereign) {
 					throw new FoundryError(`Unexpected catalog application_id ${appId}.`, {
 						code: 'CATALOG',
+						context: { gate: 'seal' },
 					})
 				}
 				const trainableCount = readSQLiteNumber(
@@ -241,7 +303,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 				if (trainableCount !== manifest.totals.rows) {
 					throw new FoundryError(
 						`Trainable view count (${String(trainableCount)}) mismatches manifest rows (${String(manifest.totals.rows)}).`,
-						{ code: 'SEAL' },
+						{ code: 'SEAL', context: { gate: 'provenance' } },
 					)
 				}
 			} finally {
@@ -249,61 +311,72 @@ export class DrivePublisher implements DrivePublisherInterface {
 			}
 
 			// Gate 3: Full metadata scan, provenance check, and 1:1 shard-to-catalog seal verification
-			for (const file of [manifestFile, sumsFile, attributionFile]) {
+			for (const file of [manifestFile, sumsFile]) {
 				if (!existsSync(file)) {
 					throw new FoundryError(`Missing release metadata artifact "${file}".`, {
 						code: 'PUBLISH',
+						context: { gate: 'digest' },
 					})
 				}
-				input.seal.guard(file)
+				this.#runGate('seal', () => {
+					input.seal.guard(file)
+				})
 				const scan = input.seal.scan(readFileSync(file, 'utf8'))
 				if (!scan.clean) {
 					throw new FoundryError(
 						`Sealed exclusion matched in release artifact "${basename(file)}".`,
-						{ code: 'SEAL', context: { match: scan.match } },
+						{ code: 'SEAL', context: { gate: 'provenance', match: scan.match } },
 					)
 				}
 			}
+			this.#runGate('seal', () => {
+				input.seal.guard(attributionFile)
+			})
+			this.#runGate('provenance', () => {
+				streamSealScanFile(attributionFile, input.seal)
+			})
 
 			const shardTotals = { rows: 0, rawBytes: 0, compressedBytes: 0 }
 			for (const shard of manifest.shards) {
 				if (shard.zone !== 'sovereign') {
 					throw new FoundryError(
 						`Manifest shard "${shard.id}" zone "${shard.zone}" is not sovereign.`,
-						{ code: 'SEAL' },
+						{ code: 'SEAL', context: { gate: 'argument' } },
 					)
 				}
 				shardTotals.rows += shard.rows
 				shardTotals.rawBytes += shard.bytes.raw
 				shardTotals.compressedBytes += shard.bytes.compressed
 				const shardPath = resolveContainedReleasePath(releaseDir, shard.path)
-				input.seal.guard(shardPath)
+				this.#runGate('seal', () => {
+					input.seal.guard(shardPath)
+				})
 				const streamedShard = { rows: 0 }
 				for await (const row of this.#shards.read(shardPath)) {
 					streamedShard.rows += 1
 					if (!seenIndex.claim(row.record)) {
 						throw new FoundryError(
 							`Duplicate shard record "${row.record}" encountered across shards.`,
-							{ code: 'PUBLISH' },
+							{ code: 'PUBLISH', context: { gate: 'digest' } },
 						)
 					}
 					if (row.seal !== sealDigest) {
 						throw new FoundryError(
 							`Shard row "${row.record}" carries stale seal digest "${row.seal}".`,
-							{ code: 'SEAL' },
+							{ code: 'SEAL', context: { gate: 'seal' } },
 						)
 					}
 					if (!sovereignSet.has(row.licence)) {
 						throw new FoundryError(
 							`Non-sovereign licence "${row.licence}" in shard row "${row.record}".`,
-							{ code: 'SEAL' },
+							{ code: 'SEAL', context: { gate: 'provenance' } },
 						)
 					}
 					const actualContent = createHash('sha256').update(row.text, 'utf8').digest('hex')
 					if (actualContent !== row.content) {
 						throw new FoundryError(
 							`Shard text content digest mismatch on record "${row.record}".`,
-							{ code: 'DIGEST' },
+							{ code: 'DIGEST', context: { gate: 'digest' } },
 						)
 					}
 					const catalogDoc = catalog.record(row.record)
@@ -319,10 +392,12 @@ export class DrivePublisher implements DrivePublisherInterface {
 					) {
 						throw new FoundryError(
 							`Shard record "${row.record}" failed 1:1 catalog reconciliation.`,
-							{ code: 'PUBLISH' },
+							{ code: 'PUBLISH', context: { gate: 'digest' } },
 						)
 					}
-					checkRowProvenance(buildLakeFeedRow(row).provenance)
+					this.#runGate('provenance', () => {
+						checkRowProvenance(buildLakeFeedRow(row).provenance)
+					})
 					for (const candidateText of [
 						row.text,
 						row.source,
@@ -330,12 +405,14 @@ export class DrivePublisher implements DrivePublisherInterface {
 						row.generator,
 						row.domain,
 						row.evidence,
+						...(row.attribution === undefined ? [] : [row.attribution]),
+						...(catalogDoc.taxonomy.subdomain.length === 0 ? [] : [catalogDoc.taxonomy.subdomain]),
 					]) {
 						const scan = input.seal.scan(candidateText)
 						if (!scan.clean) {
 							throw new FoundryError(
 								`Sealed exclusion matched inside shard "${shard.path}" record "${row.record}".`,
-								{ code: 'SEAL', context: { match: scan.match } },
+								{ code: 'SEAL', context: { gate: 'provenance', match: scan.match } },
 							)
 						}
 					}
@@ -343,7 +420,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 				if (streamedShard.rows !== shard.rows) {
 					throw new FoundryError(
 						`Shard "${shard.id}" row count (${String(streamedShard.rows)}) mismatches manifest declaration (${String(shard.rows)}).`,
-						{ code: 'PUBLISH' },
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
 					)
 				}
 				shardUploads.push(
@@ -362,12 +439,13 @@ export class DrivePublisher implements DrivePublisherInterface {
 			) {
 				throw new FoundryError('Manifest row/byte totals mismatch summed shard sizes.', {
 					code: 'PUBLISH',
+					context: { gate: 'digest' },
 				})
 			}
 			if (seenIndex.count !== stats.rows) {
 				throw new FoundryError(
 					`Shard row parity failed: scanned ${String(seenIndex.count)}, catalog expects ${String(stats.rows)}.`,
-					{ code: 'PUBLISH' },
+					{ code: 'PUBLISH', context: { gate: 'digest' } },
 				)
 			}
 		} finally {
@@ -393,7 +471,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			manifestBytes
 
 		if (input.dry === true) {
-			input.seal.ledgers(input.ledgers, beforeLedgers)
+			this.#runGate('seal', () => input.seal.ledgers(input.ledgers, beforeLedgers))
 			return Object.freeze({
 				release: input.release,
 				dry: true,
@@ -403,7 +481,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			})
 		}
 
-		// Gate 4: Refuse non-empty destination, upload artifacts -> verify -> upload manifest.json LAST
+		// Gate 4: Refuse non-empty destination (or resume incomplete without manifest.json), upload -> verify -> manifest.json LAST
 		const prefix = input.prefix ?? DEFAULT_DRIVE_RELEASE_PREFIX
 		const remoteReleasePath = `${prefix.replace(/\/+$/u, '')}/${input.release}`
 		const releaseFolderId = await this.#client.mkdir(remoteReleasePath)
@@ -415,19 +493,63 @@ export class DrivePublisher implements DrivePublisherInterface {
 			this.#client.list(shardsFolderId),
 			this.#client.list(catalogFolderId),
 		])
-		if (existingRoot.length > 0 || existingShards.length > 0 || existingCatalog.length > 0) {
-			throw new FoundryError(
-				`Refusing overwrite of non-empty remote release folder "${remoteReleasePath}".`,
-				{ code: 'PUBLISH' },
-			)
+		const existingRootMap = new Map(existingRoot.map((entry) => [entry.name, entry.bytes]))
+		const existingShardMap = new Map(existingShards.map((entry) => [entry.name, entry.bytes]))
+		const existingCatalogMap = new Map(existingCatalog.map((entry) => [entry.name, entry.bytes]))
+		const hasAnyExisting =
+			existingRoot.length > 0 || existingShards.length > 0 || existingCatalog.length > 0
+
+		if (hasAnyExisting) {
+			if (input.resume !== true || existingRootMap.has('manifest.json')) {
+				throw new FoundryError(
+					`Refusing overwrite of non-empty remote release folder "${remoteReleasePath}".`,
+					{ code: 'PUBLISH', context: { gate: 'publish' } },
+				)
+			}
+			const expectedShardBytes = new Map(shardUploads.map((item) => [item.name, item.bytes]))
+			for (const entry of existingShards) {
+				if (expectedShardBytes.get(entry.name) !== entry.bytes) {
+					throw new FoundryError(
+						`Resume aborted: existing remote shard "${entry.name}" size (${String(entry.bytes)}) mismatches local artifact.`,
+						{ code: 'PUBLISH', context: { gate: 'publish' } },
+					)
+				}
+			}
+			for (const entry of existingCatalog) {
+				if (entry.name !== catalogName || entry.bytes !== catalogBytes) {
+					throw new FoundryError(
+						`Resume aborted: existing remote catalog "${entry.name}" mismatches local artifact.`,
+						{ code: 'PUBLISH', context: { gate: 'publish' } },
+					)
+				}
+			}
+			const expectedRootBytes = new Map<string, number>([
+				[sumsName, sumsBytes],
+				[attributionName, attributionBytes],
+			])
+			for (const entry of existingRoot) {
+				if (expectedRootBytes.get(entry.name) !== entry.bytes) {
+					throw new FoundryError(
+						`Resume aborted: existing remote artifact "${entry.name}" mismatches local byte size.`,
+						{ code: 'PUBLISH', context: { gate: 'publish' } },
+					)
+				}
+			}
 		}
 
 		for (const shardItem of shardUploads) {
+			if (existingShardMap.get(shardItem.name) === shardItem.bytes) continue
 			await this.#client.upload(shardItem.localPath, shardsFolderId, shardItem.name)
 		}
-		await this.#client.upload(catalogPath, catalogFolderId, catalogName)
-		await this.#client.upload(sumsFile, releaseFolderId, sumsName)
-		await this.#client.upload(attributionFile, releaseFolderId, attributionName)
+		if (existingCatalogMap.get(catalogName) !== catalogBytes) {
+			await this.#client.upload(catalogPath, catalogFolderId, catalogName)
+		}
+		if (existingRootMap.get(sumsName) !== sumsBytes) {
+			await this.#client.upload(sumsFile, releaseFolderId, sumsName)
+		}
+		if (existingRootMap.get(attributionName) !== attributionBytes) {
+			await this.#client.upload(attributionFile, releaseFolderId, attributionName)
+		}
 
 		const [preManifestRoot, remoteShardFiles, remoteCatalogFiles] = await Promise.all([
 			this.#client.list(releaseFolderId),
@@ -441,18 +563,21 @@ export class DrivePublisher implements DrivePublisherInterface {
 		if (remoteShardFiles.length !== shardUploads.length || remoteCatalogFiles.length !== 1) {
 			throw new FoundryError('Remote shard or catalog file count parity check failed.', {
 				code: 'PUBLISH',
+				context: { gate: 'publish' },
 			})
 		}
 		for (const shardItem of shardUploads) {
 			if (shardMap.get(shardItem.name) !== shardItem.bytes) {
 				throw new FoundryError(`Remote verification failed for shard "${shardItem.name}".`, {
 					code: 'PUBLISH',
+					context: { gate: 'publish' },
 				})
 			}
 		}
 		if (catalogMap.get(catalogName) !== catalogBytes) {
 			throw new FoundryError(`Remote verification failed for catalog "${catalogName}".`, {
 				code: 'PUBLISH',
+				context: { gate: 'publish' },
 			})
 		}
 		if (
@@ -461,6 +586,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		) {
 			throw new FoundryError('Remote verification failed prior to manifest commit.', {
 				code: 'PUBLISH',
+				context: { gate: 'publish' },
 			})
 		}
 
@@ -475,10 +601,11 @@ export class DrivePublisher implements DrivePublisherInterface {
 		) {
 			throw new FoundryError('Remote verification failed for committed release root artifacts.', {
 				code: 'PUBLISH',
+				context: { gate: 'publish' },
 			})
 		}
 
-		input.seal.ledgers(input.ledgers, beforeLedgers)
+		this.#runGate('seal', () => input.seal.ledgers(input.ledgers, beforeLedgers))
 		return Object.freeze({
 			release: input.release,
 			dry: false,
@@ -488,5 +615,18 @@ export class DrivePublisher implements DrivePublisherInterface {
 			seal: sealDigest,
 			matched: true,
 		})
+	}
+
+	#runGate<T>(gate: 'argument' | 'seal' | 'digest' | 'provenance' | 'publish', step: () => T): T {
+		const outcome = attempt(step)
+		if (outcome.success) return outcome.value
+		if (isFoundryError(outcome.error) && outcome.error.context?.['gate'] === undefined) {
+			throw new FoundryError(outcome.error.message, {
+				code: outcome.error.code,
+				context: { ...outcome.error.context, gate },
+				cause: outcome.error,
+			})
+		}
+		throw outcome.error
 	}
 }

@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs'
+import { statSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { GdriveClient } from '@src/server'
@@ -13,12 +13,20 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 		}
 	})
 
-	it('creates folders, passes explicit --name on upload, and lists uploaded artifacts cleanly', async () => {
+	it('creates folders, scales upload timeout by artifact size, renames uploads, and lists files', async () => {
 		const tmp = createServerScratchDir('foundry-gd-')
 		disposers.push(() => tmp.dispose())
 
+		const timeouts: Array<{ readonly op: string; readonly timeout: number | undefined }> = []
 		const fake = createFakeGdriveRunner()
-		const client = new GdriveClient({ timeout: 5000, limit: 8192, runner: fake.runner })
+		const client = new GdriveClient({
+			timeout: 5000,
+			limit: 8192,
+			async runner(command, args, options) {
+				timeouts.push({ op: `${args[0] ?? ''}:${args[1] ?? ''}`, timeout: options?.timeout })
+				return fake.runner(command, args, options)
+			},
+		})
 		const folderId = await client.mkdir('foundry/v1/sovereign/r1')
 
 		const filePath = join(tmp.path, 'local-temp-name.json')
@@ -26,13 +34,26 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 		const uploaded = await client.upload(filePath, folderId, 'manifest.json')
 		expect(uploaded.name).toBe('manifest.json')
 
+		const bigFilePath = join(tmp.path, 'large-shard.jsonl.zst')
+		writeFileSync(bigFilePath, '', 'utf8')
+		truncateSync(bigFilePath, 8 * 1024 * 1024)
+		expect(statSync(bigFilePath).size).toBe(8 * 1024 * 1024)
+		await client.upload(bigFilePath, folderId, 'large-shard.jsonl.zst')
+
+		const uploadTimeouts = timeouts.filter((entry) => entry.op === 'mutate:upload')
+		expect(uploadTimeouts[0]?.timeout).toBe(5000)
+		expect(uploadTimeouts[1]?.timeout).toBeGreaterThanOrEqual(32_000)
+
 		const uploadCall = fake.invocations.find((inv) => inv.args.includes('upload'))
 		expect(uploadCall?.args).not.toContain('--name')
 		const renameCall = fake.invocations.find((inv) => inv.args.includes('rename'))
 		expect(renameCall?.args).toContain('manifest.json')
 
 		const listing = await client.list(folderId)
-		expect(listing.map((entry) => entry.name)).toStrictEqual(['manifest.json'])
+		expect(listing.map((entry) => entry.name)).toStrictEqual([
+			'manifest.json',
+			'large-shard.jsonl.zst',
+		])
 	})
 
 	it('throws FoundryError when gdrive returns malformed listing JSON', async () => {

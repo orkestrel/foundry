@@ -12,7 +12,7 @@ import {
 	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { FoundryError, isFoundryNonEmptyText } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
@@ -104,9 +104,14 @@ export class GdriveClient implements DriveClientInterface {
 		) {
 			throw new FoundryError(`Invalid remote upload file name "${name}".`, { code: 'PUBLISH' })
 		}
+		const fileSize = statSync(full).size
+		const uploadTimeout = Math.max(
+			this.#timeout,
+			Math.min(86_400_000, Math.ceil(fileSize / (256 * 1024)) * 1000),
+		)
 		const args = ['mutate', 'upload', full, '--parent', folderId, '--json']
 		const res = await this.#runner('gdrive', args, {
-			timeout: this.#timeout,
+			timeout: uploadTimeout,
 			limit: this.#limit,
 		})
 		const parsed = parseJSON(res.stdout)

@@ -146,6 +146,7 @@ export interface FoundryScorerInterface {
 	readonly name: string
 	readonly version: string
 	readonly config: Digest
+	/** Evaluates quality or token metrics over one foundry record. */
 	score(record: FoundryRecord): FoundryScore | Promise<FoundryScore>
 }
 
@@ -299,14 +300,23 @@ export interface FoundryOptions {
 /** Exposes the stateful curation store, admission engine, and seeded chunk assembler. */
 export interface FoundryInterface {
 	readonly policy: FoundryPolicy
+	/** Retrieves one registered curation record by digest, if stored. */
 	record(id: Digest): FoundryRecord | undefined
+	/** Lists every registered curation record in deterministic digest order. */
 	records(): readonly FoundryRecord[]
+	/** Validates and registers one entry in the curation store. */
 	add(record: FoundryRecord): Promise<boolean>
+	/** Attaches one scorer observation to an existing curation record. */
 	observe(observation: FoundryObservation): boolean
+	/** Applies an immutable revocation tombstone to a registered record. */
 	revoke(tombstone: FoundryTombstone): boolean
+	/** Runs every configured scorer against a registered record. */
 	score(id: Digest): Promise<readonly FoundryObservation[]>
+	/** Computes and returns the deterministic admission decision for a record. */
 	admit(id: Digest): Promise<FoundryAdmission>
+	/** Builds a deterministic quota-checked chunk from admitted entries. */
 	assemble(options: FoundryChunkOptions): Promise<FoundryChunk>
+	/** Resets all stored records, observations, and tombstones. */
 	clear(): void
 }
 
@@ -632,6 +642,7 @@ export interface LakeRecleanDiff {
 	readonly dropped: {
 		readonly seal: number
 		readonly duplicate: number
+		readonly revoked: number
 	}
 	readonly changes: {
 		readonly pii: number

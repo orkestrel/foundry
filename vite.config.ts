@@ -315,6 +315,21 @@ export function setup(override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
+export function guides(override?: UserConfig): UserConfig {
+	const project: UserConfig = {
+		resolve,
+		test: {
+			name: { label: 'guides', color: 'green' },
+			include: ['tests/guides.test.ts'],
+			exclude: ['tests/src/**/*.test.ts', 'tests/app/**/*.test.ts', 'tests/setup.test.ts'],
+			setupFiles: ['./tests/setup.ts'],
+			environment: 'node',
+			browser: { enabled: false },
+		},
+	}
+	return mergeOverride(project, override)
+}
+
 // The laws this package states about its own real tree.
 // Standalone Node proof; reads the tree without a build, install, or service.
 export function tree(override?: UserConfig): UserConfig {
@@ -399,6 +414,7 @@ export default defineConfig({
 			policy,
 			config,
 			setup,
+			guides,
 			tree,
 			distribution,
 			integration,

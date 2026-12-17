@@ -136,15 +136,18 @@ export class ShardStore implements ShardStoreInterface {
 				handle.rawHash.update(lineBytes)
 				handle.tally.rows += 1
 				handle.tally.bytesRaw += lineBytes.length
-				locations.push(
-					Object.freeze({
-						record: row.record,
-						shard: handle.id,
-						line,
-						offset,
-						length: lineBytes.length,
-					}),
-				)
+				const location: ShardRowLocation = Object.freeze({
+					record: row.record,
+					shard: handle.id,
+					line,
+					offset,
+					length: lineBytes.length,
+				})
+				if (options.locate !== undefined) {
+					options.locate(location)
+				} else {
+					locations.push(location)
+				}
 			}
 
 			if (active.handle !== undefined && active.handle.tally.rows > 0) {

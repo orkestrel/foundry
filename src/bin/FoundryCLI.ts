@@ -12,6 +12,7 @@ import {
 } from '@orkestrel/contract'
 import {
 	createDrivePublisher,
+	createGdriveClient,
 	createLakeExporter,
 	createLakePipeline,
 	createLakeRecleaner,
@@ -29,10 +30,11 @@ import {
 	renderFoundryUsage,
 	runFoundryAudit,
 	streamFoundryInputs,
+	validateFoundryCLIArgs,
 	writeDiagnostic,
 	writeOutput,
 } from './helpers.js'
-import { isFoundryOutputHandler, validateFoundryCLIArgs } from './validators.js'
+import { isFoundryOutputHandler } from './validators.js'
 
 /**
  * Parses and executes the `foundry` command-line interface across all curation and release verbs.
@@ -245,13 +247,19 @@ export class FoundryCLI implements FoundryCLIInterface {
 				})
 				try {
 					const ledgers = command.ledger.map((entry) => resolve(this.#cwd, entry))
-					const publisher = createDrivePublisher(pickDefined({ client: this.#drive }))
+					const client =
+						this.#drive ??
+						(command.timeout === undefined
+							? undefined
+							: createGdriveClient({ timeout: command.timeout }))
+					const publisher = createDrivePublisher(pickDefined({ client }))
 					const result = await publisher.publish({
 						root: resolve(this.#cwd, command.root),
 						release: command.release,
 						seal,
 						...(command.prefix === undefined ? {} : { prefix: command.prefix }),
 						...(command.dry === undefined ? {} : { dry: command.dry }),
+						...(command.resume === undefined ? {} : { resume: command.resume }),
 						...(ledgers.length > 0 ? { ledgers } : {}),
 					})
 					this.#emit({ verb: 'publish', ...result }, command.json)

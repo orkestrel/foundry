@@ -84,7 +84,7 @@ export const DEFAULT_CATALOG_TIMEOUT = 5_000
 export const DEFAULT_CATALOG_BATCH = 5_000
 
 /** Holds the default subprocess execution timeout in milliseconds for Google Drive CLI calls. */
-export const DEFAULT_GDRIVE_TIMEOUT = 120_000
+export const DEFAULT_GDRIVE_TIMEOUT = 600_000
 
 /** Holds the default buffered stdout/stderr limit in bytes for Google Drive CLI calls. */
 export const DEFAULT_GDRIVE_BUFFER_LIMIT = 16 * 1024 * 1024
@@ -105,12 +105,33 @@ export const DEFAULT_SEAL_LEDGERS: readonly string[] = Object.freeze([
 /** Lists path patterns strictly prohibited from entering cloud releases or exports. */
 export const DEFAULT_FORBIDDEN_EXPORT_PATTERNS: readonly RegExp[] = Object.freeze([
 	/(?:^|[\\/])looks\.json$/iu,
-	/(?:^|[\\/])seal(?:-exclusions\.sqlite|\.key|\.json)$/iu,
+	/(?:^|[\\/])seal(?:-exclusions)?(?:\.sqlite(?:-(?:wal|shm|journal))?|\.key|\.json)$/iu,
 	/(?:^|[\\/])sealed(?:[-_./\\]|$)/iu,
 	/(?:^|[\\/])holdout(?:[-_./\\]|$)/iu,
 	/(?:^|[\\/])(?:zone\d+[a-z]*-)?adapter(?:[-_.]|[\\/]|$)/iu,
 	/(?:^|[\\/])(?:zone\d+[a-z]*-)?parser-stress(?:[-_.]|[\\/]|$)/iu,
 	/(?:^|[\\/])wave4-raw(?:[-_./\\]|$)/iu,
+])
+
+/** Lists non-content metadata property keys excluded during recursive sealed record text extraction. */
+export const SEAL_IGNORED_METADATA_KEYS: ReadonlySet<string> = new Set([
+	'id',
+	'task_id',
+	'sha256',
+	'digest',
+	'date',
+	'split',
+	'source',
+	'licence',
+	'license',
+	'format',
+	'language',
+	'domain',
+	'category',
+	'modality',
+	'zone',
+	'shard',
+	'version',
 ])
 
 /** Holds the canonical Google Drive root prefix for immutable sovereign releases. */

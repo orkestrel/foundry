@@ -1,3 +1,4 @@
+import type { LakeRawInput } from '@src/server'
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -23,6 +24,68 @@ import {
 	readReleaseManifestFile,
 	resolveZonePaths,
 } from '@src/server'
+
+const STREAM_SUBJECTS = [
+	'algebraic topology',
+	'financial auditing',
+	'compiler optimization',
+	'hydrology modeling',
+	'distributed consensus',
+	'crystallography lattice',
+	'maritime logistics',
+	'thermodynamic cycles',
+	'cryptographic commitments',
+	'lexical analysis',
+] as const
+
+const STREAM_METHODS = [
+	'spectrometric regression',
+	'symbolic differentiation',
+	'merkle inclusion',
+	'trapezoidal quadrature',
+	'bipartite matching',
+	'barometric calibration',
+	'eigenvalue iteration',
+	'convolutional filtering',
+	'amortized scheduling',
+	'harmonic interpolation',
+] as const
+
+const STREAM_OUTCOMES = [
+	'steady throughput',
+	'bounded variance',
+	'canonical determinism',
+	'lossless compression',
+	'low latency',
+	'strict provenance',
+	'monotone convergence',
+	'balanced sharding',
+	'verified checksums',
+	'reproducible metrics',
+] as const
+
+/** Builds deterministic sovereign stream inputs for bounded-heap ingestion checks. */
+function buildK1StreamBatch(count: number, tag: string): readonly LakeRawInput[] {
+	return Array.from({ length: count }, (_unused, index) => {
+		const subject = STREAM_SUBJECTS[index % STREAM_SUBJECTS.length] ?? 'general science'
+		const method = STREAM_METHODS[Math.floor(index / 10) % STREAM_METHODS.length] ?? 'analysis'
+		const outcome = STREAM_OUTCOMES[(index * 7) % STREAM_OUTCOMES.length] ?? 'clarity'
+		return Object.freeze({
+			key: `k1-${tag}-${String(index)}`,
+			source: { name: `k1-${tag}`, locator: `local://${tag}/${String(index)}` },
+			format: 'text' as const,
+			origin: 'human' as const,
+			licence: {
+				identifier: 'MIT',
+				evidence: 'Repository LICENSE',
+				proof: 'repository_file' as const,
+				attribution: 'Orkestrel Streaming Authors',
+				verified: true,
+			},
+			payload: `Entry ${tag} alpha${String(index)} beta${String(index * 13)} examines ${subject} under ${method} across cohort gamma${String(index + 100)} reaching ${outcome} and independent delta${String(index * 3 + 5)} verification.`,
+		})
+	})
+}
 import { FoundryCLI } from '../src/bin/FoundryCLI.js'
 import {
 	FOUNDRY_EXIT_CLEAN,
@@ -758,74 +821,39 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 			const seal = createSealGuard({ database: dbPath, key: keyPath })
 			try {
 				seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
-				const heapBefore = process.memoryUsage().heapUsed
 				const pipeline = createLakePipeline({ batch: 50, shards: { compress: false } })
-				const domainSubjects = [
-					'algebraic topology',
-					'financial auditing',
-					'compiler optimization',
-					'hydrology modeling',
-					'distributed consensus',
-					'crystallography lattice',
-					'maritime logistics',
-					'thermodynamic cycles',
-					'cryptographic commitments',
-					'lexical analysis',
-				] as const
-				const domainMethods = [
-					'spectrometric regression',
-					'symbolic differentiation',
-					'merkle inclusion',
-					'trapezoidal quadrature',
-					'bipartite matching',
-					'barometric calibration',
-					'eigenvalue iteration',
-					'convolutional filtering',
-					'amortized scheduling',
-					'harmonic interpolation',
-				] as const
-				const domainOutcomes = [
-					'steady throughput',
-					'bounded variance',
-					'canonical determinism',
-					'lossless compression',
-					'low latency',
-					'strict provenance',
-					'monotone convergence',
-					'balanced sharding',
-					'verified checksums',
-					'reproducible metrics',
-				] as const
-				const streamInputs = Array.from({ length: 200 }, (_unused, index) => {
-					const subject = domainSubjects[index % domainSubjects.length] ?? 'general science'
-					const method = domainMethods[Math.floor(index / 10) % domainMethods.length] ?? 'analysis'
-					const outcome = domainOutcomes[(index * 7) % domainOutcomes.length] ?? 'clarity'
-					return Object.freeze({
-						key: `k1-stream-${String(index)}`,
-						source: { name: 'k1-stream', locator: `local://stream/${String(index)}` },
-						format: 'text' as const,
-						origin: 'human' as const,
-						licence: {
-							identifier: 'MIT',
-							evidence: 'Repository LICENSE',
-							proof: 'repository_file' as const,
-							attribution: 'Orkestrel Streaming Authors',
-							verified: true,
-						},
-						payload: `Entry alpha${String(index)} beta${String(index * 13)} examines ${subject} under ${method} across cohort gamma${String(index + 100)} reaching ${outcome} and independent delta${String(index * 3 + 5)} verification.`,
-					})
-				})
-				const streamResult = await pipeline.ingest({
-					release: 'v1',
-					root: join(scratch.path, 'lake'),
-					inputs: streamInputs,
+				const heapBeforeSmall = process.memoryUsage().heapUsed
+				const smallResult = await pipeline.ingest({
+					release: 'v1-small',
+					root: join(scratch.path, 'lake-small'),
+					inputs: buildK1StreamBatch(100, 'small'),
 					seal,
 					compress: false,
 				})
-				const heapDelta = process.memoryUsage().heapUsed - heapBefore
+				const heapDeltaSmall = Math.max(0, process.memoryUsage().heapUsed - heapBeforeSmall)
 
-				expect(streamResult.counts.sovereign).toBe(200)
-				expect(heapDelta).toBeLessThan(maxStreamingHeapDeltaBytes)
+				const heapBeforeLarge = process.memoryUsage().heapUsed
+				const streamResult = await pipeline.ingest({
+					release: 'v1-large',
+					root: join(scratch.path, 'lake-large'),
+					inputs: buildK1StreamBatch(400, 'large'),
+					seal,
+					compress: false,
+				})
+				const heapDeltaLarge = Math.max(0, process.memoryUsage().heapUsed - heapBeforeLarge)
+
+				const sumsLines = readFileSync(
+					join(scratch.path, 'lake-large', 'zone2a-sovereign', 'v1-large', 'SHA256SUMS'),
+					'utf8',
+				)
+					.trim()
+					.split(/\r?\n/u)
+				expect(smallResult.counts.sovereign).toBe(100)
+				expect(streamResult.counts.sovereign).toBe(400)
+				expect(sumsLines.some((line) => line.endsWith('  attribution.csv'))).toBe(true)
+				expect(sumsLines).toHaveLength((streamResult.sovereign?.shards.length ?? 0) + 2)
+				expect(heapDeltaSmall).toBeLessThan(maxStreamingHeapDeltaBytes)
+				expect(heapDeltaLarge).toBeLessThan(maxStreamingHeapDeltaBytes)
 			} finally {
 				seal.close()
 			}

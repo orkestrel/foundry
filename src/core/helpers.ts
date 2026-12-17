@@ -788,7 +788,9 @@ export function scanHygiene(
 		if (isCode && rule.code === 'markup') continue
 		const pattern = isCode && rule.code === 'spacing' ? FOUNDRY_CODE_SPACING_PATTERN : rule.pattern
 		pattern.lastIndex = 0
-		for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+		while (true) {
+			const match = pattern.exec(text)
+			if (match === null) break
 			const start = match.index
 			const matched = match[0] ?? ''
 			const end = start + Math.max(1, matched.length)

@@ -36,6 +36,7 @@ import {
 import {
 	collectSealedFileTexts,
 	computeFileDigestSync,
+	computeKeyedBufferHmac,
 	computeKeyedHmac,
 	createEmptySealBloom,
 	deriveSealBloomSeeds,
@@ -214,12 +215,14 @@ export class SealGuard implements SealGuardInterface {
 			}
 
 			const keyCheckHmac = computeKeyedHmac(keyBytes, DEFAULT_SEAL_KEY_CHECK_LABEL)
-			const sortedFileDigests = [...fileDigestPairs].sort()
+			const bloomHmac = computeKeyedBufferHmac(keyBytes, bloom)
+			const sortedFileDigests = [...new Set(fileDigestPairs)].sort()
 			const sortedRecordHmacs = [...recordHmacSet].sort()
 			const sortedEntityHmacs = [...entityHmacSet].sort()
 			const indexHasher = createHash('sha256')
 			indexHasher.update(`normalizer:${String(DEFAULT_SEAL_NORMALIZER_VERSION)}\n`)
 			indexHasher.update(`bloom_bytes:${String(bloom.length)}\n`)
+			indexHasher.update(`bloom_hmac:${bloomHmac}\n`)
 			indexHasher.update(`key_check:${keyCheckHmac}\n`)
 			indexHasher.update(`windows:${this.#windows.join(',')}\n`)
 			indexHasher.update(`files:${sortedFileDigests.join(',')}\n`)
@@ -278,7 +281,7 @@ export class SealGuard implements SealGuardInterface {
 				for (const h of entityHmacSet) insEnt.execute([h])
 
 				db.prepare(
-					'INSERT INTO seal_snapshot (id, digest, created, files, records, shingles, entities, ledgers_json, windows_json, bloom_bytes, normalizer_version, key_check_hmac, bloom) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+					'INSERT INTO seal_snapshot (id, digest, created, files, records, shingles, entities, ledgers_json, windows_json, bloom_bytes, normalizer_version, key_check_hmac, bloom_hmac, bloom) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
 				).execute([
 					sealDigest,
 					created,
@@ -291,6 +294,7 @@ export class SealGuard implements SealGuardInterface {
 					bloom.length,
 					DEFAULT_SEAL_NORMALIZER_VERSION,
 					keyCheckHmac,
+					bloomHmac,
 					bloom,
 				])
 			})
@@ -568,7 +572,7 @@ export class SealGuard implements SealGuardInterface {
 		const key = this.#ensureKey()
 		const snapRow = db
 			.prepare(
-				'SELECT records, shingles, windows_json, bloom_bytes, normalizer_version, key_check_hmac, bloom FROM seal_snapshot WHERE id = 1',
+				'SELECT digest, files, records, shingles, entities, ledgers_json, windows_json, bloom_bytes, normalizer_version, key_check_hmac, bloom_hmac, bloom FROM seal_snapshot WHERE id = 1',
 			)
 			.get()
 		if (snapRow === undefined || readSQLiteNumber(snapRow, 'records') <= 0) {
@@ -619,6 +623,39 @@ export class SealGuard implements SealGuardInterface {
 				code: 'SEAL',
 			})
 		}
+		const storedBloomHmac = readSQLiteString(snapRow, 'bloom_hmac')
+		const actualBloomHmac = computeKeyedBufferHmac(key, bloomRaw)
+		if (storedBloomHmac !== actualBloomHmac) {
+			throw new FoundryError(
+				'Seal vault prefix Bloom filter HMAC verification failed; vault may be tampered or damaged.',
+				{ code: 'SEAL' },
+			)
+		}
+
+		const expectedFiles = readSQLiteNumber(snapRow, 'files', -1)
+		const expectedRecords = readSQLiteNumber(snapRow, 'records', -1)
+		const expectedEntities = readSQLiteNumber(snapRow, 'entities', -1)
+		const storedDigest = readSQLiteString(snapRow, 'digest')
+		const ledgersParsed = parseJSON(readSQLiteString(snapRow, 'ledgers_json'))
+		if (!isRecord(ledgersParsed)) {
+			throw new FoundryError('Seal vault snapshot contains corrupt ledgers metadata.', {
+				code: 'SEAL',
+			})
+		}
+
+		const loadedFileDigests: string[] = []
+		for (const row of db.prepare('SELECT sha256 FROM sealed_file_digests').iterate()) {
+			const sha = readSQLiteString(row, 'sha256')
+			if (sha.length !== 64) {
+				throw new FoundryError('Seal vault contains corrupt file digest entry.', { code: 'SEAL' })
+			}
+			loadedFileDigests.push(sha)
+		}
+		if (expectedFiles > 0 && loadedFileDigests.length === 0) {
+			throw new FoundryError('Seal vault file digest table is unexpectedly empty.', {
+				code: 'SEAL',
+			})
+		}
 
 		const exactHmacs = new Set<string>()
 		for (const row of db.prepare('SELECT hmac FROM sealed_record_hmacs').iterate()) {
@@ -631,6 +668,7 @@ export class SealGuard implements SealGuardInterface {
 
 		const shingleHmacs = new Map<number, Set<string>>()
 		for (const w of this.#windows) shingleHmacs.set(w, new Set())
+		const shingleCount = { total: 0 }
 		for (const row of db.prepare('SELECT window_size, hmac FROM sealed_shingle_hmacs').iterate()) {
 			const w = readSQLiteNumber(row, 'window_size', -1)
 			const h = readSQLiteString(row, 'hmac')
@@ -642,6 +680,7 @@ export class SealGuard implements SealGuardInterface {
 				)
 			}
 			target.add(h)
+			shingleCount.total += 1
 		}
 
 		const entityHmacs = new Set<string>()
@@ -651,6 +690,44 @@ export class SealGuard implements SealGuardInterface {
 				throw new FoundryError('Seal vault contains corrupt entity HMAC entry.', { code: 'SEAL' })
 			}
 			entityHmacs.add(h)
+		}
+
+		if (
+			exactHmacs.size !== expectedRecords ||
+			shingleCount.total !== shinglesCount ||
+			entityHmacs.size !== expectedEntities
+		) {
+			throw new FoundryError(
+				'Seal vault row counts mismatch snapshot totals; refusing incomplete vault.',
+				{ code: 'SEAL' },
+			)
+		}
+
+		const verifyHasher = createHash('sha256')
+		verifyHasher.update(`normalizer:${String(DEFAULT_SEAL_NORMALIZER_VERSION)}\n`)
+		verifyHasher.update(`bloom_bytes:${String(bloomBytes)}\n`)
+		verifyHasher.update(`bloom_hmac:${actualBloomHmac}\n`)
+		verifyHasher.update(`key_check:${storedKeyCheck}\n`)
+		verifyHasher.update(`windows:${this.#windows.join(',')}\n`)
+		verifyHasher.update(`files:${[...loadedFileDigests].sort().join(',')}\n`)
+		for (const recHmac of [...exactHmacs].sort()) {
+			verifyHasher.update(`record:${recHmac}\n`)
+		}
+		for (const width of this.#windows) {
+			for (const shHmac of [...(shingleHmacs.get(width) ?? [])].sort()) {
+				verifyHasher.update(`shingle:${String(width)}:${shHmac}\n`)
+			}
+		}
+		for (const entHmac of [...entityHmacs].sort()) {
+			verifyHasher.update(`entity:${entHmac}\n`)
+		}
+		for (const [k, v] of Object.entries(ledgersParsed).sort(([a], [b]) => a.localeCompare(b))) {
+			verifyHasher.update(`ledger:${k}=${isString(v) ? v : ''}\n`)
+		}
+		if (verifyHasher.digest('hex') !== storedDigest) {
+			throw new FoundryError('Seal vault full index digest verification failed.', {
+				code: 'SEAL',
+			})
 		}
 
 		const minWindow = Math.min(...this.#windows)

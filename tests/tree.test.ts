@@ -901,7 +901,16 @@ describe('Foundry decision matrices and live contract parity', () => {
 							target: 'dir',
 							match: 'clear',
 						},
-						observed: { verdict: dirAttempt.success ? 'clean' : 'refuse', reason: 'clean' },
+						observed: {
+							verdict: dirAttempt.success ? 'clean' : 'refuse',
+							reason: dirAttempt.success
+								? 'clean'
+								: isFoundryError(dirAttempt.error)
+									? typeof dirAttempt.error.context?.['reason'] === 'string'
+										? dirAttempt.error.context['reason']
+										: dirAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
 					},
 					{
 						label: 'seal-12-file',
@@ -914,7 +923,16 @@ describe('Foundry decision matrices and live contract parity', () => {
 							target: 'file',
 							match: 'clear',
 						},
-						observed: { verdict: fileAttempt.success ? 'clean' : 'refuse', reason: 'clean' },
+						observed: {
+							verdict: fileAttempt.success ? 'clean' : 'refuse',
+							reason: fileAttempt.success
+								? 'clean'
+								: isFoundryError(fileAttempt.error)
+									? typeof fileAttempt.error.context?.['reason'] === 'string'
+										? fileAttempt.error.context['reason']
+										: fileAttempt.error.code.toLowerCase()
+									: 'unexpected',
+						},
 					},
 					{
 						label: 'seal-12-text',
@@ -927,7 +945,10 @@ describe('Foundry decision matrices and live contract parity', () => {
 							target: 'text',
 							match: 'clear',
 						},
-						observed: { verdict: textScan.clean ? 'clean' : 'refuse', reason: 'clean' },
+						observed: {
+							verdict: textScan.clean ? 'clean' : 'refuse',
+							reason: textScan.match ?? (textScan.clean ? 'clean' : 'unexpected'),
+						},
 					},
 				]
 
@@ -1059,16 +1080,6 @@ describe('Foundry decision matrices and live contract parity', () => {
 					v1Catalog.close()
 				}
 
-				const collisionAttempt = await settle(() =>
-					recleaner.reclean({
-						source: 'v1',
-						release: 'v1',
-						root,
-						seal: sealV1,
-						compress: false,
-					}),
-				)
-
 				const recleanV2 = await recleaner.reclean({
 					source: 'v1',
 					release: 'v2',
@@ -1077,18 +1088,30 @@ describe('Foundry decision matrices and live contract parity', () => {
 					compress: false,
 				})
 
+				const collisionAttempt = await settle(() =>
+					recleaner.reclean({
+						source: 'v1',
+						release: 'v2',
+						root,
+						seal: sealV2,
+						compress: false,
+					}),
+				)
+
 				const v2Paths = resolveZonePaths(root, 'v2')
 				const v2Catalog = createCatalogStore({
 					zone: 'sovereign',
 					path: v2Paths.sovereignCatalogPath,
 					readonly: true,
 				})
+				const recleanChecks = { revokedPresent: true }
 				try {
 					v2Catalog.open()
 					const v2Docs = v2Catalog.query({})
 					const preservedFormats = new Set(v2Docs.map((doc) => doc.taxonomy.format))
 					expect(FOUNDRY_SOURCE_FORMATS.every((fmt) => preservedFormats.has(fmt))).toBe(true)
-					expect(v2Docs.some((doc) => doc.key === 'revoke-target')).toBe(false)
+					recleanChecks.revokedPresent = v2Docs.some((doc) => doc.key === 'revoke-target')
+					expect(recleanChecks.revokedPresent).toBe(false)
 					expect(v2Docs.some((doc) => doc.key === 'seal-later-target')).toBe(false)
 				} finally {
 					v2Catalog.close()
@@ -1118,6 +1141,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					locator: 'local://legacy',
 					licence: 'MIT',
 					evidence: 'LICENSE',
+					attribution: 'Orkestrel Legacy',
 				})
 
 				const piiDigest = await computeCanonicalDigest(piiEmailText)
@@ -1374,9 +1398,10 @@ describe('Foundry decision matrices and live contract parity', () => {
 				const shardDigest = createHash('sha256')
 					.update(readFileSync(join(legacyReleaseDir, firstShard.path)))
 					.digest('hex')
+				const legacyAttrDigest = createHash('sha256').update(readFileSync(attrPath)).digest('hex')
 				writeFileSync(
 					join(legacyReleaseDir, 'SHA256SUMS'),
-					`${shardDigest}  ${firstShard.path}\n${legacyCatalogDigest}  ${legacyCatalogRel}\n`,
+					`${shardDigest}  ${firstShard.path}\n${legacyCatalogDigest}  ${legacyCatalogRel}\n${legacyAttrDigest}  attribution.csv\n`,
 					'utf8',
 				)
 				const legacyManifest = {
@@ -1439,8 +1464,14 @@ describe('Foundry decision matrices and live contract parity', () => {
 							hygiene: 'unchanged',
 						},
 						observed: {
-							verdict: 'drop',
-							bucket: 'dropped',
+							verdict:
+								recleanV2.diff.dropped.revoked > 0 && !recleanChecks.revokedPresent
+									? 'drop'
+									: 'admit',
+							bucket:
+								recleanV2.diff.dropped.revoked > 0 && !recleanChecks.revokedPresent
+									? 'dropped'
+									: 'retained',
 						},
 					},
 					{
@@ -1725,9 +1756,12 @@ describe('Foundry decision matrices and live contract parity', () => {
 				const provCatalogDigest = createHash('sha256')
 					.update(readFileSync(tamperedCatalogPath))
 					.digest('hex')
+				const provAttrDigest = createHash('sha256')
+					.update(readFileSync(join(provDir, cleanManifest.attribution)))
+					.digest('hex')
 				writeFileSync(
 					join(provDir, cleanManifest.sums),
-					`${tamperedDigest}  ${provShardRel}\n${provCatalogDigest}  ${cleanManifest.catalog.path}\n`,
+					`${tamperedDigest}  ${provShardRel}\n${provCatalogDigest}  ${cleanManifest.catalog.path}\n${provAttrDigest}  ${cleanManifest.attribution}\n`,
 					'utf8',
 				)
 				writeFileSync(
@@ -1902,8 +1936,9 @@ describe('Foundry decision matrices and live contract parity', () => {
 							verdict: invalidAttempt.success ? 'allow' : 'refuse',
 							gate: invalidAttempt.success
 								? 'allow'
-								: isFoundryError(invalidAttempt.error) && invalidAttempt.error.code === 'ARGUMENT'
-									? 'argument'
+								: isFoundryError(invalidAttempt.error) &&
+									  typeof invalidAttempt.error.context?.['gate'] === 'string'
+									? invalidAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -1926,8 +1961,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 							gate: adapterAttempt.success
 								? 'allow'
 								: isFoundryError(adapterAttempt.error) &&
-									  /forbidden shard zone|non-sovereign release/i.test(adapterAttempt.error.message)
-									? 'argument'
+									  typeof adapterAttempt.error.context?.['gate'] === 'string'
+									? adapterAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -1950,8 +1985,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 							gate: stressAttempt.success
 								? 'allow'
 								: isFoundryError(stressAttempt.error) &&
-									  /forbidden shard zone|non-sovereign release/i.test(stressAttempt.error.message)
-									? 'argument'
+									  typeof stressAttempt.error.context?.['gate'] === 'string'
+									? stressAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -1973,8 +2008,9 @@ describe('Foundry decision matrices and live contract parity', () => {
 							verdict: sealAttempt.success ? 'allow' : 'refuse',
 							gate: sealAttempt.success
 								? 'allow'
-								: isFoundryError(sealAttempt.error) && sealAttempt.error.code === 'SEAL'
-									? 'seal'
+								: isFoundryError(sealAttempt.error) &&
+									  typeof sealAttempt.error.context?.['gate'] === 'string'
+									? sealAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -1997,10 +2033,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 							gate: containmentAttempt.success
 								? 'allow'
 								: isFoundryError(containmentAttempt.error) &&
-									  /Invalid manifest\.json payload|unsafe relative release path/i.test(
-											containmentAttempt.error.message,
-									  )
-									? 'seal'
+									  typeof containmentAttempt.error.context?.['gate'] === 'string'
+									? containmentAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -2022,8 +2056,9 @@ describe('Foundry decision matrices and live contract parity', () => {
 							verdict: checksumAttempt.success ? 'allow' : 'refuse',
 							gate: checksumAttempt.success
 								? 'allow'
-								: isFoundryError(checksumAttempt.error) && checksumAttempt.error.code === 'DIGEST'
-									? 'digest'
+								: isFoundryError(checksumAttempt.error) &&
+									  typeof checksumAttempt.error.context?.['gate'] === 'string'
+									? checksumAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -2046,8 +2081,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 							gate: parityAttempt.success
 								? 'allow'
 								: isFoundryError(parityAttempt.error) &&
-									  /row count.*mismatches/i.test(parityAttempt.error.message)
-									? 'digest'
+									  typeof parityAttempt.error.context?.['gate'] === 'string'
+									? parityAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -2070,8 +2105,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 							gate: provenanceAttempt.success
 								? 'allow'
 								: isFoundryError(provenanceAttempt.error) &&
-									  /Non-sovereign licence/i.test(provenanceAttempt.error.message)
-									? 'provenance'
+									  typeof provenanceAttempt.error.context?.['gate'] === 'string'
+									? provenanceAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -2113,8 +2148,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 							gate: remoteExistsAttempt.success
 								? 'allow'
 								: isFoundryError(remoteExistsAttempt.error) &&
-									  remoteExistsAttempt.error.code === 'PUBLISH'
-									? 'publish'
+									  typeof remoteExistsAttempt.error.context?.['gate'] === 'string'
+									? remoteExistsAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},
@@ -2136,8 +2171,9 @@ describe('Foundry decision matrices and live contract parity', () => {
 							verdict: mismatchAttempt.success ? 'allow' : 'refuse',
 							gate: mismatchAttempt.success
 								? 'allow'
-								: isFoundryError(mismatchAttempt.error) && mismatchAttempt.error.code === 'PUBLISH'
-									? 'publish'
+								: isFoundryError(mismatchAttempt.error) &&
+									  typeof mismatchAttempt.error.context?.['gate'] === 'string'
+									? mismatchAttempt.error.context['gate']
 									: 'unexpected',
 						},
 					},

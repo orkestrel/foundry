@@ -2,26 +2,30 @@ import type { OptionFault } from '@orkestrel/contract'
 import type {
 	FoundryErrorCode,
 	FoundryZone,
-	LakeLicenceProof,
+	LakeDensityClass,
+	LakeModality,
 	LakeReleaseManifest,
+	LakeTokenBucket,
 } from '@src/core'
 import type {
+	CatalogQuery,
 	DriveClientInterface,
 	DriveRemoteEntry,
 	LakeRawInput,
 	SealSnapshot,
 } from '@src/server'
-import type { FoundryAuditResult } from './types.js'
+import type { FoundryAuditResult, FoundryCLIVerb } from './types.js'
 import {
 	attempt,
 	isArray,
-	isNonEmptyString,
 	isRecord,
+	isSafeInteger,
 	isString,
 	parseJSON,
 	pickDefined,
 	settle,
 } from '@orkestrel/contract'
+import { parseArgs } from 'node:util'
 import { extractNDJSONLines } from '@orkestrel/ndjson'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import {
@@ -41,8 +45,10 @@ import {
 	FOUNDRY_APPLICATION_IDS,
 	FoundryError,
 	isFoundryError,
-	isLakeSourceFormat,
-	isLakeStructure,
+	isFoundryZone,
+	isLakeDensityClass,
+	isLakeModality,
+	isLakeTokenBucket,
 	scrubFoundryPII,
 } from '@src/core'
 import {
@@ -53,13 +59,23 @@ import {
 	createLakePipeline,
 	createLakeRecleaner,
 	createSealGuard,
+	isSafeReleaseName,
 	readReleaseManifestFile,
 	resolveSovereignCatalogPath,
 	resolveZonePaths,
 	verifyReleaseManifestChecksums,
 } from '@src/server'
-import { FOUNDRY_EXIT_REFUSAL, FOUNDRY_EXIT_USAGE, FOUNDRY_USAGE_LINES } from './constants.js'
-import { isUsageError } from './errors.js'
+import {
+	FOUNDRY_COMMAND_OPTIONS,
+	FOUNDRY_EXECUTABLE_NAME,
+	FOUNDRY_EXIT_REFUSAL,
+	FOUNDRY_EXIT_USAGE,
+	FOUNDRY_USAGE_LINES,
+	FOUNDRY_VERB_OPTIONS,
+} from './constants.js'
+import { isUsageError, UsageError } from './errors.js'
+import { parseLakeRawInputLine } from './parsers.js'
+import { isFoundryCLIVerb } from './validators.js'
 
 /** Writes one line to standard output. */
 export function writeOutput(line: string): void {
@@ -140,156 +156,464 @@ export function collectSealedInputFiles(targets: readonly string[]): readonly st
 	return Object.freeze(files)
 }
 
-/** Parses one licence proof string into a strict `LakeLicenceProof` or throws `FoundryError`. */
-export function parseLicenceProofField(
-	value: unknown,
-	sourceLabel: string,
-	lineNumber: number,
-): LakeLicenceProof | undefined {
+/** Requires a non-empty trimmed string flag value or throws a `UsageError`. */
+export function requireStringFlag(value: unknown, flag: string): string {
+	if (!isString(value) || value.trim().length === 0) {
+		throw new UsageError(`Missing or invalid required flag --${flag}.`)
+	}
+	return value.trim()
+}
+
+/** Validates an optional non-empty string flag value or throws a `UsageError`. */
+export function validateOptionalStringFlag(value: unknown, flag: string): string | undefined {
 	if (value === undefined) return undefined
-	if (
-		value === 'file_header' ||
-		value === 'repository_file' ||
-		value === 'row_metadata' ||
-		value === 'article_xml' ||
-		value === 'statute' ||
-		value === 'publisher_statement' ||
-		value === 'generated'
-	) {
-		return value
+	if (!isString(value) || value.trim().length === 0) {
+		throw new UsageError(`Invalid value for --${flag}; expected a non-empty string.`)
 	}
-	throw new FoundryError(
-		`Invalid licence.proof "${String(value)}" at ${sourceLabel}:${String(lineNumber)}.`,
-		{ code: 'ARGUMENT' },
-	)
+	return value.trim()
 }
 
-/** Validates one decoded NDJSON object into a frozen `LakeRawInput` record. */
-export function parseLakeRawInputRecord(
+/** Validates a repeatable string flag, flattening comma-separated items across occurrences. */
+export function validateRepeatedStringFlag(
 	value: unknown,
-	sourceLabel: string,
-	lineNumber: number,
-): LakeRawInput {
-	if (!isRecord(value)) {
-		throw new FoundryError(`Expected JSON object at ${sourceLabel}:${String(lineNumber)}.`, {
-			code: 'ARGUMENT',
-		})
+	flag: string,
+	required = false,
+): readonly string[] {
+	if (value === undefined) {
+		if (required) {
+			throw new UsageError(`Missing required flag --${flag}.`)
+		}
+		return Object.freeze([])
 	}
-	const key = value.key
-	const sourceRaw = value.source
-	const licenceRaw = value.licence
-	const payload = value.payload
-	if (
-		!isNonEmptyString(key) ||
-		!isRecord(sourceRaw) ||
-		!isNonEmptyString(sourceRaw.name) ||
-		!isNonEmptyString(sourceRaw.locator) ||
-		!isRecord(licenceRaw) ||
-		!isNonEmptyString(licenceRaw.identifier) ||
-		!isNonEmptyString(licenceRaw.evidence) ||
-		(!isString(payload) && !(payload instanceof Uint8Array))
-	) {
-		throw new FoundryError(
-			`Malformed LakeRawInput fields at ${sourceLabel}:${String(lineNumber)}.`,
-			{ code: 'ARGUMENT', context: { source: sourceLabel, line: lineNumber } },
-		)
+	const rawItems = Array.isArray(value) ? value : [value]
+	const out: string[] = []
+	for (const raw of rawItems) {
+		if (!isString(raw)) {
+			throw new UsageError(`Invalid value for --${flag}; expected string entries.`)
+		}
+		const parts = raw.split(',')
+		for (const part of parts) {
+			const trimmed = part.trim()
+			if (trimmed.length === 0) {
+				throw new UsageError(`Invalid empty entry in --${flag}.`)
+			}
+			out.push(trimmed)
+		}
 	}
+	if (required && out.length === 0) {
+		throw new UsageError(`Missing required flag --${flag}.`)
+	}
+	return Object.freeze(out)
+}
 
-	const formatRaw = value.format
-	if (formatRaw !== undefined && !isLakeSourceFormat(formatRaw)) {
-		throw new FoundryError(
-			`Unsupported format "${String(formatRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
-			{ code: 'ARGUMENT' },
-		)
+/** Validates an optional boolean CLI flag or throws a `UsageError`. */
+export function validateBooleanFlag(value: unknown, flag: string): boolean | undefined {
+	if (value === undefined) return undefined
+	if (typeof value !== 'boolean') {
+		throw new UsageError(`Invalid boolean flag --${flag}.`)
 	}
-	const encodingRaw = value.encoding
-	if (encodingRaw !== undefined && encodingRaw !== 'utf8' && encodingRaw !== 'windows-1252') {
-		throw new FoundryError(
-			`Unsupported encoding "${String(encodingRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
-			{ code: 'ARGUMENT' },
-		)
-	}
-	const structureRaw = value.structure
-	if (structureRaw !== undefined && !isLakeStructure(structureRaw)) {
-		throw new FoundryError(
-			`Unsupported structure "${String(structureRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
-			{ code: 'ARGUMENT' },
-		)
-	}
-	const originRaw = value.origin
-	if (originRaw !== undefined && originRaw !== 'human' && originRaw !== 'symbolic') {
-		throw new FoundryError(
-			`Unsupported origin "${String(originRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
-			{ code: 'ARGUMENT' },
-		)
-	}
-	const canonicalRaw = value.canonical
-	if (canonicalRaw !== undefined && typeof canonicalRaw !== 'boolean') {
-		throw new FoundryError(`Invalid canonical flag at ${sourceLabel}:${String(lineNumber)}.`, {
-			code: 'ARGUMENT',
-		})
-	}
-	const verifiedRaw = licenceRaw.verified
-	if (verifiedRaw !== undefined && typeof verifiedRaw !== 'boolean') {
-		throw new FoundryError(
-			`Invalid licence.verified flag at ${sourceLabel}:${String(lineNumber)}.`,
-			{ code: 'ARGUMENT' },
-		)
-	}
+	return value
+}
 
-	const source = Object.freeze({
-		name: sourceRaw.name,
-		locator: sourceRaw.locator,
-		...pickDefined({
-			publisher: isString(sourceRaw.publisher) ? sourceRaw.publisher : undefined,
-			date: isString(sourceRaw.date) ? sourceRaw.date : undefined,
-		}),
-	})
-	const proof = parseLicenceProofField(licenceRaw.proof, sourceLabel, lineNumber)
-	const licence = Object.freeze({
-		identifier: licenceRaw.identifier,
-		evidence: licenceRaw.evidence,
-		...pickDefined({
-			proof,
-			attribution: isString(licenceRaw.attribution) ? licenceRaw.attribution : undefined,
-			compilation: isString(licenceRaw.compilation) ? licenceRaw.compilation : undefined,
-			verified: verifiedRaw,
-		}),
-	})
+/** Requires a safe integer CLI flag within optional inclusive bounds or throws a `UsageError`. */
+export function requireIntegerFlag(
+	value: unknown,
+	flag: string,
+	bounds?: { readonly min?: number; readonly max?: number },
+): number {
+	if (value === undefined) {
+		throw new UsageError(`Missing required integer flag --${flag}.`)
+	}
+	if (!isString(value) || !/^-?\d+$/u.test(value.trim())) {
+		throw new UsageError(`Invalid integer flag --${flag}=${String(value)}.`)
+	}
+	const parsed = Number(value.trim())
+	if (!isSafeInteger(parsed)) {
+		throw new UsageError(`Integer flag --${flag}=${value} exceeds safe integer bounds.`)
+	}
+	if (bounds?.min !== undefined && parsed < bounds.min) {
+		throw new UsageError(`Flag --${flag} must be at least ${String(bounds.min)}.`)
+	}
+	if (bounds?.max !== undefined && parsed > bounds.max) {
+		throw new UsageError(`Flag --${flag} must be at most ${String(bounds.max)}.`)
+	}
+	return parsed
+}
 
+/** Validates an optional safe integer CLI flag within inclusive bounds or throws a `UsageError`. */
+export function validateOptionalIntegerFlag(
+	value: unknown,
+	flag: string,
+	bounds?: { readonly min?: number; readonly max?: number },
+): number | undefined {
+	if (value === undefined) return undefined
+	return requireIntegerFlag(value, flag, bounds)
+}
+
+/** Validates a required safe release identifier flag without path traversal tokens. */
+export function validateReleaseFlag(value: unknown, flag: string): string {
+	const raw = requireStringFlag(value, flag)
+	if (!isSafeReleaseName(raw)) {
+		throw new UsageError(
+			`Invalid release identifier "${raw}" for --${flag}; expected 1-64 [a-zA-Z0-9._-] characters starting with alphanumeric.`,
+		)
+	}
+	return raw
+}
+
+/** Validates an optional `--zone` flag against the declared physical lake trust zones. */
+export function validateZoneFlag(value: unknown): FoundryZone {
+	if (value === undefined) return 'sovereign'
+	const raw = requireStringFlag(value, 'zone')
+	if (!isFoundryZone(raw)) {
+		throw new UsageError(
+			`Unsupported zone "${raw}" for --zone; expected sovereign, adapter, or stress.`,
+		)
+	}
+	return raw
+}
+
+/** Validates an optional `--modality` export filter against `LAKE_MODALITIES`. */
+export function validateModalityFlag(value: unknown): LakeModality | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'modality')
+	if (!isLakeModality(raw)) {
+		throw new UsageError(`Unsupported modality "${raw}" for --modality.`)
+	}
+	return raw
+}
+
+/** Validates an optional `--bucket` export filter against `FOUNDRY_TOKEN_BUCKETS`. */
+export function validateBucketFlag(value: unknown): LakeTokenBucket | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'bucket')
+	if (!isLakeTokenBucket(raw)) {
+		throw new UsageError(`Unsupported token bucket "${raw}" for --bucket.`)
+	}
+	return raw
+}
+
+/** Validates an optional `--density` export filter against `FOUNDRY_DENSITY_CLASSES`. */
+export function validateDensityFlag(value: unknown): LakeDensityClass | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'density')
+	if (!isLakeDensityClass(raw)) {
+		throw new UsageError(`Unsupported density class "${raw}" for --density.`)
+	}
+	return raw
+}
+
+/** Validates parsed `seal` options into a frozen execution payload. */
+export function validateSealVerbArgs(
+	values: Readonly<Record<string, unknown>>,
+	json: boolean,
+): {
+	readonly help: false
+	readonly json: boolean
+	readonly verb: 'seal'
+	readonly database: string
+	readonly key?: string
+	readonly sealed: readonly string[]
+	readonly ledger: readonly string[]
+	readonly tickers: readonly string[]
+} {
 	return Object.freeze({
-		key,
-		source,
-		payload,
-		licence,
-		...(formatRaw === undefined ? {} : { format: formatRaw }),
-		...(encodingRaw === undefined ? {} : { encoding: encodingRaw }),
-		...(structureRaw === undefined ? {} : { structure: structureRaw }),
-		...(originRaw === undefined ? {} : { origin: originRaw }),
-		...(canonicalRaw === undefined ? {} : { canonical: canonicalRaw }),
+		help: false,
+		json,
+		verb: 'seal',
+		database: requireStringFlag(values.database, 'database'),
+		...pickDefined({ key: validateOptionalStringFlag(values.key, 'key') }),
+		sealed: validateRepeatedStringFlag(values.sealed, 'sealed', true),
+		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
+		tickers: validateRepeatedStringFlag(values.tickers, 'tickers'),
+	})
+}
+
+/** Validates parsed `ingest` options into a frozen execution payload. */
+export function validateIngestVerbArgs(
+	values: Readonly<Record<string, unknown>>,
+	json: boolean,
+): {
+	readonly help: false
+	readonly json: boolean
+	readonly verb: 'ingest'
+	readonly root: string
+	readonly release: string
+	readonly inputs: readonly string[]
+	readonly database: string
+	readonly key?: string
+	readonly ledger: readonly string[]
+	readonly compress?: boolean
+} {
+	return Object.freeze({
+		help: false,
+		json,
+		verb: 'ingest',
+		root: requireStringFlag(values.root, 'root'),
+		release: validateReleaseFlag(values.release, 'release'),
+		inputs: validateRepeatedStringFlag(values.inputs, 'inputs', true),
+		database: requireStringFlag(values.database, 'database'),
 		...pickDefined({
-			domain: isString(value.domain) ? value.domain : undefined,
-			subdomain: isString(value.subdomain) ? value.subdomain : undefined,
-			language: isString(value.language) ? value.language : undefined,
-			generator: isString(value.generator) ? value.generator : undefined,
+			key: validateOptionalStringFlag(values.key, 'key'),
+			compress: validateBooleanFlag(values.compress, 'compress'),
+		}),
+		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
+	})
+}
+
+/** Validates parsed `reclean` options into a frozen execution payload. */
+export function validateRecleanVerbArgs(
+	values: Readonly<Record<string, unknown>>,
+	json: boolean,
+): {
+	readonly help: false
+	readonly json: boolean
+	readonly verb: 'reclean'
+	readonly root: string
+	readonly source: string
+	readonly release: string
+	readonly database: string
+	readonly key?: string
+	readonly ledger: readonly string[]
+	readonly compress?: boolean
+} {
+	const source = validateReleaseFlag(values.source, 'source')
+	const release = validateReleaseFlag(values.release, 'release')
+	if (source === release) {
+		throw new UsageError('Target --release must differ from --source.')
+	}
+	return Object.freeze({
+		help: false,
+		json,
+		verb: 'reclean',
+		root: requireStringFlag(values.root, 'root'),
+		source,
+		release,
+		database: requireStringFlag(values.database, 'database'),
+		...pickDefined({
+			key: validateOptionalStringFlag(values.key, 'key'),
+			compress: validateBooleanFlag(values.compress, 'compress'),
+		}),
+		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
+	})
+}
+
+/** Validates parsed `audit` options into a frozen execution payload. */
+export function validateAuditVerbArgs(
+	values: Readonly<Record<string, unknown>>,
+	json: boolean,
+): {
+	readonly help: false
+	readonly json: boolean
+	readonly verb: 'audit'
+	readonly root: string
+	readonly release: string
+	readonly zone: FoundryZone
+	readonly database?: string
+	readonly key?: string
+	readonly ledger: readonly string[]
+} {
+	const database = validateOptionalStringFlag(values.database, 'database')
+	const key = validateOptionalStringFlag(values.key, 'key')
+	const ledger = validateRepeatedStringFlag(values.ledger, 'ledger')
+	if (database === undefined && (key !== undefined || ledger.length > 0)) {
+		throw new UsageError('Subcommand "audit" requires --database when --key or --ledger is passed.')
+	}
+	return Object.freeze({
+		help: false,
+		json,
+		verb: 'audit',
+		root: requireStringFlag(values.root, 'root'),
+		release: validateReleaseFlag(values.release, 'release'),
+		zone: validateZoneFlag(values.zone),
+		...pickDefined({ database, key }),
+		ledger,
+	})
+}
+
+/** Validates parsed `export` options into a frozen execution payload. */
+export function validateExportVerbArgs(
+	values: Readonly<Record<string, unknown>>,
+	json: boolean,
+): {
+	readonly help: false
+	readonly json: boolean
+	readonly verb: 'export'
+	readonly root: string
+	readonly release: string
+	readonly out: string
+	readonly database: string
+	readonly key?: string
+	readonly ledger: readonly string[]
+	readonly budget: number
+	readonly seed?: number
+	readonly query: CatalogQuery
+} {
+	const query: CatalogQuery = Object.freeze(
+		pickDefined({
+			domain: validateOptionalStringFlag(values.domain, 'domain'),
+			category: validateOptionalStringFlag(values.category, 'category'),
+			language: validateOptionalStringFlag(values.language, 'language'),
+			modality: validateModalityFlag(values.modality),
+			licence: validateOptionalStringFlag(values.licence, 'licence'),
+			bucket: validateBucketFlag(values.bucket),
+			density: validateDensityFlag(values.density),
+		}),
+	)
+	return Object.freeze({
+		help: false,
+		json,
+		verb: 'export',
+		root: requireStringFlag(values.root, 'root'),
+		release: validateReleaseFlag(values.release, 'release'),
+		out: requireStringFlag(values.out, 'out'),
+		database: requireStringFlag(values.database, 'database'),
+		...pickDefined({
+			key: validateOptionalStringFlag(values.key, 'key'),
+			seed: validateOptionalIntegerFlag(values.seed, 'seed', { min: 0 }),
+		}),
+		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
+		budget: requireIntegerFlag(values.budget, 'budget', { min: 1 }),
+		query,
+	})
+}
+
+/** Validates parsed `publish` options into a frozen execution payload. */
+export function validatePublishVerbArgs(
+	values: Readonly<Record<string, unknown>>,
+	json: boolean,
+): {
+	readonly help: false
+	readonly json: boolean
+	readonly verb: 'publish'
+	readonly root: string
+	readonly release: string
+	readonly database: string
+	readonly key?: string
+	readonly ledger: readonly string[]
+	readonly prefix?: string
+	readonly timeout?: number
+	readonly dry?: boolean
+	readonly resume?: boolean
+} {
+	return Object.freeze({
+		help: false,
+		json,
+		verb: 'publish',
+		root: requireStringFlag(values.root, 'root'),
+		release: validateReleaseFlag(values.release, 'release'),
+		database: requireStringFlag(values.database, 'database'),
+		...pickDefined({
+			key: validateOptionalStringFlag(values.key, 'key'),
+			prefix: validateOptionalStringFlag(values.prefix, 'prefix'),
+			timeout: validateOptionalIntegerFlag(values.timeout, 'timeout', { min: 1, max: 3_600_000 }),
+			dry: validateBooleanFlag(values.dry, 'dry'),
+			resume: validateBooleanFlag(values.resume, 'resume'),
+		}),
+		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
+	})
+}
+
+/** Validates parsed `verify` options into a frozen execution payload. */
+export function validateVerifyVerbArgs(
+	values: Readonly<Record<string, unknown>>,
+	json: boolean,
+): {
+	readonly help: false
+	readonly json: boolean
+	readonly verb: 'verify'
+	readonly root?: string
+	readonly verbose?: boolean
+} {
+	return Object.freeze({
+		help: false,
+		json,
+		verb: 'verify',
+		...pickDefined({
+			root: validateOptionalStringFlag(values.root, 'root'),
+			verbose: validateBooleanFlag(values.verbose, 'verbose'),
 		}),
 	})
 }
 
-/** Parses one complete NDJSON line into a validated `LakeRawInput` record. */
-export function parseLakeRawInputLine(
-	line: string,
-	sourceLabel: string,
-	lineNumber: number,
-): LakeRawInput {
-	const decoded = attempt(() => parseJSON(line))
-	if (!decoded.success) {
-		throw new FoundryError(`Invalid JSON line at ${sourceLabel}:${String(lineNumber)}.`, {
-			code: 'ARGUMENT',
-			cause: decoded.error,
-		})
+/** Validates CLI arguments against `FOUNDRY_CLI_VERBS` and `FOUNDRY_VERB_OPTIONS`. */
+export function validateFoundryCLIArgs(
+	argv: readonly string[],
+):
+	| { readonly help: true; readonly json: boolean; readonly verb?: FoundryCLIVerb }
+	| ReturnType<typeof validateSealVerbArgs>
+	| ReturnType<typeof validateIngestVerbArgs>
+	| ReturnType<typeof validateRecleanVerbArgs>
+	| ReturnType<typeof validateAuditVerbArgs>
+	| ReturnType<typeof validateExportVerbArgs>
+	| ReturnType<typeof validatePublishVerbArgs>
+	| ReturnType<typeof validateVerifyVerbArgs> {
+	const parsed = attempt(() =>
+		parseArgs({
+			args: [...argv],
+			options: FOUNDRY_COMMAND_OPTIONS,
+			strict: true,
+			allowPositionals: true,
+		}),
+	)
+	if (!parsed.success) {
+		const message = parsed.error instanceof Error ? parsed.error.message : 'Invalid CLI arguments.'
+		throw new UsageError(message)
 	}
-	return parseLakeRawInputRecord(decoded.value, sourceLabel, lineNumber)
+
+	const { values, positionals } = parsed.value
+	const json = validateBooleanFlag(values.json, 'json') ?? false
+	const help = validateBooleanFlag(values.help, 'help') ?? false
+
+	if (positionals.length === 0) {
+		if (help) {
+			return Object.freeze({ help: true, json })
+		}
+		throw new UsageError(
+			`No subcommand provided. Run "${FOUNDRY_EXECUTABLE_NAME} --help" for usage.`,
+		)
+	}
+
+	if (positionals.length > 1) {
+		throw new UsageError(`Unexpected positional argument "${String(positionals[1])}".`)
+	}
+
+	const candidateVerb = positionals[0]
+	if (!isFoundryCLIVerb(candidateVerb)) {
+		throw new UsageError(
+			`Unknown subcommand "${String(candidateVerb)}". Run "${FOUNDRY_EXECUTABLE_NAME} --help" for usage.`,
+		)
+	}
+
+	const allowed = FOUNDRY_VERB_OPTIONS[candidateVerb]
+	const forbidden = Object.keys(values).filter(
+		(key) => values[key] !== undefined && !allowed.includes(key),
+	)
+	if (forbidden.length > 0) {
+		const names = forbidden.map((key) => `--${key}`).join(', ')
+		throw new UsageError(`Subcommand "${candidateVerb}" does not accept ${names}.`)
+	}
+
+	if (help) {
+		return Object.freeze({ help: true, json, verb: candidateVerb })
+	}
+
+	switch (candidateVerb) {
+		case 'seal':
+			return validateSealVerbArgs(values, json)
+		case 'ingest':
+			return validateIngestVerbArgs(values, json)
+		case 'reclean':
+			return validateRecleanVerbArgs(values, json)
+		case 'audit':
+			return validateAuditVerbArgs(values, json)
+		case 'export':
+			return validateExportVerbArgs(values, json)
+		case 'publish':
+			return validatePublishVerbArgs(values, json)
+		case 'verify':
+			return validateVerifyVerbArgs(values, json)
+	}
 }
 
 /** Streams validated `LakeRawInput` records from `.ndjson`, `.jsonl`, `.zip`, and `.tar.gz` paths. */
@@ -930,30 +1254,38 @@ export async function verifyReleaseCheck(dir: string, verbose: boolean): Promise
 		mkdirSync(dirname(tamperedRelease), { recursive: true })
 		cpSync(join(root, 'zone2a-sovereign', 'v2'), tamperedRelease, { recursive: true })
 		const rawManifest = parseJSON(readFileSync(join(tamperedRelease, 'manifest.json'), 'utf8'))
-		if (isRecord(rawManifest) && isArray(rawManifest.shards) && isRecord(rawManifest.shards[0])) {
-			const traversalManifest = {
-				...rawManifest,
-				shards: [
-					{ ...rawManifest.shards[0], path: '../escape.jsonl' },
-					...rawManifest.shards.slice(1),
-				],
-			}
-			writeFileSync(
-				join(tamperedRelease, 'manifest.json'),
-				JSON.stringify(traversalManifest, null, 2),
-				'utf8',
-			)
-			await expectAsyncRefusal(
-				() =>
-					publisher.publish({
-						root: tamperedRoot,
-						release: 'v2',
-						seal: guard,
-						dry: true,
-					}),
-				'manifest path traversal',
-			)
+		if (
+			!isRecord(rawManifest) ||
+			!isArray(rawManifest.shards) ||
+			!isRecord(rawManifest.shards[0])
+		) {
+			throw new FoundryError('Tampered manifest fixture missing shard entry.', {
+				code: 'PUBLISH',
+			})
 		}
+		const traversalManifest = {
+			...rawManifest,
+			shards: [
+				{ ...rawManifest.shards[0], path: '../escape.jsonl' },
+				...rawManifest.shards.slice(1),
+			],
+		}
+		writeFileSync(
+			join(tamperedRelease, 'manifest.json'),
+			JSON.stringify(traversalManifest, null, 2),
+			'utf8',
+		)
+		await expectAsyncRefusal(
+			() =>
+				publisher.publish({
+					root: tamperedRoot,
+					release: 'v2',
+					seal: guard,
+					dry: true,
+				}),
+			'manifest path traversal',
+			'PUBLISH',
+		)
 
 		const publishRes = await publisher.publish({
 			root,

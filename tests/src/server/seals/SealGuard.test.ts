@@ -650,5 +650,52 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		}).digest
 		expect(rebuiltDigest).not.toBe(initialDigest)
 		expect(observerGuard.digest).toBe(rebuiltDigest)
+
+		// Stage 3 R13 regressions: warmed SealGuard detects vault rebuilds directly on snapshot/guard/scan/ledgers
+		const warmedScanGuard = new SealGuard({
+			database: sharedDbPath,
+			key: sharedKeyPath,
+			windows: [8],
+		})
+		const warmedSnapGuard = new SealGuard({
+			database: sharedDbPath,
+			key: sharedKeyPath,
+			windows: [8],
+		})
+		const warmedGuardCall = new SealGuard({
+			database: sharedDbPath,
+			key: sharedKeyPath,
+			windows: [8],
+		})
+		const warmedLedgersGuard = new SealGuard({
+			database: sharedDbPath,
+			key: sharedKeyPath,
+			windows: [8],
+		})
+		disposers.push(
+			() => warmedScanGuard.close(),
+			() => warmedSnapGuard.close(),
+			() => warmedGuardCall.close(),
+			() => warmedLedgersGuard.close(),
+		)
+		expect(warmedScanGuard.scan('unsealed phrase before rebuild').clean).toBe(true)
+		expect(warmedSnapGuard.snapshot().digest).toBe(rebuiltDigest)
+		warmedGuardCall.guard(join(tmp.path, 'benign.txt'))
+		warmedLedgersGuard.ledgers([])
+
+		const thirdSealedFile = join(tmp.path, 'third-sealed.txt')
+		const thirdPhrase = 'Newly injected third confidential phrase enforced on warmed guards.'
+		writeFileSync(thirdSealedFile, thirdPhrase, 'utf8')
+		const thirdDigest = writerGuard.build({
+			sealed: [wideGapFile, extraSealedFile, thirdSealedFile],
+			ledgers: [],
+		}).digest
+		expect(thirdDigest).not.toBe(rebuiltDigest)
+
+		expect(warmedScanGuard.scan(thirdPhrase).clean).toBe(false)
+		expect(warmedSnapGuard.snapshot().digest).toBe(thirdDigest)
+		expect(() => warmedGuardCall.guard(thirdSealedFile)).toThrow(/Refused sealed file/i)
+		expect(() => warmedLedgersGuard.ledgers([], { nonexistent: thirdDigest })).not.toThrow()
+		expect(warmedLedgersGuard.snapshot().digest).toBe(thirdDigest)
 	})
 })

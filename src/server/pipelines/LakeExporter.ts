@@ -403,6 +403,12 @@ export class LakeExporter implements LakeExporterInterface {
 					)
 				}
 				input.seal.ledgers(input.ledgers, beforeLedgers)
+				if (input.seal.digest !== sealDigest) {
+					throw new FoundryError(
+						`Seal vault digest changed during export: expected ${sealDigest}, found ${input.seal.digest}.`,
+						{ code: 'SEAL' },
+					)
+				}
 			} finally {
 				closeSync(exportFd)
 			}

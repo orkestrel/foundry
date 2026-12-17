@@ -13,18 +13,18 @@ import {
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
-import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createNDJSONParser } from '@orkestrel/ndjson'
 import { createReadStream } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createZstdDecompress } from 'node:zlib'
-import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryError } from '@src/core'
+import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
 import { requireShardRow } from '../helpers.js'
 import { isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardWriter } from './ShardWriter.js'
+import { TarByteQueue } from './TarByteQueue.js'
 
 /**
  * Writes and streams rotated `.jsonl` and `.jsonl.zst` shards using strict `\n` NDJSON framing.
@@ -100,35 +100,46 @@ export class ShardStore implements ShardStoreInterface {
 		const source = pass ?? rawStream
 		const decoder = new TextDecoder('utf-8', { fatal: true })
 		const parser = createNDJSONParser({ strict: true })
+		const pendingBytes = new TarByteQueue()
 
 		try {
 			for await (const chunk of source) {
-				const bytes =
-					chunk instanceof Uint8Array
-						? chunk
-						: UTF8_ENCODER.encode(typeof chunk === 'string' ? chunk : String(chunk))
-				const text = decoder.decode(bytes, { stream: true })
-				for (const entry of parser.parse(text)) {
-					if (!isRecord(entry)) {
-						throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
+				const bytes = Buffer.isBuffer(chunk)
+					? chunk
+					: Buffer.from(chunk instanceof Uint8Array ? chunk : String(chunk))
+				for (const lineBuf of this.#drainChunkLines(pendingBytes, bytes)) {
+					const lineText = decoder.decode(lineBuf)
+					for (const entry of parser.parse(`${lineText}\n`)) {
+						if (!isRecord(entry) || parseFoundryValue(lineText.trim(), isRecord) === undefined) {
+							throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
+						}
+						yield requireShardRow(entry, full)
+					}
+				}
+			}
+			if (pendingBytes.length > 0) {
+				const trailingText = decoder.decode(pendingBytes.take(pendingBytes.length))
+				for (const entry of [...parser.parse(trailingText), ...parser.flush()]) {
+					if (
+						!isRecord(entry) ||
+						(trailingText.trim().length > 0 &&
+							parseFoundryValue(trailingText.trim(), isRecord) === undefined)
+					) {
+						throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
+							code: 'ARCHIVE',
+						})
 					}
 					yield requireShardRow(entry, full)
 				}
-			}
-			const tailText = decoder.decode()
-			for (const entry of parser.parse(tailText)) {
-				if (!isRecord(entry)) {
-					throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
+			} else {
+				for (const entry of parser.flush()) {
+					if (!isRecord(entry)) {
+						throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
+							code: 'ARCHIVE',
+						})
+					}
+					yield requireShardRow(entry, full)
 				}
-				yield requireShardRow(entry, full)
-			}
-			for (const entry of parser.flush()) {
-				if (!isRecord(entry)) {
-					throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
-						code: 'ARCHIVE',
-					})
-				}
-				yield requireShardRow(entry, full)
 			}
 			const pipeOutcome = await pipeResultPromise
 			if (!pipeOutcome.success) {
@@ -147,5 +158,17 @@ export class ShardStore implements ShardStoreInterface {
 			pass?.destroy()
 			await pipeResultPromise
 		}
+	}
+
+	#drainChunkLines(pendingBytes: TarByteQueue, buf: Buffer): readonly Buffer[] {
+		const lines: Buffer[] = []
+		pendingBytes.push(buf)
+		for (let index = 0; index < buf.length; index += 1) {
+			if (buf[index] !== 0x0a) continue
+			const takeLength = pendingBytes.length - (buf.length - index)
+			lines.push(pendingBytes.take(takeLength) ?? Buffer.alloc(0))
+			pendingBytes.skip(1)
+		}
+		return lines
 	}
 }

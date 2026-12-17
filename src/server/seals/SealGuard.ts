@@ -139,36 +139,35 @@ export class SealGuard implements SealGuardInterface {
 
 	/** Exposes the active cryptographic seal index digest computed over suites, entities, and ledgers. */
 	get digest(): Digest {
-		if (this.#cache !== undefined) {
-			if (!existsSync(this.#dbPath)) {
-				this.close()
-			} else {
-				const dbStatOutcome = attempt(() => statSync(this.#dbPath))
-				const verOutcome =
-					this.#db !== undefined
-						? attempt(() =>
-								readSQLiteNumber(
-									this.#db?.prepare('PRAGMA data_version').get(),
-									'data_version',
-									-1,
-								),
-							)
-						: undefined
-				const dataVersion = verOutcome?.success === true ? verOutcome.value : -1
-				if (
-					!dbStatOutcome.success ||
-					this.#vaultState === undefined ||
-					dbStatOutcome.value.mtimeMs !== this.#vaultState.mtimeMs ||
-					dbStatOutcome.value.size !== this.#vaultState.size ||
-					dbStatOutcome.value.ino !== this.#vaultState.ino ||
-					dataVersion !== this.#vaultState.dataVersion
-				) {
-					this.close()
-				}
-			}
-		}
+		this.#refreshIfVaultStale()
 		const snap = this.snapshot()
 		return snap.digest || this.#digest
+	}
+
+	#refreshIfVaultStale(): void {
+		if (this.#cache === undefined) return
+		if (!existsSync(this.#dbPath)) {
+			this.close()
+			return
+		}
+		const dbStatOutcome = attempt(() => statSync(this.#dbPath))
+		const verOutcome =
+			this.#db !== undefined
+				? attempt(() =>
+						readSQLiteNumber(this.#db?.prepare('PRAGMA data_version').get(), 'data_version', -1),
+					)
+				: undefined
+		const dataVersion = verOutcome?.success === true ? verOutcome.value : -1
+		if (
+			!dbStatOutcome.success ||
+			this.#vaultState === undefined ||
+			dbStatOutcome.value.mtimeMs !== this.#vaultState.mtimeMs ||
+			dbStatOutcome.value.size !== this.#vaultState.size ||
+			dbStatOutcome.value.ino !== this.#vaultState.ino ||
+			dataVersion !== this.#vaultState.dataVersion
+		) {
+			this.close()
+		}
 	}
 
 	/** Hashes sealed suites, word windows, entities, and look ledgers into the SQLite exclusion vault. */
@@ -743,6 +742,7 @@ export class SealGuard implements SealGuardInterface {
 	}
 
 	#ensureCache(): SealGuardCache {
+		this.#refreshIfVaultStale()
 		if (this.#cache !== undefined) return this.#cache
 		try {
 			const db = this.#ensureReadDB()

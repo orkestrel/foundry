@@ -56,7 +56,7 @@ describe('foundry core parsers', () => {
 		expect(parseFoundryReceipt({})).toBeUndefined()
 	})
 
-	it('parses lake shard, release manifest, and feed row payloads while rejecting traversal paths', () => {
+	it('parses lake shard, release manifest, and feed row payloads while rejecting traversal paths', async () => {
 		const shard = buildFoundryShardCoreFixture()
 		const release = buildFoundryReleaseManifestFixture()
 		const feedRow = buildFoundryFeedRowCoreFixture()
@@ -67,5 +67,38 @@ describe('foundry core parsers', () => {
 		expect(parseLakeReleaseManifest({ ...release, sums: '../SHA256SUMS' })).toBeUndefined()
 		expect(parseLakeFeedRow(JSON.stringify(feedRow))).toStrictEqual(feedRow)
 		expect(parseLakeFeedRow({})).toBeUndefined()
+
+		// Stage 3 R13 regressions: duplicate JSON object key rejection across nesting & Unicode escapes
+		const record = await buildFoundryRecordFixture('Unique JSON keys check.')
+		const recordJson = JSON.stringify(record)
+		expect(
+			parseFoundryValue(`{"id":"stale",${recordJson.slice(1)}`, isFoundryRecord),
+		).toBeUndefined()
+		expect(
+			parseFoundryValue(
+				JSON.stringify(record).replace('"origin":"', '"dup":{"k":1,"k":2},"origin":"'),
+				isFoundryRecord,
+			),
+		).toBeUndefined()
+		expect(parseFoundryRecord('{"a":1,"\\u0061":2}')).toBeUndefined()
+		expect(
+			parseFoundryValue(
+				`${recordJson.slice(0, -1)},"text":"braces {k:1, k:2} and \\"quotes\\" stay valid"}`,
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeDefined()
+		const recWithNestedArray = await buildFoundryRecordFixture('Sibling array objects.')
+		const arrayValid = `[${JSON.stringify(recWithNestedArray)},${JSON.stringify(recWithNestedArray)}]`
+		expect(
+			parseFoundryValue(arrayValid, (candidate): candidate is readonly unknown[] =>
+				Array.isArray(candidate),
+			),
+		).toHaveLength(2)
+		expect(
+			parseFoundryValue(`[{"k":1,"k":2}]`, (candidate): candidate is readonly unknown[] =>
+				Array.isArray(candidate),
+			),
+		).toBeUndefined()
 	})
 })

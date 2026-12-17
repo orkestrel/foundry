@@ -362,9 +362,7 @@ export function normalizeUSGovEvidence(identifier: string, evidence: string): st
 	if (matched === null) return evidence
 	const prefix = evidence.slice(0, matched.index)
 	const suffix = evidence.slice(matched.index + matched[0].length)
-	const prev = prefix.length > 0 ? prefix.charAt(prefix.length - 1) : ''
-	const needsSpace = prev.length > 0 && !/[\t\n\r !-/:-@[\\\]^_`{-~]/u.test(prev)
-	return `${prefix}${needsSpace ? ' ' : ''}17 U.S.C. § 105${suffix}`
+	return `${prefix}17 U.S.C. § 105${suffix}`
 }
 
 /** Classifies a dataset or record SPDX licence into its physical isolation zone or quarantine. */

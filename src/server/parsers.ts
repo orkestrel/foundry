@@ -11,14 +11,7 @@ import type {
 	LakeStructure,
 	LakeTokenBucket,
 } from '@src/core'
-import {
-	isArray,
-	isNonEmptyString,
-	isRecord,
-	isSafeInteger,
-	isString,
-	parseJSON,
-} from '@orkestrel/contract'
+import { isArray, isNonEmptyString, isRecord, isSafeInteger, isString } from '@orkestrel/contract'
 import {
 	isFoundryDateString,
 	isFoundryDigestString,
@@ -30,6 +23,7 @@ import {
 	isLakeSourceFormat,
 	isLakeStructure,
 	isLakeTokenBucket,
+	parseFoundryValue,
 } from '@src/core'
 import { TAR_BLOCK_BYTES } from './constants.js'
 import { isLakeLicenceProof } from './validators.js'
@@ -223,7 +217,13 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 	if (!isString(stdout)) return undefined
 	const trimmed = stdout.trim()
 	if (trimmed.length === 0) return undefined
-	const parsed = parseJSON(trimmed)
+	const parsed =
+		trimmed === 'null'
+			? null
+			: parseFoundryValue(
+					trimmed,
+					(candidate): candidate is unknown => isArray(candidate) || isRecord(candidate),
+				)
 	const rawList =
 		parsed === null
 			? []
@@ -252,7 +252,19 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 			!isNonEmptyString(id) ||
 			id.trim() !== id ||
 			id.startsWith('-') ||
+			id === '.' ||
+			id === '..' ||
+			id.includes('..') ||
+			/[\s/\\:\0]/u.test(id) ||
 			!isNonEmptyString(name) ||
+			name.trim() !== name ||
+			name.startsWith('-') ||
+			name.includes('/') ||
+			name.includes('\\') ||
+			name.includes(':') ||
+			name.includes('\0') ||
+			name === '.' ||
+			name === '..' ||
 			!isSafeInteger(parsedBytes) ||
 			parsedBytes < 0
 		) {
@@ -261,9 +273,16 @@ export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[
 		return Object.freeze({ id, name, bytes: parsedBytes })
 	})
 	if (parsedEntries.some((entry) => entry === 'invalid')) return undefined
-	return Object.freeze(
-		parsedEntries.flatMap((entry) => (entry === 'skip' || entry === 'invalid' ? [] : [entry])),
+	const files = parsedEntries.flatMap((entry) =>
+		entry === 'skip' || entry === 'invalid' ? [] : [entry],
 	)
+	if (
+		new Set(files.map((file) => file.name)).size !== files.length ||
+		new Set(files.map((file) => file.id)).size !== files.length
+	) {
+		return undefined
+	}
+	return Object.freeze(files)
 }
 
 /** Parses a NUL-terminated UTF-8 string slice from a fixed-size tar header block, or returns `undefined` out of bounds. */

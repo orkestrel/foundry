@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { isFoundryError } from '@src/core'
-import { ArchiveReader } from '@src/server'
+import { ArchiveReader, ZipArchiveStream } from '@src/server'
 import { writeSyntheticTarGz, writeSyntheticZip } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -193,5 +193,25 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 			(error: unknown) => error,
 		)
 		expect(isFoundryError(corruptOutcome) && corruptOutcome.code).toBe('ARCHIVE')
+
+		// Missing and directory ZIP paths wrap platform errors into FoundryError ARCHIVE
+		const missingZip = new ZipArchiveStream(join(tmp.path, 'does-not-exist.zip'))
+		for (const op of [
+			collect(missingZip.entries()),
+			collect(missingZip.iterate()),
+			collect(missingZip.stream()),
+		]) {
+			const missingErr = await op.catch((error: unknown) => error)
+			expect(isFoundryError(missingErr) && missingErr.code).toBe('ARCHIVE')
+		}
+		const dirZip = new ZipArchiveStream(tmp.path)
+		for (const op of [
+			collect(dirZip.entries()),
+			collect(dirZip.iterate()),
+			collect(dirZip.stream()),
+		]) {
+			const dirErr = await op.catch((error: unknown) => error)
+			expect(isFoundryError(dirErr) && dirErr.code).toBe('ARCHIVE')
+		}
 	})
 })

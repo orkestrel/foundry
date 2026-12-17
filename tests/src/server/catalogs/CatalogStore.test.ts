@@ -350,10 +350,35 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			documents: [curlyDoc, dashDoc],
 		})
 		expect(govInsert.inserted).toBe(2)
-		expect(reopenCat.source(curlyGovSource.id)?.evidence).toBe('\u201c 17 U.S.C. \u00a7 105\u201d')
-		expect(reopenCat.source(dashGovSource.id)?.evidence).toBe(
-			'Public domain\u2014 17 U.S.C. \u00a7 105',
-		)
+		expect(reopenCat.source(curlyGovSource.id)?.evidence).toBe('\u201c17 U.S.C. \u00a7 105\u201d')
+		expect(reopenCat.source(dashGovSource.id)?.evidence).toBe('Public domain\u201417 U.S.C. 105')
+
+		// Stage 3 R13 regressions: raw SQLite CHECK matches Unicode delimiters & rejects NFD combining marks
+		for (const [idx, evidenceText] of [
+			'\u300c17 U.S.C. \u00a7 105\u300d',
+			'17 U.S.C.\u00a7105',
+			'17  U.S.C.\t\u00a7 105',
+			'Note:\u00a017 U.S.C. s. 105',
+		].entries()) {
+			const hexPrefix = `f${String(idx)}`
+			executeRawSQLite(
+				sovDbPath,
+				`INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES ('${hexPrefix}${'e'.repeat(62)}', 'valid-uni-${String(idx)}', 'https://example.org/gov-u-${String(idx)}', '${hexPrefix}${'f'.repeat(62)}', '2026-12-16', 'USGov', 'LicenseRef-US-Gov-PD', '${evidenceText}', '', '', 1)`,
+			)
+		}
+		for (const badEvidence of [
+			'a\u030117 U.S.C. \u00a7 105',
+			'\u00e117 U.S.C. \u00a7 105',
+			'\u03b117 U.S.C. \u00a7 105',
+			'17\u2003U.S.C. \u00a7 105',
+		]) {
+			expect(() =>
+				executeRawSQLite(
+					sovDbPath,
+					`INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES ('${'c'.repeat(64)}', 'bad-uni', 'https://example.org/gov-bad', '${'9'.repeat(64)}', '2026-12-16', 'USGov', 'LicenseRef-US-Gov-PD', '${badEvidence}', '', '', 1)`,
+				),
+			).toThrow(/CHECK constraint failed/i)
+		}
 
 		const planDbPath = join(tmp.path, 'export-plan-310.sqlite')
 		const planCatalog = new CatalogStore({ zone: 'sovereign', path: planDbPath })

@@ -10,7 +10,6 @@ import type { DriveRemoteEntry, LakeRawInput } from '@src/server'
 import { createHash } from 'node:crypto'
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { attempt, settle } from '@orkestrel/contract'
 import {
@@ -66,7 +65,7 @@ import {
 	buildFoundryRecordFixture,
 	buildFoundryTombstoneFixture,
 } from './setup.js'
-import { createStubDriveClient } from './setupServer.js'
+import { createStubDriveClient, executeRawSQLite } from './setupServer.js'
 
 const MATRIX_DIRECTORY = join(import.meta.dirname, 'fixtures', 'matrices')
 const MATRIX_SCOPES = ['admission', 'licence', 'seal', 'reclean', 'publish'] as const
@@ -201,6 +200,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 		const admission = readMatrix(MATRIX_DIRECTORY, 'admission')
 		const licence = readMatrix(MATRIX_DIRECTORY, 'licence')
 		const publish = readMatrix(MATRIX_DIRECTORY, 'publish')
+		const reclean = readMatrix(MATRIX_DIRECTORY, 'reclean')
 		const seal = readMatrix(MATRIX_DIRECTORY, 'seal')
 
 		const admissionSubjects = buildMatrixSubjects({
@@ -242,10 +242,13 @@ describe('Foundry decision matrices and live contract parity', () => {
 
 		const ungroundedSeal = replaceMatrixWhy(seal, 'seal-1', 'An ungrounded target key fails.')
 		const spokenFindings = scanMatrixSpoken(ungroundedSeal, SPOKEN_RULES.seal)
+		const conflictedReclean = appendMatrixConflict(reclean, 'reclean-1', 'bucket', 'retained')
+		const recleanConflictFindings = scanMatrixConflicts(conflictedReclean.rows, 'ruled')
 
 		expect(droppedIdleFindings.length).toBeGreaterThan(0)
 		expect(droppedSilentFindings.length).toBeGreaterThan(0)
 		expect(conflictFindings.length).toBeGreaterThan(0)
+		expect(recleanConflictFindings.length).toBeGreaterThan(0)
 		expect(wrongOutcomeFindings.length).toBeGreaterThan(0)
 		expect(spokenFindings.length).toBeGreaterThan(0)
 	})
@@ -749,19 +752,11 @@ describe('Foundry decision matrices and live contract parity', () => {
 				cpSync(dbPath, windowsDbPath)
 				cpSync(dbPath, bloomDbPath)
 
-				const winDb = new DatabaseSync(windowsDbPath)
-				try {
-					winDb.exec("UPDATE seal_snapshot SET windows_json = '[8]' WHERE id = 1")
-				} finally {
-					winDb.close()
-				}
-
-				const bloomDb = new DatabaseSync(bloomDbPath)
-				try {
-					bloomDb.exec("UPDATE seal_snapshot SET bloom = X'01020304' WHERE id = 1")
-				} finally {
-					bloomDb.close()
-				}
+				executeRawSQLite(
+					windowsDbPath,
+					"UPDATE seal_snapshot SET windows_json = '[8]' WHERE id = 1",
+				)
+				executeRawSQLite(bloomDbPath, "UPDATE seal_snapshot SET bloom = X'01020304' WHERE id = 1")
 
 				const emptyGuard = createSealGuard({ database: emptyDbPath, key: keyPath })
 				const emptyAttempt = attempt(() => emptyGuard.scan('benign candidate text'))
@@ -2053,14 +2048,10 @@ describe('Foundry decision matrices and live contract parity', () => {
 				writeFileSync(provShardFull, tamperedShard, 'utf8')
 				const tamperedDigest = createHash('sha256').update(tamperedShard).digest('hex')
 				const tamperedCatalogPath = join(provDir, cleanManifest.catalog.path)
-				const provDb = new DatabaseSync(tamperedCatalogPath)
-				try {
-					provDb.exec(
-						`UPDATE shards SET sha256_raw = '${tamperedDigest}', sha256_compressed = '${tamperedDigest}', bytes_raw = ${String(Buffer.byteLength(tamperedShard))}, bytes_compressed = ${String(Buffer.byteLength(tamperedShard))} WHERE id = '${cleanManifest.shards[0].id}'`,
-					)
-				} finally {
-					provDb.close()
-				}
+				executeRawSQLite(
+					tamperedCatalogPath,
+					`UPDATE shards SET sha256_raw = '${tamperedDigest}', sha256_compressed = '${tamperedDigest}', bytes_raw = ${String(Buffer.byteLength(tamperedShard))}, bytes_compressed = ${String(Buffer.byteLength(tamperedShard))} WHERE id = '${cleanManifest.shards[0].id}'`,
+				)
 				const provCatalogDigest = createHash('sha256')
 					.update(readFileSync(tamperedCatalogPath))
 					.digest('hex')

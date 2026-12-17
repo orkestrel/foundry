@@ -5,7 +5,11 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { createLakePipeline, createSealGuard } from '@src/server'
 import { FoundryVerifier } from '../../../src/bin/FoundryVerifier.js'
-import { buildRawLakeInputFixture } from '../../setupServer.js'
+import {
+	buildRawLakeInputFixture,
+	executeRawSQLite,
+	resignReleaseFixtures,
+} from '../../setupServer.js'
 
 describe('FoundryVerifier', () => {
 	it('refuses invalid constructor options through resolveOptions', () => {
@@ -75,6 +79,24 @@ describe('FoundryVerifier', () => {
 					process.platform === 'win32' ? 'junction' : 'dir',
 				)
 				expect((await verifier.execute({ root: symLakeRoot })).checks.root).toBe(false)
+
+				// Stage 3 R13 regressions: re-signed root with tampered catalog_meta refuses
+				const badMetaLake = join(scratch.path, 'bad-meta-lake')
+				await createLakePipeline({ shards: { compress: false } }).ingest({
+					release: 'v1',
+					root: badMetaLake,
+					compress: false,
+					seal,
+					inputs: [buildRawLakeInputFixture({ key: 'ver-meta-1' })],
+				})
+				const badRelDir = join(badMetaLake, 'zone2a-sovereign', 'v1')
+				const badCatPath = join(badRelDir, 'catalog', 'sovereign-lake.sqlite')
+				executeRawSQLite(
+					badCatPath,
+					"UPDATE catalog_meta SET seal_index_digest = '0000000000000000000000000000000000000000000000000000000000000000' WHERE id = 1;",
+				)
+				resignReleaseFixtures(badRelDir)
+				expect((await verifier.execute({ root: badMetaLake })).checks.root).toBe(false)
 			} finally {
 				seal.close()
 			}

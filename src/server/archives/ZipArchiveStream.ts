@@ -17,7 +17,7 @@ import {
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
-import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:fs'
+import { closeSync, createReadStream, fstatSync, openSync, readSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -96,10 +96,9 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 			})
 		}
 		this.#started = true
-		const stats = statSync(this.#path)
-		const fd = openSync(this.#path, 'r')
+		const { fd, size } = this.#openArchive()
 		try {
-			const validated = this.#readValidatedZipEntries(fd, stats.size)
+			const validated = this.#readValidatedZipEntries(fd, size)
 			for (const entry of validated) {
 				yield Object.freeze({
 					path: entry.path,
@@ -119,16 +118,23 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 			})
 		}
 		this.#started = true
-		const stats = statSync(this.#path)
-		const fd = openSync(this.#path, 'r')
+		const { fd, size } = this.#openArchive()
 		try {
-			const validated = this.#readValidatedZipEntries(fd, stats.size)
+			const validated = this.#readValidatedZipEntries(fd, size)
 			for (const entry of validated) {
-				const payloadOffset = this.#readZipPayloadOffset(fd, stats.size, entry)
+				const payloadOffset = this.#readZipPayloadOffset(fd, size, entry)
 				const compressed = Buffer.allocUnsafe(entry.compressed)
 				if (entry.compressed > 0) {
-					const readBytes = readSync(fd, compressed, 0, entry.compressed, payloadOffset)
-					if (readBytes !== entry.compressed) {
+					const readOutcome = attempt(() =>
+						readSync(fd, compressed, 0, entry.compressed, payloadOffset),
+					)
+					if (!readOutcome.success) {
+						throw new FoundryError(
+							`Failed reading ZIP payload for "${entry.path}": ${readOutcome.error instanceof Error ? readOutcome.error.message : String(readOutcome.error)}`,
+							{ code: 'ARCHIVE', cause: readOutcome.error },
+						)
+					}
+					if (readOutcome.value !== entry.compressed) {
 						throw new FoundryError(`Truncated ZIP payload for "${entry.path}".`, {
 							code: 'ARCHIVE',
 						})
@@ -206,17 +212,36 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 		}
 	}
 
+	#openArchive(): { readonly fd: number; readonly size: number } {
+		const fdOutcome = attempt(() => openSync(this.#path, 'r'))
+		if (!fdOutcome.success) {
+			throw new FoundryError(
+				`Failed opening ZIP archive "${this.#path}": ${fdOutcome.error instanceof Error ? fdOutcome.error.message : String(fdOutcome.error)}`,
+				{ code: 'ARCHIVE', cause: fdOutcome.error },
+			)
+		}
+		const fd = fdOutcome.value
+		const statOutcome = attempt(() => fstatSync(fd))
+		if (!statOutcome.success || !statOutcome.value.isFile()) {
+			closeSync(fd)
+			throw new FoundryError(`ZIP archive "${this.#path}" is missing or not a file.`, {
+				code: 'ARCHIVE',
+				...(statOutcome.success ? {} : { cause: statOutcome.error }),
+			})
+		}
+		return Object.freeze({ fd, size: statOutcome.value.size })
+	}
+
 	#readZipStreamPlans(): ReadonlyArray<{
 		readonly entry: ZipCentralEntry
 		readonly payloadOffset: number
 	}> {
-		const stats = statSync(this.#path)
-		const fd = openSync(this.#path, 'r')
+		const { fd, size } = this.#openArchive()
 		try {
-			const entries = this.#readValidatedZipEntries(fd, stats.size)
+			const entries = this.#readValidatedZipEntries(fd, size)
 			return entries.map((entry) => ({
 				entry,
-				payloadOffset: this.#readZipPayloadOffset(fd, stats.size, entry),
+				payloadOffset: this.#readZipPayloadOffset(fd, size, entry),
 			}))
 		} finally {
 			closeSync(fd)
@@ -254,7 +279,14 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 			})
 		}
 		const localHeader = Buffer.allocUnsafe(30)
-		if (readSync(fd, localHeader, 0, 30, entry.offset) !== 30) {
+		const headerRead = attempt(() => readSync(fd, localHeader, 0, 30, entry.offset))
+		if (!headerRead.success) {
+			throw new FoundryError(
+				`Failed reading local ZIP header for "${entry.path}": ${headerRead.error instanceof Error ? headerRead.error.message : String(headerRead.error)}`,
+				{ code: 'ARCHIVE', cause: headerRead.error },
+			)
+		}
+		if (headerRead.value !== 30) {
 			throw new FoundryError(`Truncated local ZIP header for "${entry.path}".`, {
 				code: 'ARCHIVE',
 			})

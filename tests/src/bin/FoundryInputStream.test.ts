@@ -135,5 +135,18 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 		await expect(collect(createFoundryInputStream(badZipPath).iterate())).rejects.toThrow(
 			/contains malformed NDJSON/i,
 		)
+
+		// Reject duplicate JSON object keys in plain NDJSON and ZIP entries
+		const validLine = JSON.stringify(buildRawLakeInputFixture({ key: 'dup-check' }))
+		const dupNdjsonPath = join(tmp.path, 'dup-key.ndjson')
+		writeFileSync(dupNdjsonPath, `{"key":"first",${validLine.slice(1)}\n`, 'utf8')
+		await expect(collect(createFoundryInputStream(dupNdjsonPath).iterate())).rejects.toThrow(
+			/malformed NDJSON/i,
+		)
+		const dupZipPath = join(tmp.path, 'dup-key.zip')
+		writeSyntheticZip(dupZipPath, [['part-01.jsonl', `{"key":"first",${validLine.slice(1)}\n`]])
+		await expect(collect(createFoundryInputStream(dupZipPath).iterate())).rejects.toThrow(
+			/malformed NDJSON/i,
+		)
 	})
 })

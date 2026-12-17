@@ -875,7 +875,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		const dupKeyErr = await new DrivePublisher({ client: createStubDriveClient() })
 			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
 			.catch((err: unknown) => err)
-		expect(isFoundryError(dupKeyErr) && dupKeyErr.code).toBe('DIGEST')
+		expect(isFoundryError(dupKeyErr) && dupKeyErr.code).toBe('ARCHIVE')
 
 		// Unexpected column, view, and trigger on sovereign catalog refuse at Gate 3 provenance
 		writeFileSync(shardFilePath, origShardBytes)
@@ -919,5 +919,57 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
 			.catch((err: unknown) => err)
 		expect(isFoundryError(manifestPiiErr) && manifestPiiErr.context?.['gate']).toBe('provenance')
+
+		// Rogue index on a declared catalog table refuses at Gate 3 provenance
+		writeFileSync(manifestPath, origManifestBytes)
+		writeFileSync(catalogDbPath, origCatalogBytes)
+		executeRawSQLite(catalogDbPath, 'CREATE INDEX idx_rogue_key ON records (key);')
+		resignReleaseFixtures(releaseDir)
+		const rogueIndexErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(rogueIndexErr) && rogueIndexErr.context?.['gate']).toBe('provenance')
+
+		// Duplicate JSON keys inside manifest.json refuse at Gate 1 before upload
+		writeFileSync(catalogDbPath, origCatalogBytes)
+		resignReleaseFixtures(releaseDir)
+		const freshManifestRaw = readFileSync(manifestPath, 'utf8').trim()
+		writeFileSync(manifestPath, `{"zone":"stress",${freshManifestRaw.slice(1)}`, 'utf8')
+		const dupManifestErr = await new DrivePublisher({ client: createStubDriveClient() })
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: false })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(dupManifestErr) && dupManifestErr.code).toBe('PUBLISH')
+
+		// Mid-publish seal vault rebuild refuses before uploading manifest.json
+		writeFileSync(manifestPath, origManifestBytes)
+		resignReleaseFixtures(releaseDir)
+		const baseClient = createStubDriveClient()
+		const midSealWriter = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => midSealWriter.close())
+		const extraSealed = join(tmp.path, 'mid-publish-sealed.txt')
+		writeFileSync(
+			extraSealed,
+			'Mid-publish confidential sequence injected before manifest upload commit.',
+			'utf8',
+		)
+		const initialDigest = seal.digest
+		const midPubErr = await new DrivePublisher({
+			client: {
+				mkdir: (folderPath: string) => baseClient.mkdir(folderPath),
+				list: (folderId: string) => baseClient.list(folderId),
+				read: (fileId: string, bytes?: number) => baseClient.read(fileId, bytes),
+				digest: (fileId: string, bytes?: number) => baseClient.digest(fileId, bytes),
+				async upload(localPath: string, folderId: string, name: string) {
+					if (name === 'SHA256SUMS' && seal.digest === initialDigest) {
+						midSealWriter.build({ sealed: [sealedPath, extraSealed], ledgers: [] })
+					}
+					return await baseClient.upload(localPath, folderId, name)
+				},
+			},
+		})
+			.publish({ root: lakeRoot, release: 'v1', seal, dry: false })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(midPubErr) && midPubErr.code).toBe('SEAL')
+		expect(baseClient.uploads.some((entry) => entry.name === 'manifest.json')).toBe(false)
 	})
 })

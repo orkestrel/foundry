@@ -640,5 +640,67 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			}),
 		).rejects.toThrow(/Concurrent Foundry write lock/i)
 		rmSync(exportLock, { force: true })
+
+		// Stage 3 R13 regressions: mid-export seal vault rebuild refuses before output rename & duplicate shard keys refuse
+		const midSealOut = join(tmp.path, 'out', 'mid-seal-rebuilt.jsonl')
+		const writerSeal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => writerSeal.close())
+		const extraSealed = join(tmp.path, 'extra-mid-seal.txt')
+		writeFileSync(
+			extraSealed,
+			'Mid-export newly sealed paragraph exceeding eight normalized words cleanly.',
+			'utf8',
+		)
+		const initialSealDigest = seal.digest
+		const midSealErr = await exporter
+			.export({
+				root: denseCtxRoot,
+				release: 'v1-dense',
+				out: midSealOut,
+				seal,
+				budget: 100_000,
+				tokenizer: (text) => {
+					if (seal.digest === initialSealDigest) {
+						writerSeal.build({ sealed: [sealedPath, extraSealed], ledgers: [], tickers: ['PRIVX'] })
+					}
+					return Array.from(
+						{ length: Math.max(1, Math.ceil(text.length / 4)) },
+						(_, idx) => idx + 1,
+					)
+				},
+			})
+			.catch((err: unknown) => err)
+		expect(midSealErr instanceof FoundryError && midSealErr.code).toBe('SEAL')
+		expect(existsSync(midSealOut)).toBe(false)
+
+		// Duplicate JSON keys inside sovereign shard row fail closed before export output creation
+		const dupRoot = join(tmp.path, 'dup-shard-lake')
+		const dupSeal = new SealGuard({ database: join(tmp.path, 'dup-seal.sqlite') })
+		disposers.push(() => dupSeal.close())
+		dupSeal.build({ sealed: [sealedPath], ledgers: [] })
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1-dup',
+			root: dupRoot,
+			compress: false,
+			seal: dupSeal,
+			inputs: [buildRawLakeInputFixture({ key: 'dup-exp-1' })],
+		})
+		const dupRelDir = join(dupRoot, 'zone2a-sovereign', 'v1-dup')
+		const dupShardDir = join(dupRelDir, 'shards')
+		const firstShard = readdirSync(dupShardDir)[0] ?? ''
+		const firstShardPath = join(dupShardDir, firstShard)
+		const rawShardLine = readFileSync(firstShardPath, 'utf8').trim()
+		writeFileSync(firstShardPath, `{"key":"stale",${rawShardLine.slice(1)}\n`, 'utf8')
+		resignReleaseFixtures(dupRelDir)
+		const dupExportErr = await exporter
+			.export({
+				root: dupRoot,
+				release: 'v1-dup',
+				out: join(tmp.path, 'out', 'dup-shard-export.jsonl'),
+				seal: dupSeal,
+				budget: 100_000,
+			})
+			.catch((err: unknown) => err)
+		expect(dupExportErr instanceof FoundryError && dupExportErr.code).toBe('ARCHIVE')
 	}, 30_000)
 })

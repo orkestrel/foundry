@@ -45,6 +45,7 @@ import {
 	isFoundryError,
 	isLakeReleaseManifest,
 	isSafeRelativeManifestPath,
+	parseFoundryValue,
 	scrubFoundryPII,
 } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
@@ -53,6 +54,7 @@ import { DEFAULT_CATALOG_TIMEOUT, DEFAULT_DRIVE_RELEASE_PREFIX } from '../consta
 import { createPublishSeenIndex } from '../factories.js'
 import {
 	buildLakeFeedRow,
+	buildZoneCatalogDDL,
 	computeFileDigestSync,
 	readSQLiteNumber,
 	readSQLiteString,
@@ -440,10 +442,16 @@ export class DrivePublisher implements DrivePublisherInterface {
 				})
 				const rowsBefore = publishSeen.rows
 				const canonicalShardHash = createHash('sha256')
-				const shardCursor = { line: 0, offset: 0, rawBytes: 0 }
+				const rowFrames: Array<{
+					readonly line: number
+					readonly endOffset: number
+					readonly bytes: number
+				}> = []
 				await this.#executeAsyncGate('digest', 'ARCHIVE', async () => {
 					for await (const row of this.#shards.read(shardPath)) {
-						shardCursor.line += 1
+						const prevFrame = rowFrames[rowFrames.length - 1]
+						const rowLine = (prevFrame?.line ?? 0) + 1
+						const rowOffset = prevFrame?.endOffset ?? 0
 						if (!publishSeen.claim(row.record, row.tokens)) {
 							throw new FoundryError(
 								`Duplicate shard record "${row.record}" encountered across shards.`,
@@ -572,8 +580,8 @@ export class DrivePublisher implements DrivePublisherInterface {
 						}
 						const canonicalLineBytes = UTF8_ENCODER.encode(`${JSON.stringify(row)}\n`)
 						if (
-							catalogRecord.location.line !== shardCursor.line ||
-							catalogRecord.location.offset !== shardCursor.offset ||
+							catalogRecord.location.line !== rowLine ||
+							catalogRecord.location.offset !== rowOffset ||
 							catalogRecord.location.length !== canonicalLineBytes.byteLength
 						) {
 							throw new FoundryError(
@@ -582,12 +590,18 @@ export class DrivePublisher implements DrivePublisherInterface {
 							)
 						}
 						canonicalShardHash.update(canonicalLineBytes)
-						shardCursor.rawBytes += canonicalLineBytes.byteLength
-						shardCursor.offset += canonicalLineBytes.byteLength
+						rowFrames.push(
+							Object.freeze({
+								line: rowLine,
+								endOffset: rowOffset + canonicalLineBytes.byteLength,
+								bytes: canonicalLineBytes.byteLength,
+							}),
+						)
 					}
+					const canonicalRawBytes = rowFrames.reduce((sum, frame) => sum + frame.bytes, 0)
 					const actualRaw = await this.#digestShardRawStream(shardPath)
 					if (
-						shardCursor.rawBytes !== shard.bytes.raw ||
+						canonicalRawBytes !== shard.bytes.raw ||
 						canonicalShardHash.digest('hex') !== shard.digest.raw ||
 						actualRaw.bytes !== shard.bytes.raw ||
 						actualRaw.digest !== shard.digest.raw
@@ -658,7 +672,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 			manifestBytes
 
 		if (input.dry === true) {
-			this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+			this.#executeGate('seal', 'SEAL', () =>
+				this.#assertSealUnchanged(input.seal, input.ledgers, beforeLedgers, sealDigest),
+			)
 			return Object.freeze({
 				release: input.release,
 				dry: true,
@@ -905,7 +921,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 			)
 		}
 
-		this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+		this.#executeGate('seal', 'SEAL', () =>
+			this.#assertSealUnchanged(input.seal, input.ledgers, beforeLedgers, sealDigest),
+		)
 		this.#assertLakeStable(input.root)
 		this.#assertLocalArtifactDigest(manifestFile, expectedManifestDigest, 'manifest.json')
 
@@ -938,7 +956,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 			})
 		}
 
-		this.#executeGate('seal', 'SEAL', () => input.seal.ledgers(input.ledgers, beforeLedgers))
+		this.#executeGate('seal', 'SEAL', () =>
+			this.#assertSealUnchanged(input.seal, input.ledgers, beforeLedgers, sealDigest),
+		)
 		return Object.freeze({
 			release: input.release,
 			dry: false,
@@ -971,7 +991,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const rawBuf = readFileSync(manifestFile)
 		const digest = createHash('sha256').update(rawBuf).digest('hex')
 		const manifestText = rawBuf.toString('utf8')
-		const parsed = parseJSON(manifestText)
+		const parsed = parseFoundryValue(manifestText, isRecord)
 		if (isRecord(parsed)) {
 			if (isString(parsed['sums'])) resolveContainedReleasePath(releaseDir, parsed['sums'])
 			if (isString(parsed['attribution'])) {
@@ -1007,6 +1027,21 @@ export class DrivePublisher implements DrivePublisherInterface {
 			resolveContainedReleasePath(releaseDir, shard.path)
 		}
 		return { manifest: parsed, manifestFile, manifestText, digest, bytes: rawBuf.byteLength }
+	}
+
+	#assertSealUnchanged(
+		seal: SealGuardInterface,
+		ledgers: readonly string[] | undefined,
+		beforeLedgers: Readonly<Record<string, string | undefined>>,
+		expectedDigest: Digest,
+	): void {
+		seal.ledgers(ledgers, beforeLedgers)
+		if (seal.digest !== expectedDigest) {
+			throw new FoundryError(
+				`Seal vault digest changed during publish: expected ${expectedDigest}, found ${seal.digest}.`,
+				{ code: 'SEAL', context: { gate: 'seal' } },
+			)
+		}
 	}
 
 	#assertLocalArtifactDigest(filePath: string, expectedDigest: Digest, label: string): void {
@@ -1158,180 +1193,70 @@ export class DrivePublisher implements DrivePublisherInterface {
 	}
 
 	#verifyCatalogSchemaObjects(rawCheckDB: SQLiteDatabaseInterface): void {
-		const declaredColumns = new Map<string, readonly string[]>([
-			[
-				'catalog_meta',
-				[
-					'id',
-					'schema_version',
-					'zone',
-					'seal_index_digest',
-					'pii_version',
-					'hygiene_version',
-					'updated_at',
-				],
-			],
-			[
-				'sources',
-				[
-					'id',
-					'name',
-					'locator',
-					'digest',
-					'date',
-					'publisher',
-					'licence',
-					'evidence',
-					'attribution',
-					'compilation',
-					'verified',
-				],
-			],
-			[
-				'shards',
-				[
-					'id',
-					'release',
-					'zone',
-					'path',
-					'compression',
-					'rows',
-					'bytes_raw',
-					'bytes_compressed',
-					'sha256_raw',
-					'sha256_compressed',
-					'created',
-				],
-			],
-			[
-				'records',
-				[
-					'id',
-					'parent',
-					'source',
-					'key',
-					'cluster',
-					'licence',
-					'evidence',
-					'proof',
-					'attribution',
-					'zone',
-					'eligible',
-					'tier',
-					'revoked',
-					'seal_verified',
-					'seal_digest',
-					'seal_date',
-					'category',
-					'domain',
-					'subdomain',
-					'language',
-					'modality',
-					'structure',
-					'format',
-					'origin',
-					'generator',
-					'hygiene_status',
-					'hygiene_total',
-					'quality_score',
-					'pii_scrubbed',
-					'pii_replacements',
-					'decl_count',
-					'table_count',
-					'grouped_count',
-					'unreadable_count',
-					'foreign_count',
-					'interpret_coverage',
-					'signal_numeric',
-					'signal_threshold',
-					'signal_worked',
-					'density',
-					'content_sha256',
-					'parent_sha256',
-					'table_signature',
-					'shard',
-					'line_number',
-					'byte_offset',
-					'byte_length',
-					'char_count',
-					'chunk_index',
-					'chunk_count',
-					'token_count',
-					'token_mode',
-					'tokenizer',
-					'token_bucket',
-					'sample_key',
-				],
-			],
-			['record_token_counts', ['record', 'tokenizer', 'tokens', 'date']],
-			[
-				'quarantine_events',
-				['event_id', 'item_key', 'source', 'format', 'stage', 'reason', 'detail', 'date'],
-			],
-			['tombstones', ['tombstone_id', 'record', 'revocation', 'evidence', 'date']],
-		])
-		const declaredViews = new Set(['trainable'])
-		const declaredTriggers = new Set([
-			'trg_tombstones_no_update',
-			'trg_tombstones_no_delete',
-			'trg_tombstones_mark_revoked',
-		])
-		for (const masterRow of rawCheckDB
-			.prepare("SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
-			.iterate()) {
-			const objType = readSQLiteString(masterRow, 'type')
-			const objName = readSQLiteString(masterRow, 'name')
-			const tblName = readSQLiteString(masterRow, 'tbl_name')
-			if (objType === 'table') {
-				if (!declaredColumns.has(objName)) {
-					throw new FoundryError(
-						`Unexpected user table "${objName}" inside sovereign release catalog.`,
-						{ code: 'SEAL', context: { gate: 'provenance', table: objName } },
-					)
-				}
-			} else if (objType === 'view') {
-				if (!declaredViews.has(objName)) {
-					throw new FoundryError(
-						`Unexpected user view "${objName}" inside sovereign release catalog.`,
-						{ code: 'SEAL', context: { gate: 'provenance', view: objName } },
-					)
-				}
-			} else if (objType === 'trigger') {
-				if (!declaredTriggers.has(objName)) {
-					throw new FoundryError(
-						`Unexpected user trigger "${objName}" inside sovereign release catalog.`,
-						{ code: 'SEAL', context: { gate: 'provenance', trigger: objName } },
-					)
-				}
-			} else if (objType === 'index') {
-				if (!declaredColumns.has(tblName)) {
-					throw new FoundryError(
-						`Unexpected index "${objName}" on table "${tblName}" inside sovereign release catalog.`,
-						{ code: 'SEAL', context: { gate: 'provenance', index: objName } },
-					)
-				}
-			} else {
+		const expectedRows = this.#readCanonicalCatalogSchema()
+		const actualRows = rawCheckDB
+			.prepare(
+				"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
+			)
+			.all()
+			.map((row) =>
+				Object.freeze({
+					type: readSQLiteString(row, 'type'),
+					name: readSQLiteString(row, 'name'),
+					tbl: readSQLiteString(row, 'tbl_name'),
+					sql: readSQLiteString(row, 'sql'),
+				}),
+			)
+		if (actualRows.length !== expectedRows.length) {
+			throw new FoundryError(
+				`Sovereign release catalog schema object count mismatch: expected ${String(expectedRows.length)}, found ${String(actualRows.length)}.`,
+				{ code: 'SEAL', context: { gate: 'provenance' } },
+			)
+		}
+		for (let idx = 0; idx < expectedRows.length; idx += 1) {
+			const expected = expectedRows[idx]
+			const actual = actualRows[idx]
+			if (
+				expected === undefined ||
+				actual === undefined ||
+				actual.type !== expected.type ||
+				actual.name !== expected.name ||
+				actual.tbl !== expected.tbl ||
+				actual.sql !== expected.sql
+			) {
 				throw new FoundryError(
-					`Unexpected SQLite schema object "${objName}" (${objType}) inside sovereign release catalog.`,
-					{ code: 'SEAL', context: { gate: 'provenance' } },
+					`Unexpected SQLite schema object or definition mismatch on "${actual?.name ?? expected?.name ?? 'unknown'}" inside sovereign release catalog.`,
+					{ code: 'SEAL', context: { gate: 'provenance', object: actual?.name ?? expected?.name } },
 				)
 			}
 		}
-		for (const [tableName, expectedCols] of declaredColumns) {
-			const actualCols = rawCheckDB
-				.prepare(`PRAGMA table_info(${tableName})`)
+	}
+
+	#readCanonicalCatalogSchema(): ReadonlyArray<{
+		readonly type: string
+		readonly name: string
+		readonly tbl: string
+		readonly sql: string
+	}> {
+		const refDB = createSQLiteDatabase({ path: ':memory:' })
+		refDB.connect()
+		try {
+			refDB.execute(buildZoneCatalogDDL('sovereign'))
+			return refDB
+				.prepare(
+					"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
+				)
 				.all()
-				.map((colRow) => readSQLiteString(colRow, 'name'))
-			const expectedSet = new Set(expectedCols)
-			if (
-				actualCols.length !== expectedCols.length ||
-				actualCols.some((colName) => !expectedSet.has(colName))
-			) {
-				throw new FoundryError(`Unexpected schema columns on catalog table "${tableName}".`, {
-					code: 'SEAL',
-					context: { gate: 'provenance', table: tableName },
-				})
-			}
+				.map((row) =>
+					Object.freeze({
+						type: readSQLiteString(row, 'type'),
+						name: readSQLiteString(row, 'name'),
+						tbl: readSQLiteString(row, 'tbl_name'),
+						sql: readSQLiteString(row, 'sql'),
+					}),
+				)
+		} finally {
+			refDB.close()
 		}
 	}
 
@@ -1376,18 +1301,21 @@ export class DrivePublisher implements DrivePublisherInterface {
 				: Promise.resolve({ success: true, value: undefined } as const)
 		const source = pass ?? rawStream
 		const hash = createHash('sha256')
-		const tally = { bytes: 0 }
+		const chunkSizes: number[] = []
 		try {
 			for await (const chunk of source) {
 				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
 				hash.update(buf)
-				tally.bytes += buf.byteLength
+				chunkSizes.push(buf.byteLength)
 			}
 			const pipeOutcome = await pipePromise
 			if (!pipeOutcome.success) {
 				throw pipeOutcome.error
 			}
-			return Object.freeze({ digest: hash.digest('hex'), bytes: tally.bytes })
+			return Object.freeze({
+				digest: hash.digest('hex'),
+				bytes: chunkSizes.reduce((sum, size) => sum + size, 0),
+			})
 		} finally {
 			abort?.abort()
 			rawStream.destroy()

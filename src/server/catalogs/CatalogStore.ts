@@ -33,7 +33,6 @@ import {
 	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
 	isFoundryZone,
-	normalizeUSGovEvidence,
 } from '@src/core'
 import {
 	DEFAULT_CATALOG_BATCH_LIMIT,
@@ -390,7 +389,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					src.date,
 					src.publisher,
 					src.licence,
-					normalizeUSGovEvidence(src.licence, src.evidence),
+					src.evidence,
 					src.attribution ?? null,
 					src.compilation ?? null,
 					src.verified ? 1 : 0,
@@ -439,7 +438,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					document.key,
 					document.cluster,
 					document.licence,
-					normalizeUSGovEvidence(document.licence, document.evidence),
+					document.evidence,
 					document.proof,
 					document.attribution ?? null,
 					document.zone,

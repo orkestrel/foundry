@@ -91,5 +91,12 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 			break
 		}
 		expect(earlyRows).toHaveLength(1)
+
+		// Duplicate JSON keys inside .jsonl and .jsonl.zst shards refuse with FoundryError ARCHIVE
+		const dupRow = buildLakeShardRowFixture('4'.repeat(64), 'Unique payload row.')
+		const dupJsonlPath = join(tmp.path, 'dup-key.jsonl')
+		writeFileSync(dupJsonlPath, `{"key":"stale",${JSON.stringify(dupRow).slice(1)}\n`, 'utf8')
+		const dupErr = await collect(store.read(dupJsonlPath)).catch((err: unknown) => err)
+		expect(isFoundryError(dupErr) && dupErr.code).toBe('ARCHIVE')
 	})
 })

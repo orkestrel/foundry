@@ -637,5 +637,65 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(staleV2Docs).toHaveLength(2)
 		expect(staleV2Docs[0]?.digests.parent).not.toBe(staleOrigParent)
 		expect(staleV2Docs[0]?.digests.parent).toBe(staleV2Docs[1]?.digests.parent)
+
+		// Stage 3 R13 regressions: cleaner upgrade across multi-chunk docs with distinct keys stays grouped
+		const distinctRoot = join(tmp.path, 'distinct-upgrade-lake')
+		const legacyDistinctParent = createHash('sha256')
+			.update('distinct-multi-legacy-parent', 'utf8')
+			.digest('hex')
+		await pipeline.ingest({
+			release: 'v1',
+			root: distinctRoot,
+			seal,
+			compress: false,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({
+						key: 'distinct-part-a',
+						payload:
+							'Distinct key part A technical note discussing write-ahead logging invariants.',
+					}),
+					canonical: true,
+					parent: legacyDistinctParent,
+					chunk: { index: 0, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'distinct-part-b',
+						payload: 'Distinct key part B technical note discussing B-tree page latch coupling.',
+					}),
+					canonical: true,
+					parent: legacyDistinctParent,
+					chunk: { index: 1, count: 2 },
+				},
+			],
+		})
+		const distinctV1Dir = join(distinctRoot, 'zone2a-sovereign', 'v1')
+		const distinctV1Manifest = JSON.parse(
+			readFileSync(join(distinctV1Dir, 'manifest.json'), 'utf8'),
+		)
+		writeFileSync(
+			join(distinctV1Dir, 'manifest.json'),
+			JSON.stringify({ ...distinctV1Manifest, versions: { pii: '1.0.0', hygiene: '1.2.0' } }),
+			'utf8',
+		)
+		await recleaner.reclean({
+			root: distinctRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+		const distinctV2Cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(distinctRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => distinctV2Cat.close())
+		distinctV2Cat.open()
+		const distinctV2Docs = distinctV2Cat.query({})
+		expect(distinctV2Docs).toHaveLength(2)
+		expect(distinctV2Docs[0]?.digests.parent).toBe(distinctV2Docs[1]?.digests.parent)
+		expect(distinctV2Docs[0]?.digests.parent).not.toBe(legacyDistinctParent)
 	})
 })

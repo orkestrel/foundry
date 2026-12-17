@@ -959,5 +959,48 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			multiDocs[0]?.digests.parent,
 			multiDocs[0]?.digests.parent,
 		])
+
+		// Stage 3 R13 regressions: colliding chunk.index=0 with partial count never republishes raw parent
+		const collidingParent = createHash('sha256')
+			.update('colliding-raw-parent', 'utf8')
+			.digest('hex')
+		const collideRes = await pipeline.ingest({
+			release: 'v1-collide',
+			root: r12Root,
+			compress: false,
+			seal,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({
+						key: 'collide-chunk-a',
+						payload: 'Clean sovereign chunk A sharing chunk index zero without chunk one.',
+					}),
+					canonical: true,
+					parent: collidingParent,
+					chunk: { index: 0, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'collide-chunk-b',
+						payload: 'Clean sovereign chunk B sharing chunk index zero without chunk one.',
+					}),
+					canonical: true,
+					parent: collidingParent,
+					chunk: { index: 0, count: 2 },
+				},
+			],
+		})
+		expect(collideRes.counts.sovereign).toBe(2)
+		const collideCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(r12Root, 'zone2a-sovereign', 'v1-collide', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => collideCat.close())
+		collideCat.open()
+		const collideDocs = collideCat.query({})
+		expect(collideDocs).toHaveLength(2)
+		expect(collideDocs[0]?.digests.parent).not.toBe(collidingParent)
+		expect(collideDocs[0]?.digests.parent).toBe(collideDocs[1]?.digests.parent)
 	})
 })

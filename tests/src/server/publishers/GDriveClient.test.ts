@@ -194,5 +194,52 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 			},
 		})
 		await expect(missingMimeClient.mkdir('release-a')).rejects.toThrow(/missing mimeType/i)
+
+		// Stage 3 R13 regressions: ancestor symlink refusal, malformed upload/rename responses, unsafe Drive IDs
+		const realSub = join(scratch.path, 'real-sub')
+		mkdirSync(realSub, { recursive: true })
+		const innerFile = join(realSub, 'leaf.txt')
+		writeFileSync(innerFile, 'leaf', 'utf8')
+		const symParent = join(scratch.path, 'sym-parent')
+		symlinkSync(realSub, symParent, process.platform === 'win32' ? 'junction' : 'dir')
+		await expect(
+			noSizeClient.upload(join(symParent, 'leaf.txt'), 'fld-ok', 'leaf.txt'),
+		).rejects.toThrow(/Refusing to upload symlinked file/i)
+
+		for (const badPayload of [
+			{ id: 'fil-bad-bytes', name: 'small.txt', bytes: 'NaN' },
+			{ id: 'fil-neg-bytes', name: 'small.txt', size: -5 },
+			{ id: 'fil-bad-name', name: '   ', size: 5 },
+		]) {
+			const badRespClient = new GDriveClient({
+				async runner() {
+					return { stdout: JSON.stringify(badPayload), stderr: '' }
+				},
+			})
+			await expect(badRespClient.upload(payloadFile, 'fld-ok', 'small.txt')).rejects.toThrow(
+				/Unexpected gdrive upload response/i,
+			)
+		}
+
+		const badRenameClient = new GDriveClient({
+			async runner(_cmd, args) {
+				if (args[1] === 'upload') {
+					return { stdout: JSON.stringify({ id: 'fil-1', name: 'other.txt', size: 5 }), stderr: '' }
+				}
+				return { stdout: JSON.stringify({ id: 'fil-wrong', name: 'small.txt' }), stderr: '' }
+			},
+		})
+		await expect(badRenameClient.upload(payloadFile, 'fld-ok', 'small.txt')).rejects.toThrow(
+			/Unexpected gdrive rename response/i,
+		)
+
+		for (const unsafeId of ['..', 'fld/sub', 'fld sub', 'fld..sub']) {
+			await expect(noSizeClient.list(unsafeId)).rejects.toThrow(
+				/Invalid remote Drive folder identifier/i,
+			)
+			await expect(noSizeClient.read(unsafeId)).rejects.toThrow(
+				/Invalid remote Drive file identifier/i,
+			)
+		}
 	})
 })

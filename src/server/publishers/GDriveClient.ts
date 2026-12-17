@@ -13,13 +13,12 @@ import {
 	isSafeInteger,
 	isString,
 	optionFaultToError,
-	parseJSON,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, resolve } from 'node:path'
-import { FoundryError } from '@src/core'
+import { basename, dirname, resolve, sep } from 'node:path'
+import { FoundryError, parseFoundryValue } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
 import {
 	computeFileDigestSync,
@@ -108,6 +107,7 @@ export class GDriveClient implements DriveClientInterface {
 		if (statOutcome.value.isSymbolicLink()) {
 			throw new FoundryError(`Refusing to upload symlinked file "${full}".`, { code: 'PUBLISH' })
 		}
+		this.#assertNoSymlinkPath(full)
 		if (!statOutcome.value.isFile()) {
 			throw new FoundryError(`Cannot upload missing or non-file "${full}".`, { code: 'PUBLISH' })
 		}
@@ -131,31 +131,56 @@ export class GDriveClient implements DriveClientInterface {
 			timeout: uploadTimeout,
 			limit: this.#limit,
 		})
-		const parsed = parseJSON(res.stdout)
-		if (!isRecord(parsed) || !isString(parsed['id']) || parsed['id'].trim().length === 0) {
+		const parsed = parseFoundryValue(res.stdout, isRecord)
+		if (parsed === undefined || !isString(parsed['id']) || parsed['id'].trim().length === 0) {
 			throw new FoundryError(`Unexpected gdrive upload response for "${full}".`, {
 				code: 'PUBLISH',
 			})
 		}
 		const fileId = this.#requireSafeDriveId(parsed['id'], 'file')
-		const uploadedName =
-			isString(parsed['name']) && parsed['name'].length > 0 ? parsed['name'] : basename(full)
+		if (
+			parsed['name'] !== undefined &&
+			(!isString(parsed['name']) || parsed['name'].trim().length === 0)
+		) {
+			throw new FoundryError(`Unexpected gdrive upload response name for "${full}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		const uploadedName = isString(parsed['name']) ? parsed['name'] : basename(full)
 		if (uploadedName !== name) {
-			await this.#runner('gdrive', ['mutate', 'rename', fileId, name, '--json'], {
+			const renameRes = await this.#runner('gdrive', ['mutate', 'rename', fileId, name, '--json'], {
 				timeout: this.#timeout,
 				limit: this.#limit,
 			})
+			const renameParsed = parseFoundryValue(renameRes.stdout, isRecord)
+			if (
+				renameParsed === undefined ||
+				renameParsed['id'] !== fileId ||
+				renameParsed['name'] !== name
+			) {
+				throw new FoundryError(`Unexpected gdrive rename response for "${full}".`, {
+					code: 'PUBLISH',
+				})
+			}
 		}
 		const rawBytesCandidate = parsed['bytes'] ?? parsed['size']
-		const parsedBytes = isSafeInteger(rawBytesCandidate)
-			? rawBytesCandidate
-			: isString(rawBytesCandidate) && /^\d+$/u.test(rawBytesCandidate)
-				? Number(rawBytesCandidate)
-				: fileSize
+		const parsedBytes =
+			rawBytesCandidate === undefined || rawBytesCandidate === null || rawBytesCandidate === ''
+				? fileSize
+				: isSafeInteger(rawBytesCandidate) && rawBytesCandidate >= 0
+					? rawBytesCandidate
+					: isString(rawBytesCandidate) && /^\d+$/u.test(rawBytesCandidate)
+						? Number.parseInt(rawBytesCandidate, 10)
+						: undefined
+		if (parsedBytes === undefined || !Number.isSafeInteger(parsedBytes) || parsedBytes < 0) {
+			throw new FoundryError(`Unexpected gdrive upload response bytes for "${full}".`, {
+				code: 'PUBLISH',
+			})
+		}
 		return Object.freeze({
 			id: fileId,
 			name,
-			bytes: Number.isSafeInteger(parsedBytes) && parsedBytes >= 0 ? parsedBytes : fileSize,
+			bytes: parsedBytes,
 		})
 	}
 
@@ -246,9 +271,9 @@ export class GDriveClient implements DriveClientInterface {
 			timeout: this.#timeout,
 			limit: this.#limit,
 		})
-		const parsed = parseJSON(res.stdout)
+		const parsed = parseFoundryValue(res.stdout, isRecord)
 		const id =
-			isRecord(parsed) && isString(parsed['id']) && parsed['id'].trim().length > 0
+			parsed !== undefined && isString(parsed['id']) && parsed['id'].trim().length > 0
 				? this.#requireSafeDriveId(parsed['id'], 'folder')
 				: undefined
 		if (id === undefined) {
@@ -259,8 +284,34 @@ export class GDriveClient implements DriveClientInterface {
 		return await this.#ensureSegments(segments, index + 1, id)
 	}
 
+	#assertNoSymlinkPath(full: string): void {
+		const tmpResolved = resolve(tmpdir())
+		const tmpRealOutcome = attempt(() => realpathSync(tmpResolved))
+		const tmpRoots = [tmpResolved, ...(tmpRealOutcome.success ? [tmpRealOutcome.value] : [])]
+		const insideTmpRoot = tmpRoots.find((root) => full === root || full.startsWith(`${root}${sep}`))
+		for (
+			let current = dirname(full), prev = '';
+			current !== prev && current !== insideTmpRoot;
+			prev = current, current = dirname(current)
+		) {
+			const stat = attempt(() => lstatSync(current))
+			if (stat.success && stat.value.isSymbolicLink()) {
+				throw new FoundryError(`Refusing to upload symlinked file "${full}".`, { code: 'PUBLISH' })
+			}
+		}
+	}
+
 	#requireSafeDriveId(id: unknown, label: string): string {
-		if (!isString(id) || id.trim().length === 0 || id.trim() !== id || id.startsWith('-')) {
+		if (
+			!isString(id) ||
+			id.trim().length === 0 ||
+			id.trim() !== id ||
+			id.startsWith('-') ||
+			id === '.' ||
+			id === '..' ||
+			id.includes('..') ||
+			/[\s/\\:\0]/u.test(id)
+		) {
 			throw new FoundryError(`Invalid remote Drive ${label} identifier.`, { code: 'PUBLISH' })
 		}
 		return id
@@ -289,7 +340,13 @@ export class GDriveClient implements DriveClientInterface {
 		if (trimmed.length === 0) {
 			throw new FoundryError('Drive CLI returned empty folder lookup output.', { code: 'PUBLISH' })
 		}
-		const parsed = parseJSON(trimmed)
+		const parsed =
+			trimmed === 'null'
+				? null
+				: parseFoundryValue(
+						trimmed,
+						(candidate): candidate is unknown => isArray(candidate) || isRecord(candidate),
+					)
 		const items =
 			parsed === null
 				? []

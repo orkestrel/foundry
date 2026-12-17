@@ -3,6 +3,7 @@ import type { FoundryInputStreamInterface, FoundryInputStreamOptions } from './t
 import {
 	attempt,
 	defaultOption,
+	isRecord,
 	isString,
 	optionFaultToError,
 	resolveOptions,
@@ -10,8 +11,8 @@ import {
 import { createNDJSONParser } from '@orkestrel/ndjson'
 import { createReadStream, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { FoundryError } from '@src/core'
-import { createArchiveReader } from '@src/server'
+import { FoundryError, parseFoundryValue } from '@src/core'
+import { createArchiveReader, TarByteQueue } from '@src/server'
 import { requireLakeRawInputRecord } from './helpers.js'
 import { isStreamChunkBytes } from './validators.js'
 
@@ -86,6 +87,7 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 					readonly label: string
 					readonly decoder: TextDecoder
 					readonly parser: ReturnType<typeof createNDJSONParser>
+					readonly pendingBytes: TarByteQueue
 				}
 			>()
 			for await (const item of reader.stream(this.#fullPath, { chunk: this.#chunk })) {
@@ -96,32 +98,49 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 						label: `${this.#rawPath}:${item.path}`,
 						decoder: new TextDecoder('utf-8', { fatal: true }),
 						parser: createNDJSONParser({ strict: true }),
+						pendingBytes: new TarByteQueue(),
 					})
 				if (existingState === undefined) {
 					activeEntries.set(item.path, state)
 				}
 				if (item.bytes.byteLength > 0) {
-					const decodedSlice = attempt(() => state.decoder.decode(item.bytes, { stream: true }))
-					if (!decodedSlice.success) {
-						throw new FoundryError(
-							`Archive entry "${item.path}" in "${this.#rawPath}" is not valid UTF-8 NDJSON.`,
-							{ code: 'ARCHIVE', cause: decodedSlice.error },
-						)
-					}
-					const parsedSlice = attempt(() => state.parser.parse(decodedSlice.value))
-					if (!parsedSlice.success) {
-						throw new FoundryError(
-							`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
-							{ code: 'ARCHIVE', cause: parsedSlice.error },
-						)
-					}
-					for (const record of parsedSlice.value) {
-						this.#line += 1
-						yield requireLakeRawInputRecord(record, state.label, this.#line)
+					const chunkBuf = Buffer.isBuffer(item.bytes) ? item.bytes : Buffer.from(item.bytes)
+					for (const lineBuf of this.#drainChunkLines(state.pendingBytes, chunkBuf)) {
+						const decodedLine = attempt(() => state.decoder.decode(lineBuf))
+						if (!decodedLine.success) {
+							throw new FoundryError(
+								`Archive entry "${item.path}" in "${this.#rawPath}" is not valid UTF-8 NDJSON.`,
+								{ code: 'ARCHIVE', cause: decodedLine.error },
+							)
+						}
+						const parsedLine = attempt(() => state.parser.parse(`${decodedLine.value}\n`))
+						if (!parsedLine.success) {
+							throw new FoundryError(
+								`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
+								{ code: 'ARCHIVE', cause: parsedLine.error },
+							)
+						}
+						if (
+							decodedLine.value.trim().length > 0 &&
+							parseFoundryValue(decodedLine.value.trim(), isRecord) === undefined
+						) {
+							throw new FoundryError(
+								`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
+								{ code: 'ARCHIVE' },
+							)
+						}
+						for (const record of parsedLine.value) {
+							this.#line += 1
+							yield requireLakeRawInputRecord(record, state.label, this.#line)
+						}
 					}
 				}
 				if (item.done) {
-					const tailDecode = attempt(() => state.decoder.decode())
+					const trailingBytes =
+						state.pendingBytes.length > 0
+							? (state.pendingBytes.take(state.pendingBytes.length) ?? Buffer.alloc(0))
+							: Buffer.alloc(0)
+					const tailDecode = attempt(() => state.decoder.decode(trailingBytes))
 					if (!tailDecode.success) {
 						throw new FoundryError(
 							`Archive entry "${item.path}" in "${this.#rawPath}" is not valid UTF-8 NDJSON.`,
@@ -136,6 +155,15 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 						throw new FoundryError(
 							`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
 							{ code: 'ARCHIVE', cause: tailParsed.error },
+						)
+					}
+					if (
+						tailDecode.value.trim().length > 0 &&
+						parseFoundryValue(tailDecode.value.trim(), isRecord) === undefined
+					) {
+						throw new FoundryError(
+							`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
+							{ code: 'ARCHIVE' },
 						)
 					}
 					for (const record of tailParsed.value) {
@@ -158,30 +186,46 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 		const stream = createReadStream(this.#fullPath, { highWaterMark: this.#chunk })
 		const decoder = new TextDecoder('utf-8', { fatal: true })
 		const parser = createNDJSONParser({ strict: true })
+		const pendingBytes = new TarByteQueue()
 		try {
 			for await (const rawChunk of stream) {
-				const bytes =
-					rawChunk instanceof Uint8Array ? rawChunk : Buffer.from(String(rawChunk), 'utf8')
-				const decodedOutcome = attempt(() => decoder.decode(bytes, { stream: true }))
-				if (!decodedOutcome.success) {
-					throw new FoundryError(`Input file "${this.#rawPath}" contains invalid UTF-8 bytes.`, {
-						code: 'ARCHIVE',
-						cause: decodedOutcome.error,
-					})
-				}
-				const parsedOutcome = attempt(() => parser.parse(decodedOutcome.value))
-				if (!parsedOutcome.success) {
-					throw new FoundryError(`Input file "${this.#rawPath}" contains malformed NDJSON.`, {
-						code: 'ARCHIVE',
-						cause: parsedOutcome.error,
-					})
-				}
-				for (const entry of parsedOutcome.value) {
-					this.#line += 1
-					yield requireLakeRawInputRecord(entry, this.#rawPath, this.#line)
+				const buf = Buffer.isBuffer(rawChunk)
+					? rawChunk
+					: Buffer.from(rawChunk instanceof Uint8Array ? rawChunk : String(rawChunk))
+				for (const lineBuf of this.#drainChunkLines(pendingBytes, buf)) {
+					const decodedOutcome = attempt(() => decoder.decode(lineBuf))
+					if (!decodedOutcome.success) {
+						throw new FoundryError(`Input file "${this.#rawPath}" contains invalid UTF-8 bytes.`, {
+							code: 'ARCHIVE',
+							cause: decodedOutcome.error,
+						})
+					}
+					const parsedOutcome = attempt(() => parser.parse(`${decodedOutcome.value}\n`))
+					if (!parsedOutcome.success) {
+						throw new FoundryError(`Input file "${this.#rawPath}" contains malformed NDJSON.`, {
+							code: 'ARCHIVE',
+							cause: parsedOutcome.error,
+						})
+					}
+					if (
+						decodedOutcome.value.trim().length > 0 &&
+						parseFoundryValue(decodedOutcome.value.trim(), isRecord) === undefined
+					) {
+						throw new FoundryError(`Input file "${this.#rawPath}" contains malformed NDJSON.`, {
+							code: 'ARCHIVE',
+						})
+					}
+					for (const entry of parsedOutcome.value) {
+						this.#line += 1
+						yield requireLakeRawInputRecord(entry, this.#rawPath, this.#line)
+					}
 				}
 			}
-			const tailDecode = attempt(() => decoder.decode())
+			const trailingBytes =
+				pendingBytes.length > 0
+					? (pendingBytes.take(pendingBytes.length) ?? Buffer.alloc(0))
+					: Buffer.alloc(0)
+			const tailDecode = attempt(() => decoder.decode(trailingBytes))
 			if (!tailDecode.success) {
 				throw new FoundryError(
 					`Input file "${this.#rawPath}" contains invalid trailing UTF-8 bytes.`,
@@ -198,6 +242,15 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 					},
 				)
 			}
+			if (
+				tailDecode.value.trim().length > 0 &&
+				parseFoundryValue(tailDecode.value.trim(), isRecord) === undefined
+			) {
+				throw new FoundryError(
+					`Input file "${this.#rawPath}" contains malformed trailing NDJSON.`,
+					{ code: 'ARCHIVE' },
+				)
+			}
 			for (const entry of tailParsed.value) {
 				this.#line += 1
 				yield requireLakeRawInputRecord(entry, this.#rawPath, this.#line)
@@ -205,5 +258,17 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 		} finally {
 			stream.destroy()
 		}
+	}
+
+	#drainChunkLines(pendingBytes: TarByteQueue, buf: Buffer): readonly Buffer[] {
+		const lines: Buffer[] = []
+		pendingBytes.push(buf)
+		for (let index = 0; index < buf.length; index += 1) {
+			if (buf[index] !== 0x0a) continue
+			const takeLength = pendingBytes.length - (buf.length - index)
+			lines.push(pendingBytes.take(takeLength) ?? Buffer.alloc(0))
+			pendingBytes.skip(1)
+		}
+		return lines
 	}
 }

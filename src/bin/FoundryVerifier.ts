@@ -6,6 +6,7 @@ import type {
 	FoundryVerifierResult,
 } from './types.js'
 import {
+	attempt,
 	defaultOption,
 	isArray,
 	isBoolean,
@@ -46,6 +47,9 @@ import {
 	createLakeRecleaner,
 	createSealGuard,
 	readReleaseManifestFile,
+	readSQLiteNumber,
+	readSQLiteString,
+	resolveContainedReleasePath,
 	verifyReleaseManifestChecksums,
 	verifyReleaseSumsLedger,
 } from '@src/server'
@@ -607,7 +611,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 				{ code: 'PUBLISH', context: { root: rootPath } },
 			)
 		}
-		const entries = readdirSync(sovereignRoot, { withFileTypes: true }).sort((a, b) =>
+		const entries = readdirSync(sovereignRoot, { withFileTypes: true }).toSorted((a, b) =>
 			a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
 		)
 		const checkedReleases = entries.map((entry) => {
@@ -633,6 +637,56 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			}
 			verifyReleaseManifestChecksums(relDir, manifest)
 			verifyReleaseSumsLedger(relDir, manifest)
+			const catalogPath = resolveContainedReleasePath(relDir, manifest.catalog.path)
+			const catalog = createCatalogStore({ zone: 'sovereign', path: catalogPath, readonly: true })
+			const rawDB = createSQLiteDatabase({ path: catalogPath, readonly: true })
+			try {
+				catalog.open()
+				rawDB.connect()
+				const stats = catalog.stats()
+				if (
+					stats.rows !== manifest.totals.rows ||
+					stats.tokens !== manifest.totals.tokens ||
+					stats.shards !== manifest.shards.length ||
+					stats.revoked !== 0
+				) {
+					throw new FoundryError(
+						`Release "${entry.name}" catalog tallies mismatch manifest totals or contain revoked rows.`,
+						{ code: 'PUBLISH', context: { release: entry.name } },
+					)
+				}
+				const metaRow = rawDB
+					.prepare(
+						'SELECT zone, seal_index_digest, pii_version, hygiene_version FROM catalog_meta WHERE id = 1',
+					)
+					.get()
+				if (
+					metaRow === undefined ||
+					readSQLiteString(metaRow, 'zone') !== 'sovereign' ||
+					readSQLiteString(metaRow, 'seal_index_digest') !== manifest.seal ||
+					readSQLiteString(metaRow, 'pii_version') !== manifest.versions.pii ||
+					readSQLiteString(metaRow, 'hygiene_version') !== manifest.versions.hygiene
+				) {
+					throw new FoundryError(
+						`Release "${entry.name}" catalog metadata mismatches sovereign manifest seal or cleaner versions.`,
+						{ code: 'SEAL', context: { release: entry.name } },
+					)
+				}
+				const violation = rawDB
+					.prepare(
+						"SELECT COUNT(*) AS cnt FROM records WHERE zone != 'sovereign' OR eligible != 1 OR revoked != 0 OR seal_verified != 1 OR seal_digest != ?",
+					)
+					.get([manifest.seal])
+				if (readSQLiteNumber(violation, 'cnt', 1) !== 0) {
+					throw new FoundryError(
+						`Release "${entry.name}" catalog contains non-sovereign, revoked, or unsealed records.`,
+						{ code: 'SEAL', context: { release: entry.name } },
+					)
+				}
+			} finally {
+				attempt(() => rawDB.close())
+				attempt(() => catalog.close())
+			}
 			return manifest.release
 		})
 		if (checkedReleases.length === 0) {

@@ -370,7 +370,6 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -386,7 +385,6 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -405,7 +403,6 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -424,7 +421,6 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -440,7 +436,6 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -465,7 +460,6 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -484,7 +478,6 @@ export class LakePipeline implements LakePipelineInterface {
 								raw.format,
 							),
 							false,
-							raw,
 						)
 						continue
 					}
@@ -508,7 +501,6 @@ export class LakePipeline implements LakePipelineInterface {
 									raw.format,
 								),
 								true,
-								raw,
 							)
 							continue
 						}
@@ -533,7 +525,6 @@ export class LakePipeline implements LakePipelineInterface {
 									raw.format,
 								),
 								false,
-								raw,
 							)
 							continue
 						}
@@ -552,7 +543,6 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -570,7 +560,6 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -589,7 +578,6 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							false,
-							raw,
 						)
 						continue
 					}
@@ -620,7 +608,6 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
@@ -673,40 +660,23 @@ export class LakePipeline implements LakePipelineInterface {
 								extracted.format,
 							),
 							true,
-							raw,
 						)
 						continue
 					}
 
 					const isCanonical = raw.canonical === true
 					const canonicalGroupKey = isCanonical
-						? JSON.stringify([sourceId, raw.parent !== undefined ? raw.parent : scrubbedRaw.key])
+						? JSON.stringify([
+								sourceId,
+								raw.parent !== undefined ? `p:${raw.parent}` : `k:${scrubbedRaw.key}`,
+							])
 						: undefined
 					if (isCanonical && canonicalGroupKey !== undefined) {
-						const rawParent = raw.parent ?? ''
-						const expectedCount = raw.chunk !== undefined ? raw.chunk.count : 1
-						const inputTainted =
-							raw.parent === undefined ||
-							raw.chunk === undefined ||
-							totalPIIReplacements > 0 ||
-							chunks.length !== 1
-								? 1
-								: 0
 						metricsDB
 							.prepare(
-								'INSERT INTO canonical_groups (group_key, source_id, doc_key, raw_parent, expected_count, observed_count, tainted) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(group_key) DO UPDATE SET expected_count = MAX(canonical_groups.expected_count, excluded.expected_count), tainted = MAX(canonical_groups.tainted, excluded.tainted)',
+								'INSERT OR IGNORE INTO canonical_groups (group_key, source_id) VALUES (?, ?)',
 							)
-							.execute([
-								canonicalGroupKey,
-								sourceId,
-								scrubbedRaw.key,
-								rawParent,
-								expectedCount,
-								inputTainted,
-							])
-						if (inputTainted === 1) {
-							this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
-						}
+							.execute([canonicalGroupKey, sourceId])
 					}
 
 					for (const chunk of chunks) {
@@ -724,8 +694,6 @@ export class LakePipeline implements LakePipelineInterface {
 									extracted.format,
 								),
 								false,
-								raw,
-								canonicalGroupKey,
 							)
 							continue
 						}
@@ -743,8 +711,6 @@ export class LakePipeline implements LakePipelineInterface {
 									extracted.format,
 								),
 								true,
-								raw,
-								canonicalGroupKey,
 							)
 							continue
 						}
@@ -809,8 +775,6 @@ export class LakePipeline implements LakePipelineInterface {
 									extracted.format,
 								),
 								true,
-								raw,
-								canonicalGroupKey,
 							)
 							continue
 						}
@@ -828,9 +792,6 @@ export class LakePipeline implements LakePipelineInterface {
 								) === true)
 						) {
 							this.#bumpMetric(metricsDB, 'duplicate', 1)
-							if (isCanonical) {
-								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
-							}
 							continue
 						}
 
@@ -838,17 +799,11 @@ export class LakePipeline implements LakePipelineInterface {
 							targetZone === 'sovereign' ? sovDedup : targetZone === 'adapter' ? adpDedup : strDedup
 						if (!zoneDedup.claim(assembled.document.id)) {
 							this.#bumpMetric(metricsDB, 'duplicate', 1)
-							if (isCanonical) {
-								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
-							}
 							continue
 						}
 						const dedupDecision = zoneDedup.classify(chunk.digest, chunk.text)
 						if (dedupDecision.duplicate) {
 							this.#bumpMetric(metricsDB, 'duplicate', 1)
-							if (isCanonical) {
-								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
-							}
 							continue
 						}
 
@@ -883,15 +838,6 @@ export class LakePipeline implements LakePipelineInterface {
 									scrubbedRaw.key,
 									chunk.digest,
 								])
-							if (targetZone === 'sovereign') {
-								metricsDB
-									.prepare(
-										'UPDATE canonical_groups SET observed_count = observed_count + 1 WHERE group_key = ?',
-									)
-									.execute([canonicalGroupKey])
-							} else {
-								this.#taintCanonicalGroup(metricsDB, raw.parent, canonicalGroupKey)
-							}
 							writeJSONLineSync(canonicalSpoolFd, {
 								zone: targetZone,
 								groupKey: canonicalGroupKey,
@@ -1174,12 +1120,7 @@ export class LakePipeline implements LakePipelineInterface {
 			) STRICT;
 			CREATE TABLE IF NOT EXISTS canonical_groups (
 				group_key TEXT PRIMARY KEY,
-				source_id TEXT NOT NULL,
-				doc_key TEXT NOT NULL,
-				raw_parent TEXT NOT NULL,
-				expected_count INTEGER NOT NULL,
-				observed_count INTEGER NOT NULL,
-				tainted INTEGER NOT NULL
+				source_id TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
 			CREATE TABLE IF NOT EXISTS canonical_chunks (
 				group_key TEXT NOT NULL,
@@ -1194,9 +1135,6 @@ export class LakePipeline implements LakePipelineInterface {
 				id TEXT PRIMARY KEY,
 				payload TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
-			CREATE TABLE IF NOT EXISTS tainted_raw_parents (
-				raw_parent TEXT PRIMARY KEY
-			) WITHOUT ROWID, STRICT;
 			CREATE TABLE IF NOT EXISTS resolved_parents (
 				group_key TEXT NOT NULL,
 				zone TEXT NOT NULL,
@@ -1205,23 +1143,6 @@ export class LakePipeline implements LakePipelineInterface {
 			) WITHOUT ROWID, STRICT;
 		`)
 		return db
-	}
-
-	#taintCanonicalGroup(
-		metricsDB: SQLiteDatabaseInterface,
-		rawParent: string | undefined,
-		groupKey?: string,
-	): void {
-		if (rawParent !== undefined && rawParent.length > 0) {
-			metricsDB
-				.prepare('INSERT OR IGNORE INTO tainted_raw_parents (raw_parent) VALUES (?)')
-				.execute([rawParent])
-		}
-		if (groupKey !== undefined) {
-			metricsDB
-				.prepare('UPDATE canonical_groups SET tainted = 1 WHERE group_key = ?')
-				.execute([groupKey])
-		}
 	}
 
 	#loadCanonicalSource(
@@ -1278,9 +1199,6 @@ export class LakePipeline implements LakePipelineInterface {
 		const stmtInsert = metricsDB.prepare(
 			'INSERT OR REPLACE INTO resolved_parents (group_key, zone, parent_digest) VALUES (?, ?, ?)',
 		)
-		const stmtIsTaintedRaw = metricsDB.prepare(
-			'SELECT 1 AS hit FROM tainted_raw_parents WHERE raw_parent = ?',
-		)
 		const stmtChunks = metricsDB.prepare(
 			'SELECT chunk_index, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? AND zone = ? ORDER BY chunk_index ASC, record_id ASC',
 		)
@@ -1288,27 +1206,12 @@ export class LakePipeline implements LakePipelineInterface {
 			'SELECT DISTINCT zone FROM canonical_chunks WHERE group_key = ?',
 		)
 		for (const groupRow of metricsDB
-			.prepare(
-				'SELECT group_key, source_id, raw_parent, expected_count, observed_count, tainted FROM canonical_groups',
-			)
+			.prepare('SELECT group_key, source_id FROM canonical_groups')
 			.iterate()) {
 			const groupKey = readSQLiteString(groupRow, 'group_key')
 			const sourceId = readSQLiteString(groupRow, 'source_id')
-			const rawParent = readSQLiteString(groupRow, 'raw_parent')
-			const expectedCount = readSQLiteNumber(groupRow, 'expected_count')
-			const observedCount = readSQLiteNumber(groupRow, 'observed_count')
-			const tainted = readSQLiteNumber(groupRow, 'tainted')
-			const keepRawParent =
-				rawParent.length === 64 &&
-				tainted === 0 &&
-				observedCount === expectedCount &&
-				stmtIsTaintedRaw.get([rawParent]) === undefined
 			for (const zoneRow of stmtZones.iterate([groupKey])) {
 				const zoneName = readSQLiteString(zoneRow, 'zone')
-				if (zoneName === 'sovereign' && keepRawParent) {
-					stmtInsert.execute([groupKey, zoneName, rawParent])
-					continue
-				}
 				const hasher = createHash('sha256')
 				hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
 				for (const chunkRow of stmtChunks.iterate([groupKey, zoneName])) {
@@ -1435,12 +1338,7 @@ export class LakePipeline implements LakePipelineInterface {
 		db: SQLiteDatabaseInterface,
 		entry: CatalogQuarantine,
 		countAsQuarantined: boolean,
-		raw?: LakeRawInput,
-		groupKey?: string,
 	): void {
-		if (raw?.canonical === true) {
-			this.#taintCanonicalGroup(db, raw.parent, groupKey)
-		}
 		db.prepare(
 			'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
 		).execute([

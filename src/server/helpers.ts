@@ -109,6 +109,7 @@ import {
 	isLakeReleaseManifest,
 	isSafeRelativeManifestPath,
 	normalizeCanonicalText,
+	parseFoundryValue,
 	scanHygiene,
 	scrubFoundryPII,
 	stripLatexPreamble,
@@ -168,17 +169,23 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			? ['CC0-1.0', 'Unlicense', 'LicenseRef-US-Gov-PD', ...FOUNDRY_EVALUATION_LICENCES]
 			: ['CC0-1.0', 'Unlicense', 'LicenseRef-US-Gov-PD'],
 	)
+	const normalizedEvidenceSql =
+		"(' ' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(lower(evidence), char(9), ' '), char(10), ' '), char(13), ' '), char(160), ' '), '  ', ' '), '  ', ' '), '  ', ' '), '  ', ' '), '  ', ' '), '  ', ' ') || ' ')"
+	const unicodeDelimiterGlob =
+		'[] \t\n\r!-/:-@[\\^_`{-~\u00a0\u00ab\u00bb\u2000-\u200a\u2010-\u2027\u202f-\u205f\u3000-\u3003\u3008-\u3011\u3014-\u301f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]'
 	const statuteClause = `(${[
 		'17 u.s.c. 105',
+		'17 u.s.c.105',
 		'17 u.s.c. § 105',
 		'17 u.s.c. §105',
+		'17 u.s.c.§ 105',
+		'17 u.s.c.§105',
 		'17 u.s.c. s. 105',
 		'17 u.s.c. s.105',
-		'17 u.s.c.105',
+		'17 u.s.c.s. 105',
+		'17 u.s.c.s.105',
 	]
-		.map(
-			(form) => `(' ' || lower(evidence) || ' ') GLOB '*[] \t\n\r!-/:-@[\\^_\`{-~]${form}[^0-9]*'`,
-		)
+		.map((form) => `${normalizedEvidenceSql} GLOB '*${unicodeDelimiterGlob}${form}[^0-9]*'`)
 		.join(' OR ')})`
 	const attributionClause = `licence IN (${waivedAttributionList}) OR (attribution IS NOT NULL AND length(trim(attribution)) > 0)`
 
@@ -2991,7 +2998,7 @@ export function readReleaseManifestFile(releaseDir: string): LakeReleaseManifest
 			context: { reason: 'missing' },
 		})
 	}
-	const parsed = parseJSON(readFileSync(manifestPath, 'utf8'))
+	const parsed = parseFoundryValue(readFileSync(manifestPath, 'utf8'), isRecord)
 	if (isRecord(parsed)) {
 		if (isString(parsed['sums'])) resolveContainedReleasePath(releaseDir, parsed['sums'])
 		if (isString(parsed['attribution'])) {

@@ -142,7 +142,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 	}
 
 	#resolveArchivePath(archivePath: string): string {
-		if (!isString(archivePath) || archivePath.trim().length === 0 || archivePath.includes('\0')) {
+		if (!isString(archivePath) || archivePath.trim().length === 0 || /\p{Cc}/u.test(archivePath)) {
 			throw new FoundryError('ArchiveReader requires a non-empty archive path.', {
 				code: 'ARCHIVE',
 			})

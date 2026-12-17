@@ -171,3 +171,19 @@ export const DEFAULT_SEAL_MAX_ENTITY_WORDS = 12
 export const CFB_MAGIC_PREFIX: readonly number[] = Object.freeze([
 	0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1,
 ])
+
+/** Lists multiplicative magnitude scales checked during numeric source grounding. */
+export const DEFAULT_GROUND_SCALES: readonly number[] = Object.freeze([
+	1, 1e-2, 1e2, 1e3, 1e6, 1e9, 1e-3, 1e-6,
+])
+
+/** Lists standard structural numeric constants permitted without direct source text appearance. */
+export const DEFAULT_GROUND_CONSTANTS: readonly number[] = Object.freeze([
+	1, 2, 3, 4, 10, 12, 100, 1000,
+])
+
+/** Holds the default relative numeric comparison tolerance for `checkFoundryGround`. */
+export const DEFAULT_GROUND_RELATIVE_TOLERANCE = 1e-3
+
+/** Holds the default absolute numeric comparison tolerance for `checkFoundryGround`. */
+export const DEFAULT_GROUND_ABSOLUTE_TOLERANCE = 1e-4

@@ -98,5 +98,15 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 		writeFileSync(dupJsonlPath, `{"key":"stale",${JSON.stringify(dupRow).slice(1)}\n`, 'utf8')
 		const dupErr = await collect(store.read(dupJsonlPath)).catch((err: unknown) => err)
 		expect(isFoundryError(dupErr) && dupErr.code).toBe('ARCHIVE')
+
+		// Stage 3 R20: blank and control-char paths reject in ShardStore
+		for (const invalidPath of ['', '   ', `bad\0shard`, 'bad\nshard', 'bad\u0085shard']) {
+			const writeErr = await store
+				.write(invalidPath, [], { release: 'v1', zone: 'sovereign' })
+				.catch((err: unknown) => err)
+			expect(isFoundryError(writeErr) && writeErr.code).toBe('ARCHIVE')
+			const readErr = await collect(store.read(invalidPath)).catch((err: unknown) => err)
+			expect(isFoundryError(readErr) && readErr.code).toBe('ARCHIVE')
+		}
 	})
 })

@@ -100,5 +100,11 @@ describe('RecleanScratchIndex prior lineage and quarantine storage', () => {
 		index.close()
 		index.close()
 		expect(() => index.summary()).toThrow(/not connected|closed/i)
+
+		for (const badCtrl of ['', '   ', `bad\0rec`, 'bad\nrec', 'bad\u0085rec']) {
+			expect(() => createRecleanScratchIndex(badCtrl)).toThrow(
+				/requires a non-empty SQLite path|control characters/i,
+			)
+		}
 	})
 })

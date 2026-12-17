@@ -10,6 +10,7 @@ import {
 	defaultOption,
 	isBoolean,
 	isRecord,
+	isString,
 	optionFaultToError,
 	resolveOptions,
 	settle,
@@ -64,6 +65,11 @@ export class ShardStore implements ShardStoreInterface {
 		rows: AsyncIterable<LakeShardRow> | Iterable<LakeShardRow>,
 		options: ShardWriteOptions,
 	): Promise<ShardWriteResult> {
+		if (!isString(directory) || directory.trim().length === 0 || /\p{Cc}/u.test(directory)) {
+			throw new FoundryError('ShardStore.write requires a non-empty target directory.', {
+				code: 'ARCHIVE',
+			})
+		}
 		const resolvedDir = resolve(directory)
 		assertNoSymlinkPath(resolvedDir)
 		const writer = new ShardWriter({
@@ -89,6 +95,11 @@ export class ShardStore implements ShardStoreInterface {
 
 	/** Lazily iterates strictly `\n`-delimited `LakeShardRow` entries from `.jsonl` or `.jsonl.zst`. */
 	async *read(shardPath: string): AsyncGenerator<LakeShardRow> {
+		if (!isString(shardPath) || shardPath.trim().length === 0 || /\p{Cc}/u.test(shardPath)) {
+			throw new FoundryError('ShardStore.read requires a non-empty shard path.', {
+				code: 'ARCHIVE',
+			})
+		}
 		const full = resolve(shardPath)
 		const symOutcome = attempt(() => {
 			assertNoSymlinkPath(full)

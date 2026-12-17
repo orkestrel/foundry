@@ -28,7 +28,7 @@ export class PublishSeenIndex implements PublishSeenIndexInterface {
 		if (
 			!isString(scratchDBPath) ||
 			scratchDBPath.trim().length === 0 ||
-			scratchDBPath.includes('\0')
+			/\p{Cc}/u.test(scratchDBPath)
 		) {
 			throw new FoundryError('Publish seen index requires a non-empty SQLite path.', {
 				code: 'CATALOG',

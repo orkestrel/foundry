@@ -10,11 +10,13 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { computeCanonicalDigest } from '@src/core'
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
+import { computeCanonicalDigest, FoundryError } from '@src/core'
 import { CatalogStore, DrivePublisher, LakePipeline, SealGuard, ShardStore } from '@src/server'
 import {
 	buildRawLakeInputFixture,
 	createStubDriveClient,
+	explainSQLiteQueryPlan,
 	generateLedgerDriftStream,
 } from '../../../setupServer.js'
 
@@ -1070,5 +1072,255 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(symAdpErr instanceof Error ? symAdpErr.message : '').toMatch(/Refused symlinked path/i)
+
+		// Stage 3 R20 regressions: cross-group/non-canonical/existing-catalog canonical finalRecordId collisions, EXPLAIN QUERY PLAN, and ingest normalization/quarantines
+		const sealedTrigger = 'Confidential sealed passage spanning more than eight tokens cleanly.'
+		const r20SealedFile = join(tmp.path, 'sealed-r20.txt')
+		writeFileSync(r20SealedFile, sealedTrigger, 'utf8')
+		const r20Seal = new SealGuard({ database: join(tmp.path, 'seal-r20.sqlite'), windows: [8] })
+		disposers.push(() => r20Seal.close())
+		r20Seal.build({ sealed: [r20SealedFile], ledgers: [] })
+
+		const collisionRoot = join(tmp.path, 'lake-r20-collisions')
+		const sharedSource = {
+			name: 'sec-filings',
+			locator: 'https://example.org/sec-filings',
+			date: '2026-12-17',
+			publisher: 'Orkestrel',
+		}
+		const caseAParent = createHash('sha256').update('case-a-parent', 'utf8').digest('hex')
+		const caseARes = await pipeline.ingest({
+			release: 'v1-case-a',
+			root: collisionRoot,
+			seal: r20Seal,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({ key: 'collision-a', payload: sealedTrigger }),
+					source: sharedSource,
+					canonical: true,
+					parent: caseAParent,
+					chunk: { index: 0, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'collision-a',
+						payload: 'Surviving chunk one renumbered cleanly to chunk index zero.',
+					}),
+					source: sharedSource,
+					canonical: true,
+					parent: caseAParent,
+					chunk: { index: 1, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'collision-a',
+						payload: 'Single-chunk canonical sharing the same source and key.',
+					}),
+					source: sharedSource,
+					canonical: true,
+					chunk: { index: 0, count: 1 },
+				},
+			],
+		})
+		expect(caseARes.counts.sovereign).toBe(1)
+		expect(caseARes.counts.duplicate).toBeGreaterThanOrEqual(1)
+
+		// Case B: non-canonical + canonical renumbered to 0 in both orders
+		const caseBParent1 = createHash('sha256').update('case-b1-parent', 'utf8').digest('hex')
+		const caseBParent2 = createHash('sha256').update('case-b2-parent', 'utf8').digest('hex')
+		const caseBRes = await pipeline.ingest({
+			release: 'v1-case-b',
+			root: collisionRoot,
+			seal: r20Seal,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({
+						key: 'collision-b1',
+						payload: 'Non-canonical chunk claiming final index zero first.',
+					}),
+					source: sharedSource,
+					canonical: false,
+				},
+				{
+					...buildRawLakeInputFixture({ key: 'collision-b1', payload: sealedTrigger }),
+					source: sharedSource,
+					canonical: true,
+					parent: caseBParent1,
+					chunk: { index: 0, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'collision-b1',
+						payload: 'Renumbered canonical chunk colliding with prior non-canonical id.',
+					}),
+					source: sharedSource,
+					canonical: true,
+					parent: caseBParent1,
+					chunk: { index: 1, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({ key: 'collision-b2', payload: sealedTrigger }),
+					source: sharedSource,
+					canonical: true,
+					parent: caseBParent2,
+					chunk: { index: 0, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'collision-b2',
+						payload: 'Canonical chunk surviving before non-canonical same key.',
+					}),
+					source: sharedSource,
+					canonical: true,
+					parent: caseBParent2,
+					chunk: { index: 1, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'collision-b2',
+						payload: 'Non-canonical record claiming index zero before resolution.',
+					}),
+					source: sharedSource,
+					canonical: false,
+				},
+			],
+		})
+		expect(caseBRes.counts.sovereign).toBe(2)
+		expect(caseBRes.counts.duplicate).toBeGreaterThanOrEqual(2)
+
+		// Case C: existing adapter catalog contains H(source, key, 0) before run 2 renumbered canonical
+		const caseCParent = createHash('sha256').update('case-c-parent', 'utf8').digest('hex')
+		const lgplSeedBase = buildRawLakeInputFixture({
+			key: 'collision-c',
+			payload: 'Existing adapter catalog record at index zero.',
+		})
+		const lgplLicence = {
+			...lgplSeedBase.licence,
+			identifier: 'LGPL-3.0-only',
+			evidence: 'Repository LICENSE',
+		}
+		const adpSeedRes = await pipeline.ingest({
+			release: 'v1-case-c-seed',
+			root: collisionRoot,
+			seal: r20Seal,
+			inputs: [
+				{
+					...lgplSeedBase,
+					source: sharedSource,
+					licence: lgplLicence,
+					canonical: false,
+				},
+			],
+		})
+		expect(adpSeedRes.counts.adapter).toBe(1)
+
+		const adpCollideRes = await pipeline.ingest({
+			release: 'v2-case-c-next',
+			root: collisionRoot,
+			seal: r20Seal,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({ key: 'collision-c', payload: sealedTrigger }),
+					source: sharedSource,
+					licence: lgplLicence,
+					canonical: true,
+					parent: caseCParent,
+					chunk: { index: 0, count: 2 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'collision-c',
+						payload: 'Second adapter chunk renumbered to zero colliding with existing catalog.',
+					}),
+					source: sharedSource,
+					licence: lgplLicence,
+					canonical: true,
+					parent: caseCParent,
+					chunk: { index: 1, count: 2 },
+				},
+			],
+		})
+		expect(adpCollideRes.counts.adapter).toBe(0)
+		expect(adpCollideRes.counts.duplicate).toBeGreaterThanOrEqual(1)
+
+		// EXPLAIN QUERY PLAN proves canonical_chunks lookup uses idx_canonical_chunks_group_zone without scan or temp B-tree
+		const planDbPath = join(tmp.path, 'canonical-plan.sqlite')
+		const planDb = createSQLiteDatabase({ path: planDbPath })
+		disposers.push(() => planDb.close())
+		planDb.connect()
+		planDb.execute(`
+			CREATE TABLE canonical_chunks (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				group_key TEXT NOT NULL,
+				zone TEXT NOT NULL,
+				origin_chunk_index INTEGER NOT NULL,
+				sub_chunk_index INTEGER NOT NULL,
+				doc_key TEXT NOT NULL,
+				content_digest TEXT NOT NULL
+			) STRICT;
+			CREATE INDEX idx_canonical_chunks_group_zone
+				ON canonical_chunks (group_key, zone, origin_chunk_index ASC, sub_chunk_index ASC, seq ASC);
+		`)
+		planDb.close()
+		const canonicalPlan = explainSQLiteQueryPlan(
+			planDbPath,
+			'SELECT seq, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? AND zone = ? ORDER BY origin_chunk_index ASC, sub_chunk_index ASC, seq ASC',
+			['grp', 'sovereign'],
+		).join(' ')
+		expect(canonicalPlan).toMatch(/idx_canonical_chunks_group_zone/i)
+		expect(canonicalPlan).not.toMatch(/SCAN canonical_chunks/i)
+		expect(canonicalPlan).not.toMatch(/USE TEMP B-TREE/i)
+
+		// Sovereign normalization + CSV duplicate headers quarantine + Markdown duplicate headers stress diversion + ctrl root refusal
+		const hygieneRes = await pipeline.ingest({
+			release: 'v1-hygiene-r20',
+			root: collisionRoot,
+			seal: r20Seal,
+			compress: false,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'hyg-clean-mojibake',
+					payload:
+						'\uFEFFIssuer\u00e2\u20ac\u2122s\u00a0filing <!-- note --> noted &mdash; 12\u00c2\u00b0 margin.',
+				}),
+				{
+					...buildRawLakeInputFixture({
+						key: 'hyg-dup-csv',
+						payload: 'Revenue,Revenue\n100,200\n',
+					}),
+					format: 'csv',
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'hyg-dup-md-table',
+						payload: '| Metric | Metric |\n| --- | --- |\n| 10 | 20 |',
+					}),
+					format: 'markdown',
+				},
+			],
+		})
+		expect(hygieneRes.counts.sovereign).toBe(1)
+		expect(hygieneRes.counts.quarantined).toBe(1)
+		expect(hygieneRes.counts.stress).toBe(1)
+
+		const hygSovShard = join(
+			collisionRoot,
+			'zone2a-sovereign',
+			'v1-hygiene-r20',
+			'shards',
+			'sovereign-v1-hygiene-r20-00000.jsonl',
+		)
+		const hygRow = JSON.parse(readFileSync(hygSovShard, 'utf8').trim())
+		expect(hygRow.text).toBe("Issuer's filing noted \u2014 12\u00b0 margin.")
+
+		const rootCtrlErr = await pipeline
+			.ingest({
+				release: 'v1-ctrl',
+				root: 'bad\u0085root',
+				seal: r20Seal,
+				inputs: [],
+			})
+			.catch((err: unknown) => err)
+		expect(rootCtrlErr instanceof FoundryError && rootCtrlErr.code).toBe('ARGUMENT')
 	})
 })

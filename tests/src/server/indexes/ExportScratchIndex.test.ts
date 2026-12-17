@@ -81,5 +81,11 @@ describe('ExportScratchIndex out-of-core export selection', () => {
 		index.close()
 		index.close()
 		expect(() => index.shards()).toThrow(/not connected|closed/i)
+
+		for (const badCtrl of ['', '   ', `bad\0idx`, 'bad\nidx', 'bad\u0085idx']) {
+			expect(() => createExportScratchIndex(badCtrl)).toThrow(
+				/requires a non-empty SQLite path|control characters/i,
+			)
+		}
 	})
 })

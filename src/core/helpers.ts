@@ -204,6 +204,7 @@ export function freezeFoundryRecord(record: FoundryRecord): FoundryRecord {
 		source,
 		format: record.format,
 		...(record.prompt === undefined ? {} : { prompt: record.prompt }),
+		...(record.notes === undefined ? {} : { notes: Object.freeze([...record.notes]) }),
 		completion: record.completion,
 		...(record.group === undefined ? {} : { group: record.group }),
 	})
@@ -854,40 +855,110 @@ export function scanHygiene(
 			Object.freeze({ code: 'empty', span: Object.freeze([0, text.length] as const) }),
 		])
 	}
-	let hasControl = false
-	for (let index = 0; index < text.length; index += 1) {
+	const controlFindings: readonly FoundryFinding[] = Array.from(
+		{ length: text.length },
+		(_, index) => index,
+	).flatMap((index) => {
 		const code = text.charCodeAt(index)
 		if (
 			code === 0x7f ||
 			(code >= 0x00 && code <= 0x08) ||
 			code === 0x0b ||
 			code === 0x0c ||
-			(code >= 0x0e && code <= 0x1f)
+			(code >= 0x0e && code <= 0x1f) ||
+			(code >= 0x80 && code <= 0x9f) ||
+			code === 0x00ad ||
+			(code >= 0x200b && code <= 0x200d) ||
+			(code >= 0x202a && code <= 0x202e) ||
+			code === 0x2060 ||
+			(code >= 0x2066 && code <= 0x2069) ||
+			code === 0xfeff
 		) {
-			hasControl = true
-			break
+			return [
+				Object.freeze({
+					code: 'control' as const,
+					span: Object.freeze([index, index + 1] as const),
+				}),
+			]
+		}
+		return []
+	})
+	const lineRepeatAndHeaderFindings: FoundryFinding[] = []
+	if (!isCode) {
+		const lines = text.split(/\r\n|\n|\r/gu)
+		const lineOffsets: number[] = []
+		let cursor = 0
+		for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+			lineOffsets.push(cursor)
+			cursor += (lines[lineIdx]?.length ?? 0) + 1
+		}
+		let runStart = 0
+		let runCount = 0
+		let runLine = ''
+		for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+			const rawLine = lines[lineIdx] ?? ''
+			const trimmedLine = rawLine.trim()
+			const isDelimLine = /^[|\s:-]+$/u.test(trimmedLine)
+			if (trimmedLine.length >= 8 && !isDelimLine && trimmedLine === runLine) {
+				runCount += 1
+				if (runCount === 4) {
+					const startOffset = lineOffsets[runStart] ?? 0
+					const endOffset = (lineOffsets[lineIdx] ?? 0) + rawLine.length
+					lineRepeatAndHeaderFindings.push(
+						Object.freeze({
+							code: 'repetition',
+							span: Object.freeze([startOffset, Math.max(startOffset + 1, endOffset)] as const),
+						}),
+					)
+				}
+			} else {
+				runStart = lineIdx
+				runCount = trimmedLine.length >= 8 && !isDelimLine ? 1 : 0
+				runLine = trimmedLine
+			}
+
+			const nextLine = lines[lineIdx + 1] ?? ''
+			const prevLine = lines[lineIdx - 1] ?? ''
+			const isMarkdownHeaderDelim =
+				rawLine.includes('|') &&
+				/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/u.test(nextLine)
+			const isCompactHeader =
+				!isMarkdownHeaderDelim &&
+				rawLine.includes(' | ') &&
+				!prevLine.includes(' | ') &&
+				nextLine.includes(' | ') &&
+				!/^[|\s:-]+$/u.test(trimmedLine)
+			if (isMarkdownHeaderDelim || isCompactHeader) {
+				const stripped = rawLine.trim().replace(/^\|/u, '').replace(/\|$/u, '')
+				const cols = stripped
+					.split('|')
+					.map((col) => col.replace(/\s+/gu, ' ').trim().toLowerCase())
+					.filter((col) => col.length >= 2)
+				const seenCols = new Map<string, number>()
+				for (const col of cols) {
+					seenCols.set(col, (seenCols.get(col) ?? 0) + 1)
+				}
+				const repeatedCols = [...seenCols.entries()]
+					.filter(([, count]) => count >= 2)
+					.map(([col]) => col)
+				if (
+					repeatedCols.length > 0 &&
+					(isMarkdownHeaderDelim || repeatedCols.some((col) => /[a-z]|(?:19|20)\d{2}/u.test(col)))
+				) {
+					const startOffset = lineOffsets[lineIdx] ?? 0
+					lineRepeatAndHeaderFindings.push(
+						Object.freeze({
+							code: 'table',
+							span: Object.freeze([
+								startOffset,
+								Math.max(startOffset + 1, startOffset + rawLine.length),
+							] as const),
+						}),
+					)
+				}
+			}
 		}
 	}
-	const controlFindings: readonly FoundryFinding[] = hasControl
-		? Array.from({ length: text.length }, (_, index) => index).flatMap((index) => {
-				const code = text.charCodeAt(index)
-				if (
-					code === 0x7f ||
-					(code >= 0x00 && code <= 0x08) ||
-					code === 0x0b ||
-					code === 0x0c ||
-					(code >= 0x0e && code <= 0x1f)
-				) {
-					return [
-						Object.freeze({
-							code: 'control' as const,
-							span: Object.freeze([index, index + 1] as const),
-						}),
-					]
-				}
-				return []
-			})
-		: []
 	const ruleFindings = FOUNDRY_HYGIENE_RULES.flatMap((rule): readonly FoundryFinding[] => {
 		if (isCode && rule.code === 'markup') return []
 		const sourcePattern =
@@ -901,20 +972,26 @@ export function scanHygiene(
 		})
 	})
 	return Object.freeze(
-		[...controlFindings, ...ruleFindings].sort(
+		[...controlFindings, ...lineRepeatAndHeaderFindings, ...ruleFindings].sort(
 			(left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1],
 		),
 	)
 }
 
-/** Scans a `FoundryRecord` so an empty completion never hides behind a non-empty prompt. */
+/** Scans a `FoundryRecord` (including `prompt`, `notes`, and `completion`) so empty completions never hide. */
 export function scanFoundryRecordHygiene(record: FoundryRecord): readonly FoundryFinding[] {
 	const hasPrompt = record.prompt !== undefined && record.prompt.length > 0
-	const prefixOffset = hasPrompt ? (record.prompt?.length ?? 0) + 1 : 0
-	const combinedText = hasPrompt ? `${record.prompt}\n${record.completion}` : record.completion
+	const hasNotes = record.notes !== undefined && record.notes.length > 0
+	const parts = [
+		...(hasPrompt ? [record.prompt ?? ''] : []),
+		...(hasNotes ? (record.notes ?? []) : []),
+		record.completion,
+	]
+	const combinedText = parts.join('\n')
+	const completionOffset = combinedText.length - record.completion.length
 	const baseFindings = scanHygiene(combinedText)
 	if (
-		hasPrompt &&
+		(hasPrompt || hasNotes) &&
 		record.completion.trim().length === 0 &&
 		!baseFindings.some((item) => item.code === 'empty')
 	) {
@@ -923,7 +1000,7 @@ export function scanFoundryRecordHygiene(record: FoundryRecord): readonly Foundr
 				...baseFindings,
 				Object.freeze({
 					code: 'empty' as const,
-					span: Object.freeze([prefixOffset, combinedText.length] as const),
+					span: Object.freeze([completionOffset, combinedText.length] as const),
 				}),
 			].sort((left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1]),
 		)
@@ -936,10 +1013,11 @@ export function computeHygieneMetrics(
 	record: FoundryRecord,
 	findings?: readonly FoundryFinding[],
 ): Readonly<Record<string, number>> {
-	const text =
-		record.prompt !== undefined && record.prompt.length > 0
-			? `${record.prompt}\n${record.completion}`
-			: record.completion
+	const text = [
+		...(record.prompt !== undefined && record.prompt.length > 0 ? [record.prompt] : []),
+		...(record.notes !== undefined ? record.notes.filter((note) => note.length > 0) : []),
+		record.completion,
+	].join('\n')
 	const activeFindings = findings ?? scanFoundryRecordHygiene(record)
 	const hygieneEntries = FOUNDRY_HYGIENE.map(
 		(code) =>
@@ -972,7 +1050,64 @@ export function stripLatexPreamble(text: string): string {
 
 /** Normalizes line endings and leading/trailing whitespace deterministically. */
 export function normalizeCanonicalText(text: string): string {
-	return text.replace(/\r\n/gu, '\n').trim()
+	return text.replace(/\r\n?/gu, '\n').trim()
+}
+
+/** Repairs unambiguous punctuation mojibake, comments, entities, and spacing deterministically while preserving binary or markup flaws for hygiene checks. */
+export function normalizeFoundryText(
+	text: string,
+	options?: { readonly format?: LakeSourceFormat },
+): string {
+	if (!isString(text)) {
+		throw new FoundryError('Foundry text normalization input must be a string.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (
+		options !== undefined &&
+		(!isRecord(options) || (options.format !== undefined && !isLakeSourceFormat(options.format)))
+	) {
+		throw new FoundryError('Foundry text normalization format must be a valid LakeSourceFormat.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (options?.format === 'code') {
+		return text
+			.replace(/^\uFEFF/gu, '')
+			.replace(/\r\n?/gu, '\n')
+			.trim()
+	}
+	const repaired = text
+		.replace(/\uFEFF|\u00ef\u00bb\u00bf|\u00AD|\u200B|\u2060/gu, '')
+		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2122|\u0099)/gu, "'")
+		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u02dc|\u0098)/gu, "'")
+		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2014|\u201d|\u0094)/gu, '\u2014')
+		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2013|\u201c|\u0093)/gu, '\u2013')
+		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u0153|\u009c)/gu, '"')
+		.replace(/\u00e2(?:\u20ac|\u0080)\u009d/gu, '"')
+		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2026|\u00a6)/gu, '\u2026')
+		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2022|\u00a2)/gu, '\u2022')
+		.replace(/\u00c2\u00a0/gu, ' ')
+		.replace(/\u00c2([\u00a2\u00a3\u00a7\u00a9\u00ae\u00b0\u00b1\u00b5])/gu, '$1')
+		.replace(/[\u00a0\u2000-\u200a\u202f\u205f]/gu, ' ')
+		.replace(/<!--[\s\S]*?-->/gu, ' ')
+		.replace(/&(?:nbsp|#160|#x0*a0);/giu, ' ')
+		.replace(/&mdash;/giu, '\u2014')
+		.replace(/&ndash;/giu, '\u2013')
+		.replace(/&(?:rsquo|lsquo|apos|#39|#x0*27);/giu, "'")
+		.replace(/&(?:rdquo|ldquo|quot);/giu, '"')
+		.replace(/&hellip;/giu, '\u2026')
+		.replace(/&amp;/giu, '&')
+		.replace(/\r\n?/gu, '\n')
+	const normalizedLines = repaired.split('\n').map((line) => {
+		const trimmedEnd = line.replace(/[ \t]+$/gu, '')
+		const isTableRow = trimmedEnd.trimStart().startsWith('|') || trimmedEnd.includes(' | ')
+		return isTableRow ? trimmedEnd : trimmedEnd.replace(/(\S)[ \t]{2,}/gu, '$1 ')
+	})
+	return normalizedLines
+		.join('\n')
+		.replace(/\n{3,}/gu, '\n\n')
+		.trim()
 }
 
 /**
@@ -1218,9 +1353,11 @@ export function checkFoundryRowLicence(
 
 /** Formats the combined normalized text surface inspected for overlap and MinHash deduplication. */
 export function formatFoundryRecordText(record: FoundryRecord): string {
-	return record.prompt !== undefined && record.prompt.length > 0
-		? `${record.prompt}\n${record.completion}`
-		: record.completion
+	return [
+		...(record.prompt !== undefined && record.prompt.length > 0 ? [record.prompt] : []),
+		...(record.notes !== undefined ? record.notes.filter((note) => note.length > 0) : []),
+		record.completion,
+	].join('\n')
 }
 
 /** Scans candidate Foundry records against reference text splits for exact and word-window overlap. */

@@ -94,12 +94,12 @@ export class LakeExporter implements LakeExporterInterface {
 				code: 'ARGUMENT',
 			})
 		}
-		if (!isString(input.root) || input.root.trim().length === 0) {
+		if (!isString(input.root) || input.root.trim().length === 0 || /\p{Cc}/u.test(input.root)) {
 			throw new FoundryError('LakeExporter requires a non-empty root directory.', {
 				code: 'ARGUMENT',
 			})
 		}
-		if (!isString(input.out) || input.out.trim().length === 0) {
+		if (!isString(input.out) || input.out.trim().length === 0 || /\p{Cc}/u.test(input.out)) {
 			throw new FoundryError('LakeExporter requires a non-empty output path.', {
 				code: 'ARGUMENT',
 			})
@@ -624,6 +624,7 @@ export class LakeExporter implements LakeExporterInterface {
 				}
 			}
 		}
+		assertNoSymlinkPath(outPath)
 		return outPath
 	}
 

@@ -882,3 +882,59 @@ export interface SealEntityMatchOptions {
 	readonly pair?: (first: string, second: string) => boolean
 	readonly phrase?: (phrase: string) => boolean
 }
+
+/** Identifies where an operand in a numeric sample was grounded. */
+export type FoundryOperandOrigin = 'source' | 'question' | 'note' | 'constant' | 'none'
+
+/** Classifies whether numeric percentage operands use decimal ratios, raw percentages, both, or neither. */
+export type FoundryPercentScale = 'decimal' | 'raw' | 'mixed' | 'none'
+
+/** Lists deterministic QA defects detected across numeric tables, questions, and external notes. */
+export type FoundryNumericDefect = 'ungrounded' | 'absorbed' | 'header' | 'year' | 'direction'
+
+/** Configures source-only vs external-note operand grounding verification. */
+export interface FoundryGroundInput {
+	readonly source: string
+	readonly question?: string
+	readonly notes?: readonly string[]
+	readonly operands: readonly number[]
+	readonly scales?: readonly number[]
+	readonly constants?: readonly number[]
+	readonly tolerance?: {
+		readonly relative?: number
+		readonly absolute?: number
+	}
+}
+
+/**
+ * Summarizes source-only grounding, note absorption, and 4-digit year scale exclusions for operands.
+ *
+ * @remarks `year` is `true` when at least one operand would have matched a 4-digit calendar year
+ * (`1900..2099`) under a non-unit scale factor without matching at unit scale `1`.
+ */
+export interface FoundryGroundResult {
+	readonly grounded: boolean
+	readonly inclusive: boolean
+	readonly absorbed: boolean
+	readonly year: boolean
+	readonly origins: readonly FoundryOperandOrigin[]
+}
+
+/** Supplies extracted source text, question, table cells, and candidate operation/operands for QA auditing. */
+export interface FoundryNumericAuditInput {
+	readonly source: string
+	readonly question: string
+	readonly notes?: readonly string[]
+	readonly table?: ReadonlyArray<readonly string[]>
+	readonly operation: string
+	readonly operands: readonly number[]
+	readonly prose?: string
+}
+
+/** Summarizes detected table/question/grounding defects and percentage convention for a numeric sample. */
+export interface FoundryNumericAuditResult {
+	readonly clean: boolean
+	readonly defects: readonly FoundryNumericDefect[]
+	readonly ground: FoundryGroundResult
+	readonly percent: FoundryPercentScale
+}

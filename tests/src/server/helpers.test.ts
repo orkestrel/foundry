@@ -26,12 +26,14 @@ import {
 	assertLakeWorkspaceStable,
 	assertNoSymlinkPath,
 	attachSpoolEntryLocation,
+	auditFoundryNumericSample,
 	buildCatalogQuerySQL,
 	buildCatalogWhereClause,
 	buildEmptySealBloom,
 	buildExportProjectionSQL,
 	buildFoundryIntake,
 	buildZoneCatalogDDL,
+	checkFoundryGround,
 	collectLayoutTables,
 	collectSealedFileGroups,
 	collectSealedFileTexts,
@@ -1031,5 +1033,159 @@ describe('server helper utilities', () => {
 		symlinkSync(targetDir, liveShmLink, symlinkType)
 		rmSync(targetDir, { recursive: true, force: true })
 		expect(() => recoverLakeZoneSwapJournal(recRoot)).toThrow(/Refused symlinked path/i)
+
+		// Stage 3 R20 regressions: control-char & blank path rejection, checkFoundryGround, and auditFoundryNumericSample
+		for (const invalidPath of ['', '   ', `a\0b`, 'line\nbreak', 'next\u0085line']) {
+			expect(() => assertNoSymlinkPath(invalidPath)).toThrow(
+				/Invalid filesystem path|non-empty|control characters/i,
+			)
+		}
+
+		// checkFoundryGround: strict source/question vs note absorption & 4-digit year scale exclusion
+		const directGround = checkFoundryGround({
+			source: '| Metric | 2019 | 2020 |\n| Revenue | 150 | 200 |',
+			question: 'What was the change in revenue from 2019 to 2020?',
+			operands: [200, 150],
+		})
+		expect(directGround).toStrictEqual({
+			grounded: true,
+			inclusive: true,
+			absorbed: false,
+			year: false,
+			origins: ['source', 'source'],
+		})
+
+		const noteAbsorbed = checkFoundryGround({
+			source: 'Reported profit matched expectations.',
+			question: 'Compute total return.',
+			notes: ['Adjusted constant base 42.5 added externally.'],
+			operands: [42.5],
+		})
+		expect(noteAbsorbed).toStrictEqual({
+			grounded: false,
+			inclusive: true,
+			absorbed: true,
+			year: false,
+			origins: ['note'],
+		})
+
+		const yearScaledExcluded = checkFoundryGround({
+			source: 'Fiscal year 2019 filing benchmarked against 2002.',
+			question: 'Compute scaled value.',
+			operands: [201900, 20.02],
+		})
+		expect(yearScaledExcluded.grounded).toBe(false)
+		expect(yearScaledExcluded.year).toBe(true)
+		expect(yearScaledExcluded.origins).toStrictEqual(['none', 'none'])
+
+		// SEC filing containing BOTH year 2002 and dollar amount $20.02 stays grounded with year: false
+		const yearPlusLiteralAmount = checkFoundryGround({
+			source: '| Metric | 2002 | 2003 |\n| Share Price | $20.02 | $24.10 |',
+			question: 'Change in share price from 2002 to 2003?',
+			operands: [24.1, 20.02],
+		})
+		expect(yearPlusLiteralAmount.grounded).toBe(true)
+		expect(yearPlusLiteralAmount.year).toBe(false)
+
+		const unitYearMatch = checkFoundryGround({
+			source: 'Baseline year 2019 recorded.',
+			operands: [2019],
+		})
+		expect(unitYearMatch).toStrictEqual({
+			grounded: true,
+			inclusive: true,
+			absorbed: false,
+			year: false,
+			origins: ['source'],
+		})
+
+		// auditFoundryNumericSample: clean, duplicate header, single-year mismatch + prose negative, direction, and percent conventions
+		const cleanAudit = auditFoundryNumericSample({
+			source: '| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Revenue | 100 | 150 |',
+			question: 'What was the increase in revenue between 2019 and 2020?',
+			operation: 'minus',
+			operands: [150, 100],
+		})
+		expect(cleanAudit.clean).toBe(true)
+		expect(cleanAudit.defects).toStrictEqual([])
+		expect(cleanAudit.percent).toBe('none')
+
+		const dupHeaderAudit = auditFoundryNumericSample({
+			source: '| Revenue | Revenue |\n| --- | --- |\n| 100 | 150 |',
+			question: 'Difference between columns?',
+			operation: 'minus',
+			operands: [150, 100],
+		})
+		expect(dupHeaderAudit.clean).toBe(false)
+		expect(dupHeaderAudit.defects).toContain('header')
+
+		const yearMismatchAudit = auditFoundryNumericSample({
+			source:
+				'| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Operating | 100 | 150 |\n| Tax | 20 | 30 |',
+			question: 'Difference between operating and tax in 2019?',
+			operation: 'minus',
+			operands: [150, 20],
+		})
+		expect(yearMismatchAudit.defects).toContain('year')
+
+		// Prose negative proof: operand in prose alongside table does not falsely fire year defect
+		const proseValidAudit = auditFoundryNumericSample({
+			source:
+				'Prose notes operating target was 150.\n| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Tax | 20 | 30 |',
+			question: 'Compare 150 target with 2019 tax?',
+			operation: 'minus',
+			operands: [150, 20],
+		})
+		expect(proseValidAudit.defects).not.toContain('year')
+
+		const wrongDirectionAudit = auditFoundryNumericSample({
+			source: '| Metric | 2019 | 2020 |\n| --- | --- | --- |\n| Revenue | 200 | 120 |',
+			question: 'By how much did revenue increase from 2019 to 2020?',
+			operation: 'minus',
+			operands: [200, 120],
+		})
+		expect(wrongDirectionAudit.defects).toContain('direction')
+
+		// Percent conventions including 115% vs 15 negative and $50 + 10% vs 0.5 negative
+		expect(
+			auditFoundryNumericSample({
+				source: 'Margin rose 15.0% in 2024.',
+				question: 'Apply decimal rate?',
+				operation: 'multiply',
+				operands: [0.15],
+			}).percent,
+		).toBe('decimal')
+		expect(
+			auditFoundryNumericSample({
+				source: 'Margin rose 15.0% in 2024.',
+				question: 'Compute raw points?',
+				operation: 'add',
+				operands: [15],
+			}).percent,
+		).toBe('raw')
+		expect(
+			auditFoundryNumericSample({
+				source: 'Margin rose 15.0% and tax stood at 20.0%.',
+				question: 'Combine rates?',
+				operation: 'add',
+				operands: [0.15, 20],
+			}).percent,
+		).toBe('mixed')
+		expect(
+			auditFoundryNumericSample({
+				source: 'Production hit 115% while bonus baseline was 15 units.',
+				question: 'Verify bonus baseline?',
+				operation: 'add',
+				operands: [15],
+			}).percent,
+		).toBe('none')
+		expect(
+			auditFoundryNumericSample({
+				source: 'Cost stood at $50 with a 10% fee.',
+				question: 'Apply half-unit adjustment?',
+				operation: 'multiply',
+				operands: [0.5],
+			}).percent,
+		).toBe('none')
 	})
 })

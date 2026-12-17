@@ -45,5 +45,11 @@ describe('StreamingDedupIndex exact and near-duplicate classification', () => {
 		dedup.close()
 		dedup.close()
 		expect(() => dedup.claim('b'.repeat(64))).toThrow(/not connected|closed/i)
+
+		for (const badCtrl of ['', '   ', `bad\0dedup`, 'bad\ndedup', 'bad\u0085dedup']) {
+			expect(() => createStreamingDedupIndex(badCtrl)).toThrow(
+				/requires a non-empty SQLite path|control characters/i,
+			)
+		}
 	})
 })

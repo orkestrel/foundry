@@ -37,7 +37,7 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 		if (
 			!isString(scratchDBPath) ||
 			scratchDBPath.trim().length === 0 ||
-			scratchDBPath.includes('\0')
+			/\p{Cc}/u.test(scratchDBPath)
 		) {
 			throw new FoundryError('Streaming dedup index requires a non-empty SQLite path.', {
 				code: 'CATALOG',

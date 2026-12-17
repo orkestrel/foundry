@@ -85,7 +85,10 @@ export class CatalogStore implements CatalogStoreInterface {
 			options,
 			{
 				zone: requiredOption(isFoundryZone),
-				path: requiredOption(isString),
+				path: requiredOption(
+					(value): value is string =>
+						isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value),
+				),
 				readonly: defaultOption(isBoolean, false),
 				timeout: defaultOption(isCatalogTimeout, DEFAULT_CATALOG_TIMEOUT),
 			},

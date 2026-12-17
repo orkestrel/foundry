@@ -110,8 +110,14 @@ export class SealGuard implements SealGuardInterface {
 		const resolved = resolveOptions(
 			options,
 			{
-				database: requiredOption(isString),
-				key: optionalOption(isString),
+				database: requiredOption(
+					(value): value is string =>
+						isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value),
+				),
+				key: optionalOption(
+					(value): value is string =>
+						isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value),
+				),
 				patterns: defaultOption(arrayOf(isRegExp), DEFAULT_FORBIDDEN_EXPORT_PATTERNS),
 				windows: defaultOption(arrayOf(isSealWindowWidth), [8, 13]),
 			},
@@ -295,6 +301,13 @@ export class SealGuard implements SealGuardInterface {
 				undefined,
 				explicitLedgers,
 			)
+			for (const entry of input.sealed) {
+				if (!isString(entry) || entry.trim().length === 0 || /\p{Cc}/u.test(entry)) {
+					throw new FoundryError(`Invalid sealed input file path "${String(entry)}".`, {
+						code: 'SEAL',
+					})
+				}
+			}
 			const sortedSealed = [...input.sealed].map((p) => resolve(p)).sort()
 			const fileDigestPairs: string[] = []
 			const recordHMACSet = new Set<string>()
@@ -548,7 +561,7 @@ export class SealGuard implements SealGuardInterface {
 
 	/** Refuses forbidden paths and regular files whose SHA-256 digest matches the sealed vault. */
 	guard(targetPath: string): void {
-		if (!isString(targetPath) || targetPath.trim().length === 0) {
+		if (!isString(targetPath) || targetPath.trim().length === 0 || /\p{Cc}/u.test(targetPath)) {
 			throw new FoundryError('SealGuard.guard() requires a non-empty target path.', {
 				code: 'SEAL',
 				context: { path: targetPath, reason: 'path' },
@@ -742,6 +755,12 @@ export class SealGuard implements SealGuardInterface {
 		required: ReadonlySet<string> = new Set(),
 	): Readonly<Record<string, string | undefined>> {
 		const entries = paths.map((itemPath): readonly [string, string | undefined] => {
+			if (!isString(itemPath) || itemPath.trim().length === 0 || /\p{Cc}/u.test(itemPath)) {
+				throw new FoundryError(`Invalid sealed look ledger path "${String(itemPath)}".`, {
+					code: 'SEAL',
+					context: { ledger: String(itemPath) },
+				})
+			}
 			const full = resolve(itemPath)
 			this.#assertVaultPathSafe(full, 'sealed look ledger')
 			if (!existsSync(full)) {
@@ -1156,6 +1175,11 @@ export class SealGuard implements SealGuardInterface {
 	}
 
 	#assertVaultPathSafe(targetPath: string, label: string): void {
+		if (!isString(targetPath) || targetPath.trim().length === 0 || /\p{Cc}/u.test(targetPath)) {
+			throw new FoundryError(`Invalid ${label} "${String(targetPath)}".`, {
+				code: 'SEAL',
+			})
+		}
 		const outcome = attempt(() => assertNoSymlinkPath(targetPath))
 		if (!outcome.success) {
 			throw new FoundryError(`Refused symlinked ${label} "${targetPath}".`, {

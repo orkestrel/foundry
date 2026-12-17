@@ -93,6 +93,7 @@ export const FOUNDRY_HYGIENE = Object.freeze([
 	'foreign',
 	'marker',
 	'leak',
+	'table',
 ] as const)
 
 /** Lists append-only tombstone revocation reasons. */
@@ -201,11 +202,11 @@ export const FOUNDRY_ERROR_BRAND: unique symbol = Symbol.for('@orkestrel/foundry
 export const FOUNDRY_ZERO_DIGEST = '0'.repeat(64)
 
 /** Holds the active version string reported by `HygieneScorer`. */
-export const FOUNDRY_HYGIENE_VERSION = '1.2.0'
+export const FOUNDRY_HYGIENE_VERSION = '1.3.0'
 
-/** Holds the SHA-256 digest of `{"name":"hygiene","version":"1.2.0"}`. */
+/** Holds the SHA-256 digest of `{"name":"hygiene","version":"1.3.0"}`. */
 export const FOUNDRY_HYGIENE_CONFIG =
-	'c06150d33f92f0f5688bb2f1a4848aba8243ce4d252f2578a842cc09ec83cf9c'
+	'a611a9b654c92e4357f9c2b8ca3b623642e502ca3f06defb3b16d21812fcd52a'
 
 /** Holds the active context-safe PII scrubber version. */
 export const FOUNDRY_PII_VERSION = '1.2.0'
@@ -250,19 +251,29 @@ export const FOUNDRY_SECRET_PII_PATTERN =
 /** Matches leading `v` prefixes preceding semantic version numbers. */
 export const FOUNDRY_VERSION_PREFIX_PATTERN = /(?:^|[\s([{"'])v$/iu
 
-/** Matches CRLF line endings and excessive blank lines inside code-formatted hygiene scans. */
-export const FOUNDRY_CODE_SPACING_PATTERN = /\r\n|\n{3,}/gu
+/** Matches CRLF/lone-CR line endings and excessive blank lines inside code-formatted hygiene scans. */
+export const FOUNDRY_CODE_SPACING_PATTERN = /\r\n|\r|\n{3,}/gu
 
 /** Lists regular-expression hygiene rules evaluated by `scanHygiene`. */
 export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freeze([
 	Object.freeze({ code: 'mojibake', pattern: /\uFFFD|Ã[\u0080-\u00BF]/gu }),
+	Object.freeze({
+		code: 'mojibake',
+		pattern:
+			/\u00e2\u20ac[\u0093\u0094\u0098\u0099\u009c\u009d\u00a2\u00a6\u0153\u02dc\u2013\u2014\u201c\u201d\u2022\u2122]|\u00e2\u0080[\u0093\u0094\u0098\u0099\u009c\u009d\u00a2\u00a6]|\u00c2[\u00a0\u00a2-\u00bf]|\u00ef\u00bb\u00bf/gu,
+	}),
 	Object.freeze({ code: 'mojibake', pattern: /(?<![\d.,])201[cd]/giu }),
 	Object.freeze({ code: 'mojibake', pattern: /(?<![\w.])20ac\s?(?=\d)/giu }),
 	Object.freeze({
 		code: 'mojibake',
 		pattern: /(?<![a-z])a0(?=(?:million|billion|thousand|percent)\b)/giu,
 	}),
-	Object.freeze({ code: 'markup', pattern: /<\/?[a-z][a-z0-9]*(?:\s[^>]*)?>/giu }),
+	Object.freeze({ code: 'markup', pattern: /<!--[\s\S]*?-->|<\/?[a-z][a-z0-9]*(?:\s[^>]*)?>/giu }),
+	Object.freeze({
+		code: 'markup',
+		pattern:
+			/&(?:nbsp|amp|lt|gt|quot|apos|mdash|ndash|rsquo|lsquo|rdquo|ldquo|hellip|#\d{2,5}|#x[0-9a-f]{2,4});/giu,
+	}),
 	Object.freeze({
 		code: 'boilerplate',
 		pattern:
@@ -270,11 +281,15 @@ export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freez
 	}),
 	Object.freeze({ code: 'repetition', pattern: /\b([A-Za-z0-9]{2,})(?:\s+\1){3,}\b/gu }),
 	Object.freeze({ code: 'truncation', pattern: /(?:\.\.\.|\[\.\.\.\]|\u2026)\s*$/gu }),
-	Object.freeze({ code: 'spacing', pattern: /[ \t]{3,}|\r\n|\n{3,}/gu }),
+	Object.freeze({ code: 'spacing', pattern: /[ \t]{3,}|\r\n|\r|\n{3,}|\u00a0{2,}/gu }),
 	Object.freeze({
 		code: 'foreign',
 		pattern: /[\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+/gu,
 	}),
-	Object.freeze({ code: 'marker', pattern: /<\|(?:bos|eos|eot|im_start|im_end|pad)\|>/gu }),
+	Object.freeze({
+		code: 'marker',
+		pattern:
+			/<\|(?:bos|eos|eot|eot_id|im_start|im_end|pad|endoftext|end_of_text|begin_of_text|start_header_id|end_header_id|assistant|user|system|fim_prefix|fim_middle|fim_suffix|tool_call|tool_response)\|>|<\/?think>|\[\/?INST\]|<<\/?SYS>>/gu,
+	}),
 	Object.freeze({ code: 'leak', pattern: /\b(?:sealed-l\d+(?:-l\d+)?|looks\.json)\b/giu }),
 ])

@@ -78,7 +78,7 @@ export class TarArchiveStream implements TarArchiveStreamInterface {
 
 	/** Creates a single-use TAR archive stream bound to `archivePath` and validated limits. */
 	constructor(archivePath: string, options?: TarArchiveStreamOptions) {
-		if (!isString(archivePath) || archivePath.trim().length === 0 || archivePath.includes('\0')) {
+		if (!isString(archivePath) || archivePath.trim().length === 0 || /\p{Cc}/u.test(archivePath)) {
 			throw new FoundryError('TAR archive stream requires a non-empty archive path.', {
 				code: 'ARCHIVE',
 			})

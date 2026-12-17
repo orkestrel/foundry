@@ -1009,5 +1009,19 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => warmGuard.ledgers([])).toThrow(/Refused symlinked/i)
 		rmSync(warmKey, { recursive: true, force: true })
 		expect(() => warmGuard.ledgers([])).toThrow(/Seal HMAC key missing/i)
+
+		// Stage 3 R20: blank and control-char paths reject as ARGUMENT across SealGuard paths
+		for (const invalidPath of ['', '   ', `bad\0db`, 'bad\ndb', 'bad\u0085db']) {
+			expect(() => new SealGuard({ database: invalidPath })).toThrow(
+				/resolveOptions:.*must be a valid option|non-empty|control characters|Invalid/i,
+			)
+			expect(
+				() => new SealGuard({ database: join(tmp.path, 'ok-seal.sqlite'), key: invalidPath }),
+			).toThrow(/resolveOptions:.*must be a valid option|non-empty|control characters|Invalid/i)
+			expect(() => warmGuard.build({ sealed: [invalidPath] })).toThrow(
+				/non-empty|control characters|Invalid/i,
+			)
+			expect(() => warmGuard.guard(invalidPath)).toThrow(/non-empty|control characters|Invalid/i)
+		}
 	})
 })

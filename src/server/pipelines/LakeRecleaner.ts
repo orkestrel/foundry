@@ -88,7 +88,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				code: 'ARGUMENT',
 			})
 		}
-		if (!isString(input.root) || input.root.trim().length === 0) {
+		if (!isString(input.root) || input.root.trim().length === 0 || /\p{Cc}/u.test(input.root)) {
 			throw new FoundryError('LakeRecleaner requires a non-empty root directory.', {
 				code: 'ARGUMENT',
 			})

@@ -456,5 +456,12 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			mkdirSync(sidecarTarget, { recursive: true })
 			rmSync(`${sidecarDb}${suffix}`, { recursive: true, force: true })
 		}
+
+		// Stage 3 R20: blank and control-char paths reject in CatalogStore
+		for (const invalidPath of ['', '   ', `bad\0cat`, 'bad\ncat', 'bad\u0085cat']) {
+			expect(() => new CatalogStore({ zone: 'sovereign', path: invalidPath })).toThrow(
+				/resolveOptions: path must be a valid option|non-empty|control characters/i,
+			)
+		}
 	})
 })

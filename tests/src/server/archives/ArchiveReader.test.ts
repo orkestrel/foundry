@@ -261,5 +261,17 @@ describe('ArchiveReader safe ZIP, ZIP64, and TAR.GZ streaming', () => {
 			const symErr = await op.catch((error: unknown) => error)
 			expect(isFoundryError(symErr) && symErr.code).toBe('ARCHIVE')
 		}
+
+		// Stage 3 R20: blank and C0/C1 control characters reject in ArchiveReader, ZipArchiveStream, TarArchiveStream
+		for (const badCtrl of ['', '   ', `bad\0arch.zip`, 'bad\narch.zip', 'bad\u0085arch.zip']) {
+			expect(() => new ZipArchiveStream(badCtrl)).toThrow(
+				/requires a non-empty|control characters/i,
+			)
+			expect(() => new TarArchiveStream(badCtrl)).toThrow(
+				/requires a non-empty|control characters/i,
+			)
+			const rErr = await new ArchiveReader().list(badCtrl).catch((err: unknown) => err)
+			expect(isFoundryError(rErr) && rErr.code).toBe('ARCHIVE')
+		}
 	})
 })

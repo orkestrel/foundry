@@ -101,7 +101,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 				context: { gate: 'argument' },
 			})
 		}
-		if (!isString(input.root) || input.root.trim().length === 0) {
+		if (!isString(input.root) || input.root.trim().length === 0 || /\p{Cc}/u.test(input.root)) {
 			throw new FoundryError('DrivePublisher requires a non-empty root directory.', {
 				code: 'ARGUMENT',
 				context: { gate: 'argument' },

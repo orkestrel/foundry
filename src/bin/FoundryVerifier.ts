@@ -104,7 +104,9 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 		const resolved = resolveOptions(
 			input,
 			{
-				root: optionalOption(isNonEmptyString),
+				root: optionalOption(
+					(value): value is string => isNonEmptyString(value) && !/\p{Cc}/u.test(value),
+				),
 				verbose: defaultOption(isBoolean, this.#verbose),
 			},
 			{ door: 'FoundryVerifier.execute', refuse: refuseBinOptionFault },

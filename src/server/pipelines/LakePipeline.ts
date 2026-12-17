@@ -49,7 +49,7 @@ import {
 	FoundryError,
 	isFoundryDateString,
 	isFoundryError,
-	normalizeCanonicalText,
+	normalizeFoundryText,
 	normalizeUSGovEvidence,
 	parseFoundryValue,
 	scrubFoundryPII,
@@ -155,7 +155,7 @@ export class LakePipeline implements LakePipelineInterface {
 				code: 'ARGUMENT',
 			})
 		}
-		if (!isString(input.root) || input.root.trim().length === 0) {
+		if (!isString(input.root) || input.root.trim().length === 0 || /\p{Cc}/u.test(input.root)) {
 			throw new FoundryError('LakePipeline.ingest requires a non-empty root directory.', {
 				code: 'ARGUMENT',
 			})
@@ -369,8 +369,12 @@ export class LakePipeline implements LakePipelineInterface {
 					metricsDB.close()
 				})
 				const stmtInsertGroup = metricsDB.prepare(
-					'INSERT OR IGNORE INTO canonical_groups (group_key, source_id) VALUES (?, ?)',
+					'INSERT OR IGNORE INTO canonical_groups (group_key, source_id, first_seq) VALUES (?, ?, ?)',
 				)
+				const stmtInsertClaimed = metricsDB.prepare(
+					'INSERT OR IGNORE INTO claimed_final_ids (zone, record_id) VALUES (?, ?)',
+				)
+				const groupOrder = { next: 0 }
 				const stmtInsertSource = metricsDB.prepare(
 					'INSERT OR IGNORE INTO canonical_sources (id, payload) VALUES (?, ?)',
 				)
@@ -581,7 +585,9 @@ export class LakePipeline implements LakePipelineInterface {
 						continue
 					}
 
-					const initialNormalized = normalizeCanonicalText(extracted.text)
+					const initialNormalized = normalizeFoundryText(extracted.text, {
+						format: extracted.format,
+					})
 					if (initialNormalized.length === 0) {
 						this.#stageQuarantine(
 							metricsDB,
@@ -710,7 +716,7 @@ export class LakePipeline implements LakePipelineInterface {
 							)
 						: undefined
 					if (isCanonical && canonicalGroupKey !== undefined) {
-						stmtInsertGroup.execute([canonicalGroupKey, sourceId])
+						stmtInsertGroup.execute([canonicalGroupKey, sourceId, (groupOrder.next += 1)])
 					}
 
 					for (const chunk of chunks) {
@@ -877,6 +883,7 @@ export class LakePipeline implements LakePipelineInterface {
 								spoolPayload,
 							})
 						} else {
+							stmtInsertClaimed.execute([targetZone, assembled.document.id])
 							const sourceAcc =
 								targetZone === 'sovereign'
 									? sovSourceAcc
@@ -913,6 +920,7 @@ export class LakePipeline implements LakePipelineInterface {
 						channels: { sovereign: sovChannel, adapter: adpChannel, stress: strChannel },
 						spoolFds: { sovereign: sovSpoolFd, adapter: adpSpoolFd, stress: strSpoolFd },
 						sources: { sovereign: sovSourceAcc, adapter: adpSourceAcc, stress: strSourceAcc },
+						existingCatalogs: { adapter: existingAdpCatalog, stress: existingStrCatalog },
 					})
 				}
 
@@ -1155,8 +1163,10 @@ export class LakePipeline implements LakePipelineInterface {
 			) STRICT;
 			CREATE TABLE IF NOT EXISTS canonical_groups (
 				group_key TEXT PRIMARY KEY,
-				source_id TEXT NOT NULL
+				source_id TEXT NOT NULL,
+				first_seq INTEGER NOT NULL
 			) WITHOUT ROWID, STRICT;
+			CREATE INDEX IF NOT EXISTS idx_canonical_groups_order ON canonical_groups (first_seq ASC, group_key ASC);
 			CREATE TABLE IF NOT EXISTS canonical_chunks (
 				seq INTEGER PRIMARY KEY AUTOINCREMENT,
 				group_key TEXT NOT NULL,
@@ -1166,16 +1176,29 @@ export class LakePipeline implements LakePipelineInterface {
 				doc_key TEXT NOT NULL,
 				content_digest TEXT NOT NULL
 			) STRICT;
+			CREATE INDEX IF NOT EXISTS idx_canonical_chunks_group_zone
+				ON canonical_chunks (group_key, zone, origin_chunk_index ASC, sub_chunk_index ASC, seq ASC);
 			CREATE TABLE IF NOT EXISTS canonical_sources (
 				id TEXT PRIMARY KEY,
 				payload TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
 			CREATE TABLE IF NOT EXISTS resolved_chunks (
 				seq INTEGER PRIMARY KEY,
+				group_key TEXT NOT NULL,
+				zone TEXT NOT NULL,
 				record_id TEXT NOT NULL,
 				chunk_index INTEGER NOT NULL,
 				chunk_count INTEGER NOT NULL,
 				parent_digest TEXT NOT NULL
+			) WITHOUT ROWID, STRICT;
+			CREATE INDEX IF NOT EXISTS idx_resolved_chunks_group_zone ON resolved_chunks (group_key, zone);
+			CREATE TABLE IF NOT EXISTS claimed_final_ids (
+				zone TEXT NOT NULL,
+				record_id TEXT NOT NULL,
+				PRIMARY KEY (zone, record_id)
+			) WITHOUT ROWID, STRICT;
+			CREATE TABLE IF NOT EXISTS skipped_canonical_chunks (
+				seq INTEGER PRIMARY KEY
 			) WITHOUT ROWID, STRICT;
 		`)
 		this.#preparedMetrics.set(
@@ -1241,9 +1264,27 @@ export class LakePipeline implements LakePipelineInterface {
 		})
 	}
 
-	async #resolveCanonicalParents(metricsDB: SQLiteDatabaseInterface): Promise<void> {
-		const stmtInsert = metricsDB.prepare(
-			'INSERT OR REPLACE INTO resolved_chunks (seq, record_id, chunk_index, chunk_count, parent_digest) VALUES (?, ?, ?, ?, ?)',
+	async #resolveCanonicalParents(
+		metricsDB: SQLiteDatabaseInterface,
+		existingCatalogs: {
+			readonly adapter: CatalogStore | undefined
+			readonly stress: CatalogStore | undefined
+		},
+	): Promise<void> {
+		const stmtInsertResolved = metricsDB.prepare(
+			'INSERT OR REPLACE INTO resolved_chunks (seq, group_key, zone, record_id, chunk_index, chunk_count, parent_digest) VALUES (?, ?, ?, ?, ?, ?, ?)',
+		)
+		const stmtUpdateGroupResolved = metricsDB.prepare(
+			'UPDATE resolved_chunks SET chunk_count = ?, parent_digest = ? WHERE group_key = ? AND zone = ?',
+		)
+		const stmtInsertClaimed = metricsDB.prepare(
+			'INSERT OR IGNORE INTO claimed_final_ids (zone, record_id) VALUES (?, ?)',
+		)
+		const stmtHasClaimed = metricsDB.prepare(
+			'SELECT 1 AS hit FROM claimed_final_ids WHERE zone = ? AND record_id = ?',
+		)
+		const stmtInsertSkipped = metricsDB.prepare(
+			'INSERT OR IGNORE INTO skipped_canonical_chunks (seq) VALUES (?)',
 		)
 		const stmtChunks = metricsDB.prepare(
 			'SELECT seq, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? AND zone = ? ORDER BY origin_chunk_index ASC, sub_chunk_index ASC, seq ASC',
@@ -1252,60 +1293,117 @@ export class LakePipeline implements LakePipelineInterface {
 			'SELECT DISTINCT zone FROM canonical_chunks WHERE group_key = ?',
 		)
 		const groupsIter = metricsDB
-			.prepare('SELECT group_key, source_id FROM canonical_groups')
+			.prepare(
+				'SELECT group_key, source_id FROM canonical_groups ORDER BY first_seq ASC, group_key ASC',
+			)
 			.iterate()
-		const counters = { count: 0, offset: 0 }
+		const pendingResolved: Array<{
+			readonly seq: number
+			readonly recordId: string
+			readonly chunkIdx: number
+		}> = []
+		const pendingSkipped: number[] = []
+		const pendingClaimed = new Set<string>()
 		while (true) {
 			const groupBatch = takeIteratorBatch(groupsIter, this.#batch)
 			if (groupBatch.length === 0) break
 			for (const groupRow of groupBatch) {
 				const groupKey = readSQLiteString(groupRow, 'group_key')
 				const sourceId = readSQLiteString(groupRow, 'source_id')
-				for (const zoneRow of stmtZones.iterate([groupKey])) {
+				for (const zoneRow of stmtZones.all([groupKey])) {
 					const zoneName = readSQLiteString(zoneRow, 'zone')
+					const state = { count: 0, flushed: false }
 					const hasher = createHash('sha256')
 					hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
-					counters.count = 0
-					for (const chunkRow of stmtChunks.iterate([groupKey, zoneName])) {
-						const chunkKey = readSQLiteString(chunkRow, 'doc_key')
-						const contentDigest = readSQLiteString(chunkRow, 'content_digest')
-						hasher.update(`${String(counters.count)}:${chunkKey}:${contentDigest}\n`, 'utf8')
-						counters.count += 1
-					}
-					const finalCount = counters.count
-					const parentDigest = hasher.digest('hex')
+					pendingResolved.length = 0
+					pendingSkipped.length = 0
+					pendingClaimed.clear()
 					const chunkIter = stmtChunks.iterate([groupKey, zoneName])
-					counters.offset = 0
 					while (true) {
 						const batchRows = takeIteratorBatch(chunkIter, Math.min(this.#batch, 256))
 						if (batchRows.length === 0) break
-						const baseIndex = counters.offset
-						const resolvedEntries = await Promise.all(
-							batchRows.map(async (chunkRow, offset) => {
-								const chunkIdx = baseIndex + offset
-								const seq = readSQLiteNumber(chunkRow, 'seq')
-								const chunkKey = readSQLiteString(chunkRow, 'doc_key')
-								const finalRecordId = await computeCanonicalDigest({
-									source: sourceId,
-									key: chunkKey,
-									chunkIndex: chunkIdx,
-								})
-								return Object.freeze({ seq, finalRecordId, chunkIdx })
-							}),
-						)
+						for (const chunkRow of batchRows) {
+							const seq = readSQLiteNumber(chunkRow, 'seq')
+							const chunkKey = readSQLiteString(chunkRow, 'doc_key')
+							const contentDigest = readSQLiteString(chunkRow, 'content_digest')
+							const chunkIdx = state.count
+							const finalRecordId = await computeCanonicalDigest({
+								source: sourceId,
+								key: chunkKey,
+								chunkIndex: chunkIdx,
+							})
+							const alreadyClaimed =
+								pendingClaimed.has(finalRecordId) ||
+								stmtHasClaimed.get([zoneName, finalRecordId]) !== undefined ||
+								(zoneName === 'adapter' &&
+									existingCatalogs.adapter?.record(finalRecordId) !== undefined) ||
+								(zoneName === 'stress' &&
+									existingCatalogs.stress?.record(finalRecordId) !== undefined)
+							if (alreadyClaimed) {
+								pendingSkipped.push(seq)
+								continue
+							}
+							pendingClaimed.add(finalRecordId)
+							hasher.update(`${String(chunkIdx)}:${chunkKey}:${contentDigest}\n`, 'utf8')
+							pendingResolved.push({ seq, recordId: finalRecordId, chunkIdx })
+							state.count += 1
+						}
+						if (pendingResolved.length >= 256 || pendingSkipped.length >= 256) {
+							const hasNewResolved = pendingResolved.length > 0
+							metricsDB.transact(() => {
+								for (const resolved of pendingResolved) {
+									stmtInsertClaimed.execute([zoneName, resolved.recordId])
+									stmtInsertResolved.execute([
+										resolved.seq,
+										groupKey,
+										zoneName,
+										resolved.recordId,
+										resolved.chunkIdx,
+										0,
+										'',
+									])
+								}
+								for (const skippedSeq of pendingSkipped) {
+									stmtInsertSkipped.execute([skippedSeq])
+								}
+							})
+							if (hasNewResolved) state.flushed = true
+							pendingResolved.length = 0
+							pendingSkipped.length = 0
+							pendingClaimed.clear()
+						}
+					}
+					const finalCount = state.count
+					const parentDigest = hasher.digest('hex')
+					if (
+						pendingResolved.length > 0 ||
+						pendingSkipped.length > 0 ||
+						(state.flushed && finalCount > 0)
+					) {
 						metricsDB.transact(() => {
-							for (const resolved of resolvedEntries) {
-								stmtInsert.execute([
+							for (const resolved of pendingResolved) {
+								stmtInsertClaimed.execute([zoneName, resolved.recordId])
+								stmtInsertResolved.execute([
 									resolved.seq,
-									resolved.finalRecordId,
+									groupKey,
+									zoneName,
+									resolved.recordId,
 									resolved.chunkIdx,
 									finalCount,
 									parentDigest,
 								])
 							}
+							for (const skippedSeq of pendingSkipped) {
+								stmtInsertSkipped.execute([skippedSeq])
+							}
+							if (state.flushed && finalCount > 0) {
+								stmtUpdateGroupResolved.execute([finalCount, parentDigest, groupKey, zoneName])
+							}
 						})
-						counters.offset += batchRows.length
 					}
+					pendingResolved.length = 0
+					pendingSkipped.length = 0
+					pendingClaimed.clear()
 				}
 			}
 		}
@@ -1329,10 +1427,17 @@ export class LakePipeline implements LakePipelineInterface {
 			readonly adapter: SourceAccumulatorInterface
 			readonly stress: SourceAccumulatorInterface
 		}
+		readonly existingCatalogs: {
+			readonly adapter: CatalogStore | undefined
+			readonly stress: CatalogStore | undefined
+		}
 	}): Promise<void> {
-		await this.#resolveCanonicalParents(params.metricsDB)
+		await this.#resolveCanonicalParents(params.metricsDB, params.existingCatalogs)
 		const stmtResolved = params.metricsDB.prepare(
 			'SELECT record_id, chunk_index, chunk_count, parent_digest FROM resolved_chunks WHERE seq = ?',
+		)
+		const stmtSkipped = params.metricsDB.prepare(
+			'SELECT 1 AS hit FROM skipped_canonical_chunks WHERE seq = ?',
 		)
 		const stmtSource = params.metricsDB.prepare(
 			'SELECT payload FROM canonical_sources WHERE id = ?',
@@ -1359,6 +1464,10 @@ export class LakePipeline implements LakePipelineInterface {
 					!isRecord(digestsRaw)
 				) {
 					throw new FoundryError('Invalid entry in canonical reclean spool.', { code: 'ARCHIVE' })
+				}
+				if (stmtSkipped.get([seq]) !== undefined) {
+					this.#bumpMetric(params.metricsDB, 'duplicate', 1)
+					continue
 				}
 				const resolvedRow = stmtResolved.get([seq])
 				const finalRecordId = readSQLiteString(resolvedRow, 'record_id')

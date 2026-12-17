@@ -57,7 +57,7 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 
 	/** Creates a single-use ZIP archive stream bound to `archivePath` and validated limits. */
 	constructor(archivePath: string, options?: ZipArchiveStreamOptions) {
-		if (!isString(archivePath) || archivePath.trim().length === 0 || archivePath.includes('\0')) {
+		if (!isString(archivePath) || archivePath.trim().length === 0 || /\p{Cc}/u.test(archivePath)) {
 			throw new FoundryError('ZIP archive stream requires a non-empty archive path.', {
 				code: 'ARCHIVE',
 			})

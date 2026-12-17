@@ -42,4 +42,15 @@ describe('HygieneScorer', () => {
 			'HygieneScorer requires a record with string completion.',
 		)
 	})
+
+	it('scores duplicate table headers under hygiene.table and scans FoundryRecord.notes', async () => {
+		const scorer = new HygieneScorer()
+		const base = await buildFoundryRecordFixture('Clean summary line.')
+		const tableScore = scorer.score({
+			...base,
+			notes: ['| Asset | Asset |\n| --- | --- |\n| 100 | 200 |'],
+		})
+		expect(tableScore.metrics['hygiene.table']).toBeGreaterThanOrEqual(1)
+		expect(tableScore.findings.some((finding) => finding.code === 'table')).toBe(true)
+	})
 })

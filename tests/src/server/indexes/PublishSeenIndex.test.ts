@@ -34,5 +34,11 @@ describe('PublishSeenIndex shard digest deduplication', () => {
 		seen.close()
 		seen.close()
 		expect(() => seen.claim('d'.repeat(64))).toThrow(/not connected|closed/i)
+
+		for (const badCtrl of ['', '   ', `bad\0seen`, 'bad\nseen', 'bad\u0085seen']) {
+			expect(() => createPublishSeenIndex(badCtrl)).toThrow(
+				/requires a non-empty SQLite path|control characters/i,
+			)
+		}
 	})
 })

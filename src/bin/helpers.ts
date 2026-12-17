@@ -107,6 +107,11 @@ export function collectSealedInputFiles(
 	visitedDirs: ReadonlySet<string> = new Set(),
 ): readonly string[] {
 	const files = targets.flatMap((target): readonly string[] => {
+		if (!isString(target) || target.trim().length === 0 || /\p{Cc}/u.test(target)) {
+			throw new FoundryError(`Invalid sealed input path "${String(target)}".`, {
+				code: 'SEAL',
+			})
+		}
 		const resolved = resolve(target)
 		const rootStatOutcome = attempt(() => statSync(resolved))
 		if (!rootStatOutcome.success) {

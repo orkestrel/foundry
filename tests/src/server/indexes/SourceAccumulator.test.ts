@@ -59,5 +59,11 @@ describe('SourceAccumulator out-of-core source digest aggregation', () => {
 		expect(listA.map((src) => src.name)).toStrictEqual(['alpha-source', 'beta-source'])
 		expect(listA).toStrictEqual(listB)
 		expect(listC[1]?.digest).not.toBe(listA[1]?.digest)
+
+		for (const badCtrl of ['', '   ', `bad\0acc`, 'bad\nacc', 'bad\u0085acc']) {
+			expect(() => createSourceAccumulator(badCtrl)).toThrow(
+				/requires a non-empty SQLite path|control characters/i,
+			)
+		}
 	})
 })

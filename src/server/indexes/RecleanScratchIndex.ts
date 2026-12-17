@@ -46,7 +46,7 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 		if (
 			!isString(scratchDBPath) ||
 			scratchDBPath.trim().length === 0 ||
-			scratchDBPath.includes('\0')
+			/\p{Cc}/u.test(scratchDBPath)
 		) {
 			throw new FoundryError('Reclean scratch index requires a non-empty SQLite path.', {
 				code: 'CATALOG',

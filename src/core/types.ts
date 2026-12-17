@@ -113,6 +113,8 @@ export interface FoundryRecord {
 	readonly source: FoundrySource
 	readonly format: FoundryFormat
 	readonly prompt?: string
+	/** Optional external notes or addendum lines kept strictly separate from authoritative `prompt`. */
+	readonly notes?: readonly string[]
 	readonly completion: string
 	readonly group?: string
 }

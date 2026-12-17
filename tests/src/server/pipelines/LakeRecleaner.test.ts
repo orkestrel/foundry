@@ -808,5 +808,12 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		await expect(
 			recleaner.reclean({ root: splitRoot, source: 'v3', release: 'v4', seal }),
 		).rejects.toThrow(/Refused symlinked path/i)
+
+		// Stage 3 R20: blank and control-char root paths reject cleanly
+		for (const invalidRoot of ['', '   ', `bad\0root`, 'bad\nroot', 'bad\u0085root']) {
+			await expect(
+				recleaner.reclean({ root: invalidRoot, source: 'v1', release: 'v2', seal }),
+			).rejects.toThrow(/requires a non-empty root directory|control characters/i)
+		}
 	})
 })

@@ -85,7 +85,10 @@ export class FoundryCLI implements FoundryCLIInterface {
 			{
 				output: defaultOption(isFoundryOutputHandler, writeOutput),
 				diagnostic: defaultOption(isFoundryOutputHandler, writeDiagnostic),
-				cwd: defaultOption(isNonEmptyString, process.cwd()),
+				cwd: defaultOption(
+					(value): value is string => isNonEmptyString(value) && !/\p{Cc}/u.test(value),
+					process.cwd(),
+				),
 				drive: optionalOption(isDriveClientInterface),
 			},
 			{ door: 'FoundryCLI', refuse: refuseBinOptionFault },

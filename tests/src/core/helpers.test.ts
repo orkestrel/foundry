@@ -26,6 +26,7 @@ import {
 	filterAdmitted,
 	formatFoundryRecordText,
 	FOUNDRY_CODE_SPACING_PATTERN,
+	FOUNDRY_HYGIENE,
 	FOUNDRY_HYGIENE_CONFIG,
 	FOUNDRY_HYGIENE_RULES,
 	FOUNDRY_HYGIENE_VERSION,
@@ -34,9 +35,11 @@ import {
 	FoundryError,
 	freezeFoundryRecord,
 	inferLicenceScope,
+	isFoundryRecord,
 	matchesFoundryScope,
 	measureMinHashSimilarity,
 	normalizeCanonicalText,
+	normalizeFoundryText,
 	normalizeUSGovEvidence,
 	recordToProvenance,
 	recordToRow,
@@ -746,5 +749,103 @@ describe('foundry core helpers', () => {
 		expect(normalizeUSGovEvidence(' LicenseRef-US-Gov-PD ', '17 U.S.C. s. 105')).toBe(
 			'17 U.S.C. \u00a7 105',
 		)
+	})
+
+	it('normalizes Foundry text safely, detects Round 20 hygiene/table defects, and propagates FoundryRecord.notes', async () => {
+		expect(FOUNDRY_HYGIENE).toHaveLength(12)
+		expect(FOUNDRY_HYGIENE).toContain('table')
+
+		// normalizeFoundryText repairs unambiguous punctuation mojibake, comments, entities, NBSP, BOM, zero-width, and spacing
+		const noisyProse =
+			'\uFEFFCompany\u200B\u00e2\u20ac\u2122s\u00a0\u00a0margin\u00a0<!-- hidden note -->rose &mdash; 12\u00c2\u00b0 &amp; stable \u00e2\u20ac\u02dchi\u00e2\u20ac\u2122 \u00e2\u20ac\u0153ok\u00e2\u20ac\u009d a\u00e2\u20ac\u201cb\u00e2\u20ac\u201dc.\r\n\r\n\r\n| Col A |   Col B |\r| 1     |   2     |'
+		const cleanedProse = normalizeFoundryText(noisyProse)
+		expect(cleanedProse).toBe(
+			"Company's margin rose \u2014 12\u00b0 & stable 'hi' \"ok\" a\u2013b\u2014c.\n\n| Col A |   Col B |\n| 1     |   2     |",
+		)
+
+		// format: 'code' preserves indentation, HTML entities, comments, and mojibake while stripping leading BOM and CR
+		const codeSample = '\uFEFF  const x = "<!-- c --> &amp; \u00e2\u20ac\u2122"\r\n'
+		expect(normalizeFoundryText(codeSample, { format: 'code' })).toBe(
+			'const x = "<!-- c --> &amp; \u00e2\u20ac\u2122"',
+		)
+
+		// Preserves raw U+FFFD, C0 controls, and visible HTML tags so hygiene checks can catch them
+		expect(normalizeFoundryText('Bad \uFFFD\x07 <div>markup</div>')).toBe(
+			'Bad \uFFFD\x07 <div>markup</div>',
+		)
+		expect(() => Reflect.apply(normalizeFoundryText, undefined, [42])).toThrow(
+			'Foundry text normalization input must be a string.',
+		)
+		expect(() =>
+			Reflect.apply(normalizeFoundryText, undefined, ['text', { format: 'unknown' }]),
+		).toThrow('Foundry text normalization format must be a valid LakeSourceFormat.')
+
+		// scanHygiene detects Win-1252 mojibake, C1/BOM/zero-width/BiDi controls, HTML comments/entities, markers, lone CR, NBSP runs, duplicate lines, and duplicate table headers
+		const dirtyHits = [
+			['Win-1252 \u00e2\u20ac\u0099 quote', 'mojibake'],
+			['Line\u0085break', 'control'],
+			['Zero\u200Bwidth', 'control'],
+			['Bom\uFEFFmark', 'control'],
+			['Bidi\u202Eoverride', 'control'],
+			['Text <!-- secret comment --> here', 'markup'],
+			['Entity &mdash; and &#160; left', 'markup'],
+			['Thinking <think>internal</think>', 'marker'],
+			['Boundary <|endoftext|> marker', 'marker'],
+			['Prompt [INST] wrapper', 'marker'],
+			['Line\rreturn', 'spacing'],
+			['NBSP\u00a0\u00a0run', 'spacing'],
+			['Repeat line\nRepeat line\nRepeat line\nRepeat line', 'repetition'],
+			['| Revenue | Revenue |\n| --- | --- |\n| 10 | 20 |', 'table'],
+			['Metric | Metric\n1 | 2', 'table'],
+		] as const
+		for (const [sample, expectedCode] of dirtyHits) {
+			const codes = scanHygiene(sample).map((finding) => finding.code)
+			expect(codes).toContain(expectedCode)
+		}
+
+		// Unique headers must not trigger 'table'
+		expect(
+			scanHygiene('| Revenue 2023 | Revenue 2024 |\n| --- | --- |\n| 10 | 20 |').map((f) => f.code),
+		).not.toContain('table')
+
+		// FoundryRecord.notes support across freeze, guard, hygiene scan, metrics, and overlap
+		const baseRec = await buildFoundryRecordFixture('Audited debt fell 5 percent.')
+		const recWithNotes = freezeFoundryRecord({
+			...baseRec,
+			prompt: 'Compute change.',
+			notes: [
+				'External footnote with \u200B hidden control and overlapping uniquephraseone phrasetwo phrasethree phrasefour phrasefive.',
+			],
+		})
+		expect(isFoundryRecord(recWithNotes)).toBe(true)
+		expect(Object.isFrozen(recWithNotes.notes)).toBe(true)
+		expect(
+			isFoundryRecord({
+				...recWithNotes,
+				notes: [123],
+			}),
+		).toBe(false)
+		expect(scanFoundryRecordHygiene(recWithNotes).some((f) => f.code === 'control')).toBe(true)
+
+		const emptyCompNotes = freezeFoundryRecord({
+			...baseRec,
+			notes: ['Footnote present'],
+			completion: '   ',
+		})
+		expect(scanFoundryRecordHygiene(emptyCompNotes).some((f) => f.code === 'empty')).toBe(true)
+		expect(
+			computeHygieneMetrics({
+				...baseRec,
+				notes: ['| Year | Year |\n| --- | --- |\n| 1 | 2 |'],
+			})['hygiene.table'],
+		).toBeGreaterThanOrEqual(1)
+
+		const noteOverlap = scanFoundryOverlap(
+			[recWithNotes],
+			{ sealed: ['uniquephraseone phrasetwo phrasethree phrasefour phrasefive'] },
+			{ windows: [5] },
+		)
+		expect(noteOverlap.clean).toBe(false)
+		expect(FoundryError).toBeTypeOf('function')
 	})
 })

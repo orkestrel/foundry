@@ -32,7 +32,7 @@ export class SourceAccumulator implements SourceAccumulatorInterface {
 		if (
 			!isString(scratchDBPath) ||
 			scratchDBPath.trim().length === 0 ||
-			scratchDBPath.includes('\0')
+			/\p{Cc}/u.test(scratchDBPath)
 		) {
 			throw new FoundryError('Source accumulator requires a non-empty SQLite path.', {
 				code: 'CATALOG',

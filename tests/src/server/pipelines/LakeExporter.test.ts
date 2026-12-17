@@ -783,5 +783,58 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(tombExportErr instanceof FoundryError && tombExportErr.code).toBe('SEAL')
+
+		// Stage 3 R20 regressions: external symlinked out ancestor, dangling leaf out, and control-char paths refuse cleanly
+		const outRealTarget = join(tmp.path, 'out-real-target')
+		const outLinkDir = join(tmp.path, 'out-sym-dir')
+		mkdirSync(outRealTarget, { recursive: true })
+		symlinkSync(outRealTarget, outLinkDir, symlinkType)
+		await expect(
+			exporter.export({
+				root: r14Root,
+				release: 'v1-real',
+				out: join(outLinkDir, 'nested', 'feed.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/Refused symlinked path/i)
+
+		const danglingOutFile = join(tmp.path, 'out-dangling.jsonl')
+		const danglingTargetDir = join(tmp.path, 'out-dangling-target')
+		mkdirSync(danglingTargetDir, { recursive: true })
+		symlinkSync(danglingTargetDir, danglingOutFile, symlinkType)
+		rmSync(danglingTargetDir, { recursive: true, force: true })
+		await expect(
+			exporter.export({
+				root: r14Root,
+				release: 'v1-real',
+				out: danglingOutFile,
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/Refused symlinked path/i)
+
+		for (const badCtrl of [`bad\0path`, 'bad\npath', 'bad\u0085path']) {
+			const outCtrlErr = await exporter
+				.export({
+					root: r14Root,
+					release: 'v1-real',
+					out: badCtrl,
+					seal,
+					budget: 10_000,
+				})
+				.catch((err: unknown) => err)
+			expect(outCtrlErr instanceof FoundryError && outCtrlErr.code).toBe('ARGUMENT')
+			const rootCtrlErr = await exporter
+				.export({
+					root: badCtrl,
+					release: 'v1',
+					out: join(tmp.path, 'out', 'ctrl-root.jsonl'),
+					seal,
+					budget: 10_000,
+				})
+				.catch((err: unknown) => err)
+			expect(rootCtrlErr instanceof FoundryError && rootCtrlErr.code).toBe('ARGUMENT')
+		}
 	}, 30_000)
 })

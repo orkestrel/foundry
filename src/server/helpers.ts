@@ -24,6 +24,13 @@ import type {
 	CatalogQuery,
 	CatalogStoreInterface,
 	DriveRemoteEntry,
+	FoundryGroundInput,
+	FoundryGroundResult,
+	FoundryNumericAuditInput,
+	FoundryNumericAuditResult,
+	FoundryNumericDefect,
+	FoundryOperandOrigin,
+	FoundryPercentScale,
 	LakeParquetFunction,
 	LakeRawInput,
 	LakeTokenizerFunction,
@@ -42,6 +49,7 @@ import type {
 import {
 	attempt,
 	isArray,
+	isFiniteNumber,
 	isObject,
 	isRecord,
 	isSafeInteger,
@@ -118,7 +126,7 @@ import {
 	isFoundryError,
 	isLakeReleaseManifest,
 	isSafeRelativeManifestPath,
-	normalizeCanonicalText,
+	normalizeFoundryText,
 	parseFoundryValue,
 	scanHygiene,
 	scrubFoundryPII,
@@ -128,6 +136,10 @@ import {
 	CFB_MAGIC_PREFIX,
 	DEFAULT_CATALOG_BATCH_LIMIT,
 	DEFAULT_DIGEST_CHUNK_BYTES,
+	DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+	DEFAULT_GROUND_CONSTANTS,
+	DEFAULT_GROUND_RELATIVE_TOLERANCE,
+	DEFAULT_GROUND_SCALES,
 	DEFAULT_SEAL_BLOOM_BYTES,
 	DEFAULT_SEAL_BLOOM_SEED_LABEL,
 	DEFAULT_SEAL_MAX_ENTITY_WORDS,
@@ -1840,7 +1852,7 @@ export async function extractPDFPayload(
 			const textPage = await analyzer.text()
 			pages.push(renderPDFText(textPage))
 		}
-		const canonical = normalizeCanonicalText(pages.join('\n\n'))
+		const canonical = normalizeFoundryText(pages.join('\n\n'), { format: 'pdf' })
 		if (canonical.length === 0) {
 			return { ok: false, reason: 'extract_empty' }
 		}
@@ -1886,8 +1898,9 @@ export async function extractRawInputContent(
 				format: targetFmt,
 			}
 		}
-		const cleaned = normalizeCanonicalText(
+		const cleaned = normalizeFoundryText(
 			targetFmt === 'code' ? rawText : stripLatexPreamble(rawText),
+			{ format: targetFmt },
 		)
 		if (cleaned.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
@@ -1975,7 +1988,9 @@ export async function extractRawInputContent(
 		const renderedMessages = msgRes.value.chain.messages.map((message) =>
 			renderMarkdown(htmlToMarkdown(messageToHTML(message))),
 		)
-		const mdText = normalizeCanonicalText(stripLatexPreamble(renderedMessages.join('\n\n')))
+		const mdText = normalizeFoundryText(stripLatexPreamble(renderedMessages.join('\n\n')), {
+			format: 'msg',
+		})
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'msg' }
 		}
@@ -1991,7 +2006,9 @@ export async function extractRawInputContent(
 		const renderedMessages = email.messages.map((message) =>
 			renderMarkdown(htmlToMarkdown(messageToHTML(message))),
 		)
-		const mdText = normalizeCanonicalText(stripLatexPreamble(renderedMessages.join('\n\n')))
+		const mdText = normalizeFoundryText(stripLatexPreamble(renderedMessages.join('\n\n')), {
+			format: 'eml',
+		})
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'eml' }
 		}
@@ -2005,8 +2022,11 @@ export async function extractRawInputContent(
 
 	if (targetFmt === 'html') {
 		const htmlDoc = parseDocument(decodedPayload)
-		const mdText = normalizeCanonicalText(
+		const mdText = normalizeFoundryText(
 			stripLatexPreamble(renderMarkdown(htmlToMarkdown(htmlDoc))),
+			{
+				format: 'html',
+			},
 		)
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'html' }
@@ -2030,27 +2050,39 @@ export async function extractRawInputContent(
 				format: targetFmt,
 			}
 		}
-		const headerLine = `| ${parsed.table.header
-			.map((cell) =>
-				cell.text
-					.replace(/\r?\n|\r/gu, ' ')
-					.replaceAll('|', '\\|')
-					.trim(),
-			)
-			.join(' | ')} |`
-		const delimLine = `| ${parsed.table.header.map(() => '---').join(' | ')} |`
+		const cleanedHeaders = parsed.table.header.map((cell) =>
+			normalizeFoundryText(cell.text, { format: 'text' })
+				.replace(/\r?\n|\r/gu, ' ')
+				.replaceAll('|', '\\|')
+				.trim(),
+		)
+		const headerKeys = cleanedHeaders
+			.map((cell) => cell.replace(/\s+/gu, ' ').trim().toLowerCase())
+			.filter((cell) => cell.length >= 2)
+		if (new Set(headerKeys).size < headerKeys.length) {
+			return {
+				ok: false,
+				stage: 'extract',
+				reason: 'csv_duplicate_headers',
+				format: targetFmt,
+			}
+		}
+		const headerLine = `| ${cleanedHeaders.join(' | ')} |`
+		const delimLine = `| ${cleanedHeaders.map(() => '---').join(' | ')} |`
 		const bodyLines = parsed.table.rows.map(
 			(row) =>
 				`| ${row
 					.map((cell) =>
-						cell.text
+						normalizeFoundryText(cell.text, { format: 'text' })
 							.replace(/\r?\n|\r/gu, ' ')
 							.replaceAll('|', '\\|')
 							.trim(),
 					)
 					.join(' | ')} |`,
 		)
-		const rendered = normalizeCanonicalText([headerLine, delimLine, ...bodyLines].join('\n'))
+		const rendered = normalizeFoundryText([headerLine, delimLine, ...bodyLines].join('\n'), {
+			format: targetFmt,
+		})
 		if (rendered.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 		}
@@ -2059,7 +2091,7 @@ export async function extractRawInputContent(
 	}
 
 	if (targetFmt === 'code') {
-		const cleaned = normalizeCanonicalText(decodedPayload)
+		const cleaned = normalizeFoundryText(decodedPayload, { format: 'code' })
 		if (cleaned.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'code' }
 		}
@@ -2067,7 +2099,7 @@ export async function extractRawInputContent(
 		return { ok: true, format: 'code', text: cleaned, layout }
 	}
 
-	const cleaned = normalizeCanonicalText(stripLatexPreamble(decodedPayload))
+	const cleaned = normalizeFoundryText(stripLatexPreamble(decodedPayload), { format: targetFmt })
 	if (cleaned.length === 0) {
 		return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 	}
@@ -4050,6 +4082,19 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 
 /** Verifies that `targetPath` and its ancestor segments (up to `rootBoundary` or OS temp root) contain no symlinks or junctions. */
 export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): void {
+	if (!isString(targetPath) || targetPath.trim().length === 0 || /\p{Cc}/u.test(targetPath)) {
+		throw new FoundryError(`Invalid filesystem path "${String(targetPath)}".`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (
+		rootBoundary !== undefined &&
+		(!isString(rootBoundary) || rootBoundary.trim().length === 0 || /\p{Cc}/u.test(rootBoundary))
+	) {
+		throw new FoundryError(`Invalid boundary path "${String(rootBoundary)}".`, {
+			code: 'ARGUMENT',
+		})
+	}
 	const resolvedTarget = resolve(targetPath)
 	if (rootBoundary !== undefined) {
 		assertNoSymlinkPath(rootBoundary)
@@ -4254,4 +4299,506 @@ export function verifyZoneCatalogSchema(db: SQLiteDatabaseInterface, zone: Found
 	} finally {
 		refDB.close()
 	}
+}
+
+/** Verifies operand grounding strictly against authoritative `source` and `question` versus external `notes` with 4-digit year scale exclusion. */
+export function checkFoundryGround(input: FoundryGroundInput): FoundryGroundResult {
+	if (
+		!isRecord(input) ||
+		!isString(input.source) ||
+		(input.question !== undefined && !isString(input.question)) ||
+		(input.notes !== undefined && (!isArray(input.notes) || !input.notes.every(isString))) ||
+		!isArray(input.operands) ||
+		!input.operands.every(isFiniteNumber) ||
+		(input.scales !== undefined &&
+			(!isArray(input.scales) ||
+				input.scales.length === 0 ||
+				!input.scales.every((scale) => isFiniteNumber(scale) && scale > 0))) ||
+		(input.constants !== undefined &&
+			(!isArray(input.constants) || !input.constants.every(isFiniteNumber))) ||
+		(input.tolerance !== undefined &&
+			(!isRecord(input.tolerance) ||
+				(input.tolerance.relative !== undefined &&
+					(!isFiniteNumber(input.tolerance.relative) || input.tolerance.relative < 0)) ||
+				(input.tolerance.absolute !== undefined &&
+					(!isFiniteNumber(input.tolerance.absolute) || input.tolerance.absolute < 0))))
+	) {
+		throw new FoundryError('checkFoundryGround requires valid source text and finite operands.', {
+			code: 'ARGUMENT',
+		})
+	}
+
+	const scales = input.scales ?? DEFAULT_GROUND_SCALES
+	const constants = input.constants ?? DEFAULT_GROUND_CONSTANTS
+	const relTol = input.tolerance?.relative ?? DEFAULT_GROUND_RELATIVE_TOLERANCE
+	const absTol = input.tolerance?.absolute ?? DEFAULT_GROUND_ABSOLUTE_TOLERANCE
+
+	const sourceNums =
+		input.source.trim().length === 0
+			? []
+			: scanNumbers(input.source, { signed: true })
+					.map((entry) => entry.value)
+					.filter(isFiniteNumber)
+	const questionNums =
+		input.question === undefined || input.question.trim().length === 0
+			? []
+			: scanNumbers(input.question, { signed: true })
+					.map((entry) => entry.value)
+					.filter(isFiniteNumber)
+	const notesText = input.notes?.join('\n') ?? ''
+	const noteNums =
+		notesText.trim().length === 0
+			? []
+			: scanNumbers(notesText, { signed: true })
+					.map((entry) => entry.value)
+					.filter(isFiniteNumber)
+	const allPromptNums = [...sourceNums, ...questionNums, ...noteNums]
+	const originBuckets: ReadonlyArray<{
+		readonly name: FoundryOperandOrigin
+		readonly nums: readonly number[]
+	}> = [
+		{ name: 'source', nums: sourceNums },
+		{ name: 'question', nums: questionNums },
+		{ name: 'note', nums: noteNums },
+	]
+
+	const yearState = { flagged: false }
+	const origins: readonly FoundryOperandOrigin[] = Object.freeze(
+		input.operands.map((operand): FoundryOperandOrigin => {
+			const absOperand = Math.abs(operand)
+			const originState: { value: FoundryOperandOrigin } = { value: 'none' }
+			for (const bucket of originBuckets) {
+				const hit = bucket.nums.some((src) => {
+					const isYear = Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+					const effectiveScales = isYear ? [1] : scales
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(absOperand - scaled) <=
+							Math.max(absTol, relTol * Math.max(absOperand, scaled))
+						)
+					})
+				})
+				if (hit) {
+					originState.value = bucket.name
+					break
+				}
+			}
+			if (
+				originState.value === 'none' &&
+				constants.some((constantVal) => {
+					const absConst = Math.abs(constantVal)
+					return (
+						Math.abs(absOperand - absConst) <=
+						Math.max(absTol, relTol * Math.max(absOperand, absConst))
+					)
+				})
+			) {
+				originState.value = 'constant'
+			}
+			if (
+				originState.value === 'none' ||
+				originState.value === 'note' ||
+				originState.value === 'constant'
+			) {
+				const yearCandidates =
+					originState.value === 'none' ? allPromptNums : [...sourceNums, ...questionNums]
+				const matchesAtUnit = yearCandidates.some((src) => {
+					if (!Number.isInteger(src) || Math.abs(src) < 1900 || Math.abs(src) > 2099) return false
+					const absSrc = Math.abs(src)
+					return (
+						Math.abs(absOperand - absSrc) <= Math.max(absTol, relTol * Math.max(absOperand, absSrc))
+					)
+				})
+				if (
+					!matchesAtUnit &&
+					yearCandidates.some((src) => {
+						if (!Number.isInteger(src) || Math.abs(src) < 1900 || Math.abs(src) > 2099) {
+							return false
+						}
+						return scales.some((scale) => {
+							if (scale === 1) return false
+							const scaled = Math.abs(src) * scale
+							return (
+								Math.abs(absOperand - scaled) <=
+								Math.max(absTol, relTol * Math.max(absOperand, scaled))
+							)
+						})
+					})
+				) {
+					yearState.flagged = true
+				}
+			}
+			return originState.value
+		}),
+	)
+
+	const hasBodySource = origins.some((origin) => origin === 'source' || origin === 'question')
+	const hasAnySource = hasBodySource || origins.some((origin) => origin === 'note')
+	const grounded =
+		origins.length > 0 &&
+		hasBodySource &&
+		origins.every((origin) => origin === 'source' || origin === 'question' || origin === 'constant')
+	const inclusive =
+		origins.length > 0 && hasAnySource && origins.every((origin) => origin !== 'none')
+	const absorbed = origins.some((origin) => origin === 'note')
+
+	return Object.freeze({
+		grounded,
+		inclusive,
+		absorbed,
+		year: yearState.flagged,
+		origins,
+	})
+}
+
+/** Audits a numeric question/table sample for grounding, duplicate column headers, single-year column mismatches, direction contradictions, and percent scaling. */
+export function auditFoundryNumericSample(
+	input: FoundryNumericAuditInput,
+): FoundryNumericAuditResult {
+	if (
+		!isRecord(input) ||
+		!isString(input.source) ||
+		!isString(input.question) ||
+		(input.notes !== undefined && (!isArray(input.notes) || !input.notes.every(isString))) ||
+		(input.table !== undefined &&
+			(!isArray(input.table) ||
+				!input.table.every((row) => isArray(row) && row.every(isString)))) ||
+		!isString(input.operation) ||
+		!isArray(input.operands) ||
+		!input.operands.every(isFiniteNumber) ||
+		(input.prose !== undefined && !isString(input.prose))
+	) {
+		throw new FoundryError(
+			'auditFoundryNumericSample requires valid source, question, operation, and finite operands.',
+			{ code: 'ARGUMENT' },
+		)
+	}
+
+	const ground = checkFoundryGround({
+		source: input.source,
+		question: input.question,
+		...(input.notes === undefined ? {} : { notes: input.notes }),
+		operands: input.operands,
+	})
+
+	const sourceLines = input.source.split(/\r?\n/gu)
+	const parsedTableRows: Array<readonly string[]> = []
+	if (input.table !== undefined) {
+		for (const row of input.table) {
+			const normalizedRow = row.map((cell) => normalizeFoundryText(cell, { format: 'text' }))
+			if (normalizedRow.some((cell) => cell.trim().length > 0)) {
+				parsedTableRows.push(normalizedRow)
+			}
+		}
+	} else {
+		const blockState = { started: false }
+		for (const line of sourceLines) {
+			if (!line.includes('|')) {
+				if (blockState.started) break
+				continue
+			}
+			blockState.started = true
+			const trimmed = line.trim()
+			if (/^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/u.test(trimmed)) continue
+			const stripped = trimmed.replace(/^\|/u, '').replace(/\|$/u, '')
+			const cells = stripped
+				.split('|')
+				.map((cell) => normalizeFoundryText(cell, { format: 'text' }))
+			if (cells.some((cell) => cell.length > 0)) {
+				parsedTableRows.push(cells)
+			}
+		}
+	}
+
+	const rawHeaderCols = (parsedTableRows[0] ?? [])
+		.map((cell) => cell.replace(/\s+/gu, ' ').trim().toLowerCase())
+		.filter((cell) => cell.length >= 2)
+	const header = new Set(rawHeaderCols).size < rawHeaderCols.length
+
+	const opLower = input.operation.toLowerCase().trim()
+	const isMinusOp = (opLower === 'minus' || opLower === 'subtract') && input.operands.length === 2
+	const qYears = [...new Set(input.question.match(/\b(?:19|20)\d{2}\b/gu) ?? [])]
+	const headerYears =
+		parsedTableRows.length > 0
+			? [...new Set((parsedTableRows[0] ?? []).join(' ').match(/\b(?:19|20)\d{2}\b/gu) ?? [])]
+			: []
+	const colValuesByYear = new Map<string, readonly number[]>()
+	const headerRow = parsedTableRows[0]
+	if (headerRow !== undefined) {
+		for (const yr of [...new Set([...headerYears, ...qYears])]) {
+			const colIdx = headerRow.findIndex((cell) => cell.includes(yr))
+			if (colIdx < 0) {
+				colValuesByYear.set(yr, [])
+				continue
+			}
+			const vals: number[] = []
+			for (const row of parsedTableRows.slice(1)) {
+				const cell = row[colIdx]
+				if (cell === undefined || cell.trim().length === 0) continue
+				for (const entry of scanNumbers(cell, { signed: true })) {
+					if (isFiniteNumber(entry.value)) vals.push(entry.value)
+				}
+			}
+			colValuesByYear.set(yr, vals)
+		}
+	}
+
+	const proseText =
+		input.prose !== undefined
+			? input.prose
+			: sourceLines.filter((line) => !line.includes('|')).join('\n')
+	const proseNums =
+		proseText.trim().length === 0
+			? []
+			: scanNumbers(proseText, { signed: true })
+					.map((entry) => entry.value)
+					.filter(isFiniteNumber)
+
+	const auditState: { yearDefect: boolean; direction: boolean; percent: FoundryPercentScale } = {
+		yearDefect: false,
+		direction: false,
+		percent: 'none',
+	}
+
+	const op0 = input.operands[0]
+	const op1 = input.operands[1]
+	if (isMinusOp && headerYears.length >= 2 && op0 !== undefined && op1 !== undefined) {
+		if (qYears.length === 1) {
+			const onlyYear = qYears[0]
+			if (onlyYear !== undefined) {
+				const op0InProse = proseNums.some((src) => {
+					const effectiveScales =
+						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+							? [1]
+							: DEFAULT_GROUND_SCALES
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(Math.abs(op0) - scaled) <=
+							Math.max(
+								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
+							)
+						)
+					})
+				})
+				const op1InProse = proseNums.some((src) => {
+					const effectiveScales =
+						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+							? [1]
+							: DEFAULT_GROUND_SCALES
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(Math.abs(op1) - scaled) <=
+							Math.max(
+								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
+							)
+						)
+					})
+				})
+				if (!op0InProse && !op1InProse) {
+					const askedVals = colValuesByYear.get(onlyYear) ?? []
+					const op0InAsked = askedVals.some((src) => {
+						const effectiveScales =
+							Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+								? [1]
+								: DEFAULT_GROUND_SCALES
+						return effectiveScales.some((scale) => {
+							const scaled = Math.abs(src) * scale
+							return (
+								Math.abs(Math.abs(op0) - scaled) <=
+								Math.max(
+									DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+									DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
+								)
+							)
+						})
+					})
+					const op1InAsked = askedVals.some((src) => {
+						const effectiveScales =
+							Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+								? [1]
+								: DEFAULT_GROUND_SCALES
+						return effectiveScales.some((scale) => {
+							const scaled = Math.abs(src) * scale
+							return (
+								Math.abs(Math.abs(op1) - scaled) <=
+								Math.max(
+									DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+									DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
+								)
+							)
+						})
+					})
+					if (!(op0InAsked && op1InAsked)) {
+						auditState.yearDefect = [...new Set([...headerYears, ...qYears])]
+							.filter((yr) => yr !== onlyYear)
+							.some((yr) => {
+								const otherVals = colValuesByYear.get(yr) ?? []
+								return otherVals.some((src) => {
+									const effectiveScales =
+										Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+											? [1]
+											: DEFAULT_GROUND_SCALES
+									return effectiveScales.some((scale) => {
+										const scaled = Math.abs(src) * scale
+										const tol0 = Math.max(
+											DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+											DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
+										)
+										const tol1 = Math.max(
+											DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+											DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
+										)
+										return (
+											Math.abs(Math.abs(op0) - scaled) <= tol0 ||
+											Math.abs(Math.abs(op1) - scaled) <= tol1
+										)
+									})
+								})
+							})
+					}
+				}
+			}
+		}
+
+		const operandYears: { y0?: string; y1?: string } = {}
+		for (const yr of headerYears) {
+			const yrVals = colValuesByYear.get(yr) ?? []
+			if (
+				operandYears.y0 === undefined &&
+				yrVals.some((src) => {
+					const effectiveScales =
+						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+							? [1]
+							: DEFAULT_GROUND_SCALES
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(Math.abs(op0) - scaled) <=
+							Math.max(
+								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op0), scaled),
+							)
+						)
+					})
+				})
+			) {
+				operandYears.y0 = yr
+			}
+			if (
+				operandYears.y1 === undefined &&
+				yrVals.some((src) => {
+					const effectiveScales =
+						Number.isInteger(src) && Math.abs(src) >= 1900 && Math.abs(src) <= 2099
+							? [1]
+							: DEFAULT_GROUND_SCALES
+					return effectiveScales.some((scale) => {
+						const scaled = Math.abs(src) * scale
+						return (
+							Math.abs(Math.abs(op1) - scaled) <=
+							Math.max(
+								DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+								DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(Math.abs(op1), scaled),
+							)
+						)
+					})
+				})
+			) {
+				operandYears.y1 = yr
+			}
+		}
+		if (
+			operandYears.y0 !== undefined &&
+			operandYears.y1 !== undefined &&
+			operandYears.y0 !== operandYears.y1
+		) {
+			const vEarlier = Number(operandYears.y0) < Number(operandYears.y1) ? op0 : op1
+			const vLater = Number(operandYears.y0) > Number(operandYears.y1) ? op0 : op1
+			const qLower = input.question.toLowerCase()
+			const asksInc = /\b(?:increase|increased|growth|grew|gain|rise|higher)\b/u.test(qLower)
+			const asksDec =
+				/\b(?:decrease|decreased|decline|declined|drop|dropped|lower|reduction)\b/u.test(qLower)
+			auditState.direction = (asksInc && vLater < vEarlier) || (asksDec && vLater > vEarlier)
+		}
+	}
+
+	const bodyText = `${input.source}\n${input.question}`
+	if (bodyText.includes('%')) {
+		const bodyNums =
+			bodyText.trim().length === 0
+				? []
+				: scanNumbers(bodyText, { signed: true })
+						.map((entry) => entry.value)
+						.filter(isFiniteNumber)
+		const percentNums = [...bodyText.matchAll(/(?:^|[^0-9.,])([-+]?\d[\d,]*(?:\.\d+)?)\s*%/gu)]
+			.map((match) => Number((match[1] ?? '').replace(/,/gu, '')))
+			.filter(isFiniteNumber)
+		const hasDecimal = input.operands.some((val) => {
+			const absVal = Math.abs(val)
+			if (absVal <= 0 || absVal >= 1.5) return false
+			const directMatch = bodyNums.some((src) => {
+				const absSrc = Math.abs(src)
+				return (
+					Math.abs(absVal - absSrc) <=
+					Math.max(
+						DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+						DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(absVal, absSrc),
+					)
+				)
+			})
+			if (directMatch) return false
+			return percentNums.some((pct) => {
+				const absPct = Math.abs(pct)
+				const scaledVal = absVal * 100
+				return (
+					Math.abs(scaledVal - absPct) <=
+					Math.max(
+						DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+						DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(scaledVal, absPct),
+					)
+				)
+			})
+		})
+		const hasRaw =
+			input.operands.length > 0 &&
+			input.operands.some((val) => {
+				const absVal = Math.abs(val)
+				return percentNums.some((pct) => {
+					const absPct = Math.abs(pct)
+					return (
+						Math.abs(absVal - absPct) <=
+						Math.max(
+							DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
+							DEFAULT_GROUND_RELATIVE_TOLERANCE * Math.max(absVal, absPct),
+						)
+					)
+				})
+			})
+		if (hasDecimal && hasRaw) {
+			auditState.percent = 'mixed'
+		} else if (hasDecimal) {
+			auditState.percent = 'decimal'
+		} else if (hasRaw) {
+			auditState.percent = 'raw'
+		}
+	}
+
+	const defects: FoundryNumericDefect[] = []
+	if (!ground.grounded) defects.push('ungrounded')
+	if (ground.absorbed) defects.push('absorbed')
+	if (header) defects.push('header')
+	if (auditState.yearDefect) defects.push('year')
+	if (auditState.direction) defects.push('direction')
+	const frozenDefects: readonly FoundryNumericDefect[] = Object.freeze(defects)
+
+	return Object.freeze({
+		clean: frozenDefects.length === 0,
+		defects: frozenDefects,
+		ground,
+		percent: auditState.percent,
+	})
 }

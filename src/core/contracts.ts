@@ -62,6 +62,7 @@ export const FOUNDRY_RECORD_CONTRACT = createContract(
 		source: foundrySourceShape,
 		format: literalShape(FOUNDRY_FORMATS),
 		prompt: optionalShape(stringShape()),
+		notes: optionalShape(arrayShape(stringShape())),
 		completion: stringShape(),
 		group: optionalShape(stringShape()),
 	}),

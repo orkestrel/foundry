@@ -1012,5 +1012,13 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.publish({ root: tombRoot, release: 'v1-tomb', seal, dry: true })
 			.catch((err: unknown) => err)
 		expect(isFoundryError(tombPubErr) && tombPubErr.code).toBe('SEAL')
+
+		// Stage 3 R20: blank and control-char root paths reject cleanly
+		for (const invalidRoot of ['', '   ', `bad\0pub`, 'bad\npub', 'bad\u0085pub']) {
+			const rootErr = await new DrivePublisher({ client: createStubDriveClient() })
+				.publish({ root: invalidRoot, release: 'v1', seal, dry: true })
+				.catch((err: unknown) => err)
+			expect(isFoundryError(rootErr) && rootErr.code).toBe('ARGUMENT')
+		}
 	})
 })

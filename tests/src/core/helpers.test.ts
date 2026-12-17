@@ -549,5 +549,26 @@ describe('foundry core helpers', () => {
 		})
 		expect(statuteAdm.tier).toBeUndefined()
 		expect(statuteAdm.reasons.some((entry) => entry.cause === 'licence')).toBe(true)
+
+		const piiInput = [
+			'Reach desk at 415-555-2671, 415.555.2671, or +14155552671.',
+			'Release v1.2.3 remains unchanged.',
+			'| Metric | 415-555-2671 |',
+			'-----BEGIN PRIVATE KEY-----',
+			'MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA',
+			'',
+			'-----BEGIN PGP PRIVATE KEY BLOCK-----',
+			'owGbwMvMwCW2U4I7I1/q',
+			'',
+			'Clean trailing summary after blank line.',
+		].join('\r\n')
+		const piiOut = scrubFoundryPII(piiInput)
+		expect(piiOut.phones).toBe(3)
+		expect(piiOut.secrets).toBe(2)
+		expect(piiOut.text).toContain('Release v1.2.3')
+		expect(piiOut.text).toContain('| Metric | 415-555-2671 |')
+		expect(piiOut.text).toContain('Clean trailing summary after blank line.')
+		expect(piiOut.text).not.toContain('MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA')
+		expect(piiOut.text).not.toContain('owGbwMvMwCW2U4I7I1')
 	})
 })

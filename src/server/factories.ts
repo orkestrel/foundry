@@ -11,7 +11,7 @@ import type {
 	DrivePublisherOptions,
 	ExportScratchIndexInterface,
 	FoundryInterpretScorerOptions,
-	GdriveClientOptions,
+	GDriveClientOptions,
 	LakeExporterInterface,
 	LakeExporterOptions,
 	LakePipelineInterface,
@@ -22,17 +22,23 @@ import type {
 	RecleanScratchIndexInterface,
 	SealGuardInterface,
 	SealGuardOptions,
+	ShardSegmentInterface,
+	ShardSegmentOptions,
 	ShardStoreInterface,
 	ShardStoreOptions,
 	ShardWriterInterface,
 	ShardWriterOptions,
 	SourceAccumulatorInterface,
 	StreamingDedupIndexInterface,
+	TarArchiveStreamInterface,
+	TarArchiveStreamOptions,
 	TarByteQueueInterface,
 } from './types.js'
 import { ArchiveReader } from './archives/ArchiveReader.js'
+import { ShardSegment } from './archives/ShardSegment.js'
 import { ShardStore } from './archives/ShardStore.js'
 import { ShardWriter } from './archives/ShardWriter.js'
+import { TarArchiveStream } from './archives/TarArchiveStream.js'
 import { TarByteQueue } from './archives/TarByteQueue.js'
 import { CatalogStore } from './catalogs/CatalogStore.js'
 import { ExportScratchIndex } from './indexes/ExportScratchIndex.js'
@@ -45,7 +51,7 @@ import { LakeExporter } from './pipelines/LakeExporter.js'
 import { LakePipeline } from './pipelines/LakePipeline.js'
 import { LakeRecleaner } from './pipelines/LakeRecleaner.js'
 import { DrivePublisher } from './publishers/DrivePublisher.js'
-import { GdriveClient } from './publishers/GdriveClient.js'
+import { GDriveClient } from './publishers/GDriveClient.js'
 import { InterpretScorer } from './scorers/InterpretScorer.js'
 import { SealGuard } from './seals/SealGuard.js'
 
@@ -92,8 +98,8 @@ export function createLakeExporter(options?: LakeExporterOptions): LakeExporterI
 }
 
 /** Creates an external `gdrive` CLI client implementing `DriveClientInterface`. */
-export function createGdriveClient(options?: GdriveClientOptions): DriveClientInterface {
-	return new GdriveClient(options)
+export function createGDriveClient(options?: GDriveClientOptions): DriveClientInterface {
+	return new GDriveClient(options)
 }
 
 /** Creates a 4-gate zero-leak Drive publisher for immutable sovereign releases. */
@@ -141,4 +147,17 @@ export function createPublishSeenIndex(scratchDbPath: string): PublishSeenIndexI
 /** Creates a streaming `ShardWriterInterface` bound to validated shard options. */
 export function createShardWriter(options: ShardWriterOptions): ShardWriterInterface {
 	return new ShardWriter(options)
+}
+
+/** Creates an active staging shard file segment handler bound to validated options. */
+export function createShardSegment(options: ShardSegmentOptions): ShardSegmentInterface {
+	return new ShardSegment(options)
+}
+
+/** Creates a streaming TAR archive decoder bound to `archivePath` and safety caps. */
+export function createTarArchiveStream(
+	archivePath: string,
+	options?: TarArchiveStreamOptions,
+): TarArchiveStreamInterface {
+	return new TarArchiveStream(archivePath, options)
 }

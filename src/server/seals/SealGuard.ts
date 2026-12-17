@@ -24,14 +24,13 @@ import {
 } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { extractNormalizedWords } from '@orkestrel/train'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import {
 	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	readFileSync,
-	readlinkSync,
 	realpathSync,
 	statSync,
 	writeFileSync,
@@ -43,6 +42,7 @@ import {
 	DEFAULT_SEAL_BLOOM_BYTES,
 	DEFAULT_SEAL_KEY_CHECK_LABEL,
 	DEFAULT_SEAL_LEDGERS,
+	DEFAULT_SEAL_MAX_ENTITY_WORDS,
 	DEFAULT_SEAL_NORMALIZER_VERSION,
 } from '../constants.js'
 import {
@@ -59,6 +59,7 @@ import {
 	normalizeSealEntity,
 	readSQLiteNumber,
 	readSQLiteString,
+	resolveSymlinkChain,
 	setSealBloomBit,
 	verifySealVaultSchema,
 } from '../helpers.js'
@@ -152,12 +153,20 @@ export class SealGuard implements SealGuardInterface {
 			const secret = randomBytes(32)
 			writeFileSync(this.#keyPath, secret, { mode: 0o600 })
 		}
-		try {
-			chmodSync(this.#keyPath, 0o600)
-		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error)
+		const chmodOutcome = attempt(() => chmodSync(this.#keyPath, 0o600))
+		if (!chmodOutcome.success) {
+			const msg =
+				chmodOutcome.error instanceof Error
+					? chmodOutcome.error.message
+					: String(chmodOutcome.error)
+			if (process.platform !== 'win32') {
+				throw new FoundryError(
+					`Unable to enforce 0600 permissions on seal HMAC key "${this.#keyPath}": ${msg}`,
+					{ code: 'SEAL', cause: chmodOutcome.error },
+				)
+			}
 			process.stderr.write(
-				`Foundry warning: unable to restrict permissions on "${this.#keyPath}": ${reason}\n`,
+				`Foundry warning: unable to restrict permissions on "${this.#keyPath}": ${msg}\n`,
 			)
 		}
 		const keyBytes = new Uint8Array(readFileSync(this.#keyPath))
@@ -241,9 +250,18 @@ export class SealGuard implements SealGuardInterface {
 
 			for (const rawTicker of input.tickers ?? []) {
 				const normalizedEntity = normalizeSealEntity(rawTicker)
-				if (normalizedEntity.length > 0) {
-					entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${normalizedEntity}`))
+				if (normalizedEntity.length === 0) continue
+				if (
+					!extractSealEntityCandidates(rawTicker, DEFAULT_SEAL_MAX_ENTITY_WORDS).includes(
+						normalizedEntity,
+					)
+				) {
+					throw new FoundryError(
+						`Sealed ticker/entity "${rawTicker}" cannot be matched under scan entity bounds.`,
+						{ code: 'SEAL', context: { entity: rawTicker } },
+					)
 				}
+				entityHmacSet.add(computeKeyedHmac(keyBytes, `entity:${normalizedEntity}`))
 			}
 
 			const keyCheckHmac = computeKeyedHmac(keyBytes, DEFAULT_SEAL_KEY_CHECK_LABEL)
@@ -251,7 +269,7 @@ export class SealGuard implements SealGuardInterface {
 			const sortedFileDigests = [...new Set(fileDigestPairs)].sort()
 			const sortedRecordHmacs = [...recordHmacSet].sort()
 			const sortedEntityHmacs = [...entityHmacSet].sort()
-			const indexHasher = createHash('sha256')
+			const indexHasher = createHmac('sha256', keyBytes)
 			indexHasher.update(`normalizer:${String(DEFAULT_SEAL_NORMALIZER_VERSION)}\n`)
 			indexHasher.update(`bloom_bytes:${String(bloom.length)}\n`)
 			indexHasher.update(`bloom_hmac:${bloomHmac}\n`)
@@ -270,7 +288,9 @@ export class SealGuard implements SealGuardInterface {
 			for (const entHmac of sortedEntityHmacs) {
 				indexHasher.update(`entity:${entHmac}\n`)
 			}
-			for (const [k, v] of Object.entries(ledgerMap).sort(([a], [b]) => a.localeCompare(b))) {
+			for (const [k, v] of Object.entries(ledgerMap).sort(([a], [b]) =>
+				a < b ? -1 : a > b ? 1 : 0,
+			)) {
 				indexHasher.update(`ledger:${k}=${v ?? ''}\n`)
 			}
 			const sealDigest = indexHasher.digest('hex')
@@ -358,25 +378,24 @@ export class SealGuard implements SealGuardInterface {
 	guard(targetPath: string): void {
 		const cache = this.#ensureCache()
 		const resolved = resolve(targetPath)
-		const real = existsSync(resolved) ? realpathSync(resolved) : undefined
-		const linkStat = attempt(() => lstatSync(resolved))
-		const linkTarget =
-			isSuccess(linkStat) && linkStat.value.isSymbolicLink()
-				? resolve(dirname(resolved), readlinkSync(resolved))
-				: undefined
-		const ancestor = findNearestExistingAncestor(resolved, parse(resolved).root)
-		const realAncestor = existsSync(ancestor) ? realpathSync(ancestor) : undefined
-		const ancestorMapped =
-			realAncestor !== undefined && realAncestor !== ancestor
-				? resolve(realAncestor, relative(ancestor, resolved))
-				: undefined
-		const candidates = [
-			...new Set(
-				[resolved, real, linkTarget, ancestorMapped].filter(
-					(value): value is string => value !== undefined,
-				),
-			),
-		]
+		const fsRoot = parse(resolved).root
+		const relSegments = relative(fsRoot, resolved)
+			.split(/[\\/]+/u)
+			.filter((seg) => seg.length > 0)
+		const candidates = new Set<string>([resolved])
+		if (existsSync(resolved)) {
+			candidates.add(realpathSync(resolved))
+		}
+		const ancestor = findNearestExistingAncestor(resolved, fsRoot)
+		if (existsSync(ancestor)) {
+			const realAncestor = realpathSync(ancestor)
+			if (realAncestor !== ancestor) {
+				candidates.add(resolve(realAncestor, relative(ancestor, resolved)))
+			}
+		}
+		for (const candidate of this.#collectSegmentCandidates([fsRoot], relSegments, 0)) {
+			candidates.add(candidate)
+		}
 		for (const candidate of candidates) {
 			const base = basename(candidate)
 			const normalized = candidate.replaceAll('\\', '/')
@@ -391,7 +410,7 @@ export class SealGuard implements SealGuardInterface {
 			}
 		}
 		if (resolved !== undefined && existsSync(resolved)) {
-			const digestTarget = real ?? resolved
+			const digestTarget = existsSync(resolved) ? realpathSync(resolved) : resolved
 			const stats = statSync(digestTarget)
 			if (!stats.isFile()) return
 			const digest = computeFileDigestSync(digestTarget)
@@ -502,8 +521,7 @@ export class SealGuard implements SealGuardInterface {
 		before?: Readonly<Record<string, string | undefined>>,
 		required: ReadonlySet<string> = new Set(),
 	): Readonly<Record<string, string | undefined>> {
-		const out: Record<string, string | undefined> = {}
-		for (const itemPath of paths) {
+		const entries = paths.map((itemPath): readonly [string, string | undefined] => {
 			const full = resolve(itemPath)
 			if (!existsSync(full)) {
 				if (before !== undefined && before[itemPath] !== undefined) {
@@ -518,8 +536,7 @@ export class SealGuard implements SealGuardInterface {
 						context: { ledger: itemPath },
 					})
 				}
-				out[itemPath] = undefined
-				continue
+				return [itemPath, undefined]
 			}
 			const raw = readFileSync(full, 'utf8')
 			const parsed = parseJSON(raw)
@@ -536,9 +553,9 @@ export class SealGuard implements SealGuardInterface {
 					context: { ledger: itemPath },
 				})
 			}
-			out[itemPath] = hash
-		}
-		return Object.freeze(out)
+			return [itemPath, hash]
+		})
+		return Object.freeze(Object.fromEntries(entries))
 	}
 
 	#ensureReadDb(): SQLiteDatabaseInterface {
@@ -562,6 +579,12 @@ export class SealGuard implements SealGuardInterface {
 		if (this.#key !== undefined) return this.#key
 		if (!existsSync(this.#keyPath)) {
 			throw new FoundryError(`Seal HMAC key missing at "${this.#keyPath}".`, { code: 'SEAL' })
+		}
+		if (process.platform !== 'win32' && (statSync(this.#keyPath).mode & 0o077) !== 0) {
+			throw new FoundryError(
+				`Seal HMAC key "${this.#keyPath}" has overly permissive mode; expected 0600.`,
+				{ code: 'SEAL' },
+			)
 		}
 		const key = new Uint8Array(readFileSync(this.#keyPath))
 		if (key.length < 16) {
@@ -658,16 +681,14 @@ export class SealGuard implements SealGuardInterface {
 				code: 'SEAL',
 			})
 		}
-		const ledgersOut: Record<string, string | undefined> = {}
-		for (const [k, v] of Object.entries(ledgersParsed)) {
-			if (isString(v)) {
-				ledgersOut[k] = v
-			} else if (v === null) {
-				ledgersOut[k] = undefined
-			} else {
+		const ledgerEntries = Object.entries(ledgersParsed).map(
+			([k, v]): readonly [string, string | undefined] => {
+				if (isString(v)) return [k, v]
+				if (v === null) return [k, undefined]
 				throw new FoundryError(`Invalid ledger snapshot value for "${k}".`, { code: 'SEAL' })
-			}
-		}
+			},
+		)
+		const ledgersOut = Object.freeze(Object.fromEntries(ledgerEntries))
 
 		const loadedFileDigests = new Set<string>()
 		for (const row of db.prepare('SELECT sha256 FROM sealed_file_digests').iterate()) {
@@ -724,7 +745,7 @@ export class SealGuard implements SealGuardInterface {
 			)
 		}
 
-		const verifyHasher = createHash('sha256')
+		const verifyHasher = createHmac('sha256', key)
 		verifyHasher.update(`normalizer:${String(DEFAULT_SEAL_NORMALIZER_VERSION)}\n`)
 		verifyHasher.update(`bloom_bytes:${String(bloomBytes)}\n`)
 		verifyHasher.update(`bloom_hmac:${actualBloomHmac}\n`)
@@ -742,7 +763,9 @@ export class SealGuard implements SealGuardInterface {
 		for (const entHmac of [...entityHmacs].sort()) {
 			verifyHasher.update(`entity:${entHmac}\n`)
 		}
-		for (const [k, v] of Object.entries(ledgersOut).sort(([a], [b]) => a.localeCompare(b))) {
+		for (const [k, v] of Object.entries(ledgersOut).sort(([a], [b]) =>
+			a < b ? -1 : a > b ? 1 : 0,
+		)) {
 			verifyHasher.update(`ledger:${k}=${v ?? ''}\n`)
 		}
 		if (verifyHasher.digest('hex') !== storedDigest) {
@@ -776,5 +799,39 @@ export class SealGuard implements SealGuardInterface {
 		this.#cache = cache
 		this.#digest = storedDigest
 		return cache
+	}
+
+	#collectSegmentCandidates(
+		bases: readonly string[],
+		segments: readonly string[],
+		index: number,
+	): readonly string[] {
+		if (index >= segments.length) return []
+		const seg = segments[index] ?? ''
+		const tail = segments.slice(index + 1)
+		const collected = bases.flatMap((base) => {
+			const prefixPath = resolve(base, seg)
+			const fullDirect = tail.length > 0 ? resolve(prefixPath, ...tail) : prefixPath
+			const linkStat = attempt(() => lstatSync(prefixPath))
+			if (isSuccess(linkStat) && linkStat.value.isSymbolicLink()) {
+				const chain = resolveSymlinkChain(prefixPath)
+				const hopPaths = chain.visited.map((hop) => (tail.length > 0 ? resolve(hop, ...tail) : hop))
+				const nextBases = [
+					...new Set([
+						chain.terminal,
+						...(!chain.dangling && existsSync(chain.terminal)
+							? [realpathSync(chain.terminal)]
+							: []),
+					]),
+				]
+				return [
+					fullDirect,
+					...hopPaths,
+					...this.#collectSegmentCandidates(nextBases, segments, index + 1),
+				]
+			}
+			return [fullDirect, ...this.#collectSegmentCandidates([prefixPath], segments, index + 1)]
+		})
+		return Object.freeze([...new Set(collected)])
 	}
 }

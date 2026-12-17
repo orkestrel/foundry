@@ -13,7 +13,7 @@ import {
 } from '@orkestrel/contract'
 import {
 	createDrivePublisher,
-	createGdriveClient,
+	createGDriveClient,
 	createLakeExporter,
 	createLakePipeline,
 	createLakeRecleaner,
@@ -237,6 +237,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 						budget: command.budget,
 						...pickDefined({
 							seed: command.seed,
+							context: command.context,
 							query: Object.keys(command.query).length > 0 ? command.query : undefined,
 							ledgers,
 						}),
@@ -261,7 +262,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 						this.#drive ??
 						(command.timeout === undefined
 							? undefined
-							: createGdriveClient({ timeout: command.timeout }))
+							: createGDriveClient({ timeout: command.timeout }))
 					const publisher = createDrivePublisher(pickDefined({ client }))
 					const result = await publisher.publish({
 						root: resolve(this.#cwd, command.root),

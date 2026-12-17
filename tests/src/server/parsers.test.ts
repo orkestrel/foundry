@@ -4,7 +4,7 @@ import {
 	parseFoundryRevocationValue,
 	parseFoundryTierValue,
 	parseFoundryZoneValue,
-	parseGdriveEntryList,
+	parseGDriveEntryList,
 	parseHygieneStatusValue,
 	parseLakeBucketValue,
 	parseLakeDensityValue,
@@ -15,9 +15,17 @@ import {
 	parsePAXHeaderRecords,
 	parseShardCompressionValue,
 	parseShardRowObject,
+	parseSpoolLocation,
 	parseTarHeaderBlock,
 	parseTarOctalField,
+	parseTarStringField,
 	parseTokenModeValue,
+	readPAXHeaderRecords,
+	readTarHeaderBlock,
+	requireCatalogField,
+	requireGDriveEntries,
+	requireShardRow,
+	requireSpoolLocation,
 } from '@src/server'
 import { buildLakeShardRowFixture, buildTarFrame } from '../../setupServer.js'
 
@@ -38,69 +46,101 @@ describe('strict server parsers', () => {
 		expect(parseTokenModeValue('exact')).toBe('exact')
 	})
 
-	it('refuses unknown zone, proof, tier, modality, and compression values without defaulting', () => {
-		expect(() => parseFoundryZoneValue('evil_zone')).toThrow(/Invalid zone literal/i)
-		expect(() => parseLakeLicenceProof('guess')).toThrow(/Invalid licence proof literal/i)
-		expect(() => parseFoundryTierValue('silver')).toThrow(/Invalid quality tier literal/i)
-		expect(() => parseFoundryRevocationValue('other')).toThrow(/Invalid revocation literal/i)
-		expect(() => parseFoundryOriginValue('alien')).toThrow(/Invalid origin literal/i)
-		expect(() => parseLakeModalityValue('audio')).toThrow(/Invalid modality literal/i)
-		expect(() => parseLakeStructureValue('graph')).toThrow(/Invalid structure literal/i)
-		expect(() => parseLakeSourceFormatValue('docx')).toThrow(/Invalid source format literal/i)
-		expect(() => parseLakeDensityValue('dense')).toThrow(/Invalid density class literal/i)
-		expect(() => parseLakeBucketValue('xxl')).toThrow(/Invalid token bucket literal/i)
-		expect(() => parseShardCompressionValue('gzip')).toThrow(/Invalid shard compression/i)
-		expect(() => parseHygieneStatusValue('warn')).toThrow(/Invalid hygiene status/i)
-		expect(() => parseTokenModeValue('approx')).toThrow(/Invalid token mode/i)
+	it('returns undefined without throwing on unknown domain enums and out-of-bounds slices', () => {
+		expect(parseFoundryZoneValue('evil_zone')).toBeUndefined()
+		expect(parseLakeLicenceProof('guess')).toBeUndefined()
+		expect(parseFoundryTierValue('silver')).toBeUndefined()
+		expect(parseFoundryRevocationValue('other')).toBeUndefined()
+		expect(parseFoundryOriginValue('alien')).toBeUndefined()
+		expect(parseLakeModalityValue('audio')).toBeUndefined()
+		expect(parseLakeStructureValue('graph')).toBeUndefined()
+		expect(parseLakeSourceFormatValue('docx')).toBeUndefined()
+		expect(parseLakeDensityValue('dense')).toBeUndefined()
+		expect(parseLakeBucketValue('xxl')).toBeUndefined()
+		expect(parseShardCompressionValue('gzip')).toBeUndefined()
+		expect(parseHygieneStatusValue('warn')).toBeUndefined()
+		expect(parseTokenModeValue('approx')).toBeUndefined()
+		expect(parseTarStringField(Buffer.alloc(8), -1, 4)).toBeUndefined()
+		expect(parseTarStringField(Buffer.alloc(8), 4, 8)).toBeUndefined()
+		expect(parseTarOctalField(Buffer.alloc(8), -1, 4)).toBeUndefined()
+		expect(parseTarOctalField(Buffer.from('zz\0'), 0, 3)).toBeUndefined()
+		expect(parsePAXHeaderRecords(Buffer.from('999 path=x\n', 'utf8'))).toBeUndefined()
+
+		expect(() =>
+			requireCatalogField(parseFoundryZoneValue('evil_zone'), 'zone', 'evil_zone'),
+		).toThrow(/Invalid zone literal/i)
 	})
 
-	it('validates shard row fields strictly and rejects corrupt or partial rows', () => {
+	it('validates shard rows and spool locations cleanly while failing on require helpers', () => {
 		const validRow = buildLakeShardRowFixture('1'.repeat(64), 'Valid sovereign line.')
-		const parsed = parseShardRowObject(validRow, 'shards/sovereign-00000.jsonl.zst')
-		expect(parsed.record).toBe('1'.repeat(64))
+		const parsed = parseShardRowObject(validRow)
+		expect(parsed?.record).toBe('1'.repeat(64))
+		expect(requireShardRow(validRow, 'shards/sovereign-00000.jsonl.zst').record).toBe(
+			'1'.repeat(64),
+		)
 
-		expect(() => parseShardRowObject({ ...validRow, record: 'not-a-digest' }, 'bad.jsonl')).toThrow(
+		expect(parseShardRowObject({ ...validRow, record: 'not-a-digest' })).toBeUndefined()
+		expect(parseShardRowObject({ ...validRow, tokens: 0 })).toBeUndefined()
+		expect(() => requireShardRow({ ...validRow, record: 'not-a-digest' }, 'bad.jsonl')).toThrow(
 			/Invalid LakeShardRow payload/i,
 		)
-		expect(() => parseShardRowObject({ ...validRow, tokens: 0 }, 'bad.jsonl')).toThrow(
-			/Invalid LakeShardRow payload/i,
+
+		const validLoc = {
+			record: '2'.repeat(64),
+			shard: 'sovereign-00000',
+			line: 1,
+			offset: 0,
+			length: 42,
+		}
+		expect(parseSpoolLocation(validLoc)?.line).toBe(1)
+		expect(parseSpoolLocation({ ...validLoc, line: 0 })).toBeUndefined()
+		expect(() => requireSpoolLocation({ ...validLoc, line: 0 }, 'loc.ndjson')).toThrow(
+			/location spool/i,
 		)
 	})
 
-	it('parses gdrive file lists cleanly while rejecting malformed JSON outputs', () => {
-		const list = parseGdriveEntryList(
-			JSON.stringify([
-				{ id: 'dir-1', name: 'shards', mimeType: 'application/vnd.google-apps.folder' },
-				{ id: 'f-1', name: 'manifest.json', size: 512 },
-				{ id: 'f-2', name: 'shard-00000.jsonl.zst', size: '2938248' },
-			]),
-		)
+	it('parses gdrive file lists cleanly while returning undefined or throwing via requireGDriveEntries', () => {
+		const stdout = JSON.stringify([
+			{ id: 'dir-1', name: 'shards', mimeType: 'application/vnd.google-apps.folder' },
+			{ id: 'f-1', name: 'manifest.json', size: 512 },
+			{ id: 'f-2', name: 'shard-00000.jsonl.zst', size: '2938248' },
+		])
+		const list = parseGDriveEntryList(stdout)
 		expect(list).toStrictEqual([
 			{ id: 'f-1', name: 'manifest.json', bytes: 512 },
 			{ id: 'f-2', name: 'shard-00000.jsonl.zst', bytes: 2938248 },
 		])
-		expect(parseGdriveEntryList('null')).toStrictEqual([])
-		expect(() => parseGdriveEntryList('')).toThrow(/empty listing/i)
-		expect(() => parseGdriveEntryList('{bad')).toThrow(/JSON/i)
-		expect(() => parseGdriveEntryList('{"unexpected":true}')).toThrow(/malformed listing/i)
+		expect(requireGDriveEntries('null')).toStrictEqual([])
+		expect(parseGDriveEntryList('')).toBeUndefined()
+		expect(parseGDriveEntryList('{bad')).toBeUndefined()
+		expect(parseGDriveEntryList('{"unexpected":true}')).toBeUndefined()
+		expect(() => requireGDriveEntries('')).toThrow(/empty listing/i)
+		expect(() => requireGDriveEntries('{bad')).toThrow(/JSON/i)
+		expect(() => requireGDriveEntries('{"unexpected":true}')).toThrow(/malformed listing/i)
+		expect(() =>
+			requireGDriveEntries(JSON.stringify([{ id: 'f-missing-size', name: 'manifest.json' }])),
+		).toThrow(/missing required id, name, or byte size/i)
 	})
 
-	it('validates tar header checksums, octal sizes, and PAX byte-counted extended headers', () => {
+	it('validates tar header checksums, strings, octal sizes, and PAX extended headers', () => {
 		const validHdr = buildTarFrame('docs/a.txt', Buffer.from('abc', 'utf8'), '0', false)
 		const parsedHdr = parseTarHeaderBlock(validHdr)
-		expect(parsedHdr.name).toBe('docs/a.txt')
-		expect(parsedHdr.size).toBe(3)
+		expect(parsedHdr?.name).toBe('docs/a.txt')
+		expect(parsedHdr?.size).toBe(3)
+		expect(parseTarStringField(validHdr, 0, 100)).toBe('docs/a.txt')
 		expect(parseTarOctalField(validHdr, 124, 12)).toBe(3)
+		expect(readTarHeaderBlock(validHdr).name).toBe('docs/a.txt')
 
 		const badHdr = buildTarFrame('docs/a.txt', Buffer.from('abc', 'utf8'), '0', true)
-		expect(() => parseTarHeaderBlock(badHdr)).toThrow(/checksum verification failed/i)
+		expect(parseTarHeaderBlock(badHdr)).toBeUndefined()
+		expect(() => readTarHeaderBlock(badHdr)).toThrow(/Tar header checksum/i)
 
 		const paxEntry = '21 path=sub/file.txt\n'
 		const pax = parsePAXHeaderRecords(Buffer.from(paxEntry, 'utf8'))
-		expect(pax.get('path')).toBe('sub/file.txt')
-
-		expect(() =>
-			parseGdriveEntryList(JSON.stringify([{ id: 'f-missing-size', name: 'manifest.json' }])),
-		).toThrow(/missing required byte size/i)
+		expect(pax?.get('path')).toBe('sub/file.txt')
+		expect(readPAXHeaderRecords(Buffer.from(paxEntry, 'utf8')).get('path')).toBe('sub/file.txt')
+		expect(() => readPAXHeaderRecords(Buffer.from('999 path=sub/file.txt\n', 'utf8'))).toThrow(
+			/Malformed PAX header/i,
+		)
 	})
 })

@@ -13,38 +13,15 @@ import type {
 	DriveRemoteEntry,
 	ExternalCommandFunction,
 	LakeRawInput,
+	SealGuardInterface,
 } from '@src/server'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { computeCanonicalDigest } from '@src/core'
+import { computeCanonicalDigest, FoundryError } from '@src/core'
 import { computeFileDigestSync } from '@src/server'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { crc32, deflateRawSync, gzipSync } from 'node:zlib'
-
-/** Creates an isolated temporary workspace root and returns its path plus cleanup handle. */
-export function createServerScratchDir(prefix = 'foundry-server-'): {
-	readonly path: string
-	dispose(): void
-} {
-	const dir = mkdtempSync(join(tmpdir(), prefix))
-	return {
-		path: dir,
-		dispose() {
-			rmSync(dir, { recursive: true, force: true })
-		},
-	}
-}
-
-/** Collects every yielded value from an async iterable stream into a frozen array. */
-export async function collectAsyncItems<T>(iterable: AsyncIterable<T>): Promise<readonly T[]> {
-	const out: T[] = []
-	for await (const item of iterable) {
-		out.push(item)
-	}
-	return Object.freeze(out)
-}
 
 /** Queries SQLite `EXPLAIN QUERY PLAN` lines for index coverage verification. */
 export function explainSQLiteQueryPlan(
@@ -516,6 +493,7 @@ export function createStubDriveClient(options?: {
 	readonly preseeded?: Readonly<Record<string, readonly DriveRemoteEntry[]>>
 	readonly preseededContent?: Readonly<Record<string, string>>
 	readonly preseededBytes?: Readonly<Record<string, Uint8Array>>
+	readonly corruptDigestName?: string
 }): DriveClientInterface & {
 	readonly folders: ReadonlyMap<string, string>
 	readonly uploads: ReadonlyArray<{
@@ -527,6 +505,7 @@ export function createStubDriveClient(options?: {
 } {
 	const folderIds = new Map<string, string>()
 	const filesByFolder = new Map<string, DriveRemoteEntry[]>()
+	const fileNames = new Map<string, string>()
 	const rawBytesByFileId = new Map<string, Buffer>(
 		Object.entries(options?.preseededContent ?? {}).map(([id, text]) => [
 			id,
@@ -580,6 +559,7 @@ export function createStubDriveClient(options?: {
 			counter.nextFile += 1
 			const entry: DriveRemoteEntry = Object.freeze({ id: fileId, name, bytes })
 			rawBytesByFileId.set(fileId, raw)
+			fileNames.set(fileId, name)
 			const list = filesByFolder.get(folderId) ?? []
 			list.push(entry)
 			filesByFolder.set(folderId, list)
@@ -601,13 +581,19 @@ export function createStubDriveClient(options?: {
 			if (raw === undefined) {
 				throw new Error(`Missing stub Drive file content for "${fileId}".`)
 			}
+			if (
+				options?.corruptDigestName !== undefined &&
+				fileNames.get(fileId) === options.corruptDigestName
+			) {
+				return '0'.repeat(64)
+			}
 			return createHash('sha256').update(raw).digest('hex')
 		},
 	}
 }
 
 /** Creates an isolated, mock-free external CLI runner tracking `gdrive` command invocations. */
-export function createStubGdriveRunner(options?: {
+export function createStubGDriveRunner(options?: {
 	readonly malformedList?: boolean
 	readonly omitUploadSize?: boolean
 }): {
@@ -819,4 +805,30 @@ export async function* generateLedgerDriftStream(ledgerPath: string): AsyncGener
 		payload: 'Adapter entry generated before simulated ledger drift occurs.',
 	})
 	writeFileSync(ledgerPath, JSON.stringify([{ suite: 'drift' }]), 'utf8')
+}
+
+/** Wraps a `SealGuardInterface` to trigger a post-ingest ledger drift error inside reclean rollback tests. */
+export function createCommitDriftSealGuard(
+	inner: SealGuardInterface,
+	orphanShardPath?: string,
+): SealGuardInterface {
+	return {
+		get digest() {
+			return inner.digest
+		},
+		build: (input) => inner.build(input),
+		snapshot: () => inner.snapshot(),
+		guard: (targetPath) => inner.guard(targetPath),
+		scan: (candidate) => inner.scan(candidate),
+		ledgers(paths, before) {
+			if (before !== undefined) {
+				if (orphanShardPath !== undefined) {
+					writeFileSync(orphanShardPath, '{"orphan":true}\n', 'utf8')
+				}
+				throw new FoundryError('Simulated post-ingest ledger drift.', { code: 'SEAL' })
+			}
+			return inner.ledgers(paths, before)
+		},
+		close: () => inner.close(),
+	}
 }

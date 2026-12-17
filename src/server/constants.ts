@@ -158,6 +158,9 @@ export const SEAL_PRIMARY_TEXT_KEYS: readonly string[] = Object.freeze([
 /** Holds the PDF binary magic prefix `%PDF-`. */
 export const PDF_MAGIC_PREFIX: readonly number[] = Object.freeze([0x25, 0x50, 0x44, 0x46, 0x2d])
 
+/** Holds the maximum multi-word entity phrase length scanned against sealed company/ticker names. */
+export const DEFAULT_SEAL_MAX_ENTITY_WORDS = 12
+
 /** Holds the OLE2/CFB binary magic prefix used by legacy Outlook `.msg` containers. */
 export const CFB_MAGIC_PREFIX: readonly number[] = Object.freeze([
 	0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1,

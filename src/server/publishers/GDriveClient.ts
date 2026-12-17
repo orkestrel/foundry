@@ -3,7 +3,7 @@ import type {
 	DriveClientInterface,
 	DriveRemoteEntry,
 	ExternalCommandFunction,
-	GdriveClientOptions,
+	GDriveClientOptions,
 } from '../types.js'
 import {
 	defaultOption,
@@ -20,29 +20,29 @@ import { FoundryError, isFoundryNonEmptyText } from '@src/core'
 import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
 import {
 	computeFileDigestSync,
+	requireGDriveEntries,
 	resolveContainedReleasePath,
 	runExternalCommand,
 } from '../helpers.js'
-import { parseGdriveEntryList } from '../parsers.js'
-import { isExternalCommandFunction, isGdriveBufferLimit, isGdriveTimeout } from '../validators.js'
+import { isExternalCommandFunction, isGDriveBufferLimit, isGDriveTimeout } from '../validators.js'
 
 /** Provides an external `gdrive` CLI transport implementing `DriveClientInterface`. */
-export class GdriveClient implements DriveClientInterface {
+export class GDriveClient implements DriveClientInterface {
 	readonly #timeout: number
 	readonly #limit: number
 	readonly #runner: ExternalCommandFunction
 
 	/** Creates a Google Drive CLI adapter configured with timeout, buffer cap, and command runner. */
-	constructor(options?: GdriveClientOptions) {
+	constructor(options?: GDriveClientOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
-				timeout: defaultOption(isGdriveTimeout, DEFAULT_GDRIVE_TIMEOUT),
-				limit: defaultOption(isGdriveBufferLimit, DEFAULT_GDRIVE_BUFFER_LIMIT),
+				timeout: defaultOption(isGDriveTimeout, DEFAULT_GDRIVE_TIMEOUT),
+				limit: defaultOption(isGDriveBufferLimit, DEFAULT_GDRIVE_BUFFER_LIMIT),
 				runner: defaultOption(isExternalCommandFunction, runExternalCommand),
 			},
 			{
-				door: 'GdriveClient',
+				door: 'GDriveClient',
 				refuse: (fault) =>
 					new FoundryError(optionFaultToError(fault).message, {
 						code: 'PUBLISH',
@@ -159,7 +159,7 @@ export class GdriveClient implements DriveClientInterface {
 			timeout: this.#timeout,
 			limit: this.#limit,
 		})
-		return Object.freeze(parseGdriveEntryList(res.stdout))
+		return Object.freeze(requireGDriveEntries(res.stdout))
 	}
 
 	/** Downloads and reads UTF-8 text of remote file `fileId` through a bounded temporary directory. */
@@ -239,15 +239,25 @@ export class GdriveClient implements DriveClientInterface {
 				code: 'PUBLISH',
 			})
 		}
-		for (const item of items) {
+		const matches: string[] = []
+		for (const entry of items) {
 			if (
-				isRecord(item) &&
-				item['name'] === name &&
-				item['mimeType'] === 'application/vnd.google-apps.folder' &&
-				isFoundryNonEmptyText(item['id'])
+				isRecord(entry) &&
+				entry['name'] === name &&
+				entry['mimeType'] === 'application/vnd.google-apps.folder' &&
+				isFoundryNonEmptyText(entry['id'])
 			) {
-				return item['id']
+				matches.push(entry['id'])
 			}
+		}
+		if (matches.length > 1) {
+			throw new FoundryError(
+				`Ambiguous remote Drive folder "${name}": found ${String(matches.length)} matching folders.`,
+				{ code: 'PUBLISH', context: { name, count: matches.length } },
+			)
+		}
+		for (const id of matches) {
+			return id
 		}
 		return undefined
 	}

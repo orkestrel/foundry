@@ -1,8 +1,10 @@
+import { createScratch } from '@orkestrel/test/server'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-	createGdriveClient,
+	createGDriveClient,
 	createSealGuard,
+	createTarByteQueue,
 	isArchiveLimitCount,
 	isArchiveRatioLimit,
 	isArchiveReaderLimits,
@@ -10,8 +12,8 @@ import {
 	isCatalogTimeout,
 	isDriveClientInterface,
 	isExternalCommandFunction,
-	isGdriveBufferLimit,
-	isGdriveTimeout,
+	isGDriveBufferLimit,
+	isGDriveTimeout,
 	isLakeLicenceProof,
 	isLakeParquetFunction,
 	isSafeArchiveMember,
@@ -20,11 +22,11 @@ import {
 	isSealWindowWidth,
 	isShardLimit,
 	isShardStoreOptions,
+	isTarByteQueue,
 	isValidInterpretCoverage,
 	isValidInterpretLength,
 	isZstdLevel,
 } from '@src/server'
-import { createServerScratchDir } from '../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -58,10 +60,12 @@ describe('server type guards and option validators', () => {
 		expect(isShardLimit(0)).toBe(false)
 		expect(isZstdLevel(6)).toBe(true)
 		expect(isZstdLevel(23)).toBe(false)
-		expect(isGdriveTimeout(120_000)).toBe(true)
-		expect(isGdriveTimeout(0)).toBe(false)
-		expect(isGdriveBufferLimit(16_384)).toBe(true)
-		expect(isGdriveBufferLimit(64)).toBe(false)
+		expect(isGDriveTimeout(120_000)).toBe(true)
+		expect(isGDriveTimeout(0)).toBe(false)
+		expect(isGDriveBufferLimit(16_384)).toBe(true)
+		expect(isGDriveBufferLimit(64)).toBe(false)
+		expect(isTarByteQueue(createTarByteQueue())).toBe(true)
+		expect(isTarByteQueue({})).toBe(false)
 		expect(isLakeLicenceProof('repository_file')).toBe(true)
 		expect(isLakeLicenceProof('unknown_proof')).toBe(false)
 	})
@@ -78,8 +82,8 @@ describe('server type guards and option validators', () => {
 	})
 
 	it('requires a valid digest property on SealGuardInterface checks', () => {
-		const tmp = createServerScratchDir('foundry-val-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-val-' })
+		disposers.push(() => tmp.destroy())
 
 		const guard = createSealGuard({ database: join(tmp.path, 'seal.sqlite') })
 		expect(
@@ -104,6 +108,6 @@ describe('server type guards and option validators', () => {
 				close: () => guard.close(),
 			}),
 		).toBe(true)
-		expect(isDriveClientInterface(createGdriveClient())).toBe(true)
+		expect(isDriveClientInterface(createGDriveClient())).toBe(true)
 	})
 })

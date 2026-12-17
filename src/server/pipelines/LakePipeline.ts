@@ -85,6 +85,7 @@ import {
 	matchesZoneReleaseShardName,
 	readSQLiteNumber,
 	readSQLiteString,
+	requireCatalogField,
 	resolveZonePaths,
 	writeJsonLineSync,
 	writeReleaseArtifacts,
@@ -456,7 +457,7 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 
 				if (licenceClass.zone === 'sovereign') {
-					const isFileUrl = /^file:\/\//iu.test(raw.source.locator)
+					const isFileUrl = /^file:/iu.test(raw.source.locator)
 					const isUrlLocator =
 						!isFileUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
 					const guardTargetOutcome = isFileUrl
@@ -955,9 +956,24 @@ export class LakePipeline implements LakePipelineInterface {
 					})
 				}
 			} catch (swapError) {
-				this.#rollbackSwaps(swapRollbacks)
+				const rollbackFailures = this.#rollbackSwaps(swapRollbacks)
+				if (rollbackFailures.length > 0) {
+					throw new FoundryError(
+						`Zone swap rollback incomplete; backups preserved in "${tmpDir}": ${rollbackFailures.join('; ')}`,
+						{
+							code: 'CATALOG',
+							cause: swapError,
+							context: { preserveTmpDir: true, backupDir: tmpDir },
+						},
+					)
+				}
 				throw swapError
 			}
+			for (const closeFn of [...closers].reverse()) {
+				attempt(closeFn)
+			}
+			rmSync(sovereignStageDir, { recursive: true, force: true })
+			rmSync(tmpDir, { recursive: true, force: true })
 			return Object.freeze({
 				release: input.release,
 				...(sovereignManifest === undefined ? {} : { sovereign: sovereignManifest }),
@@ -979,13 +995,19 @@ export class LakePipeline implements LakePipelineInterface {
 				activeChannels.clear()
 				await Promise.allSettled(shardPromises)
 			}
+			for (const closeFn of [...closers].reverse()) {
+				attempt(closeFn)
+			}
+			const preserveTmp = isFoundryError(error) && error.context?.['preserveTmpDir'] === true
+			if (!preserveTmp) {
+				rmSync(sovereignStageDir, { recursive: true, force: true })
+				rmSync(tmpDir, { recursive: true, force: true })
+			}
 			throw error
 		} finally {
 			for (const closeFn of [...closers].reverse()) {
 				attempt(closeFn)
 			}
-			rmSync(sovereignStageDir, { recursive: true, force: true })
-			rmSync(tmpDir, { recursive: true, force: true })
 		}
 	}
 
@@ -1026,10 +1048,17 @@ export class LakePipeline implements LakePipelineInterface {
 		renameSync(stagePath, livePath)
 	}
 
-	#rollbackSwaps(rollbacks: ReadonlyArray<() => void>): void {
+	#rollbackSwaps(rollbacks: ReadonlyArray<() => void>): readonly string[] {
+		const failures: string[] = []
 		for (const undo of [...rollbacks].reverse()) {
-			attempt(undo)
+			const outcome = attempt(undo)
+			if (!outcome.success) {
+				failures.push(
+					outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
+				)
+			}
 		}
+		return Object.freeze(failures)
 	}
 
 	#openMetricsScratch(scratchPath: string): SQLiteDatabaseInterface {
@@ -1110,13 +1139,15 @@ export class LakePipeline implements LakePipelineInterface {
 		for (const row of rows) {
 			const rawFormat = row['format']
 			const rawDetail = row['detail']
+			const format =
+				typeof rawFormat === 'string' && rawFormat.length > 0
+					? requireCatalogField(parseLakeSourceFormatValue(rawFormat), 'source format', rawFormat)
+					: undefined
 			buffer.push(
 				Object.freeze({
 					key: readSQLiteString(row, 'item_key'),
 					source: readSQLiteString(row, 'source'),
-					...(typeof rawFormat === 'string' && rawFormat.length > 0
-						? { format: parseLakeSourceFormatValue(rawFormat) }
-						: {}),
+					...(format === undefined ? {} : { format }),
 					stage: readSQLiteString(row, 'stage'),
 					reason: readSQLiteString(row, 'reason'),
 					...(typeof rawDetail === 'string' ? { detail: rawDetail } : {}),
@@ -1294,13 +1325,16 @@ export class LakePipeline implements LakePipelineInterface {
 	#findMetadataSealMatch(seal: SealGuardInterface, raw: LakeRawInput): SealCheckResult | undefined {
 		for (const value of [
 			raw.source.name,
+			raw.source.locator,
 			raw.source.publisher,
 			raw.key,
 			raw.domain,
 			raw.subdomain,
+			raw.language,
 			raw.generator,
 			raw.licence.evidence,
 			raw.licence.attribution,
+			raw.licence.compilation,
 		]) {
 			if (isString(value) && value.length > 0) {
 				const scan = seal.scan(value)

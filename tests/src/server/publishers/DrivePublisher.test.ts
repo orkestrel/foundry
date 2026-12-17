@@ -1,3 +1,4 @@
+import { createScratch } from '@orkestrel/test/server'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -11,8 +12,9 @@ import {
 } from '@src/server'
 import {
 	buildRawLakeInputFixture,
-	createServerScratchDir,
 	createStubDriveClient,
+	executeRawSQLite,
+	resignReleaseFixtures,
 } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -25,8 +27,8 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 	})
 
 	it('validates dry runs without matched field and publishes manifest.json strictly last', async () => {
-		const tmp = createServerScratchDir('foundry-pub-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pub-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -72,8 +74,8 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 	})
 
 	it('refuses non-empty remote folders, tampered SHA256SUMS, revoked catalog records, and stale seals', async () => {
-		const tmp = createServerScratchDir('foundry-pub-fail-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pub-fail-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -145,8 +147,8 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 	})
 
 	it('enforces attribution.csv SHA256SUMS integrity, provenance scanning, and fail-closed resumable uploads', async () => {
-		const tmp = createServerScratchDir('foundry-pub-r2-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pub-r2-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -309,8 +311,8 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 				},
 			},
 		})
-		const tmpFresh = createServerScratchDir('foundry-pub-gates-')
-		disposers.push(() => tmpFresh.dispose())
+		const tmpFresh = createScratch({ prefix: 'foundry-pub-gates-' })
+		disposers.push(() => tmpFresh.destroy())
 		const ledgerPath = join(tmpFresh.path, 'looks.json')
 		writeFileSync(ledgerPath, '[]', 'utf8')
 		const freshSeal = new SealGuard({ database: join(tmpFresh.path, 'seal.sqlite') })
@@ -359,8 +361,8 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 	})
 
 	it('verifies resume digests for shard/catalog/attribution, blocks extra root files before manifest upload, and scans row.language for seals', async () => {
-		const tmp = createServerScratchDir('foundry-pub-r4-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pub-r4-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -466,43 +468,17 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 
 		const shardFilePath = join(releaseDir, manifest.shards[0].path)
 		const origShardRow = JSON.parse(readFileSync(shardFilePath, 'utf8').trim())
+		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
 		const langLeakRow = { ...origShardRow, language: 'ORKX' }
 		writeFileSync(shardFilePath, `${JSON.stringify(langLeakRow)}\n`, 'utf8')
-		const newShardDigest = computeFileDigestSync(shardFilePath)
-		const newShardBytes = readFileSync(shardFilePath).length
-		writeFileSync(
-			join(releaseDir, 'manifest.json'),
-			JSON.stringify(
-				{
-					...manifest,
-					totals: {
-						...manifest.totals,
-						raw: newShardBytes,
-						compressed: newShardBytes,
-					},
-					shards: [
-						{
-							...manifest.shards[0],
-							bytes: { raw: newShardBytes, compressed: newShardBytes },
-							digest: { raw: newShardDigest },
-						},
-					],
-				},
-				undefined,
-				'\t',
-			),
-			'utf8',
-		)
-		writeFileSync(
-			join(releaseDir, 'SHA256SUMS'),
-			sumsText.replace(/^[0-9a-f]{64}(?= {2}shards\/)/mu, newShardDigest),
-			'utf8',
-		)
+		executeRawSQLite(catalogDbPath, "UPDATE records SET language = 'ORKX'")
+		resignReleaseFixtures(releaseDir)
 		const langErr = await new DrivePublisher({ client: createStubDriveClient() })
 			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
 			.catch((err: unknown) => err)
 		expect(isFoundryError(langErr) && langErr.context?.['gate']).toBe('provenance')
 
+		executeRawSQLite(catalogDbPath, "UPDATE records SET language = 'en'")
 		await expect(
 			new DrivePublisher({ client: createStubDriveClient() }).publish({
 				root: lakeRoot,
@@ -513,41 +489,34 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			}),
 		).rejects.toThrow(/Invalid Drive release prefix/i)
 
-		const domainDriftRow = { ...origShardRow, domain: 'tampered-domain' }
-		writeFileSync(shardFilePath, `${JSON.stringify(domainDriftRow)}\n`, 'utf8')
-		const ddDigest = computeFileDigestSync(shardFilePath)
-		const ddBytes = readFileSync(shardFilePath).length
-		writeFileSync(
-			join(releaseDir, 'manifest.json'),
-			JSON.stringify(
-				{
-					...manifest,
-					totals: { ...manifest.totals, raw: ddBytes, compressed: ddBytes },
-					shards: [
-						{
-							...manifest.shards[0],
-							bytes: { raw: ddBytes, compressed: ddBytes },
-							digest: { raw: ddDigest },
-						},
-					],
-				},
-				undefined,
-				'\t',
-			),
-			'utf8',
-		)
-		writeFileSync(
-			join(releaseDir, 'SHA256SUMS'),
-			sumsText.replace(/^[0-9a-f]{64}(?= {2}shards\/)/mu, ddDigest),
-			'utf8',
-		)
+		for (const mutatedRow of [
+			{ ...origShardRow, domain: 'tampered-domain' },
+			{ ...origShardRow, category: 'tampered-cat' },
+			{ ...origShardRow, language: 'fr' },
+			{ ...origShardRow, generator: 'tampered-gen' },
+		]) {
+			writeFileSync(shardFilePath, `${JSON.stringify(mutatedRow)}\n`, 'utf8')
+			resignReleaseFixtures(releaseDir)
+			await expect(
+				new DrivePublisher({ client: createStubDriveClient() }).publish({
+					root: lakeRoot,
+					release: 'v1',
+					seal,
+					dry: true,
+				}),
+			).rejects.toThrow(/1:1 catalog reconciliation/i)
+		}
+
+		writeFileSync(shardFilePath, `${JSON.stringify(origShardRow)}\n`, 'utf8')
+		resignReleaseFixtures(releaseDir)
 		await expect(
-			new DrivePublisher({ client: createStubDriveClient() }).publish({
+			new DrivePublisher({
+				client: createStubDriveClient({ corruptDigestName: 'sovereign-v1-00000.jsonl' }),
+			}).publish({
 				root: lakeRoot,
 				release: 'v1',
 				seal,
-				dry: true,
 			}),
-		).rejects.toThrow(/1:1 catalog reconciliation/i)
+		).rejects.toThrow(/Remote SHA-256 digest verification failed/i)
 	})
 })

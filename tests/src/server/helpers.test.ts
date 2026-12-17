@@ -1,8 +1,11 @@
+import { collect } from '@orkestrel/test'
+import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { LakeReleaseManifest } from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
 import {
@@ -14,6 +17,7 @@ import {
 	buildExportProjectionSQL,
 	buildFoundryIntake,
 	buildZoneCatalogDDL,
+	collectLayoutTables,
 	collectSealedFileTexts,
 	computeFileDigestSync,
 	createAsyncRowChannel,
@@ -30,16 +34,18 @@ import {
 	normalizeSealEntity,
 	readZip64ExtraField,
 	resolveContainedReleasePath,
+	resolveSymlinkChain,
+	runExternalCommand,
 	SealGuard,
 	setSealBloomBit,
+	splitLakeFeedRow,
 	streamSealScanFile,
 	writeReleaseArtifacts,
 } from '@src/server'
 import {
+	buildLakeShardRowFixture,
 	buildRawLakeInputFixture,
 	buildTarFrame,
-	collectAsyncItems,
-	createServerScratchDir,
 	verifySymlinkContainmentIfSupported,
 	writeSyntheticZip,
 } from '../../setupServer.js'
@@ -72,8 +78,8 @@ describe('server helper utilities', () => {
 	})
 
 	it('streams multi-MiB file digests synchronously and preserves nested/entity seal normalization', () => {
-		const tmp = createServerScratchDir('foundry-hlp-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-hlp-' })
+		disposers.push(() => tmp.destroy())
 
 		const filePath = join(tmp.path, 'large.bin')
 		const bytes = Buffer.alloc(3 * 1024 * 1024, 0x41)
@@ -182,11 +188,11 @@ describe('server helper utilities', () => {
 	})
 
 	it('preserves U+2028 in spool streaming, blocks traversal escapes, and applies channel backpressure', async () => {
-		const tmp = createServerScratchDir('foundry-sp-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-sp-' })
+		disposers.push(() => tmp.destroy())
 
-		const outsideDir = createServerScratchDir('foundry-outside-')
-		disposers.push(() => outsideDir.dispose())
+		const outsideDir = createScratch({ prefix: 'foundry-outside-' })
+		disposers.push(() => outsideDir.destroy())
 		const outsideTarget = join(outsideDir.path, 'secret.txt')
 		writeFileSync(outsideTarget, 'secret')
 		verifySymlinkContainmentIfSupported(tmp.path, outsideTarget, resolveContainedReleasePath)
@@ -197,14 +203,14 @@ describe('server helper utilities', () => {
 		const channel = createAsyncRowChannel<number>({ limit: 2 })
 		await channel.push(1)
 		const secondPush = channel.push(2)
-		const drained = collectAsyncItems(channel.iterate())
+		const drained = collect(channel.iterate())
 		await secondPush
 		channel.close()
 		await expect(drained).resolves.toStrictEqual([1, 2])
 
 		const badSpoolPath = join(tmp.path, 'bad-spool.ndjson')
 		writeFileSync(badSpoolPath, '{invalid json\n', 'utf8')
-		await expect(collectAsyncItems(iterateSpoolBatches(badSpoolPath, 10))).rejects.toThrow(
+		await expect(collect(iterateSpoolBatches(badSpoolPath, 10))).rejects.toThrow(
 			/Failed parsing pipeline spool/i,
 		)
 
@@ -245,7 +251,7 @@ describe('server helper utilities', () => {
 			sample: 1,
 		}
 		writeFileSync(spoolPath, `${JSON.stringify({ document: baseDoc, characters: 10 })}\n`, 'utf8')
-		const batches = await collectAsyncItems(iterateSpoolBatches(spoolPath, 10))
+		const batches = await collect(iterateSpoolBatches(spoolPath, 10))
 		expect(batches).toHaveLength(1)
 		const firstEntry = batches[0]?.[0]
 		expect(firstEntry).toBeDefined()
@@ -260,8 +266,8 @@ describe('server helper utilities', () => {
 	})
 
 	it('scans compound sealed tickers, rejects deep recursion/truncated ZIP64, writes >500 CSV rows cleanly, and scans cross-window UTF-8 files', () => {
-		const tmp = createServerScratchDir('foundry-hlp-r3-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-hlp-r3-' })
+		disposers.push(() => tmp.destroy())
 
 		for (const sample of ['NVDA-powered chip', 'NVDA_2024 filing', 'NVDA.O quote', 'US-NVDA-01']) {
 			expect(extractSealEntityCandidates(sample)).toContain('nvda')
@@ -271,7 +277,7 @@ describe('server helper utilities', () => {
 			(acc) => ({ nested: acc }),
 			{ text: 'leaf' },
 		)
-		expect(() => extractSealedRecordStrings(head, [])).toThrow(/exceeded maximum depth/i)
+		expect(() => extractSealedRecordStrings(head)).toThrow(/exceeded maximum depth/i)
 
 		const truncExtra = Buffer.alloc(8)
 		truncExtra.writeUInt16LE(0x0001, 0)
@@ -352,8 +358,8 @@ describe('server helper utilities', () => {
 	})
 
 	it('rejects malformed raw CSV/TSV rows, escapes delimiters, refuses deep pretty JSON, rejects truncated TARs, and matches release shards case-insensitively', async () => {
-		const tmp = createServerScratchDir('foundry-hlp-r4-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-hlp-r4-' })
+		disposers.push(() => tmp.destroy())
 
 		const intake = buildFoundryIntake()
 		const escapedCsv = await extractRawInputContent(
@@ -411,13 +417,13 @@ describe('server helper utilities', () => {
 		const tarFrame = buildTarFrame('docs/a.txt', Buffer.from('abc', 'utf8'), '0', false)
 		const truncatedPadTar = join(tmp.path, 'trunc-pad.tar.gz')
 		writeFileSync(truncatedPadTar, gzipSync(tarFrame.subarray(0, 700)))
-		await expect(collectAsyncItems(new ArchiveReader().extract(truncatedPadTar))).rejects.toThrow(
+		await expect(collect(new ArchiveReader().extract(truncatedPadTar))).rejects.toThrow(
 			/Truncated TAR/i,
 		)
 
 		const trailingHeaderTar = join(tmp.path, 'trunc-hdr.tar.gz')
 		writeFileSync(trailingHeaderTar, gzipSync(Buffer.concat([tarFrame, Buffer.alloc(128, 0x41)])))
-		await expect(collectAsyncItems(new ArchiveReader().extract(trailingHeaderTar))).rejects.toThrow(
+		await expect(collect(new ArchiveReader().extract(trailingHeaderTar))).rejects.toThrow(
 			/Truncated TAR/i,
 		)
 
@@ -425,8 +431,8 @@ describe('server helper utilities', () => {
 	})
 
 	it('rejects ZIP false EOCD in comments, detects binary/non-UTF-8 EML and HTML tags, guards junctions, and isolates re-split chunk IDs', async () => {
-		const tmp = createServerScratchDir('foundry-hlp-r5-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-hlp-r5-' })
+		disposers.push(() => tmp.destroy())
 
 		const fakeEocdZip = join(tmp.path, 'comment-eocd.zip')
 		writeSyntheticZip(fakeEocdZip, [['docs/a.txt', 'hello zip']], { commentWithFakeEocd: true })
@@ -535,5 +541,111 @@ describe('server helper utilities', () => {
 			nowIso: '2026-12-16T00:00:00.000Z',
 		})
 		expect(resplitChild1.document.id).not.toBe(siblingV1.document.id)
+
+		const [tableDoc] = parseLayoutProvenance('| Col |\n| --- |\n| Val |')
+		expect(collectLayoutTables(tableDoc.children)).toHaveLength(1)
+		expect(
+			extractSealedRecordStrings({ nested: ['secret alpha', { inner: 'secret beta' }] }),
+		).toStrictEqual(['secret alpha', 'secret beta'])
+		expect(resolveSymlinkChain(releaseRoot).dangling).toBe(false)
+		expect(resolveSymlinkChain(escapeJunction).dangling).toBe(true)
+
+		const manySources = Array.from({ length: 505 }, (_, idx) => ({
+			...srcRec,
+			id: `${String(idx).padStart(4, '0')}${'a'.repeat(60)}`,
+			name: `unit-source-${String(idx).padStart(3, '0')}`,
+		}))
+		const attrTestDir = join(tmp.path, 'attr-test')
+		const emptyAttrDir = join(tmp.path, 'attr-empty')
+		mkdirSync(attrTestDir, { recursive: true })
+		mkdirSync(emptyAttrDir, { recursive: true })
+		const emptyShardDir = join(emptyAttrDir, 'shards')
+		mkdirSync(emptyShardDir, { recursive: true })
+		const attrManifest: LakeReleaseManifest = {
+			version: 1,
+			release: 'v1',
+			zone: 'sovereign',
+			eligible: true,
+			seal: 'c'.repeat(64),
+			versions: { pii: '1.0.0', hygiene: '1.0.0' },
+			created: '2026-12-16T00:00:00.000Z',
+			totals: { rows: 0, tokens: 0, raw: 0, compressed: 0 },
+			shards: [],
+			catalog: { path: 'catalog/sovereign-lake.sqlite', digest: 'd'.repeat(64) },
+			sums: 'SHA256SUMS',
+			attribution: 'attribution.csv',
+		}
+		mkdirSync(join(attrTestDir, 'catalog'), { recursive: true })
+		writeFileSync(join(attrTestDir, 'catalog', 'sovereign-lake.sqlite'), 'cat', 'utf8')
+		const realCatDigest = computeFileDigestSync(
+			join(attrTestDir, 'catalog', 'sovereign-lake.sqlite'),
+		)
+		writeReleaseArtifacts(
+			attrTestDir,
+			{
+				...attrManifest,
+				catalog: { path: 'catalog/sovereign-lake.sqlite', digest: realCatDigest },
+			},
+			manySources,
+		)
+		const attrLines = readFileSync(join(attrTestDir, 'attribution.csv'), 'utf8')
+			.trimEnd()
+			.split('\r\n')
+		expect(attrLines).toHaveLength(506)
+		expect(attrLines[0]).toBe('source,locator,publisher,licence,evidence,attribution,compilation')
+		expect(
+			parseCSV(readFileSync(join(attrTestDir, 'attribution.csv'), 'utf8')).table.rows,
+		).toHaveLength(505)
+
+		mkdirSync(join(emptyAttrDir, 'catalog'), { recursive: true })
+		writeFileSync(join(emptyAttrDir, 'catalog', 'sovereign-lake.sqlite'), 'cat', 'utf8')
+		writeReleaseArtifacts(
+			emptyAttrDir,
+			{
+				...attrManifest,
+				catalog: {
+					path: 'catalog/sovereign-lake.sqlite',
+					digest: computeFileDigestSync(join(emptyAttrDir, 'catalog', 'sovereign-lake.sqlite')),
+				},
+			},
+			[],
+		)
+		expect(readFileSync(join(emptyAttrDir, 'attribution.csv'), 'utf8')).toBe(
+			'source,locator,publisher,licence,evidence,attribution,compilation\r\n',
+		)
+
+		const okCmd = await runExternalCommand(process.execPath, ['-e', 'process.stdout.write("ok")'])
+		expect(okCmd.stdout).toBe('ok')
+		await expect(
+			runExternalCommand(process.execPath, ['-e', 'process.stdout.write("x".repeat(4096))'], {
+				limit: 64,
+			}),
+		).rejects.toThrow(/output exceeded capture limit/i)
+		await expect(
+			runExternalCommand(process.execPath, ['-e', 'process.stderr.write("boom");process.exit(2)']),
+		).rejects.toThrow(/failed with exit code 2: boom/i)
+
+		const denseRow = Object.freeze({
+			...buildLakeShardRowFixture(
+				'7'.repeat(64),
+				Array.from({ length: 160 }, (_, idx) => `tok${String(idx)}`).join(' '),
+			),
+			tokens: 400,
+		})
+		await expect(splitLakeFeedRow(denseRow, 32)).rejects.toThrow(/safe integer >= 64/i)
+		const unchangedSplit = await splitLakeFeedRow(
+			buildLakeShardRowFixture('8'.repeat(64), 'Short clean row.'),
+			128,
+		)
+		expect(unchangedSplit).toHaveLength(1)
+		expect(unchangedSplit[0]?.record).toBe('8'.repeat(64))
+
+		const splitRows = await splitLakeFeedRow(denseRow, 64)
+		expect(splitRows.length).toBeGreaterThan(1)
+		for (const piece of splitRows) {
+			expect(piece.text.length).toBeLessThanOrEqual(248)
+			expect(piece.seal).toBe(denseRow.seal)
+			expect(piece.provenance.digest).toBe(denseRow.digest)
+		}
 	})
 })

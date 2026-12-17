@@ -1,3 +1,4 @@
+import { createScratch } from '@orkestrel/test/server'
 import { parseJSON } from '@orkestrel/contract'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -9,12 +10,7 @@ import {
 	FOUNDRY_EXIT_USAGE,
 } from '../../../src/bin/constants.js'
 import { FoundryCLI } from '../../../src/bin/FoundryCLI.js'
-import {
-	createServerScratchDir,
-	createStubDriveClient,
-	executeRawSQLite,
-	writeSyntheticZip,
-} from '../../setupServer.js'
+import { createStubDriveClient, executeRawSQLite, writeSyntheticZip } from '../../setupServer.js'
 
 describe('FoundryCLI', () => {
 	it('refuses invalid constructor options through resolveOptions', () => {
@@ -61,7 +57,7 @@ describe('FoundryCLI', () => {
 	})
 
 	it('executes seal, ingest, audit, reclean, export, publish, and verify end to end', async () => {
-		const scratch = createServerScratchDir('foundry-cli-e2e-')
+		const scratch = createScratch({ prefix: 'foundry-cli-e2e-' })
 		try {
 			const out: string[] = []
 			const diag: string[] = []
@@ -356,13 +352,13 @@ describe('FoundryCLI', () => {
 			expect(() => reopenGuard.snapshot()).toThrow(/mismatch|vault/i)
 			reopenGuard.close()
 		} finally {
-			scratch.dispose()
+			scratch.destroy()
 		}
 	})
 
 	it('rejects invalid UTF-8 bytes in direct .ndjson streams and isolates default ledgers to configured cwd', async () => {
-		const scratch = createServerScratchDir('foundry-cli-r4-')
-		const hostCwdScratch = createServerScratchDir('foundry-cli-hostcwd-')
+		const scratch = createScratch({ prefix: 'foundry-cli-r4-' })
+		const hostCwdScratch = createScratch({ prefix: 'foundry-cli-hostcwd-' })
 		const prevCwd = process.cwd()
 		try {
 			const out: string[] = []
@@ -452,8 +448,8 @@ describe('FoundryCLI', () => {
 			expect(isolatedExit).toBe(FOUNDRY_EXIT_CLEAN)
 		} finally {
 			process.chdir(prevCwd)
-			scratch.dispose()
-			hostCwdScratch.dispose()
+			scratch.destroy()
+			hostCwdScratch.destroy()
 		}
 	})
 })

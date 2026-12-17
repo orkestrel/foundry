@@ -1,6 +1,7 @@
 import type { FoundryZone, LakeShard, LakeShardRow } from '@src/core'
 import type {
 	ShardRowLocation,
+	ShardSegmentInterface,
 	ShardWriteResult,
 	ShardWriterInterface,
 	ShardWriterOptions,
@@ -17,16 +18,13 @@ import {
 import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createHash } from 'node:crypto'
 import {
-	closeSync,
 	createReadStream,
 	createWriteStream,
 	existsSync,
 	mkdirSync,
-	openSync,
 	renameSync,
 	rmSync,
 	statSync,
-	writeSync,
 } from 'node:fs'
 import { resolve } from 'node:path'
 import { Transform } from 'node:stream'
@@ -40,6 +38,7 @@ import {
 } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
 import { isSafeReleaseName, isShardLimit, isZstdLevel } from '../validators.js'
+import { ShardSegment } from './ShardSegment.js'
 
 /**
  * Manages per-call streaming shard rotation, Zstandard compression, and location spool state.
@@ -70,18 +69,7 @@ export class ShardWriter implements ShardWriterInterface {
 	readonly #shards: LakeShard[] = []
 	readonly #locations: ShardRowLocation[] = []
 	#nextIndex = 0
-	#handle:
-		| {
-				readonly id: string
-				readonly fileName: string
-				readonly rawTempPath: string
-				readonly fd: number
-				readonly rawHash: ReturnType<typeof createHash>
-		  }
-		| undefined = undefined
-	#activeRows = 0
-	#activeBytesRaw = 0
-	#activeClosed = false
+	#active: ShardSegmentInterface | undefined = undefined
 
 	/** Creates a per-call streaming shard writer bound to validated `options`. */
 	constructor(options: ShardWriterOptions) {
@@ -125,28 +113,20 @@ export class ShardWriter implements ShardWriterInterface {
 		const encodedLine = `${JSON.stringify(row)}\n`
 		const lineBytes = UTF8_ENCODER.encode(encodedLine)
 		if (
-			this.#handle !== undefined &&
-			this.#activeRows > 0 &&
-			this.#activeBytesRaw + lineBytes.length > this.#limit
+			this.#active !== undefined &&
+			this.#active.rows > 0 &&
+			this.#active.bytes + lineBytes.length > this.#limit
 		) {
 			this.#shards.push(await this.#finalizeActive())
 		}
-		if (this.#handle === undefined) {
-			this.#openNext()
+		if (this.#active === undefined) {
+			this.#active = this.#openNext()
 		}
-		const handle = this.#handle
-		if (handle === undefined) {
-			throw new FoundryError('Failed to open shard file handle.', { code: 'ARCHIVE' })
-		}
-		const offset = this.#activeBytesRaw
-		const line = this.#activeRows + 1
-		writeSync(handle.fd, lineBytes)
-		handle.rawHash.update(lineBytes)
-		this.#activeRows += 1
-		this.#activeBytesRaw += lineBytes.length
+		const segment = this.#active
+		const { line, offset } = segment.append(lineBytes)
 		const location: ShardRowLocation = Object.freeze({
 			record: row.record,
-			shard: handle.id,
+			shard: segment.id,
 			line,
 			offset,
 			length: lineBytes.length,
@@ -160,7 +140,7 @@ export class ShardWriter implements ShardWriterInterface {
 
 	/** Finalizes the active shard handle and returns all written shard descriptors and locations. */
 	async finish(): Promise<ShardWriteResult> {
-		if (this.#handle !== undefined && this.#activeRows > 0) {
+		if (this.#active !== undefined && this.#active.rows > 0) {
 			this.#shards.push(await this.#finalizeActive())
 		} else {
 			this.abort()
@@ -173,66 +153,46 @@ export class ShardWriter implements ShardWriterInterface {
 
 	/** Closes and cleans up any unfinished temporary shard handle on failure or abort. */
 	abort(): void {
-		const handle = this.#handle
-		if (handle === undefined) return
-		this.#handle = undefined
-		if (this.#locate === undefined && this.#activeRows > 0) {
-			this.#locations.splice(Math.max(0, this.#locations.length - this.#activeRows))
+		const segment = this.#active
+		if (segment === undefined) return
+		this.#active = undefined
+		if (this.#locate === undefined && segment.rows > 0) {
+			this.#locations.splice(Math.max(0, this.#locations.length - segment.rows))
 		}
-		this.#activeRows = 0
-		this.#activeBytesRaw = 0
-		if (!this.#activeClosed) {
-			this.#activeClosed = true
-			closeSync(handle.fd)
-		}
-		rmSync(handle.rawTempPath, { force: true })
+		segment.close()
+		rmSync(segment.staging, { force: true })
 	}
 
-	#openNext(): void {
+	#openNext(): ShardSegmentInterface {
 		const index = this.#nextIndex
 		this.#nextIndex += 1
-		const padded = String(index).padStart(5, '0')
-		const id = `${this.#prefix}-${padded}`
-		const fileName = `${id}.jsonl`
-		const rawTempPath = resolve(this.#directory, `.${fileName}.tmp`)
-		const fd = openSync(rawTempPath, 'w')
-		this.#handle = {
-			id,
-			fileName,
-			rawTempPath,
-			fd,
-			rawHash: createHash('sha256'),
-		}
-		this.#activeRows = 0
-		this.#activeBytesRaw = 0
-		this.#activeClosed = false
+		return new ShardSegment({
+			directory: this.#directory,
+			prefix: this.#prefix,
+			index,
+		})
 	}
 
 	async #finalizeActive(): Promise<LakeShard> {
-		const handle = this.#handle
-		if (handle === undefined) {
+		const segment = this.#active
+		if (segment === undefined) {
 			throw new FoundryError('No active shard handle to finalize.', { code: 'ARCHIVE' })
 		}
-		const rowCount = this.#activeRows
-		const rawBytesCount = this.#activeBytesRaw
-		this.#handle = undefined
-		this.#activeRows = 0
-		this.#activeBytesRaw = 0
-		if (!this.#activeClosed) {
-			this.#activeClosed = true
-			closeSync(handle.fd)
-		}
-		const rawDigest = handle.rawHash.digest('hex')
+		this.#active = undefined
+		segment.close()
+		const rowCount = segment.rows
+		const rawBytesCount = segment.bytes
+		const rawDigest = segment.digest()
 		const created = new Date().toISOString()
 
 		if (!this.#compress) {
-			const finalPath = resolve(this.#directory, handle.fileName)
-			renameSync(handle.rawTempPath, finalPath)
+			const finalPath = resolve(this.#directory, segment.filename)
+			renameSync(segment.staging, finalPath)
 			return Object.freeze({
-				id: handle.id,
+				id: segment.id,
 				release: this.#release,
 				zone: this.#zone,
-				path: `shards/${handle.fileName}`,
+				path: `shards/${segment.filename}`,
 				compression: 'none',
 				rows: rowCount,
 				bytes: Object.freeze({ raw: rawBytesCount, compressed: rawBytesCount }),
@@ -241,7 +201,7 @@ export class ShardWriter implements ShardWriterInterface {
 			})
 		}
 
-		const zstName = `${handle.id}.jsonl.zst`
+		const zstName = `${segment.id}.jsonl.zst`
 		const zstPath = resolve(this.#directory, zstName)
 		const tmpZstPath = resolve(this.#directory, `.${zstName}.tmp`)
 		const compressedHash = createHash('sha256')
@@ -253,7 +213,7 @@ export class ShardWriter implements ShardWriterInterface {
 		})
 		try {
 			await pipeline(
-				createReadStream(handle.rawTempPath),
+				createReadStream(segment.staging),
 				createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: this.#level } }),
 				hasher,
 				createWriteStream(tmpZstPath),
@@ -261,10 +221,10 @@ export class ShardWriter implements ShardWriterInterface {
 			const compressedDigest = compressedHash.digest('hex')
 			const compressedBytes = statSync(tmpZstPath).size
 			renameSync(tmpZstPath, zstPath)
-			rmSync(handle.rawTempPath, { force: true })
+			rmSync(segment.staging, { force: true })
 
 			return Object.freeze({
-				id: handle.id,
+				id: segment.id,
 				release: this.#release,
 				zone: this.#zone,
 				path: `shards/${zstName}`,
@@ -276,7 +236,7 @@ export class ShardWriter implements ShardWriterInterface {
 			})
 		} catch (error) {
 			rmSync(tmpZstPath, { force: true })
-			rmSync(handle.rawTempPath, { force: true })
+			rmSync(segment.staging, { force: true })
 			throw error
 		}
 	}

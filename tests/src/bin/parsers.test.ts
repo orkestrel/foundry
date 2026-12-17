@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import {
-	parseLakeRawInputLine,
-	parseLakeRawInputRecord,
-	parseLicenceProofField,
-} from '../../../src/bin/parsers.js'
+import { requireLakeRawInputLine, requireLakeRawInputRecord } from '../../../src/bin/helpers.js'
+import { parseLakeRawInputLine, parseLakeRawInputRecord } from '../../../src/bin/parsers.js'
 
 const VALID_BASE = Object.freeze({
 	key: 'doc-1',
@@ -18,17 +15,30 @@ const VALID_BASE = Object.freeze({
 })
 
 describe('CLI parsers', () => {
-	it('parses valid licence proofs and rejects unknown proof values', () => {
-		expect(parseLicenceProofField(undefined, 'a.jsonl', 1)).toBeUndefined()
-		expect(parseLicenceProofField('statute', 'a.jsonl', 1)).toBe('statute')
-		expect(parseLicenceProofField('article_xml', 'a.jsonl', 1)).toBe('article_xml')
-		expect(() => parseLicenceProofField('guesswork', 'a.jsonl', 3)).toThrow(
-			/Invalid licence\.proof/u,
-		)
+	it('returns validated records cleanly and returns undefined without throwing on bad inputs', () => {
+		const parsed = parseLakeRawInputRecord({
+			...VALID_BASE,
+			domain: '  finance ',
+			language: ' en ',
+		})
+		expect(parsed?.domain).toBe('finance')
+		expect(parsed?.language).toBe('en')
+
+		const lineParsed = parseLakeRawInputLine(JSON.stringify(VALID_BASE))
+		expect(lineParsed?.key).toBe('doc-1')
+
+		expect(parseLakeRawInputRecord({ ...VALID_BASE, domain: '   ' })).toBeUndefined()
+		expect(parseLakeRawInputRecord({ ...VALID_BASE, language: '' })).toBeUndefined()
+		expect(
+			parseLakeRawInputRecord({ ...VALID_BASE, source: { ...VALID_BASE.source, date: '2023' } }),
+		).toBeUndefined()
+		expect(parseLakeRawInputLine('{bad')).toBeUndefined()
+		expect(parseLakeRawInputLine('null')).toBeUndefined()
+		expect(parseLakeRawInputLine('{"key":"x"}')).toBeUndefined()
 	})
 
-	it('trims domain and language while refusing empty or malformed records', () => {
-		const parsed = parseLakeRawInputRecord(
+	it('throws contextual errors via require helpers when domain, language, or syntax fails', () => {
+		const parsed = requireLakeRawInputRecord(
 			{ ...VALID_BASE, domain: '  finance ', language: ' en ' },
 			'in.jsonl',
 			1,
@@ -36,43 +46,50 @@ describe('CLI parsers', () => {
 		expect(parsed.domain).toBe('finance')
 		expect(parsed.language).toBe('en')
 
-		expect(() => parseLakeRawInputRecord({ ...VALID_BASE, domain: '   ' }, 'in.jsonl', 2)).toThrow(
-			/Invalid empty domain/u,
-		)
-		expect(() => parseLakeRawInputRecord({ ...VALID_BASE, language: '' }, 'in.jsonl', 3)).toThrow(
+		expect(() =>
+			requireLakeRawInputRecord({ ...VALID_BASE, domain: '   ' }, 'in.jsonl', 2),
+		).toThrow(/Invalid empty domain/u)
+		expect(() => requireLakeRawInputRecord({ ...VALID_BASE, language: '' }, 'in.jsonl', 3)).toThrow(
 			/Invalid empty language/u,
 		)
-		expect(() => parseLakeRawInputLine('{bad', 'bad.jsonl', 1)).toThrow(/Invalid JSON line/u)
-		expect(() => parseLakeRawInputLine('null', 'bad.jsonl', 1)).toThrow(/Expected JSON object/u)
-		expect(() => parseLakeRawInputLine('{"key":"x"}', 'bad.jsonl', 2)).toThrow(
+		expect(() => requireLakeRawInputLine('{bad', 'bad.jsonl', 1)).toThrow(/Invalid JSON line/u)
+		expect(() => requireLakeRawInputLine('null', 'bad.jsonl', 1)).toThrow(/Expected JSON object/u)
+		expect(() => requireLakeRawInputLine('{"key":"x"}', 'bad.jsonl', 2)).toThrow(
 			/Malformed LakeRawInput fields/u,
 		)
 		expect(() =>
-			parseLakeRawInputRecord(
+			requireLakeRawInputRecord(
 				{ ...VALID_BASE, source: { ...VALID_BASE.source, date: '2023' } },
 				'in.jsonl',
 				4,
 			),
 		).toThrow(/Invalid source\.date/u)
 		expect(() =>
-			parseLakeRawInputRecord(
+			requireLakeRawInputRecord(
 				{ ...VALID_BASE, source: { ...VALID_BASE.source, publisher: 123 } },
 				'in.jsonl',
 				5,
 			),
 		).toThrow(/Invalid source\.publisher/u)
-		expect(() => parseLakeRawInputRecord({ ...VALID_BASE, subdomain: 99 }, 'in.jsonl', 6)).toThrow(
-			/Invalid subdomain/u,
-		)
 		expect(() =>
-			parseLakeRawInputRecord({ ...VALID_BASE, generator: false }, 'in.jsonl', 7),
+			requireLakeRawInputRecord({ ...VALID_BASE, subdomain: 99 }, 'in.jsonl', 6),
+		).toThrow(/Invalid subdomain/u)
+		expect(() =>
+			requireLakeRawInputRecord({ ...VALID_BASE, generator: false }, 'in.jsonl', 7),
 		).toThrow(/Invalid generator/u)
 		expect(() =>
-			parseLakeRawInputRecord(
+			requireLakeRawInputRecord(
 				{ ...VALID_BASE, licence: { ...VALID_BASE.licence, attribution: 7 } },
 				'in.jsonl',
 				8,
 			),
 		).toThrow(/Invalid licence\.attribution/u)
+		expect(() =>
+			requireLakeRawInputRecord(
+				{ ...VALID_BASE, licence: { ...VALID_BASE.licence, proof: 'guesswork' } },
+				'in.jsonl',
+				9,
+			),
+		).toThrow(/Invalid licence\.proof/u)
 	})
 })

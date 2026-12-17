@@ -1,13 +1,11 @@
+import { collect } from '@orkestrel/test'
+import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { isFoundryError } from '@src/core'
 import { ShardStore } from '@src/server'
-import {
-	buildLakeShardRowFixture,
-	collectAsyncItems,
-	createServerScratchDir,
-} from '../../../setupServer.js'
+import { buildLakeShardRowFixture } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -25,8 +23,8 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 	})
 
 	it('rotates compressed shards and preserves U+2028 and U+2029 inside shard rows intact', async () => {
-		const tmp = createServerScratchDir('foundry-shard-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-shard-' })
+		disposers.push(() => tmp.destroy())
 
 		const store = new ShardStore({ limit: 1024, compress: true })
 		const separatorText = `Paragraph\u2028line-sep\u2029end ${'Alpha content '.repeat(40)}`
@@ -46,7 +44,7 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 		const roundTrip = []
 		for (const shard of written.shards) {
 			const fileOnly = shard.path.replace(/^shards\//u, '')
-			roundTrip.push(...(await collectAsyncItems(store.read(join(tmp.path, 'shards', fileOnly)))))
+			roundTrip.push(...(await collect(store.read(join(tmp.path, 'shards', fileOnly)))))
 		}
 		expect(roundTrip.map((r) => r.record)).toStrictEqual([
 			'1'.repeat(64),
@@ -57,17 +55,17 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 	})
 
 	it('refuses malformed shard JSONL lines instead of silently skipping', async () => {
-		const tmp = createServerScratchDir('foundry-shard-bad-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-shard-bad-' })
+		disposers.push(() => tmp.destroy())
 
 		const badPath = join(tmp.path, 'corrupt.jsonl')
 		writeFileSync(badPath, '{not valid json\n', 'utf8')
 		const store = new ShardStore({ compress: false })
-		await expect(collectAsyncItems(store.read(badPath))).rejects.toThrow(/Failed streaming shard/i)
+		await expect(collect(store.read(badPath))).rejects.toThrow(/Failed streaming shard/i)
 
 		const badZstPath = join(tmp.path, 'corrupt.jsonl.zst')
 		writeFileSync(badZstPath, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xff]))
-		const zstError = await collectAsyncItems(store.read(badZstPath)).catch((err: unknown) => err)
+		const zstError = await collect(store.read(badZstPath)).catch((err: unknown) => err)
 		if (!isFoundryError(zstError)) {
 			throw new Error('Expected FoundryError from corrupted zst shard.')
 		}

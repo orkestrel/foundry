@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream/promises'
 import { createZstdDecompress } from 'node:zlib'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
-import { parseShardRowObject } from '../parsers.js'
+import { requireShardRow } from '../helpers.js'
 import { isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardWriter } from './ShardWriter.js'
 
@@ -111,7 +111,7 @@ export class ShardStore implements ShardStoreInterface {
 					if (!isRecord(entry)) {
 						throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
 					}
-					yield parseShardRowObject(entry, full)
+					yield requireShardRow(entry, full)
 				}
 			}
 			const tailText = decoder.decode()
@@ -119,7 +119,7 @@ export class ShardStore implements ShardStoreInterface {
 				if (!isRecord(entry)) {
 					throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
 				}
-				yield parseShardRowObject(entry, full)
+				yield requireShardRow(entry, full)
 			}
 			for (const entry of parser.flush()) {
 				if (!isRecord(entry)) {
@@ -127,7 +127,7 @@ export class ShardStore implements ShardStoreInterface {
 						code: 'ARCHIVE',
 					})
 				}
-				yield parseShardRowObject(entry, full)
+				yield requireShardRow(entry, full)
 			}
 			const pipeOutcome = await pipeResultPromise
 			if (!pipeOutcome.success) {

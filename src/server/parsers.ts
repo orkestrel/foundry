@@ -13,7 +13,6 @@ import type {
 } from '@src/core'
 import { isArray, isRecord, isSafeInteger, isString, parseJSON } from '@orkestrel/contract'
 import {
-	FoundryError,
 	isFoundryDateString,
 	isFoundryDigestString,
 	isFoundryNonEmptyText,
@@ -29,94 +28,76 @@ import {
 import { TAR_BLOCK_BYTES } from './constants.js'
 import { isLakeLicenceProof } from './validators.js'
 
-/** Parses a stored value into a validated trust zone literal, throwing on unknown values. */
-export function parseFoundryZoneValue(value: unknown): FoundryZone {
-	if (isFoundryZone(value)) return value
-	throw new FoundryError(`Invalid zone literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated trust zone literal, or returns `undefined`. */
+export function parseFoundryZoneValue(value: unknown): FoundryZone | undefined {
+	return isFoundryZone(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated proof basis literal, throwing on unknown values. */
-export function parseLakeLicenceProof(value: unknown): LakeLicenceProof {
-	if (isLakeLicenceProof(value)) return value
-	throw new FoundryError(`Invalid licence proof literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated proof basis literal, or returns `undefined`. */
+export function parseLakeLicenceProof(value: unknown): LakeLicenceProof | undefined {
+	return isLakeLicenceProof(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated admission tier literal, throwing on unknown values. */
-export function parseFoundryTierValue(value: unknown): FoundryTier {
-	if (isFoundryTier(value)) return value
-	throw new FoundryError(`Invalid quality tier literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated admission tier literal, or returns `undefined`. */
+export function parseFoundryTierValue(value: unknown): FoundryTier | undefined {
+	return isFoundryTier(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated tombstone revocation literal, throwing on unknown values. */
-export function parseFoundryRevocationValue(value: unknown): FoundryRevocation {
-	if (isFoundryRevocation(value)) return value
-	throw new FoundryError(`Invalid revocation literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated tombstone revocation literal, or returns `undefined`. */
+export function parseFoundryRevocationValue(value: unknown): FoundryRevocation | undefined {
+	return isFoundryRevocation(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated data origin literal, throwing on unknown values. */
-export function parseFoundryOriginValue(value: unknown): 'human' | 'symbolic' {
-	if (value === 'human' || value === 'symbolic') return value
-	throw new FoundryError(`Invalid origin literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated data origin literal, or returns `undefined`. */
+export function parseFoundryOriginValue(value: unknown): 'human' | 'symbolic' | undefined {
+	return value === 'human' || value === 'symbolic' ? value : undefined
 }
 
-/** Parses a stored value into a validated modality literal, throwing on unknown values. */
-export function parseLakeModalityValue(value: unknown): LakeModality {
-	if (isLakeModality(value)) return value
-	throw new FoundryError(`Invalid modality literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated modality literal, or returns `undefined`. */
+export function parseLakeModalityValue(value: unknown): LakeModality | undefined {
+	return isLakeModality(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated layout structure literal, throwing on unknown values. */
-export function parseLakeStructureValue(value: unknown): LakeStructure {
-	if (isLakeStructure(value)) return value
-	throw new FoundryError(`Invalid structure literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated layout structure literal, or returns `undefined`. */
+export function parseLakeStructureValue(value: unknown): LakeStructure | undefined {
+	return isLakeStructure(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated source format literal, throwing on unknown values. */
-export function parseLakeSourceFormatValue(value: unknown): LakeSourceFormat {
-	if (isLakeSourceFormat(value)) return value
-	throw new FoundryError(`Invalid source format literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated source format literal, or returns `undefined`. */
+export function parseLakeSourceFormatValue(value: unknown): LakeSourceFormat | undefined {
+	return isLakeSourceFormat(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated density class literal, throwing on unknown values. */
-export function parseLakeDensityValue(value: unknown): LakeDensityClass {
-	if (isLakeDensityClass(value)) return value
-	throw new FoundryError(`Invalid density class literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated density class literal, or returns `undefined`. */
+export function parseLakeDensityValue(value: unknown): LakeDensityClass | undefined {
+	return isLakeDensityClass(value) ? value : undefined
 }
 
-/** Parses a stored value into a validated token bucket literal, throwing on unknown values. */
-export function parseLakeBucketValue(value: unknown): LakeTokenBucket {
-	if (isLakeTokenBucket(value)) return value
-	throw new FoundryError(`Invalid token bucket literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a validated token bucket literal, or returns `undefined`. */
+export function parseLakeBucketValue(value: unknown): LakeTokenBucket | undefined {
+	return isLakeTokenBucket(value) ? value : undefined
 }
 
-/** Parses a stored value into a shard compression mode, throwing on unknown values. */
-export function parseShardCompressionValue(value: unknown): 'zstd' | 'none' {
-	if (value === 'zstd' || value === 'none') return value
-	throw new FoundryError(`Invalid shard compression literal "${String(value)}".`, {
-		code: 'CATALOG',
-	})
+/** Parses a stored value into a shard compression mode, or returns `undefined`. */
+export function parseShardCompressionValue(value: unknown): 'zstd' | 'none' | undefined {
+	return value === 'zstd' || value === 'none' ? value : undefined
 }
 
-/** Parses a stored value into a hygiene status literal, throwing on unknown values. */
-export function parseHygieneStatusValue(value: unknown): 'clean' | 'flagged' | 'quarantined' {
-	if (value === 'clean' || value === 'flagged' || value === 'quarantined') return value
-	throw new FoundryError(`Invalid hygiene status literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a hygiene status literal, or returns `undefined`. */
+export function parseHygieneStatusValue(
+	value: unknown,
+): 'clean' | 'flagged' | 'quarantined' | undefined {
+	return value === 'clean' || value === 'flagged' || value === 'quarantined' ? value : undefined
 }
 
-/** Parses a stored value into a token measurement mode literal, throwing on unknown values. */
-export function parseTokenModeValue(value: unknown): 'exact' | 'estimated' {
-	if (value === 'exact' || value === 'estimated') return value
-	throw new FoundryError(`Invalid token mode literal "${String(value)}".`, { code: 'CATALOG' })
+/** Parses a stored value into a token measurement mode literal, or returns `undefined`. */
+export function parseTokenModeValue(value: unknown): 'exact' | 'estimated' | undefined {
+	return value === 'exact' || value === 'estimated' ? value : undefined
 }
 
-/** Parses and strictly validates one decoded JSON shard object into a frozen `LakeShardRow`. */
-export function parseShardRowObject(value: object, shardPath: string): LakeShardRow {
-	if (!isRecord(value)) {
-		throw new FoundryError(`Malformed LakeShardRow object in "${shardPath}".`, {
-			code: 'ARCHIVE',
-			context: { path: shardPath },
-		})
-	}
+/** Parses one unknown JSON shard value into a frozen `LakeShardRow`, or returns `undefined`. */
+export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
+	if (!isRecord(value)) return undefined
 	const record = value['record']
 	const text = value['text']
 	const source = value['source']
@@ -136,6 +117,10 @@ export function parseShardRowObject(value: object, shardPath: string): LakeShard
 	const chunkRaw = value['chunk']
 	const characters = value['characters']
 	const tokens = value['tokens']
+	const modality = parseLakeModalityValue(value['modality'])
+	const structure = parseLakeStructureValue(value['structure'])
+	const format = parseLakeSourceFormatValue(value['format'])
+	const origin = parseFoundryOriginValue(value['origin'])
 	if (
 		!isFoundryDigestString(record) ||
 		!isString(text) ||
@@ -145,6 +130,10 @@ export function parseShardRowObject(value: object, shardPath: string): LakeShard
 		!isFoundryNonEmptyText(domain) ||
 		!isFoundryNonEmptyText(category) ||
 		!isFoundryNonEmptyText(language) ||
+		modality === undefined ||
+		structure === undefined ||
+		format === undefined ||
+		origin === undefined ||
 		!isFoundryNonEmptyText(generator) ||
 		!isFoundryDateString(date) ||
 		!isFoundryNonEmptyText(licence) ||
@@ -165,10 +154,7 @@ export function parseShardRowObject(value: object, shardPath: string): LakeShard
 		!isSafeInteger(tokens) ||
 		tokens <= 0
 	) {
-		throw new FoundryError(`Invalid LakeShardRow payload in "${shardPath}".`, {
-			code: 'ARCHIVE',
-			context: { path: shardPath },
-		})
+		return undefined
 	}
 	return Object.freeze({
 		record,
@@ -178,10 +164,10 @@ export function parseShardRowObject(value: object, shardPath: string): LakeShard
 		domain,
 		category,
 		language,
-		modality: parseLakeModalityValue(value['modality']),
-		structure: parseLakeStructureValue(value['structure']),
-		format: parseLakeSourceFormatValue(value['format']),
-		origin: parseFoundryOriginValue(value['origin']),
+		modality,
+		structure,
+		format,
+		origin,
 		generator,
 		date,
 		licence,
@@ -197,12 +183,11 @@ export function parseShardRowObject(value: object, shardPath: string): LakeShard
 	})
 }
 
-/** Parses `gdrive` CLI JSON listing stdout into remote file entries, throwing on malformed payloads. */
-export function parseGdriveEntryList(stdout: string): readonly DriveRemoteEntry[] {
+/** Parses `gdrive` CLI JSON listing stdout into remote file entries, or returns `undefined`. */
+export function parseGDriveEntryList(stdout: string): readonly DriveRemoteEntry[] | undefined {
+	if (!isString(stdout)) return undefined
 	const trimmed = stdout.trim()
-	if (trimmed.length === 0) {
-		throw new FoundryError('Drive CLI returned empty listing output.', { code: 'PUBLISH' })
-	}
+	if (trimmed.length === 0) return undefined
 	const parsed = parseJSON(trimmed)
 	const rawList =
 		parsed === null
@@ -212,14 +197,10 @@ export function parseGdriveEntryList(stdout: string): readonly DriveRemoteEntry[
 				: isRecord(parsed) && isArray(parsed['files'])
 					? parsed['files']
 					: undefined
-	if (rawList === undefined) {
-		throw new FoundryError('Drive CLI returned malformed listing JSON.', { code: 'PUBLISH' })
-	}
+	if (rawList === undefined) return undefined
 	const out: DriveRemoteEntry[] = []
 	for (const entry of rawList) {
-		if (!isRecord(entry)) {
-			throw new FoundryError('Drive CLI returned non-object listing item.', { code: 'PUBLISH' })
-		}
+		if (!isRecord(entry)) return undefined
 		if (
 			entry['mimeType'] === 'application/vnd.google-apps.folder' ||
 			entry['type'] === 'folder' ||
@@ -230,11 +211,7 @@ export function parseGdriveEntryList(stdout: string): readonly DriveRemoteEntry[
 		const id = entry['id']
 		const name = entry['name']
 		const rawSize = entry['bytes'] ?? entry['size']
-		if (rawSize === undefined || rawSize === null) {
-			throw new FoundryError('Drive CLI listing item missing required byte size.', {
-				code: 'PUBLISH',
-			})
-		}
+		if (rawSize === undefined || rawSize === null) return undefined
 		const parsedBytes =
 			isString(rawSize) && /^\d+$/u.test(rawSize) ? Number.parseInt(rawSize, 10) : rawSize
 		if (
@@ -243,53 +220,71 @@ export function parseGdriveEntryList(stdout: string): readonly DriveRemoteEntry[
 			!isSafeInteger(parsedBytes) ||
 			parsedBytes < 0
 		) {
-			throw new FoundryError('Drive CLI listing item missing id, name, or size.', {
-				code: 'PUBLISH',
-			})
+			return undefined
 		}
 		out.push(Object.freeze({ id, name, bytes: parsedBytes }))
 	}
-	return out
+	return Object.freeze(out)
 }
 
-/** Parses a NUL-terminated UTF-8 string slice from a fixed-size tar header block. */
-export function parseTarStringField(header: Buffer, start: number, length: number): string {
+/** Parses a NUL-terminated UTF-8 string slice from a fixed-size tar header block, or returns `undefined` out of bounds. */
+export function parseTarStringField(
+	header: Buffer,
+	start: number,
+	length: number,
+): string | undefined {
+	if (
+		!Buffer.isBuffer(header) ||
+		!isSafeInteger(start) ||
+		!isSafeInteger(length) ||
+		start < 0 ||
+		length < 0 ||
+		start + length > header.length
+	) {
+		return undefined
+	}
 	const slice = header.subarray(start, start + length)
 	const zeroIdx = slice.indexOf(0)
 	return (zeroIdx >= 0 ? slice.subarray(0, zeroIdx) : slice).toString('utf8')
 }
 
-/** Parses an octal or GNU base-256 integer field from a 512-byte tar header block. */
-export function parseTarOctalField(header: Buffer, start: number, length: number): number {
+/** Parses an octal or GNU base-256 integer field from a tar header block, or returns `undefined`. */
+export function parseTarOctalField(
+	header: Buffer,
+	start: number,
+	length: number,
+): number | undefined {
+	if (
+		!Buffer.isBuffer(header) ||
+		!isSafeInteger(start) ||
+		!isSafeInteger(length) ||
+		start < 0 ||
+		length <= 0 ||
+		start + length > header.length
+	) {
+		return undefined
+	}
 	const firstByte = header[start] ?? 0
 	if ((firstByte & 0x80) !== 0) {
 		let total = 0
 		for (let index = 1; index < length; index += 1) {
 			total = total * 256 + (header[start + index] ?? 0)
 		}
-		if (!Number.isSafeInteger(total) || total < 0) {
-			throw new FoundryError('Invalid base-256 tar header size.', { code: 'ARCHIVE' })
-		}
-		return total
+		return Number.isSafeInteger(total) && total >= 0 ? total : undefined
 	}
-	const raw = parseTarStringField(header, start, length).trim()
+	const raw = parseTarStringField(header, start, length)?.trim()
+	if (raw === undefined) return undefined
 	if (raw.length === 0) return 0
-	if (!/^[0-7]+$/u.test(raw)) {
-		throw new FoundryError(`Invalid octal tar header field "${raw}".`, { code: 'ARCHIVE' })
-	}
+	if (!/^[0-7]+$/u.test(raw)) return undefined
 	const parsed = Number.parseInt(raw, 8)
-	if (!Number.isSafeInteger(parsed) || parsed < 0) {
-		throw new FoundryError('Tar octal value exceeded safe integer range.', { code: 'ARCHIVE' })
-	}
-	return parsed
+	return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
 }
 
-/** Parses and validates the checksum and metadata fields of a 512-byte tar header block. */
-export function parseTarHeaderBlock(header: Buffer): TarEntryHeader {
-	if (header.length !== TAR_BLOCK_BYTES) {
-		throw new FoundryError('Truncated tar header block.', { code: 'ARCHIVE' })
-	}
+/** Parses and validates the checksum and metadata fields of a 512-byte tar header block, or returns `undefined`. */
+export function parseTarHeaderBlock(header: Buffer): TarEntryHeader | undefined {
+	if (!Buffer.isBuffer(header) || header.length !== TAR_BLOCK_BYTES) return undefined
 	const expectedChecksum = parseTarOctalField(header, 148, 8)
+	if (expectedChecksum === undefined) return undefined
 	let unsigned = 0
 	let signed = 0
 	for (let index = 0; index < TAR_BLOCK_BYTES; index += 1) {
@@ -297,21 +292,31 @@ export function parseTarHeaderBlock(header: Buffer): TarEntryHeader {
 		unsigned += rawByte
 		signed += rawByte > 127 ? rawByte - 256 : rawByte
 	}
-	if (expectedChecksum !== unsigned && expectedChecksum !== signed) {
-		throw new FoundryError('Tar header checksum verification failed.', { code: 'ARCHIVE' })
-	}
+	if (expectedChecksum !== unsigned && expectedChecksum !== signed) return undefined
 	const name = parseTarStringField(header, 0, 100)
 	const prefix = parseTarStringField(header, 345, 155)
 	const size = parseTarOctalField(header, 124, 12)
 	const typeFlagRaw = parseTarStringField(header, 156, 1)
-	const typeFlag = typeFlagRaw.length === 0 ? '0' : typeFlagRaw
 	const linkName = parseTarStringField(header, 157, 100)
+	if (
+		name === undefined ||
+		prefix === undefined ||
+		size === undefined ||
+		typeFlagRaw === undefined ||
+		linkName === undefined
+	) {
+		return undefined
+	}
+	const typeFlag = typeFlagRaw.length === 0 ? '0' : typeFlagRaw
 	const combined = prefix.length > 0 ? `${prefix}/${name}` : name
 	return Object.freeze({ name: combined, size, typeFlag, linkName })
 }
 
-/** Parses POSIX PAX extended header key-value payload records from UTF-8 bytes. */
-export function parsePAXHeaderRecords(payload: Uint8Array): ReadonlyMap<string, string> {
+/** Parses POSIX PAX extended header key-value payload records from UTF-8 bytes, or returns `undefined`. */
+export function parsePAXHeaderRecords(
+	payload: Uint8Array,
+): ReadonlyMap<string, string> | undefined {
+	if (!(payload instanceof Uint8Array)) return undefined
 	const buf = Buffer.from(payload)
 	const records = new Map<string, string>()
 	for (
@@ -320,17 +325,13 @@ export function parsePAXHeaderRecords(payload: Uint8Array): ReadonlyMap<string, 
 		offset += Number.parseInt(buf.toString('utf8', offset, buf.indexOf(0x20, offset)), 10)
 	) {
 		const spaceIdx = buf.indexOf(0x20, offset)
-		if (spaceIdx <= offset) {
-			throw new FoundryError('Malformed PAX header record length separator.', { code: 'ARCHIVE' })
-		}
+		if (spaceIdx <= offset) return undefined
 		const lenStr = buf.toString('utf8', offset, spaceIdx)
-		if (!/^\d+$/u.test(lenStr)) {
-			throw new FoundryError(`Invalid PAX record length "${lenStr}".`, { code: 'ARCHIVE' })
-		}
+		if (!/^\d+$/u.test(lenStr)) return undefined
 		const recordLen = Number.parseInt(lenStr, 10)
 		const endIdx = offset + recordLen
 		if (recordLen < spaceIdx - offset + 2 || endIdx > buf.length || buf[endIdx - 1] !== 0x0a) {
-			throw new FoundryError('Malformed PAX header record byte length.', { code: 'ARCHIVE' })
+			return undefined
 		}
 		const kv = buf.toString('utf8', spaceIdx + 1, endIdx - 1)
 		const eqIdx = kv.indexOf('=')
@@ -341,8 +342,9 @@ export function parsePAXHeaderRecords(payload: Uint8Array): ReadonlyMap<string, 
 	return records
 }
 
-/** Validates one decoded location spool object into an immutable `ShardRowLocation`. */
-export function parseSpoolLocation(entry: Readonly<Record<string, unknown>>): ShardRowLocation {
+/** Validates one decoded location spool entry into an immutable `ShardRowLocation`, or returns `undefined`. */
+export function parseSpoolLocation(entry: unknown): ShardRowLocation | undefined {
+	if (!isRecord(entry)) return undefined
 	const record = entry['record']
 	const shard = entry['shard']
 	const line = entry['line']
@@ -359,7 +361,7 @@ export function parseSpoolLocation(entry: Readonly<Record<string, unknown>>): Sh
 		!isSafeInteger(length) ||
 		length <= 0
 	) {
-		throw new FoundryError(`Invalid location spool entry "${String(record)}".`, { code: 'ARCHIVE' })
+		return undefined
 	}
 	return Object.freeze({ record, shard, line, offset, length })
 }

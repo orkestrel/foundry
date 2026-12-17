@@ -19,7 +19,7 @@ import { computeFileDigestSync, resolveContainedReleasePath } from '@src/server'
 export class LocalDriveClient implements LocalDriveClientInterface {
 	readonly #base: string
 	readonly #folders = new Map<string, string>()
-	readonly #uploads: LocalDriveUpload[] = []
+	#uploads: readonly LocalDriveUpload[] = Object.freeze([])
 
 	/** Initializes a contained local filesystem Drive mirror rooted at `rootDir`. */
 	constructor(rootDir: string) {
@@ -44,17 +44,17 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 
 	/** Creates or resolves a folder directory relative to the local mirror root. */
 	async mkdir(folderPath: string): Promise<string> {
-		if (!isFoundryNonEmptyText(folderPath)) {
+		if (!isFoundryNonEmptyText(folderPath) || folderPath.includes('\\')) {
 			throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
 				code: 'PUBLISH',
 			})
 		}
-		const cleanSegments = folderPath
-			.replaceAll('\\', '/')
-			.split('/')
-			.filter((seg) => seg.length > 0)
+		const cleanSegments = folderPath.split('/').filter((seg) => seg.length > 0)
 		const relPath = cleanSegments.join('/')
-		if (cleanSegments.some((seg) => seg === '.' || seg === '..' || seg.includes(':'))) {
+		if (
+			cleanSegments.length === 0 ||
+			cleanSegments.some((seg) => seg === '.' || seg === '..' || seg.includes(':'))
+		) {
 			throw new FoundryError(`Invalid local Drive mirror folder path "${folderPath}".`, {
 				code: 'PUBLISH',
 			})
@@ -83,7 +83,10 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 		cpSync(resolve(localPath), targetFile, { force: true })
 		const bytes = statSync(targetFile).size
 		const id = `${folderId}/${name}`
-		this.#uploads.push(Object.freeze({ folder: folderId, name, bytes }))
+		this.#uploads = Object.freeze([
+			...this.#uploads,
+			Object.freeze({ folder: folderId, name, bytes }),
+		])
 		return Object.freeze({ id, name, bytes })
 	}
 
@@ -93,7 +96,7 @@ export class LocalDriveClient implements LocalDriveClientInterface {
 		if (!existsSync(targetDir)) return Object.freeze([])
 		const entries = readdirSync(targetDir, { withFileTypes: true })
 			.filter((entry) => entry.isFile())
-			.sort((a, b) => a.name.localeCompare(b.name))
+			.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 			.map((entry) => {
 				const bytes = statSync(join(targetDir, entry.name)).size
 				return Object.freeze({

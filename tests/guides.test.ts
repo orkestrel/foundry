@@ -49,7 +49,7 @@ await new GuideCommand({
 		createHygieneScorer,
 		scrubFoundryPII,
 	} = await import('@src/core')
-	const { createDrivePublisher, createGdriveClient, createLakePipeline, createSealGuard } =
+	const { createDrivePublisher, createGDriveClient, createLakePipeline, createSealGuard } =
 		await import('@src/server')
 	const { describe, expect, it } = await import('vitest')
 
@@ -136,6 +136,15 @@ await new GuideCommand({
 		it('links only to test files that exist', () => {
 			expect(report.tests.filter((finding) => finding.spec === entry.spec)).toEqual([])
 		})
+
+		it('records exact Return types in ## Methods instead of unknown', () => {
+			const methodsStart = guideText.indexOf('\n## Methods\n')
+			const testsStart = guideText.indexOf('\n## Tests\n')
+			expect(methodsStart).toBeGreaterThan(-1)
+			expect(testsStart).toBeGreaterThan(methodsStart)
+			const methodsBody = guideText.slice(methodsStart, testsStart)
+			expect(methodsBody).not.toMatch(/\|\s*`unknown`\s*\|/u)
+		})
 	})
 
 	describe('flagship fences', () => {
@@ -186,7 +195,7 @@ await new GuideCommand({
 			).toBe('sovereign')
 			expect(scrubFoundryPII('Contact alice@example.com cleanly.').emails).toBe(1)
 
-			const gdrive = createGdriveClient({ timeout: 600_000 })
+			const gdrive = createGDriveClient({ timeout: 600_000 })
 			expect(typeof gdrive.upload).toBe('function')
 
 			const scratch = createScratch({ prefix: 'foundry-guide-fence-' })

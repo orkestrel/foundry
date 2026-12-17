@@ -1,8 +1,9 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { createScratch } from '@orkestrel/test/server'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard } from '@src/server'
-import { buildRawLakeInputFixture, createServerScratchDir } from '../../../setupServer.js'
+import { buildRawLakeInputFixture, createCommitDriftSealGuard } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -14,8 +15,8 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 	})
 
 	it('recleans canonical HTML rows cleanly, skips revoked rows, increments version, and tracks diffs', async () => {
-		const tmp = createServerScratchDir('foundry-rec-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-rec-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -139,8 +140,8 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 	})
 
 	it('refuses recleaning when source release checksums fail verification', async () => {
-		const tmp = createServerScratchDir('foundry-rec-bad-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-rec-bad-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
@@ -167,8 +168,8 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 	})
 
 	it('refuses look ledger drift before mutating stress catalog and checks revoked source catalog integrity', async () => {
-		const tmp = createServerScratchDir('foundry-rec-r4-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-rec-r4-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		const ledgerPath = join(tmp.path, 'looks.json')
@@ -273,5 +274,57 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			ledgers: [ledgerPath],
 		})
 		expect(resplitReclean.manifest.totals.rows).toBe(2)
+
+		const retryRoot = join(tmp.path, 'retry-lake')
+		const retryLedger = join(tmp.path, 'retry-looks.json')
+		writeFileSync(retryLedger, '[]', 'utf8')
+		await pipeline.ingest({
+			release: 'v1-src',
+			root: retryRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'retry-keep',
+					locator: 'https://example.org/retry-keep',
+					payload: 'Sovereign row retained across retry after failed reclean cleanup.',
+				}),
+			],
+			seal,
+			compress: false,
+			ledgers: [retryLedger],
+		})
+		const orphanStressShard = join(
+			retryRoot,
+			'zone1-parser-stress',
+			'shards',
+			'stress-v2-retry-00000.jsonl',
+		)
+		const orphanStressTmp = join(
+			retryRoot,
+			'zone1-parser-stress',
+			'shards',
+			'.stress-v2-retry-00000.jsonl.tmp',
+		)
+		mkdirSync(join(retryRoot, 'zone1-parser-stress', 'shards'), { recursive: true })
+		writeFileSync(orphanStressTmp, '{"tmp":true}\n', 'utf8')
+		await expect(
+			recleaner.reclean({
+				root: retryRoot,
+				source: 'v1-src',
+				release: 'v2-retry',
+				seal: createCommitDriftSealGuard(seal, orphanStressShard),
+				ledgers: [retryLedger],
+			}),
+		).rejects.toThrow(/Simulated post-ingest ledger drift/i)
+		expect(existsSync(orphanStressShard)).toBe(false)
+		expect(existsSync(orphanStressTmp)).toBe(false)
+
+		const recovered = await recleaner.reclean({
+			root: retryRoot,
+			source: 'v1-src',
+			release: 'v2-retry',
+			seal,
+			ledgers: [retryLedger],
+		})
+		expect(recovered.manifest.totals.rows).toBe(1)
 	})
 })

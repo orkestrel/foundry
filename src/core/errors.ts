@@ -3,8 +3,6 @@ import {
 	holds,
 	INTRINSICS,
 	isError,
-	isFunction,
-	isObject,
 	isRecord,
 	isString,
 	literalOf,
@@ -85,7 +83,7 @@ export function isFoundryError(value: unknown): value is FoundryError {
 		const context: unknown = INTRINSICS.reflect.read(value, 'context')
 		return (
 			FOUNDRY_ERROR_CODES.some((declared) => declared === code) &&
-			(context === undefined || isObject(context) || isFunction(context))
+			(context === undefined || isRecord(context))
 		)
 	})
 }

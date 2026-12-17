@@ -22,14 +22,17 @@ import type {
 	CatalogQuarantine,
 	CatalogQuery,
 	CatalogStoreInterface,
+	DriveRemoteEntry,
 	LakeParquetFunction,
 	LakeRawInput,
 	RecleanScratchIndexInterface,
 	SealGuardInterface,
 	ShardRowLocation,
 	ShardStoreInterface,
+	SymlinkResolution,
 	TarArchiveItem,
 	TarByteQueueInterface,
+	TarEntryHeader,
 	ZipCentralEntry,
 	ZoneWorkspacePaths,
 } from './types.js'
@@ -41,9 +44,8 @@ import {
 	isString,
 	isSuccess,
 	parseJSON,
-	settle,
 } from '@orkestrel/contract'
-import { renderCSV } from '@orkestrel/csv'
+import { createCSVWriter } from '@orkestrel/csv'
 import { parseDocument } from '@orkestrel/html'
 import { createIntake } from '@orkestrel/intake'
 import { scanDeclarations, scanNumbers } from '@orkestrel/interpret'
@@ -63,7 +65,7 @@ import {
 	renderPDFText,
 } from '@orkestrel/pdf'
 import { extractNormalizedWords } from '@orkestrel/train'
-import { execFile } from 'node:child_process'
+import { execute } from '@orkestrel/process/server'
 import { createHash, createHmac } from 'node:crypto'
 import {
 	closeSync,
@@ -74,16 +76,15 @@ import {
 	openSync,
 	readFileSync,
 	readSync,
+	readlinkSync,
 	realpathSync,
-	statSync,
 	writeFileSync,
 	writeSync,
 } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
-import { PassThrough } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
-import { crc32, createGunzip } from 'node:zlib'
+import { crc32 } from 'node:zlib'
 import {
+	chunkFoundryText,
 	classifyTokenBucket,
 	computeCanonicalDigest,
 	computeSampleKey,
@@ -106,6 +107,7 @@ import {
 	DEFAULT_DIGEST_CHUNK_BYTES,
 	DEFAULT_SEAL_BLOOM_BYTES,
 	DEFAULT_SEAL_BLOOM_SEED_LABEL,
+	DEFAULT_SEAL_MAX_ENTITY_WORDS,
 	PDF_MAGIC_PREFIX,
 	SEAL_IGNORED_METADATA_KEYS,
 	SEAL_PRIMARY_TEXT_KEYS,
@@ -116,10 +118,12 @@ import {
 	ZIP64_EOCD_SIGNATURE,
 	ZIP64_EXTRA_ID,
 } from './constants.js'
+import { TarArchiveStream } from './archives/TarArchiveStream.js'
 import {
 	parseFoundryOriginValue,
 	parseFoundryTierValue,
 	parseFoundryZoneValue,
+	parseGDriveEntryList,
 	parseHygieneStatusValue,
 	parseLakeBucketValue,
 	parseLakeDensityValue,
@@ -129,6 +133,7 @@ import {
 	parseLakeStructureValue,
 	parsePAXHeaderRecords,
 	parseShardCompressionValue,
+	parseShardRowObject,
 	parseSpoolLocation,
 	parseTarHeaderBlock,
 	parseTokenModeValue,
@@ -152,8 +157,20 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			? ['CC0-1.0', 'Unlicense', 'LicenseRef-US-Gov-PD', ...FOUNDRY_EVALUATION_LICENCES]
 			: ['CC0-1.0', 'Unlicense', 'LicenseRef-US-Gov-PD'],
 	)
-	const statuteClause =
-		"(lower(evidence) LIKE '%17 u.s.c. 105%' OR lower(evidence) LIKE '%17 u.s.c. § 105%' OR lower(evidence) LIKE '%17 u.s.c. §105%' OR lower(evidence) LIKE '%17 u.s.c. s. 105%' OR lower(evidence) LIKE '%17 u.s.c. s.105%' OR lower(evidence) LIKE '%17 u.s.c.105%')"
+	const statuteClause = `(${[
+		"lower(evidence) GLOB '*17 u.s.c. 105'",
+		"lower(evidence) GLOB '*17 u.s.c. 105[^0-9]*'",
+		"lower(evidence) GLOB '*17 u.s.c. § 105'",
+		"lower(evidence) GLOB '*17 u.s.c. § 105[^0-9]*'",
+		"lower(evidence) GLOB '*17 u.s.c. §105'",
+		"lower(evidence) GLOB '*17 u.s.c. §105[^0-9]*'",
+		"lower(evidence) GLOB '*17 u.s.c. s. 105'",
+		"lower(evidence) GLOB '*17 u.s.c. s. 105[^0-9]*'",
+		"lower(evidence) GLOB '*17 u.s.c. s.105'",
+		"lower(evidence) GLOB '*17 u.s.c. s.105[^0-9]*'",
+		"lower(evidence) GLOB '*17 u.s.c.105'",
+		"lower(evidence) GLOB '*17 u.s.c.105[^0-9]*'",
+	].join(' OR ')})`
 	const attributionClause = `licence IN (${waivedAttributionList}) OR (attribution IS NOT NULL AND length(trim(attribution)) > 0)`
 
 	const sourceLicenceCheck =
@@ -382,15 +399,89 @@ export function rowToLakeSource(row: SQLiteRow): LakeSource {
 	})
 }
 
+/** Unwraps a parsed catalog field or throws a `CATALOG` `FoundryError` naming `field`. */
+export function requireCatalogField<T>(parsed: T | undefined, field: string, value: unknown): T {
+	if (parsed !== undefined) return parsed
+	throw new FoundryError(`Invalid ${field} literal "${String(value)}".`, { code: 'CATALOG' })
+}
+
+/** Validates a decoded shard row object inside `shardPath` or throws an `ARCHIVE` `FoundryError`. */
+export function requireShardRow(value: unknown, shardPath: string): LakeShardRow {
+	const parsed = parseShardRowObject(value)
+	if (parsed !== undefined) return parsed
+	throw new FoundryError(`Invalid LakeShardRow payload in "${shardPath}".`, {
+		code: 'ARCHIVE',
+		context: { path: shardPath },
+	})
+}
+
+/** Decodes `gdrive` CLI JSON stdout into remote file entries or throws a `PUBLISH` `FoundryError`. */
+export function requireGDriveEntries(stdout: string): readonly DriveRemoteEntry[] {
+	const trimmed = isString(stdout) ? stdout.trim() : ''
+	if (trimmed.length === 0) {
+		throw new FoundryError('Drive CLI returned empty listing output.', { code: 'PUBLISH' })
+	}
+	const jsonOutcome = parseJSON(trimmed)
+	if (
+		jsonOutcome === undefined ||
+		(jsonOutcome !== null &&
+			!isArray(jsonOutcome) &&
+			(!isRecord(jsonOutcome) || !isArray(jsonOutcome['files'])))
+	) {
+		throw new FoundryError('Drive CLI returned malformed listing JSON.', { code: 'PUBLISH' })
+	}
+	const parsed = parseGDriveEntryList(stdout)
+	if (parsed !== undefined) return parsed
+	throw new FoundryError('Drive CLI listing entry missing required id, name, or byte size.', {
+		code: 'PUBLISH',
+	})
+}
+
+/** Reads and verifies a 512-byte POSIX, GNU, or PAX tar header block, throwing on checksum or layout errors. */
+export function readTarHeaderBlock(header: Buffer): TarEntryHeader {
+	if (!Buffer.isBuffer(header) || header.length !== TAR_BLOCK_BYTES) {
+		throw new FoundryError('Truncated tar header block.', { code: 'ARCHIVE' })
+	}
+	const parsed = parseTarHeaderBlock(header)
+	if (parsed !== undefined) return parsed
+	throw new FoundryError('Tar header checksum or octal field verification failed.', {
+		code: 'ARCHIVE',
+	})
+}
+
+/** Reads POSIX PAX extended header length-prefixed records from raw UTF-8 bytes. */
+export function readPAXHeaderRecords(payload: Uint8Array): ReadonlyMap<string, string> {
+	const parsed = parsePAXHeaderRecords(payload)
+	if (parsed !== undefined) return parsed
+	throw new FoundryError('Malformed PAX header record byte length.', { code: 'ARCHIVE' })
+}
+
+/** Validates one decoded location spool entry against `sourcePath` or throws an `ARCHIVE` `FoundryError`. */
+export function requireSpoolLocation(
+	entry: Readonly<Record<string, unknown>>,
+	sourcePath?: string,
+): ShardRowLocation {
+	const parsed = parseSpoolLocation(entry)
+	if (parsed !== undefined) return parsed
+	const qualifier = sourcePath === undefined ? '' : ` in "${sourcePath}"`
+	throw new FoundryError(`Invalid location spool entry "${String(entry['record'])}"${qualifier}.`, {
+		code: 'ARCHIVE',
+	})
+}
+
 /** Converts one `shards` SQLite row into a frozen `LakeShard` descriptor. */
 export function rowToLakeShard(row: SQLiteRow): LakeShard {
 	const compressedDigest = readSQLiteOptionalString(row, 'sha256_compressed')
 	return Object.freeze({
 		id: readSQLiteString(row, 'id'),
 		release: readSQLiteString(row, 'release'),
-		zone: parseFoundryZoneValue(row['zone']),
+		zone: requireCatalogField(parseFoundryZoneValue(row['zone']), 'zone', row['zone']),
 		path: readSQLiteString(row, 'path'),
-		compression: parseShardCompressionValue(row['compression']),
+		compression: requireCatalogField(
+			parseShardCompressionValue(row['compression']),
+			'shard compression',
+			row['compression'],
+		),
 		rows: readSQLiteNumber(row, 'rows'),
 		bytes: Object.freeze({
 			raw: readSQLiteNumber(row, 'bytes_raw'),
@@ -418,11 +509,11 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 		cluster: readSQLiteString(row, 'cluster'),
 		licence: readSQLiteString(row, 'licence'),
 		evidence: readSQLiteString(row, 'evidence'),
-		proof: parseLakeLicenceProof(row['proof']),
+		proof: requireCatalogField(parseLakeLicenceProof(row['proof']), 'licence proof', row['proof']),
 		...(attribution === undefined ? {} : { attribution }),
-		zone: parseFoundryZoneValue(row['zone']),
+		zone: requireCatalogField(parseFoundryZoneValue(row['zone']), 'zone', row['zone']),
 		eligible: readSQLiteNumber(row, 'eligible') === 1,
-		tier: parseFoundryTierValue(row['tier']),
+		tier: requireCatalogField(parseFoundryTierValue(row['tier']), 'quality tier', row['tier']),
 		revoked: readSQLiteNumber(row, 'revoked') === 1,
 		seal: Object.freeze({
 			verified: readSQLiteNumber(row, 'seal_verified') === 1,
@@ -434,14 +525,30 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 			domain: readSQLiteString(row, 'domain'),
 			subdomain: readSQLiteString(row, 'subdomain'),
 			language: readSQLiteString(row, 'language'),
-			modality: parseLakeModalityValue(row['modality']),
-			structure: parseLakeStructureValue(row['structure']),
-			format: parseLakeSourceFormatValue(row['format']),
-			origin: parseFoundryOriginValue(row['origin']),
+			modality: requireCatalogField(
+				parseLakeModalityValue(row['modality']),
+				'modality',
+				row['modality'],
+			),
+			structure: requireCatalogField(
+				parseLakeStructureValue(row['structure']),
+				'structure',
+				row['structure'],
+			),
+			format: requireCatalogField(
+				parseLakeSourceFormatValue(row['format']),
+				'source format',
+				row['format'],
+			),
+			origin: requireCatalogField(parseFoundryOriginValue(row['origin']), 'origin', row['origin']),
 			generator: readSQLiteString(row, 'generator'),
 		}),
 		hygiene: Object.freeze({
-			status: parseHygieneStatusValue(row['hygiene_status']),
+			status: requireCatalogField(
+				parseHygieneStatusValue(row['hygiene_status']),
+				'hygiene status',
+				row['hygiene_status'],
+			),
 			total: readSQLiteNumber(row, 'hygiene_total'),
 			score: readSQLiteNumber(row, 'quality_score'),
 		}),
@@ -461,7 +568,11 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 			numeric: readSQLiteNumber(row, 'signal_numeric') === 1,
 			threshold: readSQLiteNumber(row, 'signal_threshold') === 1,
 			worked: readSQLiteNumber(row, 'signal_worked') === 1,
-			density: parseLakeDensityValue(row['density']),
+			density: requireCatalogField(
+				parseLakeDensityValue(row['density']),
+				'density class',
+				row['density'],
+			),
 		}),
 		digests: Object.freeze({
 			content: readSQLiteString(row, 'content_sha256'),
@@ -481,9 +592,17 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 		}),
 		tokens: Object.freeze({
 			count: readSQLiteNumber(row, 'token_count'),
-			mode: parseTokenModeValue(row['token_mode']),
+			mode: requireCatalogField(
+				parseTokenModeValue(row['token_mode']),
+				'token mode',
+				row['token_mode'],
+			),
 			...(tokenizer === undefined ? {} : { tokenizer }),
-			bucket: parseLakeBucketValue(row['token_bucket']),
+			bucket: requireCatalogField(
+				parseLakeBucketValue(row['token_bucket']),
+				'token bucket',
+				row['token_bucket'],
+			),
 		}),
 		sample: readSQLiteNumber(row, 'sample_key'),
 	})
@@ -758,7 +877,7 @@ export function matchesSealBloomBit(
 
 /** Normalizes a ticker symbol, dotted share class, company phrase, or numeric SEC CIK into canonical entity tokens. */
 export function normalizeSealEntity(rawEntity: string): string {
-	const stripped = rawEntity.trim().toLowerCase().replace(/^\$+/u, '')
+	const stripped = rawEntity.normalize('NFC').trim().toLowerCase().replace(/^\$+/u, '')
 	if (stripped.length === 0) return ''
 	const cikMatch = /^cik[-_:\s]*0*(\d{1,10})$/iu.exec(stripped)
 	if (cikMatch !== null) {
@@ -769,20 +888,32 @@ export function normalizeSealEntity(rawEntity: string): string {
 		const digits = stripped.replace(/^0+/u, '')
 		return `cik:${digits.length === 0 ? '0' : digits}`
 	}
-	const spaced = stripped.replace(/\s+/gu, ' ')
-	if (spaced.includes(' ')) {
-		return spaced
+	const words = stripped
+		.split(/\s+/u)
+		.map((word) => word.replace(/[.,;:!?]+$/u, ''))
+		.filter((word) => word.length > 0)
+	if (words.length > 1) {
+		return words.join(' ')
 	}
-	return /^[a-z0-9]+(?:[/._-][a-z0-9]+)+$/u.test(spaced) ? spaced.replace(/[/._-]+/gu, '.') : spaced
+	const single = words[0] ?? stripped
+	return /^[\p{L}\p{N}]+(?:[/._-][\p{L}\p{N}]+)+$/u.test(single)
+		? single.replace(/[/._-]+/gu, '.')
+		: single
 }
 
 /** Extracts normalized tickers, share-class symbols, multi-word entity phrases, and SEC CIK tokens from text. */
-export function extractSealEntityCandidates(text: string): readonly string[] {
+export function extractSealEntityCandidates(
+	text: string,
+	maxWords = DEFAULT_SEAL_MAX_ENTITY_WORDS,
+): readonly string[] {
+	const normalizedText = text.normalize('NFC')
 	const out = new Set<string>()
-	const tokenPattern = /\$?[A-Za-z0-9]+(?:[/._-][A-Za-z0-9]+)*/gu
-	for (const match of text.matchAll(tokenPattern)) {
+	const tokenPattern = /\$?[\p{L}\p{N}]+(?:[&'’/._-][\p{L}\p{N}]+)*|&/gu
+	const tokenWords: string[] = []
+	for (const match of normalizedText.matchAll(tokenPattern)) {
 		const token = match[0].replace(/^\$+/u, '').toLowerCase()
 		if (token.length === 0) continue
+		tokenWords.push(token)
 		out.add(token)
 		const dotted = token.replace(/[/._-]+/gu, '.')
 		out.add(dotted)
@@ -800,49 +931,47 @@ export function extractSealEntityCandidates(text: string): readonly string[] {
 			out.add(`cik:${digits.length === 0 ? '0' : digits}`)
 		}
 	}
-	const words = extractNormalizedWords(text)
-	for (let i = 0; i < words.length; i += 1) {
-		if (i + 1 < words.length) {
-			out.add(`${words[i] ?? ''} ${words[i + 1] ?? ''}`)
-		}
-		if (i + 2 < words.length) {
-			out.add(`${words[i] ?? ''} ${words[i + 1] ?? ''} ${words[i + 2] ?? ''}`)
+	const upperWidth = Math.max(2, maxWords)
+	for (const sequence of [tokenWords, extractNormalizedWords(normalizedText)]) {
+		for (let i = 0; i < sequence.length; i += 1) {
+			const limit = Math.min(upperWidth, sequence.length - i)
+			for (let width = 2; width <= limit; width += 1) {
+				out.add(sequence.slice(i, i + width).join(' '))
+			}
 		}
 	}
 	const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/giu
-	for (const match of text.matchAll(cikPattern)) {
+	for (const match of normalizedText.matchAll(cikPattern)) {
 		const digits = (match[1] ?? '').replace(/^0+/u, '')
 		out.add(`cik:${digits.length === 0 ? '0' : digits}`)
 	}
 	return Object.freeze([...out])
 }
 
-/** Walks nested objects and arrays recursively to extract sealed record text payloads safely. */
+/** Walks nested objects and arrays recursively to return immutable sealed record text payloads safely. */
 export function extractSealedRecordStrings(
 	record: unknown,
-	out: string[],
 	seen: WeakSet<object> = new WeakSet(),
 	depth = 0,
-): void {
+): readonly string[] {
 	if (depth > 32) {
 		throw new FoundryError('Sealed record nesting exceeded maximum depth (32).', {
 			code: 'SEAL',
 		})
 	}
 	if (isString(record)) {
-		if (record.trim().length > 0) out.push(record)
-		return
+		return record.trim().length > 0 ? Object.freeze([record]) : Object.freeze([])
 	}
 	if (isArray(record)) {
-		if (seen.has(record)) return
+		if (seen.has(record)) return Object.freeze([])
 		seen.add(record)
-		for (const item of record) {
-			extractSealedRecordStrings(item, out, seen, depth + 1)
-		}
-		return
+		return Object.freeze(
+			record.flatMap((entry) => extractSealedRecordStrings(entry, seen, depth + 1)),
+		)
 	}
-	if (!isRecord(record) || seen.has(record)) return
+	if (!isRecord(record) || seen.has(record)) return Object.freeze([])
 	seen.add(record)
+	const collected: string[] = []
 	const primaryParts: string[] = []
 	for (const key of SEAL_PRIMARY_TEXT_KEYS) {
 		const val = record[key]
@@ -851,13 +980,13 @@ export function extractSealedRecordStrings(
 		}
 	}
 	if (primaryParts.length > 0) {
-		out.push(primaryParts.join('\n'))
+		collected.push(primaryParts.join('\n'))
 	}
 	const singlePrimary = primaryParts.length === 1 ? primaryParts[0] : undefined
 	const leafParts: string[] = []
 	for (const [key, value] of Object.entries(record)) {
 		if (isArray(value) || isRecord(value)) {
-			extractSealedRecordStrings(value, out, seen, depth + 1)
+			collected.push(...extractSealedRecordStrings(value, seen, depth + 1))
 			continue
 		}
 		if (
@@ -866,13 +995,14 @@ export function extractSealedRecordStrings(
 			!SEAL_IGNORED_METADATA_KEYS.includes(key) &&
 			value !== singlePrimary
 		) {
-			out.push(value)
+			collected.push(value)
 			leafParts.push(value)
 		}
 	}
 	if (primaryParts.length === 0 && leafParts.length > 1) {
-		out.push(leafParts.join('\n'))
+		collected.push(leafParts.join('\n'))
 	}
+	return Object.freeze(collected)
 }
 
 /** Collects candidate text payloads from JSON, nested JSON, NDJSON, or plain-text sealed suites. */
@@ -897,7 +1027,7 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 	if (raw.startsWith('[') || raw.startsWith('{')) {
 		const docOutcome = attempt(() => parseJSON(raw))
 		if (docOutcome.success && (isArray(docOutcome.value) || isRecord(docOutcome.value))) {
-			extractSealedRecordStrings(docOutcome.value, texts)
+			texts.push(...extractSealedRecordStrings(docOutcome.value))
 			if (texts.length > 0) return Object.freeze(texts)
 		}
 	}
@@ -909,13 +1039,16 @@ export function collectSealedFileTexts(filePath: string): readonly string[] {
 		if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
 			const lineOutcome = attempt(() => parseJSON(trimmed))
 			if (lineOutcome.success) {
-				const prevLen = texts.length
-				extractSealedRecordStrings(lineOutcome.value, texts)
-				if (texts.length === prevLen) texts.push(trimmed)
+				const extracted = extractSealedRecordStrings(lineOutcome.value)
+				if (extracted.length > 0) {
+					texts.push(...extracted)
+				} else {
+					texts.push(trimmed)
+				}
 			} else {
 				const parsedLines = parser.parse(`${trimmed}\n`)
-				for (const item of parsedLines) {
-					extractSealedRecordStrings(item, texts)
+				for (const entry of parsedLines) {
+					texts.push(...extractSealedRecordStrings(entry))
 				}
 			}
 		} else {
@@ -1233,214 +1366,22 @@ export async function* iterateTarArchiveEntries(
 	},
 	queue: TarByteQueueInterface,
 ): AsyncGenerator<TarArchiveItem> {
-	const compressedSize = statSync(archivePath).size
-	const readStream = createReadStream(archivePath)
-	const gunzip = createGunzip()
-	const pass = new PassThrough()
-	const pipeResultPromise = settle(() => pipeline(readStream, gunzip, pass))
-	const parserState: {
-		mode: 'header' | 'payload' | 'padding' | 'done'
-		zeroBlocks: number
-		totalDecompressed: number
-		entriesSeen: number
-		padBytes: number
-		currentHeader: ReturnType<typeof parseTarHeaderBlock> | undefined
-		nextLongName: string | undefined
-		nextLongLink: string | undefined
-		nextPax: ReadonlyMap<string, string> | undefined
-		globalPax: ReadonlyMap<string, string> | undefined
-	} = {
-		mode: 'header',
-		zeroBlocks: 0,
-		totalDecompressed: 0,
-		entriesSeen: 0,
-		padBytes: 0,
-		currentHeader: undefined,
-		nextLongName: undefined,
-		nextLongLink: undefined,
-		nextPax: undefined,
-		globalPax: undefined,
-	}
-
-	try {
-		for await (const rawChunk of pass) {
-			const chunkBuf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
-			parserState.totalDecompressed += chunkBuf.length
-			if (
-				parserState.totalDecompressed > limits.total ||
-				parserState.totalDecompressed > Math.max(1024 * 1024, compressedSize * limits.ratio)
-			) {
-				throw new FoundryError(
-					`Decompressed tar.gz exceeded safe limit (${String(limits.total)} bytes / ${String(limits.ratio)}x ratio).`,
-					{ code: 'ARCHIVE' },
-				)
-			}
-			if (parserState.mode === 'done') {
-				continue
-			}
-			queue.push(chunkBuf)
-
-			while (true) {
-				if (parserState.mode === 'header') {
-					const headerBlock = queue.take(TAR_BLOCK_BYTES)
-					if (headerBlock === undefined) break
-					if (headerBlock.every((byte) => byte === 0)) {
-						parserState.zeroBlocks += 1
-						if (parserState.zeroBlocks >= 2) {
-							parserState.mode = 'done'
-							queue.skip(queue.length)
-							break
-						}
-						continue
-					}
-					parserState.zeroBlocks = 0
-					const parsed = parseTarHeaderBlock(headerBlock)
-					const paxSizeRaw = parserState.nextPax?.get('size') ?? parserState.globalPax?.get('size')
-					const resolvedSize =
-						paxSizeRaw !== undefined && /^\d+$/u.test(paxSizeRaw)
-							? Number.parseInt(paxSizeRaw, 10)
-							: parsed.size
-					if (
-						!Number.isSafeInteger(resolvedSize) ||
-						resolvedSize < 0 ||
-						resolvedSize > limits.entry
-					) {
-						throw new FoundryError(
-							`Archive tar entry "${parsed.name}" exceeds size cap ${String(limits.entry)}.`,
-							{ code: 'ARCHIVE' },
-						)
-					}
-					parserState.currentHeader = Object.freeze({
-						name: parsed.name,
-						size: resolvedSize,
-						typeFlag: parsed.typeFlag,
-						linkName: parsed.linkName,
-					})
-					parserState.padBytes =
-						(TAR_BLOCK_BYTES - (resolvedSize % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES
-					parserState.mode = 'payload'
-				}
-
-				if (parserState.mode === 'payload') {
-					const hdr = parserState.currentHeader
-					if (hdr === undefined) break
-					const payloadBuf = queue.take(hdr.size)
-					if (payloadBuf === undefined) break
-					const payload = new Uint8Array(payloadBuf)
-					parserState.mode = parserState.padBytes > 0 ? 'padding' : 'header'
-
-					if (hdr.typeFlag === 'x') {
-						parserState.nextPax = parsePAXHeaderRecords(payload)
-					} else if (hdr.typeFlag === 'g') {
-						parserState.globalPax = parsePAXHeaderRecords(payload)
-					} else if (hdr.typeFlag === 'L') {
-						const endZero = payload.indexOf(0)
-						const nameSlice = endZero >= 0 ? payload.subarray(0, endZero) : payload
-						parserState.nextLongName = Buffer.from(nameSlice).toString('utf8')
-					} else if (hdr.typeFlag === 'K') {
-						const endZero = payload.indexOf(0)
-						const linkSlice = endZero >= 0 ? payload.subarray(0, endZero) : payload
-						parserState.nextLongLink = Buffer.from(linkSlice).toString('utf8')
-					} else {
-						const finalPath =
-							parserState.nextPax?.get('path') ??
-							parserState.nextLongName ??
-							parserState.globalPax?.get('path') ??
-							hdr.name
-						const finalLink =
-							parserState.nextPax?.get('linkpath') ?? parserState.nextLongLink ?? hdr.linkName
-						parserState.nextPax = undefined
-						parserState.nextLongName = undefined
-						parserState.nextLongLink = undefined
-
-						if (!isSafeArchiveMember(finalPath)) {
-							throw new FoundryError(`Refused unsafe tar path "${finalPath}".`, {
-								code: 'ARCHIVE',
-								context: { path: finalPath },
-							})
-						}
-						if (
-							(hdr.typeFlag === '1' || hdr.typeFlag === '2') &&
-							finalLink.length > 0 &&
-							!isSafeArchiveMember(finalLink)
-						) {
-							throw new FoundryError(`Refused unsafe tar link target "${finalLink}".`, {
-								code: 'ARCHIVE',
-							})
-						}
-						if (
-							hdr.typeFlag !== '5' &&
-							!finalPath.endsWith('/') &&
-							(hdr.typeFlag === '0' || hdr.typeFlag === '\0')
-						) {
-							parserState.entriesSeen += 1
-							if (parserState.entriesSeen > limits.entries) {
-								throw new FoundryError('Archive exceeded maximum entry limit.', {
-									code: 'ARCHIVE',
-								})
-							}
-							yield {
-								entry: Object.freeze({
-									path: finalPath,
-									bytes: Object.freeze({ compressed: hdr.size, raw: hdr.size }),
-								}),
-								bytes: payload,
-							}
-						}
-					}
-					parserState.currentHeader = undefined
-				}
-
-				if (parserState.mode === 'padding') {
-					if (!queue.skip(parserState.padBytes)) break
-					parserState.padBytes = 0
-					parserState.mode = 'header'
-				}
-			}
-		}
-
-		if (parserState.mode === 'payload') {
-			throw new FoundryError('Truncated tar archive entry payload.', { code: 'ARCHIVE' })
-		}
-		if (parserState.mode === 'padding') {
-			throw new FoundryError('Truncated tar archive padding block.', { code: 'ARCHIVE' })
-		}
-		if (queue.length > 0) {
-			throw new FoundryError('Truncated tar archive trailing header block.', { code: 'ARCHIVE' })
-		}
-		const pipeOutcome = await pipeResultPromise
-		if (!pipeOutcome.success) {
-			throw pipeOutcome.error
-		}
-	} catch (error) {
-		if (error instanceof FoundryError) throw error
-		throw new FoundryError(
-			`Failed streaming tar archive "${archivePath}": ${error instanceof Error ? error.message : String(error)}`,
-			{ code: 'ARCHIVE', cause: error },
-		)
-	} finally {
-		readStream.destroy()
-		gunzip.destroy()
-		pass.destroy()
-		await pipeResultPromise
-	}
+	yield* new TarArchiveStream(archivePath, { limits, queue }).iterate()
 }
 
-/** Collects every `LayoutTable` recursively from document layout tree nodes. */
-export function collectLayoutTables(
-	nodes: readonly LayoutNode[],
-	out: LayoutTable[] = [],
-): readonly LayoutTable[] {
-	for (const node of nodes) {
-		if (node.structure === 'table') {
-			out.push(node)
-			continue
-		}
-		if ('children' in node && Array.isArray(node.children)) {
-			collectLayoutTables(node.children, out)
-		}
-	}
-	return out
+/** Collects every `LayoutTable` recursively from document layout tree nodes without mutating inputs. */
+export function collectLayoutTables(nodes: readonly LayoutNode[]): readonly LayoutTable[] {
+	return Object.freeze(
+		nodes.flatMap((node): readonly LayoutTable[] => {
+			if (node.structure === 'table') {
+				return [node]
+			}
+			if ('children' in node && Array.isArray(node.children)) {
+				return collectLayoutTables(node.children)
+			}
+			return []
+		}),
+	)
 }
 
 /** Computes a deterministic structural table signature over normalized declarations. */
@@ -1461,29 +1402,57 @@ export function matchesBinaryPrefix(bytes: Uint8Array, prefix: readonly number[]
 }
 
 /** Executes an external executable directly without a shell and captures bounded output. */
-export function runExternalCommand(
+export async function runExternalCommand(
 	command: string,
 	args: readonly string[],
 	options?: { readonly timeout?: number; readonly limit?: number },
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
-	return new Promise((resolvePromise, rejectPromise) => {
-		execFile(
-			command,
-			args,
+	try {
+		const result = await execute(
+			{ file: command, arguments: args },
 			{
-				encoding: 'utf8',
+				strict: false,
 				...(options?.timeout === undefined ? {} : { timeout: options.timeout }),
-				...(options?.limit === undefined ? {} : { maxBuffer: options.limit }),
-			},
-			(error, stdout, stderr) => {
-				if (error !== null) {
-					rejectPromise(error)
-					return
-				}
-				resolvePromise({ stdout, stderr })
+				...(options?.limit === undefined ? {} : { limit: options.limit }),
 			},
 		)
-	})
+		if (result.truncated) {
+			throw new FoundryError(`External command "${command}" output exceeded capture limit.`, {
+				code: 'PUBLISH',
+				context: { command, truncated: true },
+			})
+		}
+		if (result.failed) {
+			const reason = result.expired
+				? ' (timed out)'
+				: result.aborted
+					? ' (aborted)'
+					: result.code !== null
+						? ` with exit code ${String(result.code)}`
+						: ''
+			const detail = result.stderr.trim()
+			throw new FoundryError(
+				`External command "${command}" failed${reason}${detail.length > 0 ? `: ${detail}` : '.'}`,
+				{
+					code: 'PUBLISH',
+					context: {
+						command,
+						code: result.code,
+						signal: result.signal,
+						expired: result.expired,
+						aborted: result.aborted,
+					},
+				},
+			)
+		}
+		return { stdout: result.stdout, stderr: result.stderr }
+	} catch (error) {
+		if (error instanceof FoundryError) throw error
+		throw new FoundryError(
+			`External command "${command}" failed to launch: ${error instanceof Error ? error.message : String(error)}`,
+			{ code: 'PUBLISH', cause: error },
+		)
+	}
 }
 
 /** Returns a fail-closed score payload when input length caps or scans fail. */
@@ -1978,12 +1947,51 @@ export function evaluateChunkHygiene(
 	return { status, total, score }
 }
 
-/** Walks up the directory chain until finding an existing ancestor or reaching `stopDir`. */
+/** Walks up the directory chain using `lstatSync` until finding an existing entry or symlink at `stopDir`. */
 export function findNearestExistingAncestor(targetPath: string, stopDir: string): string {
-	if (existsSync(targetPath)) return targetPath
+	if (isSuccess(attempt(() => lstatSync(targetPath)))) return targetPath
 	const parent = dirname(targetPath)
 	if (parent === targetPath || targetPath === stopDir) return stopDir
 	return findNearestExistingAncestor(parent, stopDir)
+}
+
+/** Walks symlink hops recursively from `targetPath` under a fixed hop limit, detecting cycles and dangling targets. */
+export function resolveSymlinkChain(
+	targetPath: string,
+	maxHops = 40,
+	visited: readonly string[] = [],
+): SymlinkResolution {
+	const current = resolve(targetPath)
+	if (visited.includes(current)) {
+		throw new FoundryError(`Symlink loop detected resolving "${targetPath}".`, {
+			code: 'SEAL',
+			context: { path: targetPath, loop: current },
+		})
+	}
+	const nextVisited = Object.freeze([...visited, current])
+	const statOutcome = attempt(() => lstatSync(current))
+	if (!statOutcome.success) {
+		return Object.freeze({
+			visited: nextVisited,
+			terminal: current,
+			dangling: true,
+		})
+	}
+	if (!statOutcome.value.isSymbolicLink()) {
+		return Object.freeze({
+			visited: nextVisited,
+			terminal: current,
+			dangling: false,
+		})
+	}
+	if (visited.length >= maxHops) {
+		throw new FoundryError(
+			`Symlink chain exceeded ${String(maxHops)} hops resolving "${targetPath}".`,
+			{ code: 'SEAL', context: { path: targetPath } },
+		)
+	}
+	const next = resolve(dirname(current), readlinkSync(current))
+	return resolveSymlinkChain(next, maxHops, nextVisited)
 }
 
 /** Resolves a safe relative path strictly within `baseDir` and verifies physical containment against symlinks. */
@@ -2002,15 +2010,51 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 			code: 'PUBLISH',
 		})
 	}
-	const statOutcome = attempt(() => lstatSync(candidate))
-	if (isSuccess(statOutcome) && statOutcome.value.isSymbolicLink() && !existsSync(candidate)) {
-		throw new FoundryError(`Dangling symlink "${relativePath}" refused inside release directory.`, {
-			code: 'PUBLISH',
-			context: { path: relativePath },
-		})
+	const segments = relativePath
+		.replaceAll('\\', '/')
+		.split('/')
+		.filter((seg) => seg.length > 0)
+	const baseExists = existsSync(resolvedBase)
+	const realBase = baseExists ? realpathSync(resolvedBase) : undefined
+	for (let idx = 0; idx < segments.length; idx += 1) {
+		const prefixPath = resolve(resolvedBase, ...segments.slice(0, idx + 1))
+		const linkStat = attempt(() => lstatSync(prefixPath))
+		if (!isSuccess(linkStat) || !linkStat.value.isSymbolicLink()) continue
+		const chainOutcome = attempt(() => resolveSymlinkChain(prefixPath))
+		if (!chainOutcome.success) {
+			const msg =
+				chainOutcome.error instanceof Error
+					? chainOutcome.error.message
+					: String(chainOutcome.error)
+			throw new FoundryError(msg, {
+				code: 'PUBLISH',
+				cause: chainOutcome.error,
+				context: { path: relativePath },
+			})
+		}
+		if (chainOutcome.value.dangling) {
+			throw new FoundryError(
+				`Dangling symlink "${relativePath}" refused inside release directory.`,
+				{
+					code: 'PUBLISH',
+					context: { path: relativePath, target: chainOutcome.value.terminal },
+				},
+			)
+		}
+		if (realBase !== undefined) {
+			for (const hop of chainOutcome.value.visited) {
+				if (!existsSync(hop)) continue
+				const realHop = realpathSync(hop)
+				const hopRel = relative(realBase, realHop)
+				if (hopRel.startsWith('..') || isAbsolute(hopRel)) {
+					throw new FoundryError(`Symlink "${relativePath}" escaped release root "${baseDir}".`, {
+						code: 'PUBLISH',
+					})
+				}
+			}
+		}
 	}
-	if (existsSync(resolvedBase)) {
-		const realBase = realpathSync(resolvedBase)
+	if (realBase !== undefined) {
 		if (existsSync(candidate)) {
 			const realCandidate = realpathSync(candidate)
 			const realRel = relative(realBase, realCandidate)
@@ -2022,13 +2066,15 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 			return realCandidate
 		}
 		const ancestor = findNearestExistingAncestor(candidate, resolvedBase)
-		const realAncestor = realpathSync(ancestor)
-		const ancestorRel = relative(realBase, realAncestor)
-		if (ancestorRel.startsWith('..') || isAbsolute(ancestorRel)) {
-			throw new FoundryError(
-				`Parent symlink for "${relativePath}" escaped release root "${baseDir}".`,
-				{ code: 'PUBLISH' },
-			)
+		if (existsSync(ancestor)) {
+			const realAncestor = realpathSync(ancestor)
+			const ancestorRel = relative(realBase, realAncestor)
+			if (ancestorRel.startsWith('..') || isAbsolute(ancestorRel)) {
+				throw new FoundryError(
+					`Parent symlink for "${relativePath}" escaped release root "${baseDir}".`,
+					{ code: 'PUBLISH' },
+				)
+			}
 		}
 	}
 	return candidate
@@ -2043,9 +2089,19 @@ export function writeReleaseArtifacts(
 	const attrPath = resolveContainedReleasePath(releaseDir, manifest.attribution)
 	const attrFd = openSync(attrPath, 'w')
 	const headerLine = 'source,locator,publisher,licence,evidence,attribution,compilation\r\n'
+	const writer = createCSVWriter({
+		columns: [
+			'source',
+			'locator',
+			'publisher',
+			'licence',
+			'evidence',
+			'attribution',
+			'compilation',
+		],
+	})
 	const csvBatch: Array<Readonly<Record<string, string>>> = []
 	try {
-		writeSync(attrFd, headerLine, undefined, 'utf8')
 		for (const src of sources) {
 			csvBatch.push({
 				source: src.name,
@@ -2057,21 +2113,20 @@ export function writeReleaseArtifacts(
 				compilation: src.compilation ?? '',
 			})
 			if (csvBatch.length >= 500) {
-				const rendered = renderCSV(csvBatch.splice(0, csvBatch.length))
-				const nlIdx = rendered.indexOf('\n')
-				const body = nlIdx >= 0 ? rendered.slice(nlIdx + 1) : rendered
-				if (body.length > 0) {
-					writeSync(attrFd, `${body}\r\n`, undefined, 'utf8')
+				const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
+				if (chunk.length > 0) {
+					writeSync(attrFd, chunk, undefined, 'utf8')
 				}
 			}
 		}
 		if (csvBatch.length > 0) {
-			const rendered = renderCSV(csvBatch.splice(0, csvBatch.length))
-			const nlIdx = rendered.indexOf('\n')
-			const body = nlIdx >= 0 ? rendered.slice(nlIdx + 1) : rendered
-			if (body.length > 0) {
-				writeSync(attrFd, `${body}\r\n`, undefined, 'utf8')
+			const chunk = writer.write(csvBatch.splice(0, csvBatch.length))
+			if (chunk.length > 0) {
+				writeSync(attrFd, chunk, undefined, 'utf8')
 			}
+		}
+		if (fstatSync(attrFd).size === 0) {
+			writeSync(attrFd, headerLine, undefined, 'utf8')
 		}
 	} finally {
 		closeSync(attrFd)
@@ -2205,7 +2260,11 @@ export async function assembleChunkRecords(params: {
 	const origin = params.raw.origin ?? 'human'
 	const generator = params.raw.generator ?? 'foundry-pipeline'
 	const date = params.raw.source.date ?? params.nowIso.slice(0, 10)
-	const proof = parseLakeLicenceProof(params.raw.licence.proof)
+	const proof = requireCatalogField(
+		parseLakeLicenceProof(params.raw.licence.proof),
+		'licence proof',
+		params.raw.licence.proof,
+	)
 	const bucket = classifyTokenBucket(params.tokenCount)
 	const sample = computeSampleKey(domain, category, recordId)
 
@@ -2412,6 +2471,43 @@ export function buildLakeFeedRow(row: LakeShardRow): LakeFeedRow {
 			digest: row.digest,
 		}),
 	})
+}
+
+/** Splits a `LakeShardRow` into one or more `LakeFeedRow`s fitting within `context` tokens. */
+export async function splitLakeFeedRow(
+	row: LakeShardRow,
+	context: number,
+): Promise<readonly LakeFeedRow[]> {
+	if (!isSafeInteger(context) || context < 64) {
+		throw new FoundryError('Export context token limit must be a safe integer >= 64.', {
+			code: 'PUBLISH',
+		})
+	}
+	const measuredCharsPerToken = row.text.length / Math.max(1, row.tokens)
+	const effectiveCharsPerToken = Math.min(4, measuredCharsPerToken)
+	const charLimit = Math.max(128, Math.floor((context - 2) * effectiveCharsPerToken))
+	if (row.tokens <= context - 2 && row.text.length <= charLimit) {
+		return Object.freeze([buildLakeFeedRow(row)])
+	}
+	const baseFeed = buildLakeFeedRow(row)
+	const pieces = await chunkFoundryText(row.text, charLimit)
+	if (pieces.length === 0) {
+		return Object.freeze([baseFeed])
+	}
+	return Object.freeze(
+		pieces.map((piece) =>
+			Object.freeze({
+				...baseFeed,
+				text: piece.text,
+				record:
+					pieces.length === 1
+						? row.record
+						: createHash('sha256')
+								.update(`${row.record}#${String(piece.index)}/${String(piece.count)}`, 'utf8')
+								.digest('hex'),
+			}),
+		),
+	)
 }
 
 /** Scores a catalog sample key and record digest deterministically against `seed`. */
@@ -2683,11 +2779,19 @@ export function attachSpoolEntryLocation(
 		cluster,
 		licence,
 		evidence,
-		proof: parseLakeLicenceProof(docRaw['proof']),
+		proof: requireCatalogField(
+			parseLakeLicenceProof(docRaw['proof']),
+			'licence proof',
+			docRaw['proof'],
+		),
 		...(attributionRaw === undefined ? {} : { attribution: attributionRaw }),
-		zone: parseFoundryZoneValue(docRaw['zone']),
+		zone: requireCatalogField(parseFoundryZoneValue(docRaw['zone']), 'zone', docRaw['zone']),
 		eligible: eligibleRaw,
-		tier: parseFoundryTierValue(docRaw['tier']),
+		tier: requireCatalogField(
+			parseFoundryTierValue(docRaw['tier']),
+			'quality tier',
+			docRaw['tier'],
+		),
 		revoked: revokedRaw,
 		seal: Object.freeze({
 			verified: sealVerified,
@@ -2699,14 +2803,34 @@ export function attachSpoolEntryLocation(
 			domain,
 			subdomain,
 			language,
-			modality: parseLakeModalityValue(taxObj['modality']),
-			structure: parseLakeStructureValue(taxObj['structure']),
-			format: parseLakeSourceFormatValue(taxObj['format']),
-			origin: parseFoundryOriginValue(taxObj['origin']),
+			modality: requireCatalogField(
+				parseLakeModalityValue(taxObj['modality']),
+				'modality',
+				taxObj['modality'],
+			),
+			structure: requireCatalogField(
+				parseLakeStructureValue(taxObj['structure']),
+				'structure',
+				taxObj['structure'],
+			),
+			format: requireCatalogField(
+				parseLakeSourceFormatValue(taxObj['format']),
+				'source format',
+				taxObj['format'],
+			),
+			origin: requireCatalogField(
+				parseFoundryOriginValue(taxObj['origin']),
+				'origin',
+				taxObj['origin'],
+			),
 			generator,
 		}),
 		hygiene: Object.freeze({
-			status: parseHygieneStatusValue(hyObj['status']),
+			status: requireCatalogField(
+				parseHygieneStatusValue(hyObj['status']),
+				'hygiene status',
+				hyObj['status'],
+			),
 			total: hyTotal,
 			score: hyScore,
 		}),
@@ -2728,7 +2852,11 @@ export function attachSpoolEntryLocation(
 			numeric: sigNum,
 			threshold: sigThresh,
 			worked: sigWorked,
-			density: parseLakeDensityValue(sigObj['density']),
+			density: requireCatalogField(
+				parseLakeDensityValue(sigObj['density']),
+				'density class',
+				sigObj['density'],
+			),
 		}),
 		digests: Object.freeze({
 			content: contentSha,
@@ -2748,9 +2876,13 @@ export function attachSpoolEntryLocation(
 		}),
 		tokens: Object.freeze({
 			count: tokCount,
-			mode: parseTokenModeValue(tokObj['mode']),
+			mode: requireCatalogField(parseTokenModeValue(tokObj['mode']), 'token mode', tokObj['mode']),
 			...(tokDigestRaw === undefined ? {} : { tokenizer: tokDigestRaw }),
-			bucket: parseLakeBucketValue(tokObj['bucket']),
+			bucket: requireCatalogField(
+				parseLakeBucketValue(tokObj['bucket']),
+				'token bucket',
+				tokObj['bucket'],
+			),
 		}),
 		sample: sampleRaw,
 	})
@@ -2797,7 +2929,7 @@ export async function* iterateLocationBatches(
 	batchSize: number,
 ): AsyncGenerator<readonly ShardRowLocation[]> {
 	for await (const rawBatch of iterateSpoolBatches(locPath, batchSize)) {
-		yield rawBatch.map(parseSpoolLocation)
+		yield rawBatch.map((entry) => requireSpoolLocation(entry, locPath))
 	}
 }
 

@@ -1,8 +1,8 @@
+import { createScratch } from '@orkestrel/test/server'
 import { parseJSON } from '@orkestrel/contract'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { FoundryVerifier } from '../../../src/bin/FoundryVerifier.js'
-import { createServerScratchDir } from '../../setupServer.js'
 
 describe('FoundryVerifier', () => {
 	it('refuses invalid constructor options through resolveOptions', () => {
@@ -27,7 +27,7 @@ describe('FoundryVerifier', () => {
 	})
 
 	it('inspects an existing root non-destructively and refuses missing roots', async () => {
-		const scratch = createServerScratchDir('foundry-verifier-root-')
+		const scratch = createScratch({ prefix: 'foundry-verifier-root-' })
 		try {
 			const verifier = new FoundryVerifier()
 			const validResult = await verifier.execute({ root: scratch.path, verbose: false })
@@ -40,7 +40,7 @@ describe('FoundryVerifier', () => {
 			expect(missingResult.passed).toBe(false)
 			expect(missingResult.checks.root).toBe(false)
 		} finally {
-			scratch.dispose()
+			scratch.destroy()
 		}
 	})
 })

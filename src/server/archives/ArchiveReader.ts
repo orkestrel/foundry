@@ -60,7 +60,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const lower = full.toLowerCase()
 		if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
 			const entries: ArchiveEntry[] = []
-			for await (const item of iterateTarArchiveEntries(
+			for await (const entry of iterateTarArchiveEntries(
 				full,
 				{
 					entries: this.#maxEntries,
@@ -70,7 +70,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 				},
 				createTarByteQueue(),
 			)) {
-				entries.push(item.entry)
+				entries.push(entry.entry)
 			}
 			return Object.freeze(entries)
 		}
@@ -78,11 +78,12 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const fd = openSync(full, 'r')
 		try {
 			return Object.freeze(
-				readZipCentralDirectory(fd, stats.size, this.#maxEntries, this.#maxTotalBytes).map((item) =>
-					Object.freeze({
-						path: item.path,
-						bytes: Object.freeze({ compressed: item.compressed, raw: item.raw }),
-					}),
+				readZipCentralDirectory(fd, stats.size, this.#maxEntries, this.#maxTotalBytes).map(
+					(entry) =>
+						Object.freeze({
+							path: entry.path,
+							bytes: Object.freeze({ compressed: entry.compressed, raw: entry.raw }),
+						}),
 				),
 			)
 		} finally {
@@ -95,7 +96,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const full = resolve(archivePath)
 		const lower = full.toLowerCase()
 		if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
-			for await (const item of iterateTarArchiveEntries(
+			for await (const entry of iterateTarArchiveEntries(
 				full,
 				{
 					entries: this.#maxEntries,
@@ -105,8 +106,8 @@ export class ArchiveReader implements ArchiveReaderInterface {
 				},
 				createTarByteQueue(),
 			)) {
-				if (item.bytes !== undefined) {
-					yield Object.freeze({ path: item.entry.path, bytes: item.bytes })
+				if (entry.bytes !== undefined) {
+					yield Object.freeze({ path: entry.entry.path, bytes: entry.bytes })
 				}
 			}
 			return
@@ -116,7 +117,7 @@ export class ArchiveReader implements ArchiveReaderInterface {
 		const fd = openSync(full, 'r')
 		try {
 			const entries = readZipCentralDirectory(fd, stats.size, this.#maxEntries, this.#maxTotalBytes)
-			const declaredTotal = entries.reduce((sum, item) => sum + item.raw, 0)
+			const declaredTotal = entries.reduce((sum, entry) => sum + entry.raw, 0)
 			if (declaredTotal > this.#maxTotalBytes) {
 				throw new FoundryError('Archive total extracted bytes exceeded cap.', {
 					code: 'ARCHIVE',

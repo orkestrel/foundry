@@ -15,6 +15,8 @@ A dual-axis index into this repository's guides, by concept and by directory.
 | `src/core`   | [`foundry.md`](foundry.md) |
 | `src/server` | [`foundry.md`](foundry.md) |
 
+The `src/bin` executable entrypoint is documented in [`foundry.md`](foundry.md#cli-reference-foundry) and [`README.md`](../README.md).
+
 ## Mirrored dependency guides
 
 [`foundry.md`](foundry.md) is the only guide sourced here. Every other file in this directory is a

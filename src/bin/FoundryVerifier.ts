@@ -71,51 +71,51 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			{ door: 'FoundryVerifier.execute', refuse: refuseBinOptionFault },
 		)
 
-		const checks: Record<string, boolean> = {}
-		const details: Record<string, string> = {}
 		const workDir = mkdtempSync(join(tmpdir(), 'foundry-verify-'))
-
 		try {
-			await this.#record('seal', checks, details, () =>
-				verifySealCheck(join(workDir, 'seal'), resolved.verbose),
+			const results = [
+				await this.#runCheck('seal', () =>
+					verifySealCheck(join(workDir, 'seal'), resolved.verbose),
+				),
+				await this.#runCheck('scrub', () => verifyScrubCheck(resolved.verbose)),
+				await this.#runCheck('isolation', () =>
+					verifyIsolationCheck(join(workDir, 'isolation'), resolved.verbose),
+				),
+				await this.#runCheck('release', () =>
+					verifyReleaseCheck(join(workDir, 'release'), resolved.verbose),
+				),
+				...(resolved.root === undefined
+					? []
+					: [
+							await this.#runCheck('root', () =>
+								verifyWorkspaceRootCheck(resolved.root ?? '', resolved.verbose),
+							),
+						]),
+			]
+			const checks = Object.freeze(
+				Object.fromEntries(results.map(([name, ok]) => [name, ok] as const)),
 			)
-			await this.#record('scrub', checks, details, () => verifyScrubCheck(resolved.verbose))
-			await this.#record('isolation', checks, details, () =>
-				verifyIsolationCheck(join(workDir, 'isolation'), resolved.verbose),
+			const details = Object.freeze(
+				Object.fromEntries(results.map(([name, , detail]) => [name, detail] as const)),
 			)
-			await this.#record('release', checks, details, () =>
-				verifyReleaseCheck(join(workDir, 'release'), resolved.verbose),
-			)
-			const rootTarget = resolved.root
-			if (rootTarget !== undefined) {
-				await this.#record('root', checks, details, () =>
-					verifyWorkspaceRootCheck(rootTarget, resolved.verbose),
-				)
-			}
+			return Object.freeze({
+				passed: results.every(([, ok]) => ok),
+				checks,
+				details,
+			})
 		} finally {
 			rmSync(workDir, { recursive: true, force: true })
 		}
-
-		return Object.freeze({
-			passed: Object.values(checks).every(Boolean),
-			checks: Object.freeze(checks),
-			details: Object.freeze(details),
-		})
 	}
 
-	async #record(
+	async #runCheck(
 		name: string,
-		checks: Record<string, boolean>,
-		details: Record<string, string>,
 		step: () => Promise<string> | string,
-	): Promise<void> {
+	): Promise<readonly [string, boolean, string]> {
 		const outcome = await settle(() => Promise.resolve().then(step))
 		if (!outcome.success) {
-			checks[name] = false
-			details[name] = formatCLIError(outcome.error)
-			return
+			return Object.freeze([name, false, formatCLIError(outcome.error)] as const)
 		}
-		checks[name] = true
-		details[name] = outcome.value
+		return Object.freeze([name, true, outcome.value] as const)
 	}
 }

@@ -908,18 +908,19 @@ export function computeHygieneMetrics(
 			? `${record.prompt}\n${record.completion}`
 			: record.completion
 	const activeFindings = findings ?? scanFoundryRecordHygiene(record)
-	const metrics: Record<string, number> = {}
-	for (const code of FOUNDRY_HYGIENE) {
-		metrics[`hygiene.${code}`] = 0
-	}
-	for (const item of activeFindings) {
-		const metricKey = `hygiene.${item.code}`
-		metrics[metricKey] = (metrics[metricKey] ?? 0) + 1
-	}
-	metrics['hygiene.total'] = activeFindings.length
-	metrics['length.chars'] = text.length
-	metrics['length.completion'] = record.completion.length
-	return Object.freeze(metrics)
+	const hygieneEntries = FOUNDRY_HYGIENE.map(
+		(code) =>
+			[
+				`hygiene.${code}`,
+				activeFindings.filter((finding) => finding.code === code).length,
+			] as const,
+	)
+	return Object.freeze({
+		...Object.fromEntries(hygieneEntries),
+		'hygiene.total': activeFindings.length,
+		'length.chars': text.length,
+		'length.completion': record.completion.length,
+	})
 }
 
 /** Formats one {@link FoundryFinding} into a concise diagnostic tag without quoting source text. */
@@ -961,7 +962,7 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 	)
 	const secrets = text.match(secretRegex)?.length ?? 0
 	const secretScrubbed = secrets === 0 ? text : text.replace(secretRegex, '[SECRET]')
-	const lines = secretScrubbed.split('\n')
+	const lines = secretScrubbed.split(/\r?\n/u)
 	const emailRegex = new RegExp(FOUNDRY_EMAIL_PII_PATTERN.source, FOUNDRY_EMAIL_PII_PATTERN.flags)
 	const ssnRegex = new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
 	const labeledPhoneRegex = new RegExp(
@@ -1200,8 +1201,7 @@ export function scanFoundryOverlap(
 	for (const [split, texts] of Object.entries(splits)) {
 		const splitSet = new Set(texts.map((text) => extractNormalizedWords(text).join(' ')))
 		const exact = recordNorms.filter((norm) => norm.length > 0 && splitSet.has(norm)).length
-		const windowCounts: Record<number, number> = {}
-		for (const width of windows) {
+		const windowEntries = windows.map((width) => {
 			const res = scanSealedOverlap(recordTexts, texts, width)
 			const matchedRows = new Set<number>()
 			for (const match of res.matches) {
@@ -1215,9 +1215,15 @@ export function scanFoundryOverlap(
 					}),
 				)
 			}
-			windowCounts[width] = matchedRows.size
-		}
-		overlaps.push(Object.freeze({ split, exact, windows: Object.freeze(windowCounts) }))
+			return [width, matchedRows.size] as const
+		})
+		overlaps.push(
+			Object.freeze({
+				split,
+				exact,
+				windows: Object.freeze(Object.fromEntries(windowEntries)),
+			}),
+		)
 	}
 	const clean = overlaps.every(
 		(entry) => entry.exact === 0 && Object.values(entry.windows).every((count) => count === 0),

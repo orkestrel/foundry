@@ -1,3 +1,5 @@
+import { collect } from '@orkestrel/test'
+import { createScratch } from '@orkestrel/test/server'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -8,10 +10,8 @@ import {
 	buildLakeShardRowFixture,
 	buildLakeSourceFixture,
 	buildRawLakeInputFixture,
-	collectAsyncItems,
 	createStubDriveClient,
-	createStubGdriveRunner,
-	createServerScratchDir,
+	createStubGDriveRunner,
 	explainSQLiteQueryPlan,
 	writeSyntheticTarGz,
 	writeSyntheticZip,
@@ -26,10 +26,10 @@ describe('server setup harness and builders', () => {
 		}
 	})
 
-	it('creates isolated scratch directories and disposes them cleanly', () => {
-		const tmp = createServerScratchDir('foundry-setup-srv-')
+	it('creates isolated scratch directories and destroys them cleanly', () => {
+		const tmp = createScratch({ prefix: 'foundry-setup-srv-' })
 		expect(existsSync(tmp.path)).toBe(true)
-		tmp.dispose()
+		tmp.destroy()
 		expect(existsSync(tmp.path)).toBe(false)
 	})
 
@@ -52,26 +52,26 @@ describe('server setup harness and builders', () => {
 	})
 
 	it('writes CRC-verified synthetic ZIP and checksum-verified TAR.GZ containers', async () => {
-		const tmp = createServerScratchDir('foundry-setup-arch-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-setup-arch-' })
+		disposers.push(() => tmp.destroy())
 
 		const reader = new ArchiveReader()
 		const zipPath = join(tmp.path, 'sample.zip')
 		writeSyntheticZip(zipPath, [['alpha/a.txt', 'hello zip']])
-		const zipOut = await collectAsyncItems(reader.extract(zipPath))
+		const zipOut = await collect(reader.extract(zipPath))
 		expect(zipOut).toHaveLength(1)
 		expect(Buffer.from(zipOut[0]?.bytes ?? []).toString('utf8')).toBe('hello zip')
 
 		const tarPath = join(tmp.path, 'sample.tar.gz')
 		writeSyntheticTarGz(tarPath, [['beta/b.txt', 'hello tar']])
-		const tarOut = await collectAsyncItems(reader.extract(tarPath))
+		const tarOut = await collect(reader.extract(tarPath))
 		expect(tarOut).toHaveLength(1)
 		expect(Buffer.from(tarOut[0]?.bytes ?? []).toString('utf8')).toBe('hello tar')
 	})
 
 	it('records Drive uploads and CLI invocations without mocks and inspects SQLite query plans', async () => {
-		const tmp = createServerScratchDir('foundry-setup-drive-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-setup-drive-' })
+		disposers.push(() => tmp.destroy())
 
 		const drive = createStubDriveClient()
 		const folder = await drive.mkdir('foundry/v1/sovereign/r1')
@@ -96,7 +96,7 @@ describe('server setup harness and builders', () => {
 		expect(source.verified).toBe(true)
 		expect(shard.zone).toBe('sovereign')
 
-		const stubRunner = createStubGdriveRunner()
+		const stubRunner = createStubGDriveRunner()
 		const mkRes = await stubRunner.runner('gdrive', ['mutate', 'mkdir', 'release', '--json'])
 		expect(JSON.parse(mkRes.stdout)).toStrictEqual({ id: 'dir-1' })
 		expect(stubRunner.invocations).toHaveLength(1)

@@ -1,12 +1,13 @@
+import { createScratch } from '@orkestrel/test/server'
 import { statSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { GdriveClient } from '@src/server'
-import { createServerScratchDir, createStubGdriveRunner } from '../../../setupServer.js'
+import { GDriveClient } from '@src/server'
+import { createStubGDriveRunner } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
-describe('GdriveClient CLI adapter and strict listing validation', () => {
+describe('GDriveClient CLI adapter and strict listing validation', () => {
 	afterEach(() => {
 		while (disposers.length > 0) {
 			disposers.pop()?.()
@@ -14,12 +15,12 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 	})
 
 	it('creates folders, scales upload timeout by artifact size, renames uploads, and lists files', async () => {
-		const tmp = createServerScratchDir('foundry-gd-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-gd-' })
+		disposers.push(() => tmp.destroy())
 
 		const timeouts: Array<{ readonly op: string; readonly timeout: number | undefined }> = []
-		const stub = createStubGdriveRunner()
-		const client = new GdriveClient({
+		const stub = createStubGDriveRunner()
+		const client = new GDriveClient({
 			timeout: 5000,
 			limit: 8192,
 			async runner(command, args, options) {
@@ -67,20 +68,33 @@ describe('GdriveClient CLI adapter and strict listing validation', () => {
 		expect(downloadedText).toBe('{"ok":true}\n')
 	})
 
-	it('throws FoundryError when gdrive returns malformed listing JSON', async () => {
-		const bad = createStubGdriveRunner({ malformedList: true })
-		const client = new GdriveClient({ runner: bad.runner })
+	it('throws FoundryError when gdrive returns malformed listing JSON or duplicate folders', async () => {
+		const bad = createStubGDriveRunner({ malformedList: true })
+		const client = new GDriveClient({ runner: bad.runner })
 		await expect(client.list('folder-1')).rejects.toThrow(/parse|json|unexpected/i)
-		expect(() => new GdriveClient({ timeout: 0 })).toThrow(/timeout/i)
+		expect(() => new GDriveClient({ timeout: 0 })).toThrow(/timeout/i)
 		await expect(client.mkdir('bad\\slash')).rejects.toThrow(/Invalid remote Drive folder path/i)
 		await expect(client.mkdir('C:drive')).rejects.toThrow(/Invalid remote Drive folder path/i)
 
-		const scratch = createServerScratchDir('foundry-gd-nosize-')
-		disposers.push(() => scratch.dispose())
+		const dupClient = new GDriveClient({
+			async runner() {
+				return {
+					stdout: JSON.stringify([
+						{ id: 'fld-1', name: 'release-a', mimeType: 'application/vnd.google-apps.folder' },
+						{ id: 'fld-2', name: 'release-a', mimeType: 'application/vnd.google-apps.folder' },
+					]),
+					stderr: '',
+				}
+			},
+		})
+		await expect(dupClient.mkdir('release-a')).rejects.toThrow(/Ambiguous remote Drive folder/i)
+
+		const scratch = createScratch({ prefix: 'foundry-gd-nosize-' })
+		disposers.push(() => scratch.destroy())
 		const payloadFile = join(scratch.path, 'small.txt')
 		writeFileSync(payloadFile, 'hello', 'utf8')
-		const noSizeStub = createStubGdriveRunner({ omitUploadSize: true })
-		const noSizeClient = new GdriveClient({ runner: noSizeStub.runner })
+		const noSizeStub = createStubGDriveRunner({ omitUploadSize: true })
+		const noSizeClient = new GDriveClient({ runner: noSizeStub.runner })
 		const uploadedFallback = await noSizeClient.upload(payloadFile, 'fld-z', 'small.txt')
 		expect(uploadedFallback.bytes).toBe(5)
 	})

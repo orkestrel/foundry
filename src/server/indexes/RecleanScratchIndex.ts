@@ -9,7 +9,7 @@ import type {
 } from '../types.js'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { FoundryError, isFoundryNonEmptyText } from '@src/core'
-import { readSQLiteNumber, readSQLiteString } from '../helpers.js'
+import { readSQLiteNumber, readSQLiteString, requireCatalogField } from '../helpers.js'
 import { parseLakeLicenceProof, parseLakeSourceFormatValue } from '../parsers.js'
 
 /**
@@ -162,7 +162,11 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 		if (row === undefined) return undefined
 		return Object.freeze({
 			source: readSQLiteString(row, 'source_id'),
-			proof: parseLakeLicenceProof(row['proof']),
+			proof: requireCatalogField(
+				parseLakeLicenceProof(row['proof']),
+				'licence proof',
+				row['proof'],
+			),
 			subdomain: readSQLiteString(row, 'subdomain'),
 			content: readSQLiteString(row, 'content_sha256'),
 			tables: readSQLiteNumber(row, 'table_count'),
@@ -241,13 +245,15 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 		for (const row of this.#stmtIterQuarantine.iterate()) {
 			const rawFormat = row['format']
 			const rawDetail = row['detail']
+			const format =
+				typeof rawFormat === 'string' && rawFormat.length > 0
+					? requireCatalogField(parseLakeSourceFormatValue(rawFormat), 'source format', rawFormat)
+					: undefined
 			buffer.push(
 				Object.freeze({
 					key: readSQLiteString(row, 'record_key'),
 					source: readSQLiteString(row, 'source_name'),
-					...(typeof rawFormat === 'string' && rawFormat.length > 0
-						? { format: parseLakeSourceFormatValue(rawFormat) }
-						: {}),
+					...(format === undefined ? {} : { format }),
 					stage: readSQLiteString(row, 'stage'),
 					reason: readSQLiteString(row, 'reason'),
 					...(typeof rawDetail === 'string' ? { detail: rawDetail } : {}),

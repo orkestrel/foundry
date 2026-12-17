@@ -1,6 +1,11 @@
 import type { Digest } from '@orkestrel/infer'
 import type { FoundryZone, LakeReleaseManifest } from '@src/core'
-import type { DriveClientInterface, DriveRemoteEntry, SealSnapshot } from '@src/server'
+import type {
+	DriveClientInterface,
+	DriveRemoteEntry,
+	LakeRawInput,
+	SealSnapshot,
+} from '@src/server'
 
 /** Names the closed `foundry` subcommand vocabulary. */
 export type FoundryCLIVerb =
@@ -49,6 +54,17 @@ export interface FoundryVerifierResult {
 /** Runs the built-in independent leak, PII, isolation, and determinism suite. */
 export interface FoundryVerifierInterface {
 	execute(input?: FoundryVerifierInput): Promise<FoundryVerifierResult>
+}
+
+/** Configures byte chunk sizing for one `FoundryInputStream` file pass. */
+export interface FoundryInputStreamOptions {
+	readonly chunk?: number
+}
+
+/** Streams validated raw ingest records incrementally from one NDJSON, JSONL, or archive file. */
+export interface FoundryInputStreamInterface {
+	/** Iterates validated `LakeRawInput` records in O(1) streaming memory per entry. */
+	iterate(): AsyncGenerator<LakeRawInput>
 }
 
 /** Summarizes one mirrored artifact upload recorded by `createLocalDriveClient`. */

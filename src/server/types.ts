@@ -196,6 +196,13 @@ export interface SealCheckResult {
 	readonly detail?: string
 }
 
+/** Summarizes iterative symlink traversal across physical hops and dangling-link detection. */
+export interface SymlinkResolution {
+	readonly visited: readonly string[]
+	readonly terminal: string
+	readonly dangling: boolean
+}
+
 /** Guards against accidental sealed evaluation contamination in cleaned shards and cloud exports. */
 export interface SealGuardInterface {
 	readonly digest: Digest
@@ -305,6 +312,29 @@ export interface ShardStoreInterface {
 	): Promise<ShardWriteResult>
 	/** Streams and validates rows from one shard file lazily. */
 	read(shardPath: string): AsyncGenerator<LakeShardRow>
+}
+
+/** Configures staging path, file naming, and segment index for one `ShardSegment`. */
+export interface ShardSegmentOptions {
+	readonly directory: string
+	readonly prefix: string
+	readonly index: number
+}
+
+/** Manages the open file descriptor and incremental hash of one active JSONL shard segment. */
+export interface ShardSegmentInterface {
+	readonly id: string
+	readonly filename: string
+	readonly staging: string
+	readonly rows: number
+	readonly bytes: number
+	readonly closed: boolean
+	/** Appends encoded UTF-8 bytes to the active segment and returns its 1-based line and byte offset. */
+	append(bytes: Uint8Array): { readonly line: number; readonly offset: number }
+	/** Closes the underlying file descriptor idempotently. */
+	close(): void
+	/** Finalizes and returns the lowercase SHA-256 hex digest of written raw bytes. */
+	digest(): string
 }
 
 /** Manages per-call streaming shard rotation, Zstandard compression, and location spool state. */
@@ -437,6 +467,7 @@ export interface LakeExportInput {
 	readonly seal: SealGuardInterface
 	readonly budget: number
 	readonly seed?: number
+	readonly context?: number
 	readonly query?: CatalogQuery
 	readonly ledgers?: readonly string[]
 }
@@ -471,8 +502,8 @@ export type ExternalCommandFunction = (
 	options?: { readonly timeout?: number; readonly limit?: number },
 ) => Promise<{ readonly stdout: string; readonly stderr: string }>
 
-/** Configures `GdriveClient` subprocess timeout, buffer `limit`, and optional runner seam. */
-export interface GdriveClientOptions {
+/** Configures `GDriveClient` subprocess timeout, buffer `limit`, and optional runner seam. */
+export interface GDriveClientOptions {
 	readonly timeout?: number
 	readonly limit?: number
 	readonly runner?: ExternalCommandFunction
@@ -559,6 +590,18 @@ export interface TarByteQueueInterface {
 	take(count: number): Buffer | undefined
 	/** Discards `count` trailing padding bytes when buffered, returning false when incomplete. */
 	skip(count: number): boolean
+}
+
+/** Configures byte queueing and decompression safety bounds for one `TarArchiveStream`. */
+export interface TarArchiveStreamOptions {
+	readonly limits?: ArchiveReaderOptions['limits']
+	readonly queue?: TarByteQueueInterface
+}
+
+/** Streams verified TAR archive entries incrementally out of compressed byte chunks. */
+export interface TarArchiveStreamInterface {
+	/** Iterates decoded TAR archive entries safely under bounded memory and size limits. */
+	iterate(): AsyncGenerator<TarArchiveItem>
 }
 
 /** Configures bounded backpressure capacity on an `AsyncRowChannel`. */
@@ -706,8 +749,9 @@ export interface ExportScratchIndexInterface {
 		id: Digest,
 	): { readonly content: Digest; readonly tokens: number; readonly licence: string } | undefined
 	/** Accumulates exported row and token counters across streamed shard writes. */
-	tally(tokens: number): void
+	tally(tokens: number, rows?: number): void
 	readonly written: { readonly rows: number; readonly tokens: number }
+	readonly matched: number
 	/** Releases the temporary export scratch SQLite database. */
 	close(): void
 }

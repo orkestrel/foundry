@@ -1,12 +1,10 @@
+import { collect } from '@orkestrel/test'
+import { createScratch } from '@orkestrel/test/server'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createShardWriter, ShardStore, ShardWriter } from '@src/server'
-import {
-	buildLakeShardRowFixture,
-	collectAsyncItems,
-	createServerScratchDir,
-} from '../../../setupServer.js'
+import { buildLakeShardRowFixture } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -18,8 +16,8 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 	})
 
 	it('enforces resolveOptions validation including unsafe release or prefix traversal', () => {
-		const tmp = createServerScratchDir('foundry-sw-opt-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-sw-opt-' })
+		disposers.push(() => tmp.destroy())
 
 		expect(() =>
 			createShardWriter({
@@ -48,8 +46,8 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 	})
 
 	it('rotates compressed and uncompressed shards and cleans up temp files on abort', async () => {
-		const tmp = createServerScratchDir('foundry-sw-rot-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-sw-rot-' })
+		disposers.push(() => tmp.destroy())
 
 		const zstDir = join(tmp.path, 'zst')
 		const writer = createShardWriter({
@@ -73,7 +71,7 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 		const readBack = []
 		for (const shard of zstRes.shards) {
 			const relName = shard.path.replace(/^shards\//u, '')
-			readBack.push(...(await collectAsyncItems(store.read(join(zstDir, relName)))))
+			readBack.push(...(await collect(store.read(join(zstDir, relName)))))
 		}
 		expect(readBack.map((r) => r.record)).toStrictEqual([
 			'1'.repeat(64),

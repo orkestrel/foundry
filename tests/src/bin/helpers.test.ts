@@ -1,3 +1,5 @@
+import { collect } from '@orkestrel/test'
+import { createScratch } from '@orkestrel/test/server'
 import { parseJSON } from '@orkestrel/contract'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -35,12 +37,7 @@ import {
 	validateRepeatedStringFlag,
 	verifyIsolationCheck,
 } from '../../../src/bin/helpers.js'
-import {
-	collectAsyncItems,
-	createServerScratchDir,
-	writeSyntheticTarGz,
-	writeSyntheticZip,
-} from '../../setupServer.js'
+import { writeSyntheticTarGz, writeSyntheticZip } from '../../setupServer.js'
 
 describe('CLI and verifier helpers', () => {
 	it('formats JSON and human-readable CLI output and maps exit codes', () => {
@@ -69,7 +66,7 @@ describe('CLI and verifier helpers', () => {
 	})
 
 	it('collects sorted sealed files recursively from directories', async () => {
-		const scratch = createServerScratchDir('foundry-bin-sealed-')
+		const scratch = createScratch({ prefix: 'foundry-bin-sealed-' })
 		try {
 			const nested = join(scratch.path, 'sub')
 			mkdirSync(nested, { recursive: true })
@@ -81,7 +78,7 @@ describe('CLI and verifier helpers', () => {
 			const collected = collectSealedInputFiles([scratch.path])
 			expect(collected).toStrictEqual([fileB, fileA])
 
-			const externalScratch = createServerScratchDir('foundry-bin-ext-')
+			const externalScratch = createScratch({ prefix: 'foundry-bin-ext-' })
 			const nestedLinked = join(externalScratch.path, 'c.jsonl')
 			writeFileSync(nestedLinked, '{}\n', 'utf8')
 			const linkDir = join(scratch.path, 'z-link')
@@ -89,7 +86,7 @@ describe('CLI and verifier helpers', () => {
 			symlinkSync(externalScratch.path, linkDir, linkType)
 			const withJunction = collectSealedInputFiles([scratch.path])
 			expect(withJunction).toHaveLength(3)
-			externalScratch.dispose()
+			externalScratch.destroy()
 			expect(() => collectSealedInputFiles([scratch.path])).toThrow(/broken sealed input symlink/i)
 
 			const largeNdjson = join(scratch.path, 'multi-chunk.ndjson')
@@ -108,14 +105,14 @@ describe('CLI and verifier helpers', () => {
 			const badTailLine = JSON.stringify({ invalid: true })
 			const lines = [...Array.from({ length: 70 }, () => validLine), badTailLine]
 			writeFileSync(largeNdjson, `${lines.join('\n')}\n`, 'utf8')
-			await expect(collectAsyncItems(streamFoundryInputs([largeNdjson]))).rejects.toThrow(/71/)
+			await expect(collect(streamFoundryInputs([largeNdjson]))).rejects.toThrow(/71/)
 		} finally {
-			scratch.dispose()
+			scratch.destroy()
 		}
 	})
 
 	it('streams NDJSON, ZIP, and tar.gz inputs while preserving U+2028 inside strings', async () => {
-		const scratch = createServerScratchDir('foundry-bin-stream-')
+		const scratch = createScratch({ prefix: 'foundry-bin-stream-' })
 		try {
 			const rowA = {
 				key: 'row-ndjson',
@@ -168,12 +165,12 @@ describe('CLI and verifier helpers', () => {
 			}
 			expect(collected).toStrictEqual(['row-ndjson', 'row-zip', 'row-tgz'])
 		} finally {
-			scratch.dispose()
+			scratch.destroy()
 		}
 	})
 
 	it('refuses missing files and unsupported archive extensions', async () => {
-		const scratch = createServerScratchDir('foundry-bin-bad-stream-')
+		const scratch = createScratch({ prefix: 'foundry-bin-bad-stream-' })
 		try {
 			const txtPath = join(scratch.path, 'notes.txt')
 			writeFileSync(txtPath, 'hello\n', 'utf8')
@@ -183,7 +180,7 @@ describe('CLI and verifier helpers', () => {
 			const unsupportedIter = streamFoundryInputs([txtPath])
 			await expect(unsupportedIter.next()).rejects.toThrow(/Unsupported input file/u)
 		} finally {
-			scratch.dispose()
+			scratch.destroy()
 		}
 	})
 
@@ -306,10 +303,45 @@ describe('CLI and verifier helpers', () => {
 		expect(() =>
 			validateFoundryCLIArgs(['audit', '--root', 'lake', '--release', 'v1', '--key', 'seal.key']),
 		).toThrow(/requires --database/u)
+
+		const exportWithContext = validateFoundryCLIArgs([
+			'export',
+			'--root',
+			'lake',
+			'--release',
+			'v1',
+			'--out',
+			'feed.jsonl',
+			'--database',
+			'seal.sqlite',
+			'--budget',
+			'5000',
+			'--context',
+			'1024',
+		])
+		expect(exportWithContext.help).toBe(false)
+		expect(Reflect.get(exportWithContext, 'context')).toBe(1024)
+		expect(() =>
+			validateFoundryCLIArgs([
+				'export',
+				'--root',
+				'lake',
+				'--release',
+				'v1',
+				'--out',
+				'feed.jsonl',
+				'--database',
+				'seal.sqlite',
+				'--budget',
+				'5000',
+				'--context',
+				'32',
+			]),
+		).toThrow(/at least 64/u)
 	})
 
 	it('records folders and upload ordering in the in-memory Drive client', async () => {
-		const scratch = createServerScratchDir('foundry-bin-drive-')
+		const scratch = createScratch({ prefix: 'foundry-bin-drive-' })
 		try {
 			const filePath = join(scratch.path, 'manifest.json')
 			writeFileSync(filePath, '{"release":"v1"}\n', 'utf8')
@@ -322,7 +354,7 @@ describe('CLI and verifier helpers', () => {
 			expect(client.uploads.at(-1)?.name).toBe('manifest.json')
 			expect(await client.read(listed[0]?.id ?? '')).toBe('{"release":"v1"}\n')
 		} finally {
-			scratch.dispose()
+			scratch.destroy()
 		}
 	})
 
@@ -368,14 +400,14 @@ describe('CLI and verifier helpers', () => {
 	})
 
 	it('enforces local Drive traversal refusals across every method and runs verifyIsolationCheck cleanly', async () => {
-		const scratch = createServerScratchDir('foundry-bin-sec-')
+		const scratch = createScratch({ prefix: 'foundry-bin-sec-' })
 		try {
 			const client = createLocalDriveClient(join(scratch.path, 'mirror'))
 			const safeFile = join(scratch.path, 'safe.txt')
 			writeFileSync(safeFile, 'ok', 'utf8')
 			const validFolder = await client.mkdir('foundry/v1/sovereign/v1')
 
-			for (const badPath of ['../escape', 'C:\\abs\\path', 'sub/../up', '.']) {
+			for (const badPath of ['../escape', 'C:\\abs\\path', 'bad\\rel', 'sub/../up', '.']) {
 				await expect(client.mkdir(badPath)).rejects.toThrow(
 					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
 				)
@@ -389,6 +421,8 @@ describe('CLI and verifier helpers', () => {
 					/Refused unsafe relative|Invalid local Drive mirror|traversal|absolute|contained|segment/i,
 				)
 			}
+			expect(() => validateReleaseFlag('bad/release', 'release')).toThrow(/1-54/u)
+			expect(() => validateReleaseFlag('a'.repeat(55), 'release')).toThrow(/1-54/u)
 			await expect(client.upload(safeFile, validFolder, '../escape.txt')).rejects.toThrow(
 				/Invalid upload artifact name|Refused unsafe relative|Invalid local Drive mirror/i,
 			)
@@ -402,7 +436,7 @@ describe('CLI and verifier helpers', () => {
 			const isolationSummary = verifyIsolationCheck(join(scratch.path, 'iso-verify'), true)
 			expect(isolationSummary).toContain('MIT attribution & US-Gov-PD statute checks')
 		} finally {
-			scratch.dispose()
+			scratch.destroy()
 		}
 	})
 })

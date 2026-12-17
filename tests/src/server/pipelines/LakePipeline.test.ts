@@ -1,12 +1,9 @@
+import { createScratch } from '@orkestrel/test/server'
 import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, SealGuard } from '@src/server'
-import {
-	buildRawLakeInputFixture,
-	createServerScratchDir,
-	generateLedgerDriftStream,
-} from '../../../setupServer.js'
+import { buildRawLakeInputFixture, generateLedgerDriftStream } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -18,8 +15,8 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 	})
 
 	it('accepts parquet option cleanly via resolveOptions and streams parquet records lazily', async () => {
-		const tmp = createServerScratchDir('foundry-pipe-pq-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pipe-pq-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -60,8 +57,8 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 	})
 
 	it('routes zones cleanly, preserves code syntax, skips URL locator guard, and detects pre-scrub seals', async () => {
-		const tmp = createServerScratchDir('foundry-pipe-zones-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pipe-zones-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -157,8 +154,8 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 	})
 
 	it('quarantines missing proof explicitly without falling back to evidence parsing', async () => {
-		const tmp = createServerScratchDir('foundry-pipe-proof-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pipe-proof-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(sealedPath, 'Sealed corpus text phrase exceeding minimum window threshold.')
@@ -192,8 +189,8 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 	})
 
 	it('normalizes US-Gov-PD citations, guards file:// locators, keys attribution in sourceId, and blocks multi-zone release reuse', async () => {
-		const tmp = createServerScratchDir('foundry-pipe-r2-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pipe-r2-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(sealedPath, 'Sealed corpus phrase exceeding eight words minimum threshold.')
@@ -333,8 +330,8 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 	})
 
 	it('isolates dedup per zone, shields dedup from rejected rows, quarantines bad file URLs or empty metadata, avoids adapter orphan shards, and preserves zones on ledger drift', async () => {
-		const tmp = createServerScratchDir('foundry-pipe-r4-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pipe-r4-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		const ledgerPath = join(tmp.path, 'looks.json')
@@ -481,8 +478,8 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 	})
 
 	it('refuses non-iterable inputs, handles non-string keys, and drops metadata-field seal matches cleanly', async () => {
-		const tmp = createServerScratchDir('foundry-pipe-r5-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-pipe-r5-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -539,12 +536,41 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 					locator: 'https://example.org/meta-ok',
 					payload: 'Sovereign benign financial record with clean metadata fields.',
 				}),
+				buildRawLakeInputFixture({
+					key: 'single-slash-file-locator',
+					locator: 'file:/etc/passwd',
+					payload: 'Benign body paired with single-slash file URI locator.',
+				}),
+				{
+					...buildRawLakeInputFixture({
+						key: 'meta-lang-leak',
+						locator: 'https://example.org/meta-lang',
+						payload: 'Benign body text paired with sealed token inside language field.',
+					}),
+					language: 'SEALTKR',
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'meta-comp-leak',
+						locator: 'https://example.org/meta-comp',
+						payload: 'Benign body text paired with sealed token inside compilation field.',
+					}),
+					licence: {
+						...buildRawLakeInputFixture().licence,
+						compilation: 'Compiled under SEALTKR notice',
+					},
+				},
+				buildRawLakeInputFixture({
+					key: 'meta-locator-leak',
+					locator: 'https://example.org/SEALTKR/doc',
+					payload: 'Benign body text paired with sealed token inside source locator.',
+				}),
 			],
 			seal,
 			compress: false,
 		})
-		expect(metaRes.counts.quarantined).toBe(1)
-		expect(metaRes.counts.seal).toBe(2)
+		expect(metaRes.counts.quarantined).toBe(2)
+		expect(metaRes.counts.seal).toBe(5)
 		expect(metaRes.counts.sovereign).toBe(1)
 	})
 })

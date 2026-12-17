@@ -12,6 +12,7 @@ import type { FoundryAuditResult, FoundryCLIVerb } from './types.js'
 import {
 	attempt,
 	isArray,
+	isNonEmptyString,
 	isRecord,
 	isSafeInteger,
 	isString,
@@ -20,11 +21,9 @@ import {
 	settle,
 } from '@orkestrel/contract'
 import { parseArgs } from 'node:util'
-import { createNDJSONParser, extractNDJSONLines } from '@orkestrel/ndjson'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import {
 	cpSync,
-	createReadStream,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -40,22 +39,26 @@ import {
 	computeCanonicalDigest,
 	FOUNDRY_APPLICATION_IDS,
 	FoundryError,
+	isFoundryDateString,
 	isFoundryError,
 	isFoundryZone,
 	isLakeDensityClass,
 	isLakeModality,
+	isLakeSourceFormat,
+	isLakeStructure,
 	isLakeTokenBucket,
 	scrubFoundryPII,
 } from '@src/core'
 import {
-	createArchiveReader,
 	createCatalogStore,
 	createDrivePublisher,
 	createLakeExporter,
 	createLakePipeline,
 	createLakeRecleaner,
 	createSealGuard,
+	isLakeLicenceProof,
 	isSafeReleaseName,
+	parseLakeLicenceProof,
 	readReleaseManifestFile,
 	resolveSovereignCatalogPath,
 	resolveZonePaths,
@@ -71,7 +74,8 @@ import {
 } from './constants.js'
 import { isUsageError, UsageError } from './errors.js'
 import { createLocalDriveClient } from './factories.js'
-import { parseLakeRawInputLine, parseLakeRawInputRecord } from './parsers.js'
+import { FoundryInputStream } from './FoundryInputStream.js'
+import { parseLakeRawInputRecord } from './parsers.js'
 import { isFoundryCLIVerb } from './validators.js'
 
 /** Writes one line to standard output. */
@@ -154,7 +158,7 @@ export function collectSealedInputFiles(
 			if (visitedDirs.has(realDir)) continue
 			visitedDirs.add(realDir)
 			const entries = readdirSync(realDir, { withFileTypes: true }).sort((a, b) =>
-				a.name.localeCompare(b.name),
+				a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
 			)
 			for (const entry of entries) {
 				const child = join(realDir, entry.name)
@@ -285,7 +289,7 @@ export function validateReleaseFlag(value: unknown, flag: string): string {
 	const raw = requireStringFlag(value, flag)
 	if (!isSafeReleaseName(raw)) {
 		throw new UsageError(
-			`Invalid release identifier "${raw}" for --${flag}; expected 1-64 [a-zA-Z0-9._-] characters starting with alphanumeric.`,
+			`Invalid release identifier "${raw}" for --${flag}; expected 1-54 [a-zA-Z0-9._-] characters starting with alphanumeric.`,
 		)
 	}
 	return raw
@@ -477,6 +481,7 @@ export function validateExportVerbArgs(
 	readonly ledger: readonly string[]
 	readonly budget: number
 	readonly seed?: number
+	readonly context?: number
 	readonly query: CatalogQuery
 } {
 	const query: CatalogQuery = Object.freeze(
@@ -501,6 +506,7 @@ export function validateExportVerbArgs(
 		...pickDefined({
 			key: validateOptionalStringFlag(values.key, 'key'),
 			seed: validateOptionalIntegerFlag(values.seed, 'seed', { min: 0 }),
+			context: validateOptionalIntegerFlag(values.context, 'context', { min: 64 }),
 		}),
 		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
 		budget: requireIntegerFlag(values.budget, 'budget', { min: 1 }),
@@ -647,97 +653,158 @@ export function validateFoundryCLIArgs(
 	}
 }
 
+/** Validates a decoded NDJSON value at `sourceLabel:lineNumber`, throwing a contextual `ARGUMENT` error on fault. */
+export function requireLakeRawInputRecord(
+	value: unknown,
+	sourceLabel: string,
+	lineNumber: number,
+): LakeRawInput {
+	const parsed = parseLakeRawInputRecord(value)
+	if (parsed !== undefined) return parsed
+	if (!isRecord(value)) {
+		throw new FoundryError(`Expected JSON object at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const key = value['key']
+	const sourceRaw = value['source']
+	const licenceRaw = value['licence']
+	const payload = value['payload']
+	if (
+		!isNonEmptyString(key) ||
+		!isRecord(sourceRaw) ||
+		!isNonEmptyString(sourceRaw['name']) ||
+		!isNonEmptyString(sourceRaw['locator']) ||
+		!isRecord(licenceRaw) ||
+		!isNonEmptyString(licenceRaw['identifier']) ||
+		!isNonEmptyString(licenceRaw['evidence']) ||
+		(!isString(payload) && !(payload instanceof Uint8Array))
+	) {
+		throw new FoundryError(
+			`Malformed LakeRawInput fields at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT', context: { source: sourceLabel, line: lineNumber } },
+		)
+	}
+	const formatRaw = value['format']
+	if (formatRaw !== undefined && !isLakeSourceFormat(formatRaw)) {
+		throw new FoundryError(
+			`Unsupported format "${String(formatRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const encodingRaw = value['encoding']
+	if (encodingRaw !== undefined && encodingRaw !== 'utf8' && encodingRaw !== 'windows-1252') {
+		throw new FoundryError(
+			`Unsupported encoding "${String(encodingRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const structureRaw = value['structure']
+	if (structureRaw !== undefined && !isLakeStructure(structureRaw)) {
+		throw new FoundryError(
+			`Unsupported structure "${String(structureRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const originRaw = value['origin']
+	if (originRaw !== undefined && originRaw !== 'human' && originRaw !== 'symbolic') {
+		throw new FoundryError(
+			`Unsupported origin "${String(originRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const canonicalRaw = value['canonical']
+	if (canonicalRaw !== undefined && typeof canonicalRaw !== 'boolean') {
+		throw new FoundryError(`Invalid canonical flag at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (licenceRaw['verified'] !== undefined && typeof licenceRaw['verified'] !== 'boolean') {
+		throw new FoundryError(
+			`Invalid licence.verified flag at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const domainRaw = value['domain']
+	if (domainRaw !== undefined && (!isString(domainRaw) || domainRaw.trim().length === 0)) {
+		throw new FoundryError(`Invalid empty domain at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const languageRaw = value['language']
+	if (languageRaw !== undefined && (!isString(languageRaw) || languageRaw.trim().length === 0)) {
+		throw new FoundryError(`Invalid empty language at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (sourceRaw['publisher'] !== undefined && !isString(sourceRaw['publisher'])) {
+		throw new FoundryError(`Invalid source.publisher at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const dateRaw = sourceRaw['date']
+	if (dateRaw !== undefined && (!isString(dateRaw) || !isFoundryDateString(dateRaw))) {
+		throw new FoundryError(`Invalid source.date at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (licenceRaw['attribution'] !== undefined && !isString(licenceRaw['attribution'])) {
+		throw new FoundryError(`Invalid licence.attribution at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (licenceRaw['compilation'] !== undefined && !isString(licenceRaw['compilation'])) {
+		throw new FoundryError(`Invalid licence.compilation at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (value['subdomain'] !== undefined && !isString(value['subdomain'])) {
+		throw new FoundryError(`Invalid subdomain at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (value['generator'] !== undefined && !isString(value['generator'])) {
+		throw new FoundryError(`Invalid generator at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	const proofRaw = licenceRaw['proof']
+	if (
+		proofRaw !== undefined &&
+		!isLakeLicenceProof(proofRaw) &&
+		parseLakeLicenceProof(proofRaw) === undefined
+	) {
+		throw new FoundryError(
+			`Invalid licence.proof "${String(proofRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	throw new FoundryError(`Malformed LakeRawInput at ${sourceLabel}:${String(lineNumber)}.`, {
+		code: 'ARGUMENT',
+	})
+}
+
+/** Parses and validates one complete NDJSON line at `sourceLabel:lineNumber`, throwing on syntax or field errors. */
+export function requireLakeRawInputLine(
+	line: string,
+	sourceLabel: string,
+	lineNumber: number,
+): LakeRawInput {
+	const decoded = parseJSON(line)
+	if (decoded === undefined) {
+		throw new FoundryError(`Invalid JSON line at ${sourceLabel}:${String(lineNumber)}.`, {
+			code: 'ARGUMENT',
+		})
+	}
+	return requireLakeRawInputRecord(decoded, sourceLabel, lineNumber)
+}
+
 /** Streams validated `LakeRawInput` records from `.ndjson`, `.jsonl`, `.zip`, and `.tar.gz` paths. */
 export async function* streamFoundryInputs(
 	inputPaths: readonly string[],
 ): AsyncGenerator<LakeRawInput> {
 	for (const rawPath of inputPaths) {
-		const fullPath = resolve(rawPath)
-		if (!existsSync(fullPath)) {
-			throw new FoundryError(`Missing input file "${rawPath}".`, {
-				code: 'ARCHIVE',
-				context: { path: rawPath },
-			})
-		}
-		const lower = fullPath.toLowerCase()
-		if (lower.endsWith('.zip') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
-			const reader = createArchiveReader()
-			for await (const entry of reader.extract(fullPath)) {
-				if (entry.bytes.length === 0) continue
-				const decoded = attempt(() => new TextDecoder('utf-8', { fatal: true }).decode(entry.bytes))
-				if (!decoded.success) {
-					throw new FoundryError(
-						`Archive entry "${entry.path}" in "${rawPath}" is not valid UTF-8 NDJSON.`,
-						{ code: 'ARCHIVE', cause: decoded.error },
-					)
-				}
-				const lines = extractNDJSONLines(decoded.value)
-				for (let index = 0; index < lines.length; index += 1) {
-					const line = lines[index]
-					if (line === undefined) continue
-					yield parseLakeRawInputLine(line, `${rawPath}:${entry.path}`, index + 1)
-				}
-			}
-			continue
-		}
-
-		if (!lower.endsWith('.ndjson') && !lower.endsWith('.jsonl')) {
-			throw new FoundryError(
-				`Unsupported input file "${rawPath}"; expected .ndjson, .jsonl, .zip, or .tar.gz.`,
-				{ code: 'ARCHIVE', context: { path: rawPath } },
-			)
-		}
-
-		const stream = createReadStream(fullPath, { highWaterMark: 64 * 1024 })
-		const decoder = new TextDecoder('utf-8', { fatal: true })
-		const parser = createNDJSONParser({ strict: true })
-		const chunkCounts: number[] = []
-		try {
-			for await (const rawChunk of stream) {
-				const bytes =
-					rawChunk instanceof Uint8Array ? rawChunk : Buffer.from(String(rawChunk), 'utf8')
-				const decodedOutcome = attempt(() => decoder.decode(bytes, { stream: true }))
-				if (!decodedOutcome.success) {
-					throw new FoundryError(`Input file "${rawPath}" contains invalid UTF-8 bytes.`, {
-						code: 'ARCHIVE',
-						cause: decodedOutcome.error,
-					})
-				}
-				const parsedOutcome = attempt(() => parser.parse(decodedOutcome.value))
-				if (!parsedOutcome.success) {
-					throw new FoundryError(`Input file "${rawPath}" contains malformed NDJSON.`, {
-						code: 'ARCHIVE',
-						cause: parsedOutcome.error,
-					})
-				}
-				const chunkBase = chunkCounts.reduce((sum, n) => sum + n, 0)
-				chunkCounts.push(parsedOutcome.value.length)
-				for (const [idx, entry] of parsedOutcome.value.entries()) {
-					yield parseLakeRawInputRecord(entry, rawPath, chunkBase + idx + 1)
-				}
-			}
-			const tailDecode = attempt(() => decoder.decode())
-			if (!tailDecode.success) {
-				throw new FoundryError(`Input file "${rawPath}" contains invalid trailing UTF-8 bytes.`, {
-					code: 'ARCHIVE',
-					cause: tailDecode.error,
-				})
-			}
-			const tailParsed = attempt(() => [...parser.parse(tailDecode.value), ...parser.flush()])
-			if (!tailParsed.success) {
-				throw new FoundryError(`Input file "${rawPath}" contains malformed trailing NDJSON.`, {
-					code: 'ARCHIVE',
-					cause: tailParsed.error,
-				})
-			}
-			const tailBase = chunkCounts.reduce((sum, n) => sum + n, 0)
-			chunkCounts.push(tailParsed.value.length)
-			for (const [idx, entry] of tailParsed.value.entries()) {
-				yield parseLakeRawInputRecord(entry, rawPath, tailBase + idx + 1)
-			}
-		} finally {
-			stream.destroy()
-		}
+		yield* new FoundryInputStream(rawPath).iterate()
 	}
 }
 
@@ -1366,7 +1433,7 @@ export function verifyWorkspaceRootCheck(rootPath: string, verbose: boolean): st
 	const checkedReleases: string[] = []
 	if (existsSync(sovereignRoot) && statSync(sovereignRoot).isDirectory()) {
 		const entries = readdirSync(sovereignRoot, { withFileTypes: true }).sort((a, b) =>
-			a.name.localeCompare(b.name),
+			a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
 		)
 		for (const entry of entries) {
 			if (!entry.isDirectory()) continue

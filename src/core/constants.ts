@@ -236,7 +236,7 @@ export const FOUNDRY_LABELED_PHONE_PII_PATTERN =
 
 /** Matches standalone North American prose phone numbers outside tables. */
 export const FOUNDRY_PROSE_PHONE_PII_PATTERN =
-	/(?:\+?1[-.\s]\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}|\(\d{3}\)\s?\d{3}[-.\s]\d{4})\b/gu
+	/(?<!\d\.)(?<![\d\w-])(?:\+?1[-.\s]?(?:\(\d{3}\)[-.\s]?|[2-9]\d{2}[-.\s]?)\d{3}[-.\s]?\d{4}|\(\d{3}\)[-.\s]?\d{3}[-.\s]\d{4}|[2-9]\d{2}[-.\s]\d{3}[-.\s]\d{4})(?![\d\w-])(?!(?:\.\d))/gu
 
 /** Matches dotted IPv4 addresses outside tables and semantic version tokens. */
 export const FOUNDRY_PROSE_IP_PII_PATTERN =
@@ -244,7 +244,7 @@ export const FOUNDRY_PROSE_IP_PII_PATTERN =
 
 /** Matches common developer API tokens and private-key headers during PII scrubbing. */
 export const FOUNDRY_SECRET_PII_PATTERN =
-	/\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----/gu
+	/\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?:[\s\S]*?-----END (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|[^\r\n]*(?:\r?\n(?!\r?\n)[^\r\n]+)*)|-----BEGIN PGP PRIVATE KEY BLOCK-----(?:[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----|[^\r\n]*(?:\r?\n(?!\r?\n)[^\r\n]+)*)/gu
 
 /** Matches leading `v` prefixes preceding semantic version numbers. */
 export const FOUNDRY_VERSION_PREFIX_PATTERN = /(?:^|[\s([{"'])v$/iu

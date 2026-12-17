@@ -1,12 +1,12 @@
+import { createScratch } from '@orkestrel/test/server'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { CatalogStore } from '@src/server'
+import { buildExportProjectionSQL, CatalogStore } from '@src/server'
 import {
 	buildLakeDocumentFixture,
 	buildLakeShardFixture,
 	buildLakeSourceFixture,
-	createServerScratchDir,
 	executeRawSQLite,
 	explainSQLiteQueryPlan,
 } from '../../../setupServer.js'
@@ -21,8 +21,8 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 	})
 
 	it('enforces sovereign CHECK invariants, statute rules, attribution, tombstones, and compact', async () => {
-		const tmp = createServerScratchDir('foundry-cat-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-cat-' })
+		disposers.push(() => tmp.destroy())
 
 		const sovereignPath = join(tmp.path, 'sovereign-lake.sqlite')
 		const catalog = new CatalogStore({ zone: 'sovereign', path: sovereignPath })
@@ -154,8 +154,8 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 	})
 
 	it('rejects empty readonly databases and reports stored metadata zone truthfully', () => {
-		const tmp = createServerScratchDir('foundry-cat-ro-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-cat-ro-' })
+		disposers.push(() => tmp.destroy())
 
 		const uninitPath = join(tmp.path, 'empty.sqlite')
 		executeRawSQLite(uninitPath, 'CREATE TABLE dummy_t (x INTEGER);')
@@ -188,8 +188,8 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 	})
 
 	it('avoids TEMP B-TREE sorts on ANALYZEd catalogs, normalizes US-Gov statutes, verifies has(), and rejects blank taxonomy fields', async () => {
-		const tmp = createServerScratchDir('foundry-cat-idx-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-cat-idx-' })
+		disposers.push(() => tmp.destroy())
 
 		const sovDbPath = join(tmp.path, 'sovereign-analyzed.sqlite')
 		const sov = new CatalogStore({ zone: 'sovereign', path: sovDbPath })
@@ -286,5 +286,43 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 		expect(() =>
 			reopenCat.insert({ sources: [unverifiedSource], shards: [], documents: [] }),
 		).toThrow(/CHECK constraint failed/i)
+
+		expect(() =>
+			executeRawSQLite(
+				sovDbPath,
+				`INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES ('${'f'.repeat(64)}', 'bad-statute', 'https://example.org/gov', '${'1'.repeat(64)}', '2026-12-16', 'USGov', 'LicenseRef-US-Gov-PD', '17 U.S.C. § 1052', '', '', 1)`,
+			),
+		).toThrow(/CHECK constraint failed/i)
+
+		const planDbPath = join(tmp.path, 'export-plan-310.sqlite')
+		const planCatalog = new CatalogStore({ zone: 'sovereign', path: planDbPath })
+		disposers.push(() => planCatalog.close())
+		planCatalog.open()
+		const planSource = await buildLakeSourceFixture('CC0-1.0')
+		const planShard = buildLakeShardFixture('sovereign')
+		const batchDocs = await Promise.all(
+			Array.from({ length: 310 }, async (_, idx) => {
+				const hex = idx.toString(16).padStart(4, '0')
+				const base = await buildLakeDocumentFixture(planSource.id, planShard.id)
+				return Object.freeze({
+					...base,
+					id: `${hex}${'a'.repeat(60)}`,
+					digests: { ...base.digests, content: `${hex}${'b'.repeat(60)}` },
+					key: `doc-${String(idx)}`,
+					sample: idx,
+				})
+			}),
+		)
+		planCatalog.insert({ sources: [planSource], shards: [planShard], documents: batchDocs })
+		planCatalog.compact()
+		planCatalog.close()
+
+		const trainableQuery = buildExportProjectionSQL({})
+		const trainablePlan = explainSQLiteQueryPlan(
+			planDbPath,
+			trainableQuery.sql,
+			trainableQuery.params,
+		).join(' ')
+		expect(trainablePlan).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/i)
 	})
 })

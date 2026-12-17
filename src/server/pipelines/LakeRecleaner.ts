@@ -17,7 +17,7 @@ import {
 	resolveOptions,
 } from '@orkestrel/contract'
 import { randomUUID } from 'node:crypto'
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
@@ -28,6 +28,7 @@ import {
 	buildLakeRecleanDiff,
 	computeFileDigestSync,
 	iterateReleaseInputs,
+	matchesZoneReleaseShardName,
 	readReleaseManifestFile,
 	resolveSovereignCatalogPath,
 	resolveZonePaths,
@@ -102,7 +103,13 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		const beforeLedgers = input.seal.ledgers(input.ledgers)
 		const sourcePaths = resolveZonePaths(input.root, input.source)
 		const targetPaths = resolveZonePaths(input.root, input.release)
-		if (existsSync(targetPaths.sovereignDir)) {
+		if (
+			existsSync(targetPaths.sovereignDir) ||
+			(existsSync(targetPaths.stressShardsDir) &&
+				readdirSync(targetPaths.stressShardsDir).some((entry) =>
+					matchesZoneReleaseShardName(entry, 'stress', input.release),
+				))
+		) {
 			throw new FoundryError(
 				`Target release "${input.release}" already exists at "${targetPaths.sovereignDir}".`,
 				{ code: 'PUBLISH' },
@@ -223,6 +230,16 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				})
 			} catch (error) {
 				rmSync(targetPaths.sovereignDir, { recursive: true, force: true })
+				if (existsSync(targetPaths.stressShardsDir)) {
+					for (const shardFile of readdirSync(targetPaths.stressShardsDir)) {
+						if (
+							matchesZoneReleaseShardName(shardFile, 'stress', input.release) ||
+							(shardFile.startsWith(`.stress-${input.release}-`) && shardFile.endsWith('.tmp'))
+						) {
+							rmSync(resolve(targetPaths.stressShardsDir, shardFile), { force: true })
+						}
+					}
+				}
 				for (const suffix of ['', '-wal', '-shm']) {
 					const liveFile = `${targetPaths.stressCatalogPath}${suffix}`
 					const backupFile = resolve(stressBackupDir, `parser-stress.sqlite${suffix}`)

@@ -1,0 +1,115 @@
+import type { ShardSegmentInterface, ShardSegmentOptions } from '../types.js'
+import { optionFaultToError, requiredOption, resolveOptions } from '@orkestrel/contract'
+import { createHash } from 'node:crypto'
+import { closeSync, openSync, writeSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { FoundryError, isFoundryNonEmptyText } from '@src/core'
+import { isCatalogTimeout, isSafeReleaseName } from '../validators.js'
+
+/**
+ * Manages the open file descriptor and incremental SHA-256 hash of one active JSONL shard segment.
+ *
+ * @example
+ * ```ts
+ * import { ShardSegment } from '@orkestrel/foundry/server'
+ *
+ * const segment = new ShardSegment({ directory: '/tmp/shards', prefix: 'sovereign-v1', index: 0 })
+ * segment.append(new TextEncoder().encode('{"ok":true}\n'))
+ * segment.close()
+ * segment.digest()
+ * ```
+ */
+export class ShardSegment implements ShardSegmentInterface {
+	readonly #id: string
+	readonly #filename: string
+	readonly #staging: string
+	readonly #fd: number
+	readonly #hash = createHash('sha256')
+	#rows = 0
+	#bytes = 0
+	#closed = false
+
+	/** Opens a temporary `.jsonl` staging segment file inside `options.directory`. */
+	constructor(options: ShardSegmentOptions) {
+		const resolved = resolveOptions(
+			options,
+			{
+				directory: requiredOption(isFoundryNonEmptyText),
+				prefix: requiredOption(isSafeReleaseName),
+				index: requiredOption(isCatalogTimeout),
+			},
+			{
+				door: 'ShardSegment',
+				refuse: (fault) =>
+					new FoundryError(optionFaultToError(fault).message, {
+						code: 'ARCHIVE',
+						context: { key: fault.key, reason: fault.reason },
+					}),
+			},
+		)
+		const padded = String(resolved.index).padStart(5, '0')
+		this.#id = `${resolved.prefix}-${padded}`
+		this.#filename = `${this.#id}.jsonl`
+		this.#staging = resolve(resolve(resolved.directory), `.${this.#filename}.tmp`)
+		this.#fd = openSync(this.#staging, 'w')
+	}
+
+	/** Returns the segment identifier without file extension. */
+	get id(): string {
+		return this.#id
+	}
+
+	/** Returns the final uncompressed `.jsonl` filename for this segment. */
+	get filename(): string {
+		return this.#filename
+	}
+
+	/** Returns the absolute temporary staging path before finalization or compression. */
+	get staging(): string {
+		return this.#staging
+	}
+
+	/** Returns the number of rows appended to this segment. */
+	get rows(): number {
+		return this.#rows
+	}
+
+	/** Returns the cumulative uncompressed byte count written to this segment. */
+	get bytes(): number {
+		return this.#bytes
+	}
+
+	/** Indicates whether the underlying staging file descriptor has been closed. */
+	get closed(): boolean {
+		return this.#closed
+	}
+
+	/** Appends encoded UTF-8 bytes to the active segment and returns its 1-based line and byte offset. */
+	append(bytes: Uint8Array): { readonly line: number; readonly offset: number } {
+		if (this.#closed) {
+			throw new FoundryError(`Cannot write to closed shard segment "${this.#id}".`, {
+				code: 'ARCHIVE',
+			})
+		}
+		const offset = this.#bytes
+		const line = this.#rows + 1
+		writeSync(this.#fd, bytes)
+		this.#hash.update(bytes)
+		this.#rows += 1
+		this.#bytes += bytes.length
+		return Object.freeze({ line, offset })
+	}
+
+	/** Closes the underlying file descriptor idempotently. */
+	close(): void {
+		if (this.#closed) return
+		this.#closed = true
+		closeSync(this.#fd)
+	}
+
+	/** Finalizes and returns the lowercase SHA-256 hex digest of written raw bytes. */
+	digest(): string {
+		this.close()
+		return this.#hash.digest('hex')
+	}
+}

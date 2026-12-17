@@ -93,20 +93,21 @@
 		"@orkestrel/msg": "^0.0.29",
 		"@orkestrel/ndjson": "^0.0.26",
 		"@orkestrel/pdf": "^0.0.13",
+		"@orkestrel/process": "^0.0.27",
 		"@orkestrel/sqlite": "^0.0.25",
 		"@orkestrel/train": "^0.0.10"
 	},
 	"devDependencies": {
-		"@microsoft/api-extractor": "^7.61.0",
+		"@microsoft/api-extractor": "^7.61.1",
 		"@orkestrel/guide": "^0.0.41",
 		"@orkestrel/probe": "^0.0.38",
-		"@orkestrel/scaffold": "^0.0.167",
+		"@orkestrel/scaffold": "^0.0.168",
 		"@orkestrel/test": "^0.0.61",
 		"@types/node": "^24.19.5",
-		"oxfmt": "^0.82.0",
+		"oxfmt": "^0.83.0",
 		"oxlint": "1.96.0",
 		"typescript": "^7.0.2",
-		"vite": "^8.4.2",
+		"vite": "^8.4.4",
 		"vitest": "^5.1.2"
 	},
 	"devEngines": {

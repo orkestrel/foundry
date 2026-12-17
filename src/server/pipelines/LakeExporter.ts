@@ -25,7 +25,7 @@ import {
 	rmSync,
 	writeSync,
 } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { classifyFoundryLicence, FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
@@ -42,6 +42,7 @@ import {
 	resolveSovereignCatalogPath,
 	resolveZonePaths,
 	scoreExportSample,
+	splitLakeFeedRow,
 	verifyReleaseManifestChecksums,
 } from '../helpers.js'
 import { isCatalogBatchSize, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
@@ -112,6 +113,11 @@ export class LakeExporter implements LakeExporterInterface {
 				code: 'ARGUMENT',
 			})
 		}
+		if (input.context !== undefined && (!isSafeInteger(input.context) || input.context < 64)) {
+			throw new FoundryError('Export context token limit must be a safe integer >= 64.', {
+				code: 'PUBLISH',
+			})
+		}
 
 		const outPath = resolve(input.out)
 		input.seal.guard(outPath)
@@ -119,6 +125,13 @@ export class LakeExporter implements LakeExporterInterface {
 		const sealDigest = input.seal.digest
 
 		const paths = resolveZonePaths(input.root, input.release)
+		const relOut = relative(resolve(paths.sovereignDir), outPath)
+		if (relOut === '' || (!relOut.startsWith('..') && !isAbsolute(relOut))) {
+			throw new FoundryError(
+				`Refused export output path "${input.out}" inside immutable sovereign release directory.`,
+				{ code: 'PUBLISH', context: { out: input.out, release: input.release } },
+			)
+		}
 		input.seal.guard(paths.sovereignDir)
 		const manifest = readReleaseManifestFile(paths.sovereignDir)
 		if (manifest.release !== input.release || manifest.zone !== 'sovereign' || !manifest.eligible) {
@@ -375,19 +388,23 @@ export class LakeExporter implements LakeExporterInterface {
 								)
 							}
 						}
-						const feedRow = buildLakeFeedRow(row)
-						checkRowProvenance(feedRow.provenance)
-						const line = `${JSON.stringify(feedRow)}\n`
-						writeSync(exportFd, line, undefined, 'utf8')
-						hasher.update(line, 'utf8')
-						scratch.tally(row.tokens)
+						const feedRows =
+							input.context === undefined
+								? [buildLakeFeedRow(row)]
+								: await splitLakeFeedRow(row, input.context)
+						for (const feedRow of feedRows) {
+							checkRowProvenance(feedRow.provenance)
+							const line = `${JSON.stringify(feedRow)}\n`
+							writeSync(exportFd, line, undefined, 'utf8')
+							hasher.update(line, 'utf8')
+						}
+						scratch.tally(row.tokens, feedRows.length)
 					}
 				}
 
-				const exported = scratch.written
-				if (exported.rows !== selection.rows) {
+				if (scratch.matched !== selection.rows) {
 					throw new FoundryError(
-						`Export row parity failed: selected ${String(selection.rows)}, wrote ${String(exported.rows)}.`,
+						`Export row parity failed: selected ${String(selection.rows)}, matched ${String(scratch.matched)}.`,
 						{ code: 'ARCHIVE' },
 					)
 				}

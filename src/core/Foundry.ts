@@ -48,8 +48,8 @@ export class Foundry implements FoundryInterface {
 	readonly #date: string
 	readonly #scorers: readonly FoundryScorerInterface[]
 	readonly #records = new Map<Digest, FoundryRecord>()
-	readonly #observations = new Map<Digest, FoundryObservation[]>()
-	readonly #tombstones = new Map<Digest, FoundryTombstone[]>()
+	readonly #observations = new Map<Digest, readonly FoundryObservation[]>()
+	readonly #tombstones = new Map<Digest, readonly FoundryTombstone[]>()
 	readonly #tokenCounts = new Map<Digest, number>()
 	#policyDigest: Digest | undefined = undefined
 
@@ -89,7 +89,9 @@ export class Foundry implements FoundryInterface {
 
 	/** Returns all stored records in deterministic digest order. */
 	records(): readonly FoundryRecord[] {
-		return Object.freeze([...this.#records.values()].sort((a, b) => a.id.localeCompare(b.id)))
+		return Object.freeze(
+			[...this.#records.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+		)
 	}
 
 	/** Verifies content digest and acyclic lineage references, then stores a deep-frozen record. */
@@ -147,9 +149,9 @@ export class Foundry implements FoundryInterface {
 		if (!this.#records.has(observation.record)) {
 			return false
 		}
-		const list = this.#observations.get(observation.record) ?? []
-		list.push(Object.freeze(observation))
-		this.#observations.set(observation.record, list)
+		const stored = Object.freeze({ ...observation })
+		const prior = this.#observations.get(observation.record) ?? []
+		this.#observations.set(observation.record, Object.freeze([...prior, stored]))
 		const tokenMetric = observation.metrics['tokens.total']
 		if (typeof tokenMetric === 'number' && Number.isSafeInteger(tokenMetric) && tokenMetric > 0) {
 			this.#tokenCounts.set(observation.record, tokenMetric)
@@ -164,9 +166,9 @@ export class Foundry implements FoundryInterface {
 				code: 'ARGUMENT',
 			})
 		}
-		const list = this.#tombstones.get(tombstone.record) ?? []
-		list.push(Object.freeze(tombstone))
-		this.#tombstones.set(tombstone.record, list)
+		const stored = Object.freeze({ ...tombstone })
+		const prior = this.#tombstones.get(tombstone.record) ?? []
+		this.#tombstones.set(tombstone.record, Object.freeze([...prior, stored]))
 		return true
 	}
 
@@ -222,14 +224,8 @@ export class Foundry implements FoundryInterface {
 			this.#policyDigest = await computeCanonicalDigest(this.policy)
 		}
 		const chain = collectLineage(id, (lookupId) => this.#records.get(lookupId))
-		const tombstones: FoundryTombstone[] = []
-		const observations: FoundryObservation[] = []
-		for (const item of chain) {
-			const entries = this.#tombstones.get(item.id)
-			if (entries !== undefined) tombstones.push(...entries)
-			const obsEntries = this.#observations.get(item.id)
-			if (obsEntries !== undefined) observations.push(...obsEntries)
-		}
+		const tombstones = chain.flatMap((ancestor) => this.#tombstones.get(ancestor.id) ?? [])
+		const observations = chain.flatMap((ancestor) => this.#observations.get(ancestor.id) ?? [])
 		return computeAdmission(
 			target,
 			this.policy,

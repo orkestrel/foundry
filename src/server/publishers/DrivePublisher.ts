@@ -43,7 +43,7 @@ import {
 	verifyReleaseManifestChecksums,
 } from '../helpers.js'
 import { isDriveClientInterface, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
-import { GdriveClient } from './GdriveClient.js'
+import { GDriveClient } from './GDriveClient.js'
 
 /**
  * Enforces the 4-gate zero-leak chokepoint before uploading immutable sovereign releases to Google Drive.
@@ -52,12 +52,12 @@ export class DrivePublisher implements DrivePublisherInterface {
 	readonly #client: DriveClientInterface
 	readonly #shards: ShardStore
 
-	/** Creates a release publisher backed by a lazy `GdriveClient` or injected transport. */
+	/** Creates a release publisher backed by a lazy `GDriveClient` or injected transport. */
 	constructor(options?: DrivePublisherOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
-				client: lazyOption(isDriveClientInterface, () => new GdriveClient()),
+				client: lazyOption(isDriveClientInterface, () => new GDriveClient()),
 			},
 			{
 				door: 'DrivePublisher',
@@ -431,7 +431,10 @@ export class DrivePublisher implements DrivePublisherInterface {
 							catalogDoc.licence !== row.licence ||
 							catalogDoc.tokens.count !== row.tokens ||
 							catalogDoc.key !== row.key ||
+							catalogDoc.taxonomy.category !== row.category ||
 							catalogDoc.taxonomy.domain !== row.domain ||
+							catalogDoc.taxonomy.language !== row.language ||
+							catalogDoc.taxonomy.generator !== row.generator ||
 							catalogDoc.evidence !== row.evidence ||
 							catalogDoc.attribution !== row.attribution ||
 							catalogSource?.name !== row.source
@@ -523,7 +526,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 
 		const totalFiles = shardUploads.length + 4
 		const totalBytes =
-			shardUploads.reduce((acc, item) => acc + item.bytes, 0) +
+			shardUploads.reduce((acc, entry) => acc + entry.bytes, 0) +
 			catalogBytes +
 			sumsBytes +
 			attributionBytes +
@@ -700,10 +703,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 					this.#client.list(catalogFolderId),
 				]),
 		)
-		const preRootMap = new Map(preManifestRoot.map((entry) => [entry.name, entry.bytes]))
-		const shardMap = new Map(remoteShardFiles.map((entry) => [entry.name, entry.bytes]))
-		const catalogMap = new Map(remoteCatalogFiles.map((entry) => [entry.name, entry.bytes]))
-
+		const preRootByName = new Map(preManifestRoot.map((entry) => [entry.name, entry]))
+		const remoteShardByName = new Map(remoteShardFiles.map((entry) => [entry.name, entry]))
+		const preCatalogEntry = remoteCatalogFiles.find((entry) => entry.name === catalogName)
 		if (remoteShardFiles.length !== shardUploads.length || remoteCatalogFiles.length !== 1) {
 			throw new FoundryError('Remote shard or catalog file count parity check failed.', {
 				code: 'PUBLISH',
@@ -711,35 +713,58 @@ export class DrivePublisher implements DrivePublisherInterface {
 			})
 		}
 		for (const shardItem of shardUploads) {
-			if (shardMap.get(shardItem.name) !== shardItem.bytes) {
+			const remoteEntry = remoteShardByName.get(shardItem.name)
+			if (remoteEntry?.bytes !== shardItem.bytes) {
 				throw new FoundryError(`Remote verification failed for shard "${shardItem.name}".`, {
 					code: 'PUBLISH',
 					context: { gate: 'publish' },
 				})
 			}
+			const remoteShardDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+				this.#client.digest(remoteEntry.id),
+			)
+			if (remoteShardDigest !== shardItem.digest) {
+				throw new FoundryError(
+					`Remote SHA-256 digest verification failed for shard "${shardItem.name}".`,
+					{ code: 'PUBLISH', context: { gate: 'publish' } },
+				)
+			}
 		}
-		if (catalogMap.get(catalogName) !== catalogBytes) {
+		if (preCatalogEntry?.bytes !== catalogBytes) {
 			throw new FoundryError(`Remote verification failed for catalog "${catalogName}".`, {
 				code: 'PUBLISH',
 				context: { gate: 'publish' },
 			})
 		}
+		const remoteCatalogDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+			this.#client.digest(preCatalogEntry.id),
+		)
+		if (remoteCatalogDigest !== manifest.catalog.digest) {
+			throw new FoundryError(
+				`Remote SHA-256 digest verification failed for catalog "${catalogName}".`,
+				{ code: 'PUBLISH', context: { gate: 'publish' } },
+			)
+		}
+		const preSumsEntry = preRootByName.get(sumsName)
+		const preAttrEntry = preRootByName.get(attributionName)
 		if (
 			preManifestRoot.length !== 2 ||
-			preRootMap.get(sumsName) !== sumsBytes ||
-			preRootMap.get(attributionName) !== attributionBytes
+			preSumsEntry?.bytes !== sumsBytes ||
+			preAttrEntry?.bytes !== attributionBytes
 		) {
 			throw new FoundryError('Remote verification failed prior to manifest commit.', {
 				code: 'PUBLISH',
 				context: { gate: 'publish' },
 			})
 		}
-		const preSumsEntry = preManifestRoot.find((entry) => entry.name === sumsName)
-		if (preSumsEntry === undefined) {
-			throw new FoundryError('Remote verification failed prior to manifest commit.', {
-				code: 'PUBLISH',
-				context: { gate: 'publish' },
-			})
+		const preRemoteAttrDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+			this.#client.digest(preAttrEntry.id),
+		)
+		if (preRemoteAttrDigest !== actualAttrDigest) {
+			throw new FoundryError(
+				'Remote attribution.csv SHA-256 digest verification failed prior to manifest commit.',
+				{ code: 'PUBLISH', context: { gate: 'publish' } },
+			)
 		}
 		const preRemoteSumsContent = await this.#runAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.read(preSumsEntry.id),
@@ -759,14 +784,27 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const finalRootFiles = await this.#runAsyncGate('publish', 'PUBLISH', () =>
 			this.#client.list(releaseFolderId),
 		)
-		const finalRootMap = new Map(finalRootFiles.map((entry) => [entry.name, entry.bytes]))
+		const finalRootMap = new Map(finalRootFiles.map((entry) => [entry.name, entry]))
+		const manifestRemoteEntry = finalRootMap.get('manifest.json')
 		if (
 			finalRootFiles.length !== 3 ||
-			finalRootMap.get(sumsName) !== sumsBytes ||
-			finalRootMap.get(attributionName) !== attributionBytes ||
-			finalRootMap.get('manifest.json') !== manifestBytes
+			finalRootMap.get(sumsName)?.bytes !== sumsBytes ||
+			finalRootMap.get(attributionName)?.bytes !== attributionBytes ||
+			manifestRemoteEntry?.bytes !== manifestBytes
 		) {
 			throw new FoundryError('Remote verification failed for committed release root artifacts.', {
+				code: 'PUBLISH',
+				context: { gate: 'publish' },
+			})
+		}
+		const remoteManifestDigest = await this.#runAsyncGate('publish', 'PUBLISH', () =>
+			this.#client.digest(manifestRemoteEntry.id),
+		)
+		const localManifestDigest = this.#runGate('digest', 'PUBLISH', () =>
+			computeFileDigestSync(manifestFile),
+		)
+		if (remoteManifestDigest !== localManifestDigest) {
+			throw new FoundryError('Remote SHA-256 digest verification failed for manifest.json.', {
 				code: 'PUBLISH',
 				context: { gate: 'publish' },
 			})

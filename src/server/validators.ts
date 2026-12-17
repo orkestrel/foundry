@@ -5,6 +5,7 @@ import type {
 	LakeParquetFunction,
 	SealGuardInterface,
 	ShardStoreOptions,
+	TarByteQueueInterface,
 } from './types.js'
 import type { LakeLicenceProof } from '@src/core'
 import {
@@ -112,12 +113,12 @@ export function isShardStoreOptions(value: unknown): value is ShardStoreOptions 
 }
 
 /** Checks whether an unknown value is a valid Google Drive CLI timeout in milliseconds. */
-export function isGdriveTimeout(value: unknown): value is number {
+export function isGDriveTimeout(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 1 && value <= 3_600_000
 }
 
 /** Checks whether an unknown value is a valid Google Drive subprocess output ceiling in bytes. */
-export function isGdriveBufferLimit(value: unknown): value is number {
+export function isGDriveBufferLimit(value: unknown): value is number {
 	return isSafeInteger(value) && value >= 1024 && value <= 256 * 1024 * 1024
 }
 
@@ -180,5 +181,16 @@ export function isDriveClientInterface(value: unknown): value is DriveClientInte
 			isFunction(Reflect.get(value, 'list')) &&
 			isFunction(Reflect.get(value, 'read')) &&
 			isFunction(Reflect.get(value, 'digest')),
+	)
+}
+
+/** Checks whether an unknown value implements the `TarByteQueueInterface` streaming buffer contract. */
+export function isTarByteQueue(value: unknown): value is TarByteQueueInterface {
+	return holds(
+		() =>
+			isObject(value) &&
+			isFunction(Reflect.get(value, 'push')) &&
+			isFunction(Reflect.get(value, 'take')) &&
+			isFunction(Reflect.get(value, 'skip')),
 	)
 }

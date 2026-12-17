@@ -46,6 +46,7 @@ import {
 	readSQLiteNumber,
 	readSQLiteOptionalString,
 	readSQLiteString,
+	requireCatalogField,
 	rowToLakeDocument,
 	rowToLakeShard,
 	rowToLakeSource,
@@ -274,7 +275,7 @@ export class CatalogStore implements CatalogStoreInterface {
 		}
 		return Object.freeze({
 			schema,
-			zone: parseFoundryZoneValue(row['zone']),
+			zone: requireCatalogField(parseFoundryZoneValue(row['zone']), 'zone', row['zone']),
 			seal: readSQLiteString(row, 'seal_index_digest'),
 			versions: Object.freeze({
 				pii: readSQLiteString(row, 'pii_version'),
@@ -523,11 +524,15 @@ export class CatalogStore implements CatalogStoreInterface {
 		return Object.freeze(
 			rows.map((row) => {
 				const formatRaw = readSQLiteOptionalString(row, 'format')
+				const format =
+					formatRaw === undefined
+						? undefined
+						: requireCatalogField(parseLakeSourceFormatValue(formatRaw), 'source format', formatRaw)
 				const detail = readSQLiteOptionalString(row, 'detail')
 				return Object.freeze({
 					key: readSQLiteString(row, 'item_key'),
 					source: readSQLiteString(row, 'source'),
-					...(formatRaw === undefined ? {} : { format: parseLakeSourceFormatValue(formatRaw) }),
+					...(format === undefined ? {} : { format }),
 					stage: readSQLiteString(row, 'stage'),
 					reason: readSQLiteString(row, 'reason'),
 					...(detail === undefined ? {} : { detail }),
@@ -575,7 +580,11 @@ export class CatalogStore implements CatalogStoreInterface {
 				context: { record: tombstone.record },
 			})
 		}
-		const validCause: FoundryRevocation = parseFoundryRevocationValue(tombstone.revocation)
+		const validCause: FoundryRevocation = requireCatalogField(
+			parseFoundryRevocationValue(tombstone.revocation),
+			'revocation',
+			tombstone.revocation,
+		)
 		const res = session.stmtInsertTombstone.execute([
 			tombstone.record,
 			validCause,

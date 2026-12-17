@@ -1,3 +1,4 @@
+import { createScratch } from '@orkestrel/test/server'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -5,7 +6,6 @@ import { FoundryError } from '@src/core'
 import { computeFileDigestSync, LakeExporter, LakePipeline, SealGuard } from '@src/server'
 import {
 	buildRawLakeInputFixture,
-	createServerScratchDir,
 	executeRawSQLite,
 	resignReleaseFixtures,
 } from '../../../setupServer.js'
@@ -20,8 +20,8 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 	})
 
 	it('exports seeded slices deterministically beyond batch size and verifies row integrity', async () => {
-		const tmp = createServerScratchDir('foundry-exp-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-exp-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(sealedPath, 'Sealed exclusion record exceeding eight words threshold cleanly.')
@@ -103,8 +103,8 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 	})
 
 	it('refuses look ledger drift before atomic export rename leaves any output file', async () => {
-		const tmp = createServerScratchDir('foundry-exp-ledger-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-exp-ledger-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		const ledgerPath = join(tmp.path, 'looks.json')
@@ -144,8 +144,8 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 	})
 
 	it('refuses tampered shards, removes temp output files cleanly, and guards forbidden paths', async () => {
-		const tmp = createServerScratchDir('foundry-exp-bad-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-exp-bad-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(sealedPath, 'Sealed exclusion record text used to reject export leaks.')
@@ -201,8 +201,8 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 	})
 
 	it('refuses mismatched manifest release metadata and shard/catalog token parity drift', async () => {
-		const tmp = createServerScratchDir('foundry-exp-r4-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-exp-r4-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(sealedPath, 'Sealed exclusion record text for exporter manifest parity.', 'utf8')
@@ -281,8 +281,8 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 	})
 
 	it('refuses invalid seeds, non-sovereign or mismatched row licences, sealed categories/subdomains, and exports 2000 rows fast', async () => {
-		const tmp = createServerScratchDir('foundry-exp-r5-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-exp-r5-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed.txt')
 		writeFileSync(
@@ -399,10 +399,78 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			exporter.export({
 				root: smallRoot,
 				release: 'v1-small',
+				out: join(smallDir, 'feed-inside-sovereign.jsonl'),
+				seal,
+				budget: 10_000,
+			}),
+		).rejects.toThrow(/inside immutable sovereign release directory/i)
+
+		await expect(
+			exporter.export({
+				root: smallRoot,
+				release: 'v1-small',
 				out: join(tmp.path, 'out', 'cat-leak.jsonl'),
 				seal,
 				budget: 10_000,
 			}),
 		).rejects.toThrow(/Sealed exclusion detected/i)
+
+		const ctxRoot = join(tmp.path, 'ctx-lake')
+		const longSentence = Array.from(
+			{ length: 220 },
+			(_, idx) => `segment${String(idx)} audited sovereign prose block`,
+		).join(' ')
+		await pipeline.ingest({
+			release: 'v1-ctx',
+			root: ctxRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'long-ctx-doc',
+					payload: longSentence,
+				}),
+			],
+			seal,
+			compress: false,
+		})
+		await expect(
+			exporter.export({
+				root: ctxRoot,
+				release: 'v1-ctx',
+				out: join(tmp.path, 'out', 'bad-ctx.jsonl'),
+				seal,
+				budget: 10_000,
+				context: 32,
+			}),
+		).rejects.toThrow(/safe integer >= 64/i)
+
+		const unsplitCtxResult = await exporter.export({
+			root: ctxRoot,
+			release: 'v1-ctx',
+			out: join(tmp.path, 'out', 'ctx-unsplit.jsonl'),
+			seal,
+			budget: 10_000,
+		})
+		const ctxOutPath = join(tmp.path, 'out', 'ctx-64.jsonl')
+		const ctxResult = await exporter.export({
+			root: ctxRoot,
+			release: 'v1-ctx',
+			out: ctxOutPath,
+			seal,
+			budget: 10_000,
+			context: 64,
+		})
+		expect(ctxResult.rows).toBeGreaterThan(1)
+		expect(ctxResult.tokens).toBeLessThanOrEqual(10_000)
+		expect(ctxResult.tokens).toBe(unsplitCtxResult.tokens)
+		const ctxLines = readFileSync(ctxOutPath, 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line))
+		expect(ctxLines).toHaveLength(ctxResult.rows)
+		for (const row of ctxLines) {
+			expect(String(row.text).length).toBeLessThanOrEqual(248)
+			expect(row.seal).toBe(seal.digest)
+			expect(row.provenance.source).toBeTruthy()
+		}
 	}, 30_000)
 })

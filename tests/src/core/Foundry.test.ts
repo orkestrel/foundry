@@ -126,4 +126,23 @@ describe('Foundry', () => {
 			/was removed before observation could be stored/i,
 		)
 	})
+
+	it('clones and freezes caller-supplied observation and tombstone inputs without mutating them in place', async () => {
+		const foundry = new Foundry({
+			policy: buildFoundryPolicyFixture(),
+			date: '2026-12-16',
+		})
+		const rec = await buildFoundryRecordFixture('Caller immutability check record.')
+		await foundry.add(rec)
+
+		const callerObs = { ...buildFoundryObservationFixture(rec.id) }
+		const callerTombstone = { ...buildFoundryTombstoneFixture(rec.id) }
+		expect(Object.isFrozen(callerObs)).toBe(false)
+		expect(Object.isFrozen(callerTombstone)).toBe(false)
+
+		expect(foundry.observe(callerObs)).toBe(true)
+		expect(foundry.revoke(callerTombstone)).toBe(true)
+		expect(Object.isFrozen(callerObs)).toBe(false)
+		expect(Object.isFrozen(callerTombstone)).toBe(false)
+	})
 })

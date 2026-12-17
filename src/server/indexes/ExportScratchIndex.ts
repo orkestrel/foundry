@@ -29,6 +29,7 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 	readonly #stmtLookupSelected: SQLiteStatementInterface
 	#writtenRows = 0
 	#writtenTokens = 0
+	#matched = 0
 
 	/** Opens or creates the scratch SQLite tables backing ranked export selection. */
 	constructor(scratchDbPath: string) {
@@ -96,6 +97,11 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 			rows: this.#writtenRows,
 			tokens: this.#writtenTokens,
 		})
+	}
+
+	/** Returns the count of distinct catalog-selected rows matched during export streaming. */
+	get matched(): number {
+		return this.#matched
 	}
 
 	/** Inserts deterministic ranked candidate export rows into scratch storage. */
@@ -172,9 +178,10 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 	}
 
 	/** Accumulates exported row and token counters across streamed shard writes. */
-	tally(tokens: number): void {
-		this.#writtenRows += 1
+	tally(tokens: number, rows = 1): void {
+		this.#writtenRows += rows
 		this.#writtenTokens += tokens
+		this.#matched += 1
 	}
 
 	/** Releases the temporary export scratch SQLite database. */

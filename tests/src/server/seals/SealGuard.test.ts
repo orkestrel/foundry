@@ -1,13 +1,14 @@
+import { createScratch } from '@orkestrel/test/server'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { attempt } from '@orkestrel/contract'
 import { FoundryError } from '@src/core'
-import { SealGuard } from '@src/server'
-import { createServerScratchDir, executeRawSQLite } from '../../../setupServer.js'
+import { DEFAULT_SEAL_MAX_ENTITY_WORDS, SealGuard } from '@src/server'
+import { executeRawSQLite } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
+const SYMLINK_DIR_TYPE: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
 
 describe('SealGuard exclusion vault and leak screening', () => {
 	afterEach(() => {
@@ -17,8 +18,8 @@ describe('SealGuard exclusion vault and leak screening', () => {
 	})
 
 	it('detects exact docs, 8/13-word shingles, nested JSON, BRK.A tickers, and CIKs cleanly', () => {
-		const tmp = createServerScratchDir('foundry-seal-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-seal-' })
+		disposers.push(() => tmp.destroy())
 
 		const sealedPath = join(tmp.path, 'sealed-l1-l2.ndjson')
 		const nestedJsonPath = join(tmp.path, 'sealed-nested.json')
@@ -88,8 +89,8 @@ describe('SealGuard exclusion vault and leak screening', () => {
 	})
 
 	it('inspects directories without EISDIR crash and refuses forbidden zone paths', () => {
-		const tmp = createServerScratchDir('foundry-seal-dir-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-seal-dir-' })
+		disposers.push(() => tmp.destroy())
 
 		const safeDir = join(tmp.path, 'sovereign-release')
 		mkdirSync(safeDir, { recursive: true })
@@ -120,8 +121,8 @@ describe('SealGuard exclusion vault and leak screening', () => {
 	})
 
 	it('fails closed on wrong key, changed window widths, corrupt bloom filter, or unbuilt vault', () => {
-		const tmp = createServerScratchDir('foundry-seal-fail-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-seal-fail-' })
+		disposers.push(() => tmp.destroy())
 
 		const dbPath = join(tmp.path, 'seal.sqlite')
 		const keyPath = join(tmp.path, 'seal.key')
@@ -149,8 +150,8 @@ describe('SealGuard exclusion vault and leak screening', () => {
 	})
 
 	it('verifies bloom_hmac, table row integrity on reopen, non-primary string fields, and seal file paths', () => {
-		const tmp = createServerScratchDir('foundry-seal-hmac-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-seal-hmac-' })
+		disposers.push(() => tmp.destroy())
 
 		const dbPath = join(tmp.path, 'seal.sqlite')
 		const keyPath = join(tmp.path, 'seal.key')
@@ -188,6 +189,18 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		disposers.push(() => badHmacGuard.close())
 		expect(() => badHmacGuard.scan('benign candidate')).toThrow(/Bloom|integrity|HMAC/i)
 
+		const digestDbPath = join(tmp.path, 'seal-bad-digest.sqlite')
+		const digestWriter = new SealGuard({ database: digestDbPath, key: keyPath, windows: [8] })
+		digestWriter.build({ sealed: [sealedPath], ledgers: [], tickers: ['ORCL'] })
+		digestWriter.close()
+		executeRawSQLite(
+			digestDbPath,
+			`UPDATE seal_snapshot SET digest = '${'e'.repeat(64)}' WHERE id = 1`,
+		)
+		const badDigestGuard = new SealGuard({ database: digestDbPath, key: keyPath, windows: [8] })
+		disposers.push(() => badDigestGuard.close())
+		expect(() => badDigestGuard.snapshot()).toThrow(/integrity|digest|HMAC/i)
+
 		executeRawSQLite(dbPath, 'DELETE FROM sealed_record_hmacs')
 		const deletedRowGuard = new SealGuard({ database: dbPath, key: keyPath, windows: [8] })
 		disposers.push(() => deletedRowGuard.close())
@@ -204,8 +217,8 @@ describe('SealGuard exclusion vault and leak screening', () => {
 	})
 
 	it('enforces 0o600 permissions on pre-existing key files and checks realpathSync against restricted targets', () => {
-		const tmp = createServerScratchDir('foundry-seal-perm-')
-		disposers.push(() => tmp.dispose())
+		const tmp = createScratch({ prefix: 'foundry-seal-perm-' })
+		disposers.push(() => tmp.destroy())
 
 		const preexistingKey = join(tmp.path, 'preexisting.key')
 		writeFileSync(preexistingKey, randomBytes(32).toString('hex'), { mode: 0o644 })
@@ -227,25 +240,23 @@ describe('SealGuard exclusion vault and leak screening', () => {
 			process.platform === 'win32' || (statSync(preexistingKey).mode & 0o777) === 0o600
 		expect(modeMatches).toBe(true)
 
-		const realRestricted = join(tmp.path, 'zone2b-adapter', 'secret.jsonl')
-		mkdirSync(join(tmp.path, 'zone2b-adapter'), { recursive: true })
-		writeFileSync(realRestricted, 'benign content', 'utf8')
-		const innocentLink = join(tmp.path, 'innocent-looking.txt')
-		const linkAttempt = attempt(() => symlinkSync(realRestricted, innocentLink))
-		const guardOutcome = linkAttempt.success
-			? attempt(() => guard.guard(innocentLink))
-			: Object.freeze({
-					success: false,
-					error: new Error('symlink creation not permitted on host'),
-				})
-		const errorMessage = guardOutcome.success ? 'unexpected' : String(guardOutcome.error)
-		expect(guardOutcome.success).toBe(false)
-		expect(errorMessage).toMatch(/Refused restricted path|symlink creation not permitted/i)
+		const realRestricted = join(tmp.path, 'zone2b-adapter')
+		mkdirSync(realRestricted, { recursive: true })
+		writeFileSync(join(realRestricted, 'secret.jsonl'), 'benign content', 'utf8')
+		const innocentLink = join(tmp.path, 'innocent-looking-dir')
+		symlinkSync(realRestricted, innocentLink, SYMLINK_DIR_TYPE)
+		expect(() => guard.guard(join(innocentLink, 'secret.jsonl'))).toThrow(
+			/Refused restricted path/i,
+		)
+		rmSync(realRestricted, { recursive: true, force: true })
+		expect(() => guard.guard(join(innocentLink, 'nested', 'missing.jsonl'))).toThrow(
+			/Refused restricted path|Dangling symlink/i,
+		)
 	})
 
-	it('covers multi-line plain text shingles, $ticker and share-class phrases, dangling junctions, and key zeroing on close', () => {
-		const tmp = createServerScratchDir('foundry-seal-r5-')
-		disposers.push(() => tmp.dispose())
+	it('covers multi-line plain text shingles, unicode/entity matching, multi-hop dangling symlinks, and key zeroing on close', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-r5-' })
+		disposers.push(() => tmp.destroy())
 
 		const multiLineTxt = join(tmp.path, 'multiline-short.txt')
 		writeFileSync(
@@ -267,24 +278,63 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => guard.build({ sealed: [nulTxt], ledgers: [] })).toThrow(/NUL bytes/i)
 		expect(() => guard.build({ sealed: [badUtf8], ledgers: [] })).toThrow(/not valid UTF-8/i)
 
+		expect(() =>
+			guard.build({
+				sealed: [multiLineTxt],
+				ledgers: [],
+				tickers: [
+					Array.from(
+						{ length: DEFAULT_SEAL_MAX_ENTITY_WORDS + 8 },
+						(_, idx) => `w${String(idx)}`,
+					).join(' '),
+				],
+			}),
+		).toThrow(/cannot be matched under scan entity bounds/i)
+
 		guard.build({
 			sealed: [multiLineTxt],
 			ledgers: [],
-			tickers: ['AAPL', 'BRK/B', 'Acme Financial Holdings'],
+			tickers: [
+				'AAPL',
+				'BRK/B',
+				'Acme Financial Holdings',
+				'Bank of New York Mellon',
+				'AT&T',
+				'Nestlé',
+			],
 		})
 		expect(guard.scan('alpha bravo charlie delta echo foxtrot golf hotel').clean).toBe(false)
 		expect(guard.scan('Trading $AAPL options today.').match).toBe('entity_hmac')
 		expect(guard.scan('Reporting BRK.B class shares.').match).toBe('entity_hmac')
 		expect(guard.scan('Notes on Acme Financial Holdings division.').match).toBe('entity_hmac')
+		expect(guard.scan('Custody held by Bank of New York Mellon yesterday.').match).toBe(
+			'entity_hmac',
+		)
+		expect(guard.scan('Quarterly dividend from AT&T Corporation.').match).toBe('entity_hmac')
+		expect(guard.scan('Swiss filing referencing Nestle\u0301 holdings.').match).toBe('entity_hmac')
 
 		const junctionTarget = join(tmp.path, 'sealed-folder')
 		const junctionPath = join(tmp.path, 'sealed-junction')
+		const hopTwo = join(tmp.path, 'sealed-target-dir')
+		const hopOne = join(tmp.path, 'hop-one-dir')
 		mkdirSync(junctionTarget, { recursive: true })
-		const linkType = process.platform === 'win32' ? 'junction' : 'dir'
-		symlinkSync(junctionTarget, junctionPath, linkType)
+		symlinkSync(junctionTarget, junctionPath, SYMLINK_DIR_TYPE)
 		expect(() => guard.guard(junctionPath)).toThrow(/Refused restricted path/i)
 		rmSync(junctionTarget, { recursive: true, force: true })
 		expect(() => guard.guard(junctionPath)).toThrow(/Refused restricted path/i)
+
+		mkdirSync(hopTwo, { recursive: true })
+		symlinkSync(hopTwo, hopOne, SYMLINK_DIR_TYPE)
+		rmSync(hopTwo, { recursive: true, force: true })
+		const missingLeaf = join(tmp.path, 'sealed-leaf-dir')
+		const hopA = join(tmp.path, 'hop-a')
+		const hopB = join(tmp.path, 'hop-b')
+		mkdirSync(missingLeaf, { recursive: true })
+		symlinkSync(missingLeaf, hopB, SYMLINK_DIR_TYPE)
+		symlinkSync(hopB, hopA, SYMLINK_DIR_TYPE)
+		rmSync(missingLeaf, { recursive: true, force: true })
+		expect(() => guard.guard(hopOne)).toThrow(/Refused restricted path/i)
+		expect(() => guard.guard(hopA)).toThrow(/Refused restricted path/i)
 
 		guard.close()
 		expect(guard.scan('Trading $AAPL options today.').clean).toBe(false)

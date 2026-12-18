@@ -101,7 +101,7 @@
 		"@orkestrel/html": "^0.0.28",
 		"@orkestrel/infer": "^0.0.20",
 		"@orkestrel/intake": "^0.0.3",
-		"@orkestrel/interpret": "^0.0.51",
+		"@orkestrel/interpret": "^0.0.52",
 		"@orkestrel/markdown": "^0.0.39",
 		"@orkestrel/msg": "^0.0.29",
 		"@orkestrel/ndjson": "^0.0.26",

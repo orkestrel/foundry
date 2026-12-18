@@ -1,9 +1,10 @@
 import type { LakeRawInput } from '@src/server'
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { getHeapSpaceStatistics } from 'node:v8'
+import { getHeapSpaceStatistics, setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
-import { isRecord, parseJSON } from '@orkestrel/contract'
+import { isFunction, isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
 import {
 	FOUNDRY_HYGIENE_CONFIG,
@@ -83,6 +84,23 @@ const STREAM_OUTCOMES = [
 	'reproducible metrics',
 ] as const
 
+const heapGarbageState: { collector: unknown; initialized: boolean } = {
+	collector: undefined,
+	initialized: false,
+}
+
+/** Runs a synchronous V8 major collection so streaming heap checks measure live retained memory rather than lazy old-space garbage. */
+function collectHeapGarbage(): void {
+	if (!heapGarbageState.initialized) {
+		setFlagsFromString('--expose_gc')
+		heapGarbageState.collector = runInNewContext('gc')
+		heapGarbageState.initialized = true
+	}
+	if (isFunction(heapGarbageState.collector)) {
+		Reflect.apply(heapGarbageState.collector, undefined, [])
+	}
+}
+
 /** Streams deterministic sovereign raw records without preallocating a full batch array. */
 async function* generateK1Stream(
 	count: number,
@@ -92,6 +110,9 @@ async function* generateK1Stream(
 ): AsyncGenerator<LakeRawInput> {
 	for (let index = 0; index < count; index += 1) {
 		if (index % 25 === 0) {
+			if (index % 200 === 0) {
+				collectHeapGarbage()
+			}
 			const heapUsed = process.memoryUsage().heapUsed
 			const newSpaceUsed =
 				getHeapSpaceStatistics().find((space) => space.space_name === 'new_space')
@@ -872,6 +893,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					seal,
 					compress: true,
 				})
+				collectHeapGarbage()
 				const smallHeapSamples = [process.memoryUsage().heapUsed]
 				const smallResult = await pipeline.ingest({
 					release: 'v1-small',
@@ -889,6 +911,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				)
 
 				const payloadByteLog: number[] = []
+				collectHeapGarbage()
 				const initialLargeHeap = process.memoryUsage().heapUsed
 				const initialLargeNewSpace =
 					getHeapSpaceStatistics().find((space) => space.space_name === 'new_space')
@@ -912,6 +935,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					seal,
 					compress: true,
 				})
+				collectHeapGarbage()
 				const finalLargeHeap = process.memoryUsage().heapUsed
 				const finalLargeNewSpace =
 					getHeapSpaceStatistics().find((space) => space.space_name === 'new_space')
@@ -953,6 +977,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					batch: 50,
 					shards: { limit: 4 * 1024 * 1024, compress: true },
 				})
+				collectHeapGarbage()
 				const recleanHeapStart = process.memoryUsage().heapUsed
 				const recleanRes = await recleaner.reclean({
 					root: largeRoot,
@@ -961,6 +986,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					seal,
 					compress: true,
 				})
+				collectHeapGarbage()
 				const recleanHeapEnd = process.memoryUsage().heapUsed
 				expect(recleanRes.diff.retained).toBe(3600)
 				expect(Math.max(0, recleanHeapEnd - recleanHeapStart)).toBeLessThan(
@@ -972,6 +998,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					batch: 50,
 				})
 				const exportOutPath = join(scratch.path, 'v2-large-export.jsonl')
+				collectHeapGarbage()
 				const exportHeapStart = process.memoryUsage().heapUsed
 				const exportRes = await exporter.export({
 					root: largeRoot,
@@ -981,6 +1008,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					budget: 50_000,
 					seed: 19,
 				})
+				collectHeapGarbage()
 				const exportHeapEnd = process.memoryUsage().heapUsed
 				expect(exportRes.rows).toBeGreaterThan(0)
 				expect(Math.max(0, exportHeapEnd - exportHeapStart)).toBeLessThan(
@@ -991,6 +1019,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				const localDriveRoot = join(scratch.path, 'drive-remote')
 				mkdirSync(localDriveRoot, { recursive: true })
 				const localDrive = new LocalDriveClient(localDriveRoot)
+				collectHeapGarbage()
 				const publishSamples = [process.memoryUsage().heapUsed]
 				const publisher = createDrivePublisher({
 					client: {

@@ -1571,6 +1571,61 @@ describe('server helper utilities', () => {
 				single: (tok) => tok === 'at' || tok === 'cik:320193',
 			}),
 		).toBe(true)
+		expect(
+			matchesSealEntityText('$AAPL report', {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 'aapl',
+			}),
+		).toBe(true)
+		expect(
+			matchesSealEntityText('BRK.B filing', {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 'brk.b',
+			}),
+		).toBe(true)
+		expect(
+			matchesSealEntityText("S&P's index", {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 's&p',
+			}),
+		).toBe(true)
+		expect(
+			matchesSealEntityText("a--b a..b $& foo& 'foo' 0000320193 a/b's a'b' résumé", {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 'résumé',
+			}),
+		).toBe(true)
+		expect(
+			matchesSealEntityText("a/b's a'b'", {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === "a'b",
+			}),
+		).toBe(true)
+		expect(
+			matchesSealEntityText('foo foo foo', {
+				singles: true,
+				phrases: false,
+				single: (tok) => tok === 'foo',
+			}),
+		).toBe(true)
+		expect(matchesZoneReleaseShardName('adapter-v1.0+a-00012.jsonl', 'adapter', 'v1.0+a')).toBe(
+			true,
+		)
+		expect(matchesZoneReleaseShardName('adapter-v1.0+a-0012.jsonl', 'adapter', 'v1.0+a')).toBe(
+			false,
+		)
+		expect(
+			matchesSealEntityText('AT & T.', {
+				singles: false,
+				phrases: true,
+				phrase: (phrase) => phrase === 'at & t',
+			}),
+		).toBe(true)
 	})
 
 	it('resolves worker entrypoint URLs, strips control tags, and audits feeds against all 7 hardening checks', async () => {

@@ -940,12 +940,19 @@ export function matchesSealEntityText(
 	const lowerText = normalizedText.toLowerCase()
 	const isAscii = !/[^\u0020-\u007e\r\n\t]/u.test(lowerText)
 	const hasApostrophe = lowerText.includes("'")
-	const hasSplitPunct = /[/._-]/u.test(lowerText)
-	const hasTokenPunct = hasApostrophe || hasSplitPunct || lowerText.includes('&')
-	const collectMultiTokens = options.phrases && options.phrase !== undefined && hasTokenPunct
-	const activeTokenPattern = isAscii
-		? /\$?[a-z0-9]+(?:[&'/._-][a-z0-9]+)*'?|&/g
-		: /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
+	const hasSplitPunct =
+		lowerText.includes('/') ||
+		lowerText.includes('.') ||
+		lowerText.includes('_') ||
+		lowerText.includes('-')
+	const hasAmpText = lowerText.includes('&')
+	const hasTokenPunct = hasApostrophe || hasSplitPunct || hasAmpText
+	const collectMultiTokens = Boolean(
+		options.phrases && options.phrase !== undefined && hasTokenPunct,
+	)
+	const checkSingles = Boolean(options.singles && options.single !== undefined)
+	const singleCb = options.single
+	const seenSingles = checkSingles ? new Set<string>() : undefined
 
 	const tokenWords: string[] = []
 	const tokenDiffIdx: number[] = []
@@ -953,34 +960,245 @@ export function matchesSealEntityText(
 	const baseDiffIdx: number[] = []
 	const punctSplitBaseWords: string[] = []
 	const splitDiffIdx: number[] = []
-	const collectedTokensInPass1 = Boolean(
-		options.singles && options.single !== undefined && collectMultiTokens,
-	)
 
-	if (options.singles && options.single !== undefined) {
-		for (const match of lowerText.matchAll(activeTokenPattern)) {
-			const rawToken = match[0]
-			const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
+	if (isAscii && (checkSingles || collectMultiTokens)) {
+		const len = lowerText.length
+		const scan = { i: 0 }
+		while (scan.i < len) {
+			const c0 = lowerText.charCodeAt(scan.i)
+			const tokState = { token: '', hasApos: false, hasSplit: false, hasAmp: false }
+			if (c0 === 38) {
+				tokState.token = '&'
+				tokState.hasAmp = true
+				scan.i += 1
+			} else if (
+				(c0 >= 97 && c0 <= 122) ||
+				(c0 >= 48 && c0 <= 57) ||
+				(c0 === 36 &&
+					scan.i + 1 < len &&
+					((lowerText.charCodeAt(scan.i + 1) >= 97 && lowerText.charCodeAt(scan.i + 1) <= 122) ||
+						(lowerText.charCodeAt(scan.i + 1) >= 48 && lowerText.charCodeAt(scan.i + 1) <= 57)))
+			) {
+				const tokenStart = c0 === 36 ? scan.i + 1 : scan.i
+				scan.i = tokenStart + 1
+				while (scan.i < len) {
+					const ci = lowerText.charCodeAt(scan.i)
+					if ((ci >= 97 && ci <= 122) || (ci >= 48 && ci <= 57)) {
+						scan.i += 1
+						continue
+					}
+					if (
+						scan.i + 1 < len &&
+						(ci === 38 || ci === 39 || ci === 47 || ci === 46 || ci === 95 || ci === 45)
+					) {
+						const next = lowerText.charCodeAt(scan.i + 1)
+						if ((next >= 97 && next <= 122) || (next >= 48 && next <= 57)) {
+							if (ci === 39) tokState.hasApos = true
+							else if (ci === 38) tokState.hasAmp = true
+							else tokState.hasSplit = true
+							scan.i += 2
+							continue
+						}
+					}
+					break
+				}
+				if (scan.i < len && lowerText.charCodeAt(scan.i) === 39) {
+					tokState.hasApos = true
+					scan.i += 1
+				}
+				tokState.token = lowerText.slice(tokenStart, scan.i)
+			} else {
+				scan.i += 1
+				continue
+			}
+
+			const { token, hasApos, hasSplit, hasAmp } = tokState
 			if (token.length === 0) continue
-			const baseToken = !token.includes("'")
+			const hasAnyPunct = hasApos || hasSplit || hasAmp
+			const baseToken = !hasApos
 				? token
 				: token.endsWith("'s") && token.length > 2
 					? token.slice(0, -2)
 					: token.endsWith("'") && token.length > 1
 						? token.slice(0, -1)
 						: token
+
 			if (collectMultiTokens) {
 				const tokIdx = tokenWords.length
 				tokenWords.push(token)
-				if (/[&'/._-]/u.test(token)) {
-					tokenDiffIdx.push(tokIdx)
-				}
+				if (hasAnyPunct) tokenDiffIdx.push(tokIdx)
 				if (hasApostrophe) {
 					const baseIdx = baseTokenWords.length
 					baseTokenWords.push(baseToken)
-					if (baseToken !== token) {
-						baseDiffIdx.push(baseIdx)
+					if (baseToken !== token) baseDiffIdx.push(baseIdx)
+				}
+				if (hasSplitPunct) {
+					if (!hasSplit) {
+						if (!hasApos) {
+							const splitIdx = punctSplitBaseWords.length
+							punctSplitBaseWords.push(token)
+							if (hasAmp) splitDiffIdx.push(splitIdx)
+						} else {
+							const baseSeg =
+								baseToken.endsWith("'s") && baseToken.length > 2
+									? baseToken.slice(0, -2)
+									: baseToken.endsWith("'") && baseToken.length > 1
+										? baseToken.slice(0, -1)
+										: baseToken
+							const splitIdx = punctSplitBaseWords.length
+							punctSplitBaseWords.push(baseSeg)
+							if (baseSeg !== baseToken || hasAmp || baseSeg.includes("'")) {
+								splitDiffIdx.push(splitIdx)
+							}
+						}
+					} else {
+						for (const seg of baseToken.split(/[/._-]+/u)) {
+							if (seg.length === 0) continue
+							const baseSeg =
+								seg.endsWith("'s") && seg.length > 2
+									? seg.slice(0, -2)
+									: seg.endsWith("'") && seg.length > 1
+										? seg.slice(0, -1)
+										: seg
+							const splitIdx = punctSplitBaseWords.length
+							punctSplitBaseWords.push(baseSeg)
+							if (baseSeg !== seg || baseSeg.includes('&') || baseSeg.includes("'")) {
+								splitDiffIdx.push(splitIdx)
+							}
+						}
 					}
+				}
+			}
+
+			if (checkSingles && singleCb !== undefined && seenSingles !== undefined) {
+				if (!hasAnyPunct) {
+					if (!seenSingles.has(token)) {
+						seenSingles.add(token)
+						if (singleCb(token)) return true
+					}
+					const firstCode = token.charCodeAt(0)
+					if (
+						token.length >= 4 &&
+						token.length <= 10 &&
+						firstCode >= 48 &&
+						firstCode <= 57 &&
+						/^\d{4,10}$/u.test(token)
+					) {
+						const digits = token.replace(/^0+/u, '')
+						const cik = `cik:${digits.length === 0 ? '0' : digits}`
+						if (!seenSingles.has(cik)) {
+							seenSingles.add(cik)
+							if (singleCb(cik)) return true
+						}
+					}
+				} else {
+					for (const variant of baseToken === token ? [token] : [token, baseToken]) {
+						if (!seenSingles.has(variant)) {
+							seenSingles.add(variant)
+							if (singleCb(variant)) return true
+						}
+						if (hasSplit || hasAmp) {
+							if (hasSplit) {
+								const dotted = variant.replace(/[/._-]+/gu, '.')
+								if (dotted !== variant && !seenSingles.has(dotted)) {
+									seenSingles.add(dotted)
+									if (singleCb(dotted)) return true
+								}
+								for (const seg of variant.split(/[/._-]+/u)) {
+									if (seg.length === 0) continue
+									const baseSeg =
+										seg.endsWith("'s") && seg.length > 2
+											? seg.slice(0, -2)
+											: seg.endsWith("'") && seg.length > 1
+												? seg.slice(0, -1)
+												: seg
+									if (!seenSingles.has(seg)) {
+										seenSingles.add(seg)
+										if (singleCb(seg)) return true
+									}
+									if (baseSeg !== seg && !seenSingles.has(baseSeg)) {
+										seenSingles.add(baseSeg)
+										if (singleCb(baseSeg)) return true
+									}
+									if (!hasAmp) {
+										const firstCode = seg.charCodeAt(0)
+										if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(seg)) {
+											const digits = seg.replace(/^0+/u, '')
+											const cik = `cik:${digits.length === 0 ? '0' : digits}`
+											if (!seenSingles.has(cik)) {
+												seenSingles.add(cik)
+												if (singleCb(cik)) return true
+											}
+										}
+									}
+								}
+							}
+							if (hasAmp) {
+								for (const part of variant.split(/[&/._-]+/u)) {
+									if (part.length === 0) continue
+									const basePart =
+										part.endsWith("'s") && part.length > 2
+											? part.slice(0, -2)
+											: part.endsWith("'") && part.length > 1
+												? part.slice(0, -1)
+												: part
+									if (!seenSingles.has(part)) {
+										seenSingles.add(part)
+										if (singleCb(part)) return true
+									}
+									if (basePart !== part && !seenSingles.has(basePart)) {
+										seenSingles.add(basePart)
+										if (singleCb(basePart)) return true
+									}
+									const firstCode = part.charCodeAt(0)
+									if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)) {
+										const digits = part.replace(/^0+/u, '')
+										const cik = `cik:${digits.length === 0 ? '0' : digits}`
+										if (!seenSingles.has(cik)) {
+											seenSingles.add(cik)
+											if (singleCb(cik)) return true
+										}
+									}
+								}
+							}
+						} else {
+							const firstCode = variant.charCodeAt(0)
+							if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
+								const digits = variant.replace(/^0+/u, '')
+								const cik = `cik:${digits.length === 0 ? '0' : digits}`
+								if (!seenSingles.has(cik)) {
+									seenSingles.add(cik)
+									if (singleCb(cik)) return true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	} else if (checkSingles && singleCb !== undefined && seenSingles !== undefined) {
+		const activeTokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
+		for (const match of lowerText.matchAll(activeTokenPattern)) {
+			const rawToken = match[0]
+			const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
+			if (token.length === 0) continue
+			const hasApos = hasApostrophe && token.includes("'")
+			const baseToken = !hasApos
+				? token
+				: token.endsWith("'s") && token.length > 2
+					? token.slice(0, -2)
+					: token.endsWith("'") && token.length > 1
+						? token.slice(0, -1)
+						: token
+			const hasAnyPunct = hasApos || /[&/._-]/u.test(token)
+			if (collectMultiTokens) {
+				const tokIdx = tokenWords.length
+				tokenWords.push(token)
+				if (hasAnyPunct) tokenDiffIdx.push(tokIdx)
+				if (hasApostrophe) {
+					const baseIdx = baseTokenWords.length
+					baseTokenWords.push(baseToken)
+					if (baseToken !== token) baseDiffIdx.push(baseIdx)
 				}
 				if (hasSplitPunct) {
 					for (const seg of baseToken.split(/[/._-]+/u)) {
@@ -1000,12 +1218,18 @@ export function matchesSealEntityText(
 				}
 			}
 			for (const variant of baseToken === token ? [token] : [token, baseToken]) {
-				if (options.single(variant)) return true
+				if (!seenSingles.has(variant)) {
+					seenSingles.add(variant)
+					if (singleCb(variant)) return true
+				}
 				if (/[&/._-]/u.test(variant)) {
 					const hasAmp = variant.includes('&')
 					if (/[/._-]/u.test(variant)) {
 						const dotted = variant.replace(/[/._-]+/gu, '.')
-						if (dotted !== variant && options.single(dotted)) return true
+						if (dotted !== variant && !seenSingles.has(dotted)) {
+							seenSingles.add(dotted)
+							if (singleCb(dotted)) return true
+						}
 						for (const seg of variant.split(/[/._-]+/u)) {
 							if (seg.length === 0) continue
 							const baseSeg =
@@ -1014,15 +1238,22 @@ export function matchesSealEntityText(
 									: seg.endsWith("'") && seg.length > 1
 										? seg.slice(0, -1)
 										: seg
-							if (options.single(seg) || (baseSeg !== seg && options.single(baseSeg))) {
-								return true
+							if (!seenSingles.has(seg)) {
+								seenSingles.add(seg)
+								if (singleCb(seg)) return true
+							}
+							if (baseSeg !== seg && !seenSingles.has(baseSeg)) {
+								seenSingles.add(baseSeg)
+								if (singleCb(baseSeg)) return true
 							}
 							if (!hasAmp) {
 								const firstCode = seg.charCodeAt(0)
 								if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(seg)) {
 									const digits = seg.replace(/^0+/u, '')
-									if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) {
-										return true
+									const cik = `cik:${digits.length === 0 ? '0' : digits}`
+									if (!seenSingles.has(cik)) {
+										seenSingles.add(cik)
+										if (singleCb(cik)) return true
 									}
 								}
 							}
@@ -1037,18 +1268,22 @@ export function matchesSealEntityText(
 									: part.endsWith("'") && part.length > 1
 										? part.slice(0, -1)
 										: part
+							if (!seenSingles.has(part)) {
+								seenSingles.add(part)
+								if (singleCb(part)) return true
+							}
+							if (basePart !== part && !seenSingles.has(basePart)) {
+								seenSingles.add(basePart)
+								if (singleCb(basePart)) return true
+							}
 							const firstCode = part.charCodeAt(0)
-							const digits =
-								firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)
-									? part.replace(/^0+/u, '')
-									: undefined
-							if (
-								options.single(part) ||
-								(basePart !== part && options.single(basePart)) ||
-								(digits !== undefined &&
-									options.single(`cik:${digits.length === 0 ? '0' : digits}`))
-							) {
-								return true
+							if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)) {
+								const digits = part.replace(/^0+/u, '')
+								const cik = `cik:${digits.length === 0 ? '0' : digits}`
+								if (!seenSingles.has(cik)) {
+									seenSingles.add(cik)
+									if (singleCb(cik)) return true
+								}
 							}
 						}
 					}
@@ -1056,18 +1291,31 @@ export function matchesSealEntityText(
 					const firstCode = variant.charCodeAt(0)
 					if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
 						const digits = variant.replace(/^0+/u, '')
-						if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) return true
+						const cik = `cik:${digits.length === 0 ? '0' : digits}`
+						if (!seenSingles.has(cik)) {
+							seenSingles.add(cik)
+							if (singleCb(cik)) return true
+						}
 					}
 				}
 			}
 		}
 	}
 
-	if (options.singles && options.single !== undefined && lowerText.includes('cik')) {
+	if (
+		checkSingles &&
+		singleCb !== undefined &&
+		seenSingles !== undefined &&
+		lowerText.includes('cik')
+	) {
 		const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/gu
 		for (const match of lowerText.matchAll(cikPattern)) {
 			const digits = (match[1] ?? '').replace(/^0+/u, '')
-			if (options.single(`cik:${digits.length === 0 ? '0' : digits}`)) return true
+			const cik = `cik:${digits.length === 0 ? '0' : digits}`
+			if (!seenSingles.has(cik)) {
+				seenSingles.add(cik)
+				if (singleCb(cik)) return true
+			}
 		}
 	}
 
@@ -1088,7 +1336,8 @@ export function matchesSealEntityText(
 		}
 
 		if (collectMultiTokens) {
-			if (!collectedTokensInPass1) {
+			if (!isAscii && !checkSingles) {
+				const activeTokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
 				for (const match of lowerText.matchAll(activeTokenPattern)) {
 					const rawToken = match[0]
 					const token = rawToken.charCodeAt(0) === 36 ? rawToken.slice(1) : rawToken
@@ -1346,14 +1595,14 @@ export function collectSealedFileGroups(filePath: string): ReadonlyArray<readonl
 			context: { path: filePath },
 		})
 	}
-	const decodedOutcome = attempt(() => new TextDecoder('utf-8', { fatal: true }).decode(rawBytes))
-	if (!isSuccess(decodedOutcome)) {
+	const decodedText = decodeStrictUTF8(rawBytes)
+	if (decodedText === undefined) {
 		throw new FoundryError(`Sealed file "${filePath}" is not valid UTF-8 text.`, {
 			code: 'SEAL',
 			context: { path: filePath },
 		})
 	}
-	const raw = decodedOutcome.value.trim()
+	const raw = decodedText.trim()
 	if (raw.length === 0) return Object.freeze([])
 	if (raw.startsWith('[') || raw.startsWith('{')) {
 		const docOutcome = attempt(() => parseJSON(raw))
@@ -1881,14 +2130,22 @@ export function scanInterpretText(text: string): {
 	readonly declarations: readonly DocumentDeclaration[]
 } {
 	const numbers = scanNumbers(text, { signed: true })
+	if (numbers.length === 0) return { numbers, declarations: Object.freeze([]) }
 	const declarations = scanDeclarations(text, { signed: true, interrupted: true })
 	return { numbers, declarations }
 }
 
 /** Decodes strict UTF-8 bytes into text or returns undefined on invalid byte sequences. */
 export function decodeStrictUTF8(bytes: Uint8Array): string | undefined {
+	const slot = Symbol.for('@orkestrel/foundry:utf8Decoder')
+	const existing: unknown = Reflect.get(decodeStrictUTF8, slot)
+	const decoder =
+		existing instanceof TextDecoder ? existing : new TextDecoder('utf-8', { fatal: true })
+	if (!(existing instanceof TextDecoder)) {
+		Reflect.set(decodeStrictUTF8, slot, decoder)
+	}
 	try {
-		return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+		return decoder.decode(bytes)
 	} catch {
 		return undefined
 	}
@@ -1896,8 +2153,15 @@ export function decodeStrictUTF8(bytes: Uint8Array): string | undefined {
 
 /** Decodes strict Windows-1252 bytes into text or returns undefined on invalid byte sequences. */
 export function decodeWindows1252Text(bytes: Uint8Array): string | undefined {
+	const slot = Symbol.for('@orkestrel/foundry:win1252Decoder')
+	const existing: unknown = Reflect.get(decodeWindows1252Text, slot)
+	const decoder =
+		existing instanceof TextDecoder ? existing : new TextDecoder('windows-1252', { fatal: true })
+	if (!(existing instanceof TextDecoder)) {
+		Reflect.set(decodeWindows1252Text, slot, decoder)
+	}
 	try {
-		return new TextDecoder('windows-1252', { fatal: true }).decode(bytes)
+		return decoder.decode(bytes)
 	} catch {
 		return undefined
 	}
@@ -1905,7 +2169,13 @@ export function decodeWindows1252Text(bytes: Uint8Array): string | undefined {
 
 /** Detects RFC 5322 email header markers near the beginning of raw payload bytes. */
 export function matchesEMLBytes(bytes: Uint8Array): boolean {
-	const head = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 4096)))
+	const slot = Symbol.for('@orkestrel/foundry:latin1Decoder')
+	const existing: unknown = Reflect.get(matchesEMLBytes, slot)
+	const decoder = existing instanceof TextDecoder ? existing : new TextDecoder('latin1')
+	if (!(existing instanceof TextDecoder)) {
+		Reflect.set(matchesEMLBytes, slot, decoder)
+	}
+	const head = decoder.decode(bytes.subarray(0, Math.min(bytes.length, 4096)))
 	return (
 		/(?:^|\r?\n)(?:From|Subject|MIME-Version|Content-Type):/iu.test(head) &&
 		/\r?\n\r?\n/u.test(head)
@@ -2940,8 +3210,17 @@ export function matchesZoneReleaseShardName(
 	zone: 'adapter' | 'stress',
 	release: string,
 ): boolean {
-	const escaped = release.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-	return new RegExp(`^${zone}-${escaped}-\\d{5}\\.jsonl(?:\\.zst)?$`, 'iu').test(fileName)
+	const lower = fileName.toLowerCase()
+	const prefix = `${zone}-${release.toLowerCase()}-`
+	if (!lower.startsWith(prefix)) return false
+	const digitStart = prefix.length
+	const digitEnd = digitStart + 5
+	if (lower.length !== digitEnd + 6 && lower.length !== digitEnd + 10) return false
+	for (let idx = digitStart; idx < digitEnd; idx += 1) {
+		const code = lower.charCodeAt(idx)
+		if (code < 48 || code > 57) return false
+	}
+	return lower.length === digitEnd + 6 ? lower.endsWith('.jsonl') : lower.endsWith('.jsonl.zst')
 }
 
 /** Resolves physical zone directories and catalog file paths under `root` for `release`. */
@@ -4842,8 +5121,20 @@ export function auditFoundryNumericSample(
 	>()
 	const headerRow = parsedTableRows[0]
 	if (headerRow !== undefined) {
+		const yrSlot = Symbol.for('@orkestrel/foundry:yearPatternCache')
+		const existingYrCache: unknown = Reflect.get(auditFoundryNumericSample, yrSlot)
+		const yrCache = existingYrCache instanceof Map ? existingYrCache : new Map<string, RegExp>()
+		if (!(existingYrCache instanceof Map)) {
+			Reflect.set(auditFoundryNumericSample, yrSlot, yrCache)
+		}
 		for (const yr of [...new Set([...headerYears, ...qYears])]) {
-			const yrPattern = new RegExp(`(?<!\\d)${yr}(?!\\d)`, 'u')
+			const cachedYr: unknown = yrCache.get(yr)
+			const yrPattern =
+				cachedYr instanceof RegExp ? cachedYr : new RegExp(`(?<!\\d)${yr}(?!\\d)`, 'u')
+			if (!(cachedYr instanceof RegExp)) {
+				if (yrCache.size >= 512) yrCache.clear()
+				yrCache.set(yr, yrPattern)
+			}
 			const matchingColIndices: number[] = []
 			for (let colIdx = 0; colIdx < headerRow.length; colIdx += 1) {
 				const headerCell = headerRow[colIdx]

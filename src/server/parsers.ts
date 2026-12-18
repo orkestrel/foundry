@@ -98,31 +98,39 @@ export function parseTokenModeValue(value: unknown): 'exact' | 'estimated' | und
 /** Parses one unknown JSON shard value into a frozen `LakeShardRow`, or returns `undefined`. */
 export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 	if (!isRecord(value)) return undefined
-	const declaredKeys = new Set([
-		'record',
-		'text',
-		'source',
-		'key',
-		'domain',
-		'category',
-		'language',
-		'modality',
-		'structure',
-		'format',
-		'origin',
-		'generator',
-		'date',
-		'licence',
-		'evidence',
-		'attribution',
-		'digest',
-		'content',
-		'parent',
-		'chunk',
-		'seal',
-		'characters',
-		'tokens',
-	])
+	const keysSlot = Symbol.for('@orkestrel/foundry:shardRowKeys')
+	const cachedKeys: unknown = Reflect.get(parseShardRowObject, keysSlot)
+	const declaredKeys =
+		cachedKeys instanceof Set
+			? cachedKeys
+			: new Set([
+					'record',
+					'text',
+					'source',
+					'key',
+					'domain',
+					'category',
+					'language',
+					'modality',
+					'structure',
+					'format',
+					'origin',
+					'generator',
+					'date',
+					'licence',
+					'evidence',
+					'attribution',
+					'digest',
+					'content',
+					'parent',
+					'chunk',
+					'seal',
+					'characters',
+					'tokens',
+				])
+	if (!(cachedKeys instanceof Set)) {
+		Reflect.set(parseShardRowObject, keysSlot, declaredKeys)
+	}
 	if (Object.keys(value).some((prop) => !declaredKeys.has(prop))) {
 		return undefined
 	}

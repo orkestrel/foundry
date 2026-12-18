@@ -987,6 +987,12 @@ export function scanHygiene(
 			}
 		}
 	}
+	const ruleSlot = Symbol.for('@orkestrel/foundry:hygieneRegexCache')
+	const cachedRuleMap: unknown = Reflect.get(scanHygiene, ruleSlot)
+	const ruleCache = cachedRuleMap instanceof WeakMap ? cachedRuleMap : new WeakMap<RegExp, RegExp>()
+	if (!(cachedRuleMap instanceof WeakMap)) {
+		Reflect.set(scanHygiene, ruleSlot, ruleCache)
+	}
 	const ruleFindings = FOUNDRY_HYGIENE_RULES.flatMap((rule): readonly FoundryFinding[] => {
 		if (isCode && rule.code === 'markup') return []
 		const sourcePattern =
@@ -997,7 +1003,15 @@ export function scanHygiene(
 					: isTabular && rule.code === 'spacing'
 						? FOUNDRY_TABULAR_SPACING_PATTERN
 						: rule.pattern
-		const cloned = new RegExp(sourcePattern.source, sourcePattern.flags)
+		const cachedPattern: unknown = ruleCache.get(sourcePattern)
+		const cloned =
+			cachedPattern instanceof RegExp
+				? cachedPattern
+				: new RegExp(sourcePattern.source, sourcePattern.flags)
+		if (!(cachedPattern instanceof RegExp)) {
+			ruleCache.set(sourcePattern, cloned)
+		}
+		cloned.lastIndex = 0
 		return [...text.matchAll(cloned)].flatMap((match) => {
 			const start = match.index
 			const matched = match[0] ?? ''
@@ -1171,27 +1185,56 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 	const allowUnlabeled = (options?.tables ?? true) && options?.modality !== 'tabular'
 
 	// Scrub multi-line secrets (such as PEM private keys) across the full text before splitting lines.
-	const secretRegex = new RegExp(
-		FOUNDRY_SECRET_PII_PATTERN.source,
-		FOUNDRY_SECRET_PII_PATTERN.flags,
-	)
+	const piiSlot = Symbol.for('@orkestrel/foundry:piiRegexBundle')
+	const cachedBundle: unknown = Reflect.get(scrubFoundryPII, piiSlot)
+	const bundle =
+		isRecord(cachedBundle) &&
+		cachedBundle['secret'] instanceof RegExp &&
+		cachedBundle['email'] instanceof RegExp &&
+		cachedBundle['ssn'] instanceof RegExp &&
+		cachedBundle['labeledPhone'] instanceof RegExp &&
+		cachedBundle['prosePhone'] instanceof RegExp &&
+		cachedBundle['ip'] instanceof RegExp
+			? {
+					secret: cachedBundle['secret'],
+					email: cachedBundle['email'],
+					ssn: cachedBundle['ssn'],
+					labeledPhone: cachedBundle['labeledPhone'],
+					prosePhone: cachedBundle['prosePhone'],
+					ip: cachedBundle['ip'],
+				}
+			: {
+					secret: new RegExp(FOUNDRY_SECRET_PII_PATTERN.source, FOUNDRY_SECRET_PII_PATTERN.flags),
+					email: new RegExp(FOUNDRY_EMAIL_PII_PATTERN.source, FOUNDRY_EMAIL_PII_PATTERN.flags),
+					ssn: new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags),
+					labeledPhone: new RegExp(
+						FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
+						FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
+					),
+					prosePhone: new RegExp(
+						FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
+						FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
+					),
+					ip: new RegExp(FOUNDRY_PROSE_IP_PII_PATTERN.source, FOUNDRY_PROSE_IP_PII_PATTERN.flags),
+				}
+	if (!isRecord(cachedBundle)) {
+		Reflect.set(scrubFoundryPII, piiSlot, bundle)
+	}
+	const secretRegex = bundle.secret
+	secretRegex.lastIndex = 0
 	const secrets = text.match(secretRegex)?.length ?? 0
 	const secretScrubbed = secrets === 0 ? text : text.replace(secretRegex, '[SECRET]')
 	const lines = secretScrubbed.split(/\r?\n/u)
-	const emailRegex = new RegExp(FOUNDRY_EMAIL_PII_PATTERN.source, FOUNDRY_EMAIL_PII_PATTERN.flags)
-	const ssnRegex = new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
-	const labeledPhoneRegex = new RegExp(
-		FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
-		FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
-	)
-	const prosePhoneRegex = new RegExp(
-		FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
-		FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
-	)
-	const ipRegex = new RegExp(
-		FOUNDRY_PROSE_IP_PII_PATTERN.source,
-		FOUNDRY_PROSE_IP_PII_PATTERN.flags,
-	)
+	const emailRegex = bundle.email
+	const ssnRegex = bundle.ssn
+	const labeledPhoneRegex = bundle.labeledPhone
+	const prosePhoneRegex = bundle.prosePhone
+	const ipRegex = bundle.ip
+	emailRegex.lastIndex = 0
+	ssnRegex.lastIndex = 0
+	labeledPhoneRegex.lastIndex = 0
+	prosePhoneRegex.lastIndex = 0
+	ipRegex.lastIndex = 0
 
 	const processedLines = lines.map((line) => {
 		const lineEmails = line.match(emailRegex)?.length ?? 0
@@ -1228,6 +1271,7 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 				: afterLabeledPhone.replace(prosePhoneRegex, (match) =>
 						hasValidPhoneDigitCount(match, false) ? '[PHONE]' : match,
 					)
+		ipRegex.lastIndex = 0
 		const ipMatches = [...afterProsePhone.matchAll(ipRegex)]
 		const lineIps = ipMatches.filter((match) => {
 			const offset = match.index ?? 0

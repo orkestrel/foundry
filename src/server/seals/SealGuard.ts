@@ -82,6 +82,7 @@ import { isSealWindowWidth } from '../validators.js'
  * ```
  */
 export class SealGuard implements SealGuardInterface {
+	static readonly #UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
 	readonly #entityWidths: readonly number[] = Object.freeze(
 		Array.from({ length: DEFAULT_SEAL_MAX_ENTITY_WORDS - 1 }, (_, idx) => idx + 2),
 	)
@@ -99,6 +100,7 @@ export class SealGuard implements SealGuardInterface {
 	#ent1PrefixH2 = 0
 	#ent2PrefixH1 = 0
 	#ent2PrefixH2 = 0
+	#bloomMask = 0
 	#hasEntity4 = false
 	#hasShortWindow = false
 	#hasSingleEntity = false
@@ -368,7 +370,7 @@ export class SealGuard implements SealGuardInterface {
 				const fileDigest = computeFileDigestSync(filePath)
 				fileDigestPairs.push(fileDigest)
 				const recordGroups = collectSealedFileGroups(filePath)
-				const rawText = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(filePath))
+				const rawText = SealGuard.#UTF8_DECODER.decode(readFileSync(filePath))
 				const rawWords = extractNormalizedWords(foldSealTypography(stripSealBoilerplate(rawText)))
 				const groupWordLists = recordGroups
 					.map((group) =>
@@ -837,6 +839,7 @@ export class SealGuard implements SealGuardInterface {
 		this.#ent1PrefixH2 = 0
 		this.#ent2PrefixH1 = 0
 		this.#ent2PrefixH2 = 0
+		this.#bloomMask = 0
 		this.#hasEntity4 = false
 		this.#hasShortWindow = false
 		this.#hasSingleEntity = false
@@ -1200,6 +1203,8 @@ export class SealGuard implements SealGuardInterface {
 				-1,
 			)
 			this.#cache = cache
+			const bloomBitCount = bloomRaw.length * 8
+			this.#bloomMask = (bloomBitCount & (bloomBitCount - 1)) === 0 ? bloomBitCount - 1 : 0
 			this.#digest = storedDigest
 			this.#lastChecked = Date.now()
 			this.#vaultState = Object.freeze({
@@ -1265,16 +1270,19 @@ export class SealGuard implements SealGuardInterface {
 		const bloom = cache.bloom.bytes
 		const s3 = cache.bloom.seeds[3]
 		let rawH1 = this.#ent1PrefixH1
-		let rawH2 = this.#ent1PrefixH2
 		for (let idx = 0; idx < token.length; idx += 1) {
-			const code = token.charCodeAt(idx)
-			rawH1 = Math.imul(rawH1 ^ (code + s3), 0x01000193) >>> 0
-			rawH2 = Math.imul(rawH2 ^ code, 0x27d4eb2f) >>> 0
+			rawH1 = Math.imul(rawH1 ^ (token.charCodeAt(idx) + s3), 0x01000193) >>> 0
 		}
 		const bitCount = bloom.length * 8
-		const h1 = ((rawH1 ^ (rawH1 >>> 16)) >>> 0) % bitCount
+		const h1Mixed = rawH1 ^ (rawH1 >>> 16)
+		const h1 = this.#bloomMask !== 0 ? h1Mixed & this.#bloomMask : (h1Mixed >>> 0) % bitCount
 		if (((bloom[h1 >>> 3] ?? 0) & (1 << (h1 & 7))) === 0) return false
-		const h2 = ((rawH2 ^ (rawH2 >>> 15)) >>> 0) % bitCount
+		let rawH2 = this.#ent1PrefixH2
+		for (let idx = 0; idx < token.length; idx += 1) {
+			rawH2 = Math.imul(rawH2 ^ token.charCodeAt(idx), 0x27d4eb2f) >>> 0
+		}
+		const h2Mixed = rawH2 ^ (rawH2 >>> 15)
+		const h2 = this.#bloomMask !== 0 ? h2Mixed & this.#bloomMask : (h2Mixed >>> 0) % bitCount
 		return ((bloom[h2 >>> 3] ?? 0) & (1 << (h2 & 7))) !== 0
 	}
 
@@ -1395,23 +1403,27 @@ export class SealGuard implements SealGuardInterface {
 		const s2 = seeds[2]
 		const s3 = seeds[3]
 		let midH1 = this.#ent2PrefixH1
-		let midH2 = this.#ent2PrefixH2
 		for (let idx = 0; idx < firstWord.length; idx += 1) {
-			const code = firstWord.charCodeAt(idx)
-			midH1 = Math.imul(midH1 ^ code, 0x01000193) >>> 0
-			midH2 = Math.imul(midH2 ^ (code + s2), 0x85ebca6b) >>> 0
+			midH1 = Math.imul(midH1 ^ firstWord.charCodeAt(idx), 0x01000193) >>> 0
 		}
 		let rawH1 = Math.imul(midH1 ^ 0xff, 0x01000193) >>> 0
-		let rawH2 = Math.imul(midH2 ^ 0x55, 0xc2b2ae35) >>> 0
 		for (let idx = 0; idx < secondWord.length; idx += 1) {
-			const code = secondWord.charCodeAt(idx)
-			rawH1 = Math.imul(rawH1 ^ (code + s3), 0x01000193) >>> 0
-			rawH2 = Math.imul(rawH2 ^ code, 0x27d4eb2f) >>> 0
+			rawH1 = Math.imul(rawH1 ^ (secondWord.charCodeAt(idx) + s3), 0x01000193) >>> 0
 		}
 		const bitCount = bloom.length * 8
-		const b1 = ((rawH1 ^ (rawH1 >>> 16)) >>> 0) % bitCount
+		const b1Mixed = rawH1 ^ (rawH1 >>> 16)
+		const b1 = this.#bloomMask !== 0 ? b1Mixed & this.#bloomMask : (b1Mixed >>> 0) % bitCount
 		if (((bloom[b1 >>> 3] ?? 0) & (1 << (b1 & 7))) === 0) return false
-		const b2 = ((rawH2 ^ (rawH2 >>> 15)) >>> 0) % bitCount
+		let midH2 = this.#ent2PrefixH2
+		for (let idx = 0; idx < firstWord.length; idx += 1) {
+			midH2 = Math.imul(midH2 ^ (firstWord.charCodeAt(idx) + s2), 0x85ebca6b) >>> 0
+		}
+		let rawH2 = Math.imul(midH2 ^ 0x55, 0xc2b2ae35) >>> 0
+		for (let idx = 0; idx < secondWord.length; idx += 1) {
+			rawH2 = Math.imul(rawH2 ^ secondWord.charCodeAt(idx), 0x27d4eb2f) >>> 0
+		}
+		const b2Mixed = rawH2 ^ (rawH2 >>> 15)
+		const b2 = this.#bloomMask !== 0 ? b2Mixed & this.#bloomMask : (b2Mixed >>> 0) % bitCount
 		return ((bloom[b2 >>> 3] ?? 0) & (1 << (b2 & 7))) !== 0
 	}
 
@@ -1422,7 +1434,6 @@ export class SealGuard implements SealGuardInterface {
 		h2Arr: Uint32Array,
 		offset: number,
 	): boolean {
-		const bitCount = bloom.length * 8
 		const raw1 =
 			(Math.imul(
 				Math.imul(
@@ -1433,6 +1444,10 @@ export class SealGuard implements SealGuardInterface {
 			) ^
 				(h1Arr[offset + 3] ?? 0)) >>>
 			0
+		const bitCount = bloom.length * 8
+		const b1Mixed = raw1 ^ (raw1 >>> 16)
+		const b1 = this.#bloomMask !== 0 ? b1Mixed & this.#bloomMask : (b1Mixed >>> 0) % bitCount
+		if (((bloom[b1 >>> 3] ?? 0) & (1 << (b1 & 7))) === 0) return false
 		const raw2 =
 			(Math.imul(
 				Math.imul(
@@ -1444,11 +1459,8 @@ export class SealGuard implements SealGuardInterface {
 			) ^
 				(h2Arr[offset + 3] ?? 0)) >>>
 			0
-		const b1 = ((raw1 ^ (raw1 >>> 16)) >>> 0) % bitCount
-		const b2 = ((raw2 ^ (raw2 >>> 15)) >>> 0) % bitCount
-		return (
-			((bloom[b1 >>> 3] ?? 0) & (1 << (b1 & 7))) !== 0 &&
-			((bloom[b2 >>> 3] ?? 0) & (1 << (b2 & 7))) !== 0
-		)
+		const b2Mixed = raw2 ^ (raw2 >>> 15)
+		const b2 = this.#bloomMask !== 0 ? b2Mixed & this.#bloomMask : (b2Mixed >>> 0) % bitCount
+		return ((bloom[b2 >>> 3] ?? 0) & (1 << (b2 & 7))) !== 0
 	}
 }

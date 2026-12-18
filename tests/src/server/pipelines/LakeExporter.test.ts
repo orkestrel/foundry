@@ -173,7 +173,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		})
 
 		const shardRel = ingested.sovereign?.shards[0]?.path ?? 'shards/sovereign-v1-00000.jsonl'
-		const releaseDirBad = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDirBad = join(lakeRoot, 'sovereign-lake', 'v1')
 		const shardFile = join(releaseDirBad, shardRel)
 		const origShardRaw = readFileSync(shardFile, 'utf8')
 		const row = JSON.parse(origShardRaw.trim())
@@ -229,7 +229,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			compress: false,
 		})
 
-		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
 		const manifestPath = join(releaseDir, 'manifest.json')
 		const origManifest = readFileSync(manifestPath, 'utf8')
 		const parsedManifest = JSON.parse(origManifest)
@@ -363,7 +363,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			seal,
 			compress: false,
 		})
-		const smallDir = join(smallRoot, 'zone2a-sovereign', 'v1-small')
+		const smallDir = join(smallRoot, 'sovereign-lake', 'v1-small')
 		const smallShard = join(smallDir, 'shards', 'sovereign-v1-small-00000.jsonl')
 		const smallRow = JSON.parse(readFileSync(smallShard, 'utf8').trim())
 		const shardTokenRow = JSON.parse(readFileSync(smallShard, 'utf8').trim())
@@ -535,7 +535,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		).rejects.toThrow(/tokenizer option must be a function/i)
 
 		// Realpath sovereign zone containment: sibling release, ..hidden, symlink/junction & dangling link
-		const sovV1Dir = join(denseCtxRoot, 'zone2a-sovereign', 'v1-dense')
+		const sovV1Dir = join(denseCtxRoot, 'sovereign-lake', 'v1-dense')
 		const linkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
 		const aliasLink = join(tmp.path, 'sov-alias-link')
 		symlinkSync(sovV1Dir, aliasLink, linkType)
@@ -549,7 +549,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			}),
 		).rejects.toThrow(/inside immutable sovereign zone/i)
 
-		const danglingTarget = join(denseCtxRoot, 'zone2a-sovereign', 'v2-future')
+		const danglingTarget = join(denseCtxRoot, 'sovereign-lake', 'v2-future')
 		mkdirSync(danglingTarget, { recursive: true })
 		const danglingAlias = join(tmp.path, 'sov-dangling-link')
 		symlinkSync(danglingTarget, danglingAlias, linkType)
@@ -568,7 +568,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			exporter.export({
 				root: denseCtxRoot,
 				release: 'v1-dense',
-				out: join(denseCtxRoot, 'zone2a-sovereign', 'v2-sibling', 'feed.jsonl'),
+				out: join(denseCtxRoot, 'sovereign-lake', 'v2-sibling', 'feed.jsonl'),
 				seal,
 				budget: 10_000,
 			}),
@@ -578,7 +578,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			exporter.export({
 				root: denseCtxRoot,
 				release: 'v1-dense',
-				out: join(denseCtxRoot, 'zone2a-sovereign', '..hidden.jsonl'),
+				out: join(denseCtxRoot, 'sovereign-lake', '..hidden.jsonl'),
 				seal,
 				budget: 10_000,
 			}),
@@ -685,7 +685,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			seal: dupSeal,
 			inputs: [buildRawLakeInputFixture({ key: 'dup-exp-1' })],
 		})
-		const dupRelDir = join(dupRoot, 'zone2a-sovereign', 'v1-dup')
+		const dupRelDir = join(dupRoot, 'sovereign-lake', 'v1-dup')
 		const dupShardDir = join(dupRelDir, 'shards')
 		const firstShard = readdirSync(dupShardDir)[0] ?? ''
 		const firstShardPath = join(dupShardDir, firstShard)
@@ -728,8 +728,8 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			inputs: [buildRawLakeInputFixture({ key: 'exp-r14-1' })],
 		})
 		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
-		const realReleaseDir = join(r14Root, 'zone2a-sovereign', 'v1-real')
-		const linkedReleaseDir = join(r14Root, 'zone2a-sovereign', 'v1-linked')
+		const realReleaseDir = join(r14Root, 'sovereign-lake', 'v1-real')
+		const linkedReleaseDir = join(r14Root, 'sovereign-lake', 'v1-linked')
 		symlinkSync(realReleaseDir, linkedReleaseDir, symlinkType)
 		const symExportErr = await exporter
 			.export({
@@ -766,7 +766,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			seal,
 			inputs: [buildRawLakeInputFixture({ key: 'exp-r15-tomb' })],
 		})
-		const tombDir = join(r14Root, 'zone2a-sovereign', 'v1-tomb')
+		const tombDir = join(r14Root, 'sovereign-lake', 'v1-tomb')
 		executeRawSQLite(
 			join(tombDir, 'catalog', 'sovereign-lake.sqlite'),
 			`INSERT INTO tombstones (record, revocation, evidence, date)

@@ -105,11 +105,18 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		guard.build({ sealed: [sealedPath], ledgers: [] })
 
 		expect(() => guard.guard(safeDir)).not.toThrow()
+		expect(() => guard.guard(join(tmp.path, 'qwen35-4b-adapter-v7-train.jsonl'))).not.toThrow()
 		expect(() => guard.guard(sealedPath)).toThrow(/SHA-256 digest matches/i)
-		expect(() => guard.guard(join(tmp.path, 'zone2b-adapter', 'rows.jsonl'))).toThrow(
+		expect(() => guard.guard(join(tmp.path, 'adapter-lake', 'rows.jsonl'))).toThrow(
 			/Refused restricted path/i,
 		)
-		expect(() => guard.guard(join(tmp.path, 'zone1-parser-stress', 's.jsonl'))).toThrow(
+		expect(() => guard.guard(join(tmp.path, 'stress-lake', 's.jsonl'))).toThrow(
+			/Refused restricted path/i,
+		)
+		expect(() => guard.guard(join(tmp.path, 'stress', 's.jsonl'))).toThrow(
+			/Refused restricted path/i,
+		)
+		expect(() => guard.guard(join(tmp.path, 'stress-lake.sqlite'))).toThrow(
 			/Refused restricted path/i,
 		)
 		expect(() => guard.guard(join(tmp.path, 'holdout', 'test.jsonl'))).toThrow(
@@ -287,7 +294,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		disposers.push(() => guard.close())
 		guard.build({ sealed: [sealedPath], ledgers: [] })
 
-		const realRestricted = join(tmp.path, 'zone2b-adapter')
+		const realRestricted = join(tmp.path, 'adapter-lake')
 		mkdirSync(realRestricted, { recursive: true })
 		writeFileSync(join(realRestricted, 'secret.jsonl'), 'benign content', 'utf8')
 		const innocentLink = join(tmp.path, 'innocent-looking-dir')

@@ -195,13 +195,18 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 				throw new FoundryError('Benign text falsely triggered SealGuard.', { code: 'SEAL' })
 			}
 
-			const safeDir = join(dir, 'zone2a-sovereign', 'v1')
+			const safeDir = join(dir, 'sovereign-lake', 'v1')
 			mkdirSync(safeDir, { recursive: true })
 			guard.guard(safeDir)
 			expectFoundryRefusal(
-				() => guard.guard(join(dir, 'zone2b-adapter', 'leak.jsonl')),
+				() => guard.guard(join(dir, 'adapter-lake', 'leak.jsonl')),
 				'SEAL',
 				'adapter directory pattern guard',
+			)
+			expectFoundryRefusal(
+				() => guard.guard(join(dir, 'stress-lake', 'leak.jsonl')),
+				'SEAL',
+				'stress directory pattern guard',
 			)
 			expectFoundryRefusal(
 				() => guard.guard(join(dir, 'looks.json')),
@@ -534,9 +539,9 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 			const publisher = createDrivePublisher({ client: drive })
 
 			const tamperedRoot = join(dir, 'tampered-lake')
-			const tamperedRelease = join(tamperedRoot, 'zone2a-sovereign', 'v2')
+			const tamperedRelease = join(tamperedRoot, 'sovereign-lake', 'v2')
 			mkdirSync(dirname(tamperedRelease), { recursive: true })
-			cpSync(join(root, 'zone2a-sovereign', 'v2'), tamperedRelease, { recursive: true })
+			cpSync(join(root, 'sovereign-lake', 'v2'), tamperedRelease, { recursive: true })
 			const rawManifest = parseFoundryValue(
 				readFileSync(join(tamperedRelease, 'manifest.json'), 'utf8'),
 				isRecord,
@@ -616,11 +621,11 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 				context: { root: rootPath },
 			})
 		}
-		const sovereignRoot = join(resolved, 'zone2a-sovereign')
+		const sovereignRoot = join(resolved, 'sovereign-lake')
 		assertNoSymlinkPath(sovereignRoot, resolved)
 		if (!existsSync(sovereignRoot) || !statSync(sovereignRoot).isDirectory()) {
 			throw new FoundryError(
-				`Verification root "${rootPath}" is missing sovereign directory "zone2a-sovereign".`,
+				`Verification root "${rootPath}" is missing sovereign directory "sovereign-lake".`,
 				{ code: 'PUBLISH', context: { root: rootPath } },
 			)
 		}
@@ -633,13 +638,13 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 		for (const entry of entries) {
 			if (entry.isSymbolicLink()) {
 				throw new FoundryError(
-					`Refused symlinked release entry "${entry.name}" inside zone2a-sovereign.`,
+					`Refused symlinked release entry "${entry.name}" inside sovereign-lake.`,
 					{ code: 'SEAL', context: { release: entry.name } },
 				)
 			}
 			if (!entry.isDirectory()) {
 				throw new FoundryError(
-					`Unexpected non-directory entry "${entry.name}" inside zone2a-sovereign.`,
+					`Unexpected non-directory entry "${entry.name}" inside sovereign-lake.`,
 					{ code: 'PUBLISH', context: { release: entry.name } },
 				)
 			}
@@ -786,7 +791,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 		}
 		if (checkedReleases.length === 0) {
 			throw new FoundryError(
-				`Verification root "${rootPath}" contains zero sovereign releases under zone2a-sovereign.`,
+				`Verification root "${rootPath}" contains zero sovereign releases under sovereign-lake.`,
 				{ code: 'PUBLISH', context: { root: rootPath } },
 			)
 		}

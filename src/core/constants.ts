@@ -139,7 +139,7 @@ export const FOUNDRY_APPLICATION_IDS = Object.freeze({
 	seal: 1_330_336_564,
 })
 
-/** Holds the maximum sealed looks permitted per Foundry evaluation suite (`Ledger B`). */
+/** Holds the maximum sealed looks permitted per Foundry evaluation suite. */
 export const FOUNDRY_LOOK_LIMIT = 2
 
 /** Holds the short hexadecimal width used when rendering stable Foundry record identifiers. */

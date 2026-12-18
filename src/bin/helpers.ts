@@ -362,6 +362,7 @@ export function validateIngestVerbArgs(
 	readonly key?: string
 	readonly ledger: readonly string[]
 	readonly compress?: boolean
+	readonly workers?: number
 } {
 	return Object.freeze({
 		help: false,
@@ -374,6 +375,7 @@ export function validateIngestVerbArgs(
 		...pickDefined({
 			key: validateOptionalStringFlag(values.key, 'key'),
 			compress: validateBooleanFlag(values.compress, 'compress'),
+			workers: validateOptionalIntegerFlag(values.workers, 'workers', { min: 1, max: 64 }),
 		}),
 		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
 	})
@@ -394,6 +396,7 @@ export function validateRecleanVerbArgs(
 	readonly key?: string
 	readonly ledger: readonly string[]
 	readonly compress?: boolean
+	readonly workers?: number
 } {
 	const source = validateReleaseFlag(values.source, 'source')
 	const release = validateReleaseFlag(values.release, 'release')
@@ -411,6 +414,7 @@ export function validateRecleanVerbArgs(
 		...pickDefined({
 			key: validateOptionalStringFlag(values.key, 'key'),
 			compress: validateBooleanFlag(values.compress, 'compress'),
+			workers: validateOptionalIntegerFlag(values.workers, 'workers', { min: 1, max: 64 }),
 		}),
 		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
 	})

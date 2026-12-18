@@ -85,7 +85,7 @@ export interface CatalogInsertResult {
 	readonly skipped: number
 }
 
-/** Records one append-only quarantine failure stored inside `parser-stress.sqlite`. */
+/** Records one append-only quarantine failure stored inside `stress-lake.sqlite`. */
 export interface CatalogQuarantine {
 	readonly key: string
 	readonly source: string
@@ -445,10 +445,11 @@ export interface LakePipelineInterface {
 	ingest(input: LakeIngestInput): Promise<LakeIngestResult>
 }
 
-/** Configures `LakeRecleaner` batching and shard defaults. */
+/** Configures `LakeRecleaner` batching, shard defaults, and cleaner worker parallelism. */
 export interface LakeRecleanerOptions {
 	readonly batch?: number
 	readonly shards?: ShardStoreOptions
+	readonly workers?: number
 }
 
 /** Configures an immutable versioned re-clean pass from an existing release/catalog into `v(N+1)`. */

@@ -2,7 +2,17 @@
 	"name": "@orkestrel/foundry",
 	"version": "0.0.1",
 	"description": "Sovereign corpus curation, isolated multi-zone SQLite lake, and zero-leak release publisher for @orkestrel/train and @orkestrel/kiln.",
-	"keywords": [],
+	"keywords": [
+		"corpus",
+		"curation",
+		"foundry",
+		"hygiene",
+		"orkestrel",
+		"pii",
+		"seal",
+		"sqlite",
+		"training"
+	],
 	"homepage": "https://github.com/orkestrel/foundry#readme",
 	"bugs": "https://github.com/orkestrel/foundry/issues",
 	"license": "MIT",
@@ -47,6 +57,9 @@
 			}
 		},
 		"./package.json": "./package.json"
+	},
+	"publishConfig": {
+		"access": "public"
 	},
 	"scripts": {
 		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",

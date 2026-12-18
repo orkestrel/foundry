@@ -552,7 +552,7 @@ export class LakePipeline implements LakePipelineInterface {
 						: undefined
 
 				const adpStageCatalogPath = resolve(tmpDir, 'adapter.sqlite')
-				const strStageCatalogPath = resolve(tmpDir, 'parser-stress.sqlite')
+				const strStageCatalogPath = resolve(tmpDir, 'stress-lake.sqlite')
 				if (adpCount > 0) {
 					this.#copySQLiteSnapshot(paths.adapter.catalog, adpStageCatalogPath)
 					const adpCatalog = new CatalogStore({ zone: 'adapter', path: adpStageCatalogPath })

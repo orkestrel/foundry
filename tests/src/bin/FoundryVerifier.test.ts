@@ -43,7 +43,7 @@ describe('FoundryVerifier', () => {
 			expect(emptyResult.checks.root).toBe(false)
 
 			const emptySovRoot = join(scratch.path, 'empty-sov')
-			mkdirSync(join(emptySovRoot, 'zone2a-sovereign'), { recursive: true })
+			mkdirSync(join(emptySovRoot, 'sovereign-lake'), { recursive: true })
 			expect((await verifier.execute({ root: emptySovRoot })).checks.root).toBe(false)
 
 			const sealedFile = join(scratch.path, 'sealed.txt')
@@ -67,16 +67,16 @@ describe('FoundryVerifier', () => {
 				expect(validResult.passed).toBe(true)
 				expect(validResult.checks.root).toBe(true)
 
-				const missingManifestDir = join(lakeRoot, 'zone2a-sovereign', 'v-broken')
+				const missingManifestDir = join(lakeRoot, 'sovereign-lake', 'v-broken')
 				mkdirSync(missingManifestDir, { recursive: true })
 				expect((await verifier.execute({ root: lakeRoot })).checks.root).toBe(false)
 
 				const symLakeRoot = join(scratch.path, 'sym-lake')
-				mkdirSync(join(symLakeRoot, 'zone2a-sovereign'), { recursive: true })
-				const targetDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+				mkdirSync(join(symLakeRoot, 'sovereign-lake'), { recursive: true })
+				const targetDir = join(lakeRoot, 'sovereign-lake', 'v1')
 				symlinkSync(
 					targetDir,
-					join(symLakeRoot, 'zone2a-sovereign', 'v1'),
+					join(symLakeRoot, 'sovereign-lake', 'v1'),
 					process.platform === 'win32' ? 'junction' : 'dir',
 				)
 				expect((await verifier.execute({ root: symLakeRoot })).checks.root).toBe(false)
@@ -90,7 +90,7 @@ describe('FoundryVerifier', () => {
 					seal,
 					inputs: [buildRawLakeInputFixture({ key: 'ver-meta-1' })],
 				})
-				const badRelDir = join(badMetaLake, 'zone2a-sovereign', 'v1')
+				const badRelDir = join(badMetaLake, 'sovereign-lake', 'v1')
 				const badCatPath = join(badRelDir, 'catalog', 'sovereign-lake.sqlite')
 				executeRawSQLite(
 					badCatPath,
@@ -152,7 +152,7 @@ describe('FoundryVerifier', () => {
 					seal: r14Seal,
 					inputs: [buildRawLakeInputFixture({ key: 'ver-empty-1' })],
 				})
-				const emptyRelDir = join(emptyRoot, 'zone2a-sovereign', 'v1')
+				const emptyRelDir = join(emptyRoot, 'sovereign-lake', 'v1')
 				executeRawSQLite(
 					join(emptyRelDir, 'catalog', 'sovereign-lake.sqlite'),
 					'DELETE FROM records; DELETE FROM shards;',
@@ -174,7 +174,7 @@ describe('FoundryVerifier', () => {
 					seal: r14Seal,
 					inputs: [buildRawLakeInputFixture({ key: 'ver-view-1' })],
 				})
-				const viewRelDir = join(viewRoot, 'zone2a-sovereign', 'v1')
+				const viewRelDir = join(viewRoot, 'sovereign-lake', 'v1')
 				executeRawSQLite(
 					join(viewRelDir, 'catalog', 'sovereign-lake.sqlite'),
 					'DROP VIEW trainable; CREATE VIEW trainable AS SELECT * FROM records;',
@@ -191,7 +191,7 @@ describe('FoundryVerifier', () => {
 					seal: r14Seal,
 					inputs: [buildRawLakeInputFixture({ key: 'ver-quar-1' })],
 				})
-				const quarRelDir = join(quarRoot, 'zone2a-sovereign', 'v1')
+				const quarRelDir = join(quarRoot, 'sovereign-lake', 'v1')
 				executeRawSQLite(
 					join(quarRelDir, 'catalog', 'sovereign-lake.sqlite'),
 					`INSERT INTO quarantine_events (item_key, source, format, stage, reason, detail, date)
@@ -209,7 +209,7 @@ describe('FoundryVerifier', () => {
 					seal: r14Seal,
 					inputs: [buildRawLakeInputFixture({ key: 'ver-lic-1' })],
 				})
-				const licRelDir = join(licRoot, 'zone2a-sovereign', 'v1')
+				const licRelDir = join(licRoot, 'sovereign-lake', 'v1')
 				const licShardPath = join(
 					licRelDir,
 					'shards',
@@ -259,7 +259,7 @@ describe('FoundryVerifier', () => {
 					seal,
 					inputs: [buildRawLakeInputFixture({ key: 'ver-tomb-1' })],
 				})
-				const relDir = join(tombRoot, 'zone2a-sovereign', 'v1')
+				const relDir = join(tombRoot, 'sovereign-lake', 'v1')
 				executeRawSQLite(
 					join(relDir, 'catalog', 'sovereign-lake.sqlite'),
 					"INSERT INTO tombstones (record, revocation, evidence, date) SELECT id, 'takedown', 'tamper test', '2026-12-17' FROM records LIMIT 1;",

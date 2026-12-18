@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
 	allowedLicencesForScope,
@@ -401,6 +402,11 @@ describe('foundry core helpers', () => {
 		expect(formatFoundryRecordText(root)).toBe('Root record text.')
 		expect(renderRecordId(root.id)).toHaveLength(16)
 		expect(recordToProvenance(root).licence).toBe('MIT')
+		expect(recordToProvenance(root).digest).toBe(
+			createHash('sha256')
+				.update(`${root.prompt ?? ''}\n${root.completion}`, 'utf8')
+				.digest('hex'),
+		)
 		expect(recordToRow(root).group).toBe('grp-1')
 		expect(renderAttribution([root])).toContain('Orkestrel Corpus Contributors')
 

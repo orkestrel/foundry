@@ -932,7 +932,7 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				)
 
 				const sumsLines = readFileSync(
-					join(scratch.path, 'lake-large', 'zone2a-sovereign', 'v1-large', 'SHA256SUMS'),
+					join(scratch.path, 'lake-large', 'sovereign-lake', 'v1-large', 'SHA256SUMS'),
 					'utf8',
 				)
 					.trim()

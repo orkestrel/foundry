@@ -114,7 +114,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			preseededPublisher.publish({ root: lakeRoot, release: 'v1', seal }),
 		).rejects.toThrow(/non-empty remote release/i)
 
-		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
 		const sumsPath = join(releaseDir, 'SHA256SUMS')
 		const origSums = readFileSync(sumsPath, 'utf8')
 		writeFileSync(sumsPath, `${'0'.repeat(64)}  shards/sovereign-v1-00000.jsonl\n`, 'utf8')
@@ -185,7 +185,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			compress: false,
 		})
 
-		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
 		const manifest = JSON.parse(readFileSync(join(releaseDir, 'manifest.json'), 'utf8'))
 		const shardName = manifest.shards[0].path.split('/').pop() ?? 'sovereign-v1-00000.jsonl'
 		const shardBytes = readFileSync(join(releaseDir, manifest.shards[0].path)).length
@@ -392,7 +392,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			compress: false,
 		})
 
-		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
 		const manifest = JSON.parse(readFileSync(join(releaseDir, 'manifest.json'), 'utf8'))
 		const shardName = manifest.shards[0].path.split('/').pop() ?? 'sovereign-v1-00000.jsonl'
 		const shardBytesRaw = readFileSync(join(releaseDir, manifest.shards[0].path))
@@ -651,7 +651,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 				}),
 			],
 		})
-		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
 		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
 		const shardFilePath = join(releaseDir, 'shards', 'sovereign-v1-00000.jsonl')
 		const manifestPath = join(releaseDir, 'manifest.json')
@@ -745,7 +745,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			compress: false,
 		})
 
-		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
 		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
 		const shardFilePath = join(releaseDir, 'shards', 'sovereign-v1-00000.jsonl')
 		const origCatalogBytes = readFileSync(catalogDbPath)
@@ -823,7 +823,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			seal,
 			compress: false,
 		})
-		const releaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1')
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
 		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
 		const shardFilePath = join(releaseDir, 'shards', 'sovereign-v1-00000.jsonl')
 		const manifestPath = join(releaseDir, 'manifest.json')
@@ -973,9 +973,9 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		expect(baseClient.uploads.some((entry) => entry.name === 'manifest.json')).toBe(false)
 
 		const symlinkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
-		const linkedReleaseDir = join(lakeRoot, 'zone2a-sovereign', 'v1-linked')
-		mkdirSync(join(lakeRoot, 'zone2a-sovereign'), { recursive: true })
-		symlinkSync(join(lakeRoot, 'zone2a-sovereign', 'v1'), linkedReleaseDir, symlinkType)
+		const linkedReleaseDir = join(lakeRoot, 'sovereign-lake', 'v1-linked')
+		mkdirSync(join(lakeRoot, 'sovereign-lake'), { recursive: true })
+		symlinkSync(join(lakeRoot, 'sovereign-lake', 'v1'), linkedReleaseDir, symlinkType)
 		const symPubErr = await new DrivePublisher({ client: createStubDriveClient() })
 			.publish({ root: lakeRoot, release: 'v1-linked', seal, dry: true })
 			.catch((err: unknown) => err)
@@ -1001,7 +1001,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			seal,
 			inputs: [buildRawLakeInputFixture({ key: 'pub-r16-tomb' })],
 		})
-		const tombRelDir = join(tombRoot, 'zone2a-sovereign', 'v1-tomb')
+		const tombRelDir = join(tombRoot, 'sovereign-lake', 'v1-tomb')
 		executeRawSQLite(
 			join(tombRelDir, 'catalog', 'sovereign-lake.sqlite'),
 			`INSERT INTO tombstones (record, revocation, evidence, date)

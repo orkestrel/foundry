@@ -792,7 +792,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 				const missingLedgerAttempt = attempt(() => validGuard.ledgers([missingLedgerPath]))
 				const exceedsLedgerAttempt = attempt(() => validGuard.ledgers([exceedsLedgerPath]))
 				const forbiddenAttempt = attempt(() =>
-					validGuard.guard(join(scratch.path, 'zone2b-adapter', 'shard.jsonl')),
+					validGuard.guard(join(scratch.path, 'adapter-lake', 'shard.jsonl')),
 				)
 				const fileDigestAttempt = attempt(() => validGuard.guard(exactBytesFile))
 				const exactTextInput = `   ${exactPhrase}   `

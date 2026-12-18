@@ -54,7 +54,13 @@ import {
 	seededRandom,
 } from '@orkestrel/contract'
 import { renderCSV } from '@orkestrel/csv'
-import { digestBytes, UTF8_ENCODER } from '@orkestrel/infer'
+import {
+	digestBytes,
+	finishSHA256,
+	SHA256_START,
+	updateSHA256,
+	UTF8_ENCODER,
+} from '@orkestrel/infer'
 import {
 	checkRowProvenance,
 	computeMinHashSignature,
@@ -783,12 +789,14 @@ export async function buildReceipt(input: FoundryReceiptInput): Promise<FoundryR
 
 /** Projects a `FoundryRecord` into the `@orkestrel/train` `RowProvenance` descriptor. */
 export function recordToProvenance(record: FoundryRecord): RowProvenance {
+	const content = `${record.prompt ?? ''}\n${record.completion}`
+	const digest = finishSHA256(updateSHA256(SHA256_START, UTF8_ENCODER.encode(content)))
 	return Object.freeze({
 		source: record.source.name,
 		licence: record.source.licence.identifier,
 		generator: record.transform.generator,
 		date: record.transform.date,
-		digest: record.source.digest,
+		digest,
 	})
 }
 

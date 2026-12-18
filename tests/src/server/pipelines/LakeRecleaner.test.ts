@@ -70,13 +70,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			compress: false,
 		})
 
-		const v1CatalogPath = join(
-			lakeRoot,
-			'zone2a-sovereign',
-			'v1',
-			'catalog',
-			'sovereign-lake.sqlite',
-		)
+		const v1CatalogPath = join(lakeRoot, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite')
 		const v1Catalog = new CatalogStore({ zone: 'sovereign', path: v1CatalogPath })
 		v1Catalog.open()
 		const revokedTarget = [...v1Catalog.iterate({})].find((doc) => doc.key === 'prose-revoked')
@@ -106,7 +100,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 
 		const v2Catalog = new CatalogStore({
 			zone: 'sovereign',
-			path: join(lakeRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(lakeRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => v2Catalog.close())
@@ -118,7 +112,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 
 		const stressCatalog = new CatalogStore({
 			zone: 'stress',
-			path: join(lakeRoot, 'zone1-parser-stress', 'parser-stress.sqlite'),
+			path: join(lakeRoot, 'stress-lake', 'stress-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => stressCatalog.close())
@@ -132,7 +126,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		}
 		const wCat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(lakeRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(lakeRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 		})
 		wCat.open()
 		wCat.revoke({
@@ -174,7 +168,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			compress: false,
 		})
 		const shardRel = ingested.sovereign?.shards[0]?.path ?? 'shards/sovereign-v1-00000.jsonl'
-		writeFileSync(join(lakeRoot, 'zone2a-sovereign', 'v1', shardRel), '{"corrupt":true}\n', 'utf8')
+		writeFileSync(join(lakeRoot, 'sovereign-lake', 'v1', shardRel), '{"corrupt":true}\n', 'utf8')
 
 		const recleaner = new LakeRecleaner({ shards: { compress: false } })
 		await expect(
@@ -215,7 +209,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			ledgers: [ledgerPath],
 		})
 
-		const catPath = join(lakeRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite')
+		const catPath = join(lakeRoot, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite')
 		const cat = new CatalogStore({ zone: 'sovereign', path: catPath })
 		cat.open()
 		const revDoc = cat.query({}).find((d) => d.key === 'rev-1')
@@ -240,11 +234,11 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			}),
 		).rejects.toThrow(/drifted/i)
 
-		const stressDbPath = join(lakeRoot, 'zone1-parser-stress', 'parser-stress.sqlite')
+		const stressDbPath = join(lakeRoot, 'stress-lake', 'stress-lake.sqlite')
 		expect(existsSync(stressDbPath)).toBe(false)
 
 		writeFileSync(ledgerPath, '[]', 'utf8')
-		const manifestPath = join(lakeRoot, 'zone2a-sovereign', 'v1', 'manifest.json')
+		const manifestPath = join(lakeRoot, 'sovereign-lake', 'v1', 'manifest.json')
 		const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8'))
 		writeFileSync(
 			manifestPath,
@@ -309,17 +303,17 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		const orphanStressShard = join(
 			retryRoot,
-			'zone1-parser-stress',
+			'stress-lake',
 			'shards',
 			'stress-v2-retry-00000.jsonl',
 		)
 		const orphanStressTmp = join(
 			retryRoot,
-			'zone1-parser-stress',
+			'stress-lake',
 			'shards',
 			'.stress-v2-retry-00000.jsonl.tmp',
 		)
-		mkdirSync(join(retryRoot, 'zone1-parser-stress', 'shards'), { recursive: true })
+		mkdirSync(join(retryRoot, 'stress-lake', 'shards'), { recursive: true })
 		writeFileSync(orphanStressTmp, '{"tmp":true}\n', 'utf8')
 		await expect(
 			recleaner.reclean({
@@ -341,7 +335,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			ledgers: [retryLedger],
 		})
 		expect(recovered.manifest.totals.rows).toBe(1)
-		const stressDbRetry = join(retryRoot, 'zone1-parser-stress', 'parser-stress.sqlite')
+		const stressDbRetry = join(retryRoot, 'stress-lake', 'stress-lake.sqlite')
 		expect(existsSync(stressDbRetry)).toBe(false)
 
 		await expect(
@@ -373,7 +367,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			seal,
 			compress: false,
 		})
-		const v1Dir = join(stressRoot, 'zone2a-sovereign', 'v1')
+		const v1Dir = join(stressRoot, 'sovereign-lake', 'v1')
 		const v1Shard = join(v1Dir, 'shards', 'sovereign-v1-00000.jsonl')
 		const v1Lines = readFileSync(v1Shard, 'utf8')
 			.trim()
@@ -405,7 +399,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			compress: false,
 		})
 		expect(recleanWithStress.release).toBe('v2')
-		const stressShardsDir = join(stressRoot, 'zone1-parser-stress', 'shards')
+		const stressShardsDir = join(stressRoot, 'stress-lake', 'shards')
 		expect(readdirSync(stressShardsDir).some((name) => name.startsWith('stress-v2-'))).toBe(true)
 
 		// Recleaning rows with unscrubbed body PII replaces stale pre-scrub parent_sha256 digests and counts diff.updated
@@ -422,7 +416,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			seal,
 			compress: false,
 		})
-		const piiV1Dir = join(piiRecleanRoot, 'zone2a-sovereign', 'v1')
+		const piiV1Dir = join(piiRecleanRoot, 'sovereign-lake', 'v1')
 		const piiV1Shard = join(piiV1Dir, 'shards', 'sovereign-v1-00000.jsonl')
 		const piiRowOrig = JSON.parse(readFileSync(piiV1Shard, 'utf8').trim())
 		const rawLegacyText = 'Customer record referencing 123-45-6789 before cleaner v1.2.0.'
@@ -453,7 +447,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(piiRecleaned.diff.updated).toBe(1)
 		const piiV2Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(piiRecleanRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(piiRecleanRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		piiV2Cat.open()
@@ -491,7 +485,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		expect(v1MultiRes.counts.sovereign).toBe(2)
 
-		const v1Dir = join(piiMultiRoot, 'zone2a-sovereign', 'v1')
+		const v1Dir = join(piiMultiRoot, 'sovereign-lake', 'v1')
 		const v1ShardPath = join(v1Dir, 'shards', 'sovereign-v1-00000.jsonl')
 		const v1CatPath = join(v1Dir, 'catalog', 'sovereign-lake.sqlite')
 		const v1Rows = readFileSync(v1ShardPath, 'utf8')
@@ -542,7 +536,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(v2Multi.diff.changes.pii).toBe(1)
 		const v2Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(piiMultiRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(piiMultiRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => v2Cat.close())
@@ -553,7 +547,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(v2Docs[1]?.digests.parent).not.toBe(rawMultiParent)
 		expect(v2Docs[0]?.digests.parent).toBe(v2Docs[1]?.digests.parent)
 		for await (const shardRow of new ShardStore().read(
-			join(piiMultiRoot, 'zone2a-sovereign', 'v2', v2Multi.manifest.shards[0]?.path ?? ''),
+			join(piiMultiRoot, 'sovereign-lake', 'v2', v2Multi.manifest.shards[0]?.path ?? ''),
 		)) {
 			expect(shardRow.parent).toBe(v2Docs[0]?.digests.parent)
 			expect(shardRow.parent).not.toBe(rawMultiParent)
@@ -571,7 +565,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(v1RevRes.counts.sovereign).toBe(2)
 		const revCat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(revRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(revRoot, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
 		})
 		revCat.open()
 		const revV1Docs = revCat.query({})
@@ -594,7 +588,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		const revV2Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(revRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(revRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => revV2Cat.close())
@@ -612,7 +606,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			seal,
 			compress: false,
 		})
-		const staleV1Dir = join(staleRoot, 'zone2a-sovereign', 'v1')
+		const staleV1Dir = join(staleRoot, 'sovereign-lake', 'v1')
 		const staleManifest = JSON.parse(readFileSync(join(staleV1Dir, 'manifest.json'), 'utf8'))
 		const staleCat = new CatalogStore({
 			zone: 'sovereign',
@@ -636,7 +630,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		const staleV2Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(staleRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(staleRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => staleV2Cat.close())
@@ -678,7 +672,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 				},
 			],
 		})
-		const distinctV1Dir = join(distinctRoot, 'zone2a-sovereign', 'v1')
+		const distinctV1Dir = join(distinctRoot, 'sovereign-lake', 'v1')
 		const distinctV1Manifest = JSON.parse(
 			readFileSync(join(distinctV1Dir, 'manifest.json'), 'utf8'),
 		)
@@ -696,7 +690,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		const distinctV2Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(distinctRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(distinctRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => distinctV2Cat.close())
@@ -724,7 +718,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 				}),
 			],
 		})
-		const splitV1Dir = join(splitRoot, 'zone2a-sovereign', 'v1')
+		const splitV1Dir = join(splitRoot, 'sovereign-lake', 'v1')
 		const splitV1CatalogPath = join(splitV1Dir, 'catalog', 'sovereign-lake.sqlite')
 		const splitV1ShardName =
 			readdirSync(join(splitV1Dir, 'shards')).find((name) => name.endsWith('.jsonl')) ?? ''
@@ -763,7 +757,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		await recleaner.reclean({ root: splitRoot, source: 'v1', release: 'v2', seal })
 		const splitV2Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(splitRoot, 'zone2a-sovereign', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(splitRoot, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => splitV2Cat.close())
@@ -781,7 +775,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		await recleaner.reclean({ root: splitRoot, source: 'v2', release: 'v3', seal })
 		const splitV3Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(splitRoot, 'zone2a-sovereign', 'v3', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(splitRoot, 'sovereign-lake', 'v3', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => splitV3Cat.close())
@@ -796,13 +790,13 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 			splitV2Docs.map((doc) => doc.digests.parent),
 		)
 
-		// Stage 3 R18 P2-1 regression: stress catalog -wal leaf symlink refused unconditionally even when parser-stress.sqlite is absent
+		// Stage 3 R18 P2-1 regression: stress catalog -wal leaf symlink refused unconditionally even when stress-lake.sqlite is absent
 		const stressLeafTarget = join(tmp.path, 'stress-leaf-target')
 		mkdirSync(stressLeafTarget, { recursive: true })
-		mkdirSync(join(splitRoot, 'zone1-parser-stress'), { recursive: true })
+		mkdirSync(join(splitRoot, 'stress-lake'), { recursive: true })
 		symlinkSync(
 			stressLeafTarget,
-			join(splitRoot, 'zone1-parser-stress', 'parser-stress.sqlite-wal'),
+			join(splitRoot, 'stress-lake', 'stress-lake.sqlite-wal'),
 			process.platform === 'win32' ? 'junction' : 'dir',
 		)
 		await expect(
@@ -815,5 +809,37 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 				recleaner.reclean({ root: invalidRoot, source: 'v1', release: 'v2', seal }),
 			).rejects.toThrow(/requires a non-empty root directory|control characters/i)
 		}
-	})
+
+		// Multi-worker reclean matches single-worker reclean bit-for-bit on raw shards
+		for (const badWorkers of [0, -1, 1.5, 65]) {
+			expect(() => new LakeRecleaner({ workers: badWorkers })).toThrow(/valid option/i)
+		}
+		const parityRoot = join(tmp.path, 'reclean-workers-parity')
+		await pipeline.ingest({
+			release: 'v1',
+			root: parityRoot,
+			inputs: Array.from({ length: 6 }, (_, idx) =>
+				buildRawLakeInputFixture({
+					key: `rec-worker-${String(idx)}`,
+					locator: `https://example.org/rec-worker/${String(idx)}`,
+					payload: `Clean sovereign paragraph ${String(idx)} verifying single-worker vs two-worker reclean parity.`,
+				}),
+			),
+			seal,
+			compress: false,
+		})
+		const singleRes = await new LakeRecleaner({
+			workers: 1,
+			shards: { compress: false },
+		}).reclean({ root: parityRoot, source: 'v1', release: 'v2-w1', seal, compress: false })
+		const multiRes = await new LakeRecleaner({
+			workers: 2,
+			shards: { compress: false },
+		}).reclean({ root: parityRoot, source: 'v1', release: 'v2-w2', seal, compress: false })
+		expect(multiRes.manifest.totals.rows).toBe(singleRes.manifest.totals.rows)
+		expect(multiRes.manifest.totals.tokens).toBe(singleRes.manifest.totals.tokens)
+		expect(multiRes.manifest.shards.map((shard) => shard.digest.raw)).toStrictEqual(
+			singleRes.manifest.shards.map((shard) => shard.digest.raw),
+		)
+	}, 15_000)
 })

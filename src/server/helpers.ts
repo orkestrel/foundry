@@ -2958,9 +2958,9 @@ export function resolveZonePaths(root: string, release: string): ZoneWorkspace {
 		})
 	}
 	const rootDir = resolve(root)
-	const sovereignDir = resolve(rootDir, 'zone2a-sovereign', release)
-	const adapterDir = resolve(rootDir, 'zone2b-adapter')
-	const stressDir = resolve(rootDir, 'zone1-parser-stress')
+	const sovereignDir = resolve(rootDir, 'sovereign-lake', release)
+	const adapterDir = resolve(rootDir, 'adapter-lake')
+	const stressDir = resolve(rootDir, 'stress-lake')
 	return Object.freeze({
 		sovereign: Object.freeze({
 			directory: sovereignDir,
@@ -2975,7 +2975,7 @@ export function resolveZonePaths(root: string, release: string): ZoneWorkspace {
 		stress: Object.freeze({
 			directory: stressDir,
 			shards: resolve(stressDir, 'shards'),
-			catalog: resolve(stressDir, 'parser-stress.sqlite'),
+			catalog: resolve(stressDir, 'stress-lake.sqlite'),
 		}),
 	})
 }
@@ -4161,7 +4161,7 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 	const journalTmpPath = `${journalPath}.tmp-${randomUUID().slice(0, 8)}`
 	const zoneSpecs = [
 		...(plan.adapter === undefined ? [] : [{ prefix: 'adapter-lake.sqlite', ...plan.adapter }]),
-		...(plan.stress === undefined ? [] : [{ prefix: 'parser-stress.sqlite', ...plan.stress }]),
+		...(plan.stress === undefined ? [] : [{ prefix: 'stress-lake.sqlite', ...plan.stress }]),
 	].map((spec) => {
 		const catStageRel = relative(rootDir, resolve(rootDir, spec.catalog.stage))
 			.split(pathSep)
@@ -5289,7 +5289,7 @@ export function stripAuditControlTags(text: string): string {
 }
 
 /**
- * Audits a JSONL or NDJSON training feed against active Zone-0 seals, content-bound provenance,
+ * Audits a JSONL or NDJSON training feed against active local seals, content-bound provenance,
  * mandatory row seals, hygiene profiles, and context-safe PII rules without reading sealed plaintext.
  */
 export async function auditFoundryFeed(

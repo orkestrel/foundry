@@ -128,8 +128,8 @@ export const DEFAULT_FORBIDDEN_EXPORT_PATTERNS: readonly RegExp[] = Object.freez
 	/(?:^|[\\/])seal(?:-exclusions)?(?:\.sqlite(?:-(?:wal|shm|journal))?|\.key|\.json)$/iu,
 	/(?:^|[\\/])sealed(?:[-_./\\]|$)/iu,
 	/(?:^|[\\/])holdout(?:[-_./\\]|$)/iu,
-	/(?:^|[\\/])(?:zone\d+[a-z]*-)?adapter(?:[-_.]|[\\/]|$)/iu,
-	/(?:^|[\\/])(?:zone\d+[a-z]*-)?parser-stress(?:[-_.]|[\\/]|$)/iu,
+	/(?:^|[\\/])(?:zone\d+[a-z]*-)?adapter(?:-lake)?(?:[-_.]|[\\/]|$)/iu,
+	/(?:^|[\\/])(?:zone\d+[a-z]*-)?(?:parser-)?stress(?:-lake)?(?:[-_.]|[\\/]|$)/iu,
 	/(?:^|[\\/])wave4-raw(?:[-_./\\]|$)/iu,
 ])
 

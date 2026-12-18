@@ -21,7 +21,7 @@ import { dirname, resolve } from 'node:path'
 import { FoundryError, isFoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
-import { DEFAULT_CATALOG_BATCH } from '../constants.js'
+import { DEFAULT_CATALOG_BATCH, DEFAULT_PIPELINE_WORKERS } from '../constants.js'
 import { createRecleanScratchIndex } from '../factories.js'
 import {
 	acquireLakeWriteLock,
@@ -40,6 +40,7 @@ import {
 } from '../helpers.js'
 import {
 	isCatalogBatchSize,
+	isPipelineWorkerCount,
 	isSafeReleaseName,
 	isSealGuardInterface,
 	isShardStoreOptions,
@@ -51,6 +52,7 @@ import { LakePipeline } from './LakePipeline.js'
  */
 export class LakeRecleaner implements LakeRecleanerInterface {
 	readonly #batch: number
+	readonly #workers: number
 	readonly #shards: ShardStore
 	readonly #pipeline: LakePipeline
 
@@ -61,6 +63,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			{
 				batch: defaultOption(isCatalogBatchSize, DEFAULT_CATALOG_BATCH),
 				shards: defaultOption(isShardStoreOptions, {}),
+				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
 			},
 			{
 				door: 'LakeRecleaner',
@@ -72,8 +75,13 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			},
 		)
 		this.#batch = resolved.batch
+		this.#workers = resolved.workers
 		this.#shards = new ShardStore(resolved.shards)
-		this.#pipeline = new LakePipeline({ batch: this.#batch, shards: resolved.shards })
+		this.#pipeline = new LakePipeline({
+			batch: this.#batch,
+			shards: resolved.shards,
+			workers: this.#workers,
+		})
 	}
 
 	/** Re-cleans every surviving record from `input.source` into a version-incremented release. */

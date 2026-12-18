@@ -26,10 +26,11 @@ Run a complete local curation and release workflow:
 
 ```powershell
 node dist/bin/main.js seal --database tmp/seal/seal-exclusions.sqlite --sealed path/to/sealed.jsonl --tickers NVDA,AAPL
-node dist/bin/main.js ingest --root tmp/lake --release v1 --inputs path/to/corpus.ndjson --inputs path/to/archive.zip --database tmp/seal/seal-exclusions.sqlite
+node dist/bin/main.js ingest --root tmp/lake --release v1 --inputs path/to/corpus.ndjson --inputs path/to/archive.zip --database tmp/seal/seal-exclusions.sqlite --workers 4
 node dist/bin/main.js audit --root tmp/lake --release v1 --database tmp/seal/seal-exclusions.sqlite
-node dist/bin/main.js reclean --root tmp/lake --source v1 --release v2 --database tmp/seal/seal-exclusions.sqlite
+node dist/bin/main.js reclean --root tmp/lake --source v1 --release v2 --database tmp/seal/seal-exclusions.sqlite --workers 4
 node dist/bin/main.js export --root tmp/lake --release v2 --out tmp/feeds/kiln-v2.jsonl --database tmp/seal/seal-exclusions.sqlite --budget 500000 --seed 42 --context 2048
+node dist/bin/main.js audit --feed tmp/feeds/kiln-v2.jsonl --database tmp/seal/seal-exclusions.sqlite --profile tabular --strip --json
 node dist/bin/main.js publish --root tmp/lake --release v2 --database tmp/seal/seal-exclusions.sqlite --timeout 900000 --dry
 ```
 

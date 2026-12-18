@@ -205,7 +205,7 @@ describe('FoundryCLI', () => {
 					join(
 						scratch.path,
 						'lake-plain',
-						'zone2a-sovereign',
+						'sovereign-lake',
 						'v1',
 						'shards',
 						'sovereign-v1-00000.jsonl',
@@ -246,10 +246,30 @@ describe('FoundryCLI', () => {
 				'seal/seal-exclusions.sqlite',
 				'--key',
 				'seal/seal.key',
+				'--workers',
+				'2',
 				'--json',
 			])
 			expect(recleanCode).toBe(FOUNDRY_EXIT_CLEAN)
 			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({ verb: 'reclean', release: 'v2' })
+			expect(
+				await cli.execute([
+					'ingest',
+					'--root',
+					'lake-plain',
+					'--release',
+					'v1-w2',
+					'--inputs',
+					'inputs/a.ndjson',
+					'--database',
+					'seal/seal-exclusions.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--workers',
+					'2',
+					'--json',
+				]),
+			).toBe(FOUNDRY_EXIT_CLEAN)
 
 			const exportCode = await cli.execute([
 				'export',
@@ -318,6 +338,22 @@ describe('FoundryCLI', () => {
 			expect(verifyCode).toBe(FOUNDRY_EXIT_CLEAN)
 			expect(parseJSON(out.at(-1) ?? '')).toMatchObject({ verb: 'verify', passed: true })
 			expect(diag).toStrictEqual([])
+
+			expect(
+				await cli.execute([
+					'reclean',
+					'--root',
+					'lake',
+					'--source',
+					'v1',
+					'--release',
+					'v2-bad',
+					'--database',
+					'seal/seal-exclusions.sqlite',
+					'--workers',
+					'0',
+				]),
+			).toBe(FOUNDRY_EXIT_USAGE)
 
 			const duplicatePublishCode = await cli.execute([
 				'publish',
@@ -479,7 +515,7 @@ describe('FoundryCLI', () => {
 			expect(isolatedExit).toBe(FOUNDRY_EXIT_CLEAN)
 
 			// Audit must refuse tampered attribution.csv or SHA256SUMS even without --database
-			const attrFile = join(scratch.path, 'lake', 'zone2a-sovereign', 'v-iso', 'attribution.csv')
+			const attrFile = join(scratch.path, 'lake', 'sovereign-lake', 'v-iso', 'attribution.csv')
 			const origAttr = readFileSync(attrFile, 'utf8')
 			writeFileSync(attrFile, `${origAttr}#tamper\n`, 'utf8')
 			expect(await cli.execute(['audit', '--root', 'lake', '--release', 'v-iso'])).toBe(
@@ -494,12 +530,12 @@ describe('FoundryCLI', () => {
 			const isoCatalogPath = join(
 				scratch.path,
 				'lake',
-				'zone2a-sovereign',
+				'sovereign-lake',
 				'v-iso',
 				'catalog',
 				'sovereign-lake.sqlite',
 			)
-			const isoRelDir = join(scratch.path, 'lake', 'zone2a-sovereign', 'v-iso')
+			const isoRelDir = join(scratch.path, 'lake', 'sovereign-lake', 'v-iso')
 			executeRawSQLite(
 				isoCatalogPath,
 				`INSERT INTO tombstones (record, revocation, evidence, date)
@@ -518,8 +554,8 @@ describe('FoundryCLI', () => {
 			mkdirSync(symTargetDir, { recursive: true })
 			mkdirSync(symAdpRoot, { recursive: true })
 			mkdirSync(symStrRoot, { recursive: true })
-			symlinkSync(symTargetDir, join(symAdpRoot, 'zone2b-adapter'), symlinkType)
-			symlinkSync(symTargetDir, join(symStrRoot, 'zone1-parser-stress'), symlinkType)
+			symlinkSync(symTargetDir, join(symAdpRoot, 'adapter-lake'), symlinkType)
+			symlinkSync(symTargetDir, join(symStrRoot, 'stress-lake'), symlinkType)
 			expect(
 				await cli.execute([
 					'audit',

@@ -593,7 +593,7 @@ export class LakeExporter implements LakeExporterInterface {
 
 	#guardExportOutputPath(root: string, releaseDir: string, rawOut: string): string {
 		const outPath = resolve(rawOut)
-		const sovereignRoot = resolve(root, 'zone2a-sovereign')
+		const sovereignRoot = resolve(root, 'sovereign-lake')
 		const realSovereignRoot = existsSync(sovereignRoot)
 			? realpathSync(sovereignRoot)
 			: sovereignRoot

@@ -17,7 +17,7 @@ import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
 import type { LakeReleaseManifest } from '@src/core'
-import { FoundryError } from '@src/core'
+import { FoundryError, recordToRow } from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
 import { parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
@@ -86,6 +86,7 @@ import {
 	writeAllSync,
 	writeReleaseArtifacts,
 } from '@src/server'
+import { buildFoundryRecordFixture } from '../../setup.js'
 import {
 	buildLakeShardRowFixture,
 	buildRawLakeInputFixture,
@@ -760,7 +761,7 @@ describe('server helper utilities', () => {
 		const zones = resolveZonePaths(join(tmp.path, 'lake-zones'), 'v9')
 		expect(zones.sovereign.catalog).toContain('sovereign-lake.sqlite')
 		expect(zones.adapter.shards).toContain('shards')
-		expect(zones.stress.catalog).toContain('parser-stress.sqlite')
+		expect(zones.stress.catalog).toContain('stress-lake.sqlite')
 
 		// R8 helpers: matchesSealEntityText, collectSealedFileGroups, buildCatalogWhereClause, locks & journal swap
 		expect(
@@ -803,10 +804,10 @@ describe('server helper utilities', () => {
 		const backupDir = join(swapRoot, 'backup')
 		mkdirSync(join(stagingDir, 'shards'), { recursive: true })
 		mkdirSync(join(stagingDir, 'stress'), { recursive: true })
-		const liveStressCat = join(swapRoot, 'zone1-parser-stress', 'parser-stress.sqlite')
-		mkdirSync(join(swapRoot, 'zone1-parser-stress'), { recursive: true })
+		const liveStressCat = join(swapRoot, 'stress-lake', 'stress-lake.sqlite')
+		mkdirSync(join(swapRoot, 'stress-lake'), { recursive: true })
 		writeFileSync(liveStressCat, 'orig-cat', 'utf8')
-		const stagedStressCat = join(stagingDir, 'stress', 'parser-stress.sqlite')
+		const stagedStressCat = join(stagingDir, 'stress', 'stress-lake.sqlite')
 		writeFileSync(stagedStressCat, 'new-cat', 'utf8')
 		commitLakeZoneSwap({
 			root: swapRoot,
@@ -817,12 +818,12 @@ describe('server helper utilities', () => {
 		expect(readFileSync(liveStressCat, 'utf8')).toBe('new-cat')
 
 		// Interrupted journal recovery uses relative contained paths and refuses external escapes
-		const crashDir = join(swapRoot, 'zone2a-sovereign', 'v-crash')
+		const crashDir = join(swapRoot, 'sovereign-lake', 'v-crash')
 		mkdirSync(crashDir, { recursive: true })
 		writeFileSync(join(crashDir, 'partial.txt'), 'partial', 'utf8')
 		const crashStage = join(swapRoot, 'crash-stage')
 		mkdirSync(crashStage, { recursive: true })
-		const crashBackup = join(crashStage, 'parser-stress.sqlite')
+		const crashBackup = join(crashStage, 'stress-lake.sqlite')
 		writeFileSync(crashBackup, 'recovered-cat', 'utf8')
 		writeFileSync(
 			join(swapRoot, '.foundry-swap-journal.json'),
@@ -830,11 +831,11 @@ describe('server helper utilities', () => {
 				staging: 'crash-stage',
 				backup: 'crash-stage',
 				shards: [],
-				sovereign: 'zone2a-sovereign/v-crash',
+				sovereign: 'sovereign-lake/v-crash',
 				catalogs: [
 					{
-						live: 'zone1-parser-stress/parser-stress.sqlite',
-						backup: 'crash-stage/parser-stress.sqlite',
+						live: 'stress-lake/stress-lake.sqlite',
+						backup: 'crash-stage/stress-lake.sqlite',
 						existed: true,
 					},
 				],
@@ -1021,29 +1022,29 @@ describe('server helper utilities', () => {
 		const recRoot = join(tmp.path, 'recover-sidecar-root')
 		mkdirSync(join(recRoot, 'stage'), { recursive: true })
 		mkdirSync(join(recRoot, 'backup'), { recursive: true })
-		mkdirSync(join(recRoot, 'zone1-parser-stress'), { recursive: true })
+		mkdirSync(join(recRoot, 'stress-lake'), { recursive: true })
 		const journalPayload = JSON.stringify({
 			staging: 'stage',
 			backup: 'backup',
 			shards: [],
 			catalogs: [
 				{
-					live: 'zone1-parser-stress/parser-stress.sqlite',
-					backup: 'backup/parser-stress.sqlite',
+					live: 'stress-lake/stress-lake.sqlite',
+					backup: 'backup/stress-lake.sqlite',
 					existed: true,
 				},
 			],
 		})
 		writeFileSync(join(recRoot, '.foundry-swap-journal.json'), journalPayload, 'utf8')
-		writeFileSync(join(recRoot, 'backup', 'parser-stress.sqlite'), 'main-backup', 'utf8')
-		const backupWalLink = join(recRoot, 'backup', 'parser-stress.sqlite-wal')
+		writeFileSync(join(recRoot, 'backup', 'stress-lake.sqlite'), 'main-backup', 'utf8')
+		const backupWalLink = join(recRoot, 'backup', 'stress-lake.sqlite-wal')
 		symlinkSync(targetDir, backupWalLink, symlinkType)
 		rmSync(targetDir, { recursive: true, force: true })
 		expect(() => recoverLakeZoneSwapJournal(recRoot)).toThrow(/Refused symlinked path/i)
 		rmSync(backupWalLink, { recursive: true, force: true })
 
 		mkdirSync(targetDir, { recursive: true })
-		const liveShmLink = join(recRoot, 'zone1-parser-stress', 'parser-stress.sqlite-shm')
+		const liveShmLink = join(recRoot, 'stress-lake', 'stress-lake.sqlite-shm')
 		symlinkSync(targetDir, liveShmLink, symlinkType)
 		rmSync(targetDir, { recursive: true, force: true })
 		expect(() => recoverLakeZoneSwapJournal(recRoot)).toThrow(/Refused symlinked path/i)
@@ -1733,5 +1734,28 @@ describe('server helper utilities', () => {
 		).rejects.toThrow(/symlink/i)
 		await expect(auditFoundryFeed({ feed: sealedFile, seal })).rejects.toThrow(/sealed/i)
 		expect(readFileSync(ledgerFile, 'utf8')).toBe('[]')
+
+		// Q4-3: recordToRow emits content-bound provenance aligned with auditFoundryFeed
+		const sampleRecord = await buildFoundryRecordFixture(
+			'Verified sovereign record completion passing content-bound provenance audit cleanly.',
+			{ prompt: 'Summarize the sovereign record invariant cleanly.' },
+		)
+		const recordFeedPath = join(tmp.path, 'record-to-row-feed.jsonl')
+		writeFileSync(
+			recordFeedPath,
+			`${JSON.stringify({ ...recordToRow(sampleRecord), seal: snap.digest })}\n`,
+			'utf8',
+		)
+		const recordFeedAudit = await auditFoundryFeed({
+			feed: recordFeedPath,
+			seal,
+			ledgers: [ledgerFile],
+		})
+		expect(recordFeedAudit.passed).toBe(true)
+		expect(recordFeedAudit.provenance.valid).toBe(1)
+		expect(recordFeedAudit.provenance.unbound).toBe(0)
+		expect(recordFeedAudit.seal.present).toBe(1)
+		expect(recordFeedAudit.seal.mismatch).toBe(0)
+		expect(recordFeedAudit.unchanged).toBe(true)
 	})
 })

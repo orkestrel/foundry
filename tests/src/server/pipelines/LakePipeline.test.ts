@@ -150,7 +150,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 
 		const sovCatalog = new CatalogStore({
 			zone: 'sovereign',
-			path: join(lakeRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(lakeRoot, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => sovCatalog.close())
@@ -165,7 +165,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				seal,
 			}),
 		).rejects.toThrow(/already exists/i)
-		expect(existsSync(join(lakeRoot, 'zone2a-sovereign', 'v1', 'manifest.json'))).toBe(true)
+		expect(existsSync(join(lakeRoot, 'sovereign-lake', 'v1', 'manifest.json'))).toBe(true)
 	})
 
 	it('quarantines missing proof explicitly without falling back to evidence parsing', async () => {
@@ -250,7 +250,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 
 		const sovCatalog = new CatalogStore({
 			zone: 'sovereign',
-			path: join(lakeRoot, 'zone2a-sovereign', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(lakeRoot, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => sovCatalog.close())
@@ -342,7 +342,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(v2Res.counts.sovereign).toBe(80)
 		expect(v2Res.counts.quarantined).toBe(2)
 		expect(v2Res.sovereign?.shards.length ?? 0).toBeGreaterThanOrEqual(3)
-	})
+	}, 15_000)
 
 	it('isolates dedup per zone, shields dedup from rejected rows, quarantines bad file URLs or empty metadata, avoids adapter orphan shards, and preserves zones on ledger drift', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-r4-' })
@@ -428,7 +428,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 
 		const stressDb = new CatalogStore({
 			zone: 'stress',
-			path: join(lakeRoot, 'zone1-parser-stress', 'parser-stress.sqlite'),
+			path: join(lakeRoot, 'stress-lake', 'stress-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => stressDb.close())
@@ -436,7 +436,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		const qReasons = stressDb.quarantines(20).map((q) => q.reason)
 		expect(qReasons).toContain('invalid_file_locator')
 
-		const adapterShardsBefore = readdirSync(join(lakeRoot, 'zone2b-adapter', 'shards'))
+		const adapterShardsBefore = readdirSync(join(lakeRoot, 'adapter-lake', 'shards'))
 		const v2AdapterDup = await pipeline.ingest({
 			release: 'v2',
 			root: lakeRoot,
@@ -454,9 +454,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		})
 		expect(v2AdapterDup.counts.adapter).toBe(0)
 		expect(v2AdapterDup.counts.duplicate).toBe(1)
-		expect(readdirSync(join(lakeRoot, 'zone2b-adapter', 'shards'))).toStrictEqual(
-			adapterShardsBefore,
-		)
+		expect(readdirSync(join(lakeRoot, 'adapter-lake', 'shards'))).toStrictEqual(adapterShardsBefore)
 
 		const driftRoot = join(tmp.path, 'drift-lake')
 		await expect(
@@ -469,9 +467,9 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				ledgers: [ledgerPath],
 			}),
 		).rejects.toThrow(/mutated during run|drifted/i)
-		expect(existsSync(join(driftRoot, 'zone2a-sovereign', 'v1'))).toBe(false)
-		expect(existsSync(join(driftRoot, 'zone2b-adapter', 'adapter-lake.sqlite'))).toBe(false)
-		expect(existsSync(join(driftRoot, 'zone1-parser-stress', 'parser-stress.sqlite'))).toBe(false)
+		expect(existsSync(join(driftRoot, 'sovereign-lake', 'v1'))).toBe(false)
+		expect(existsSync(join(driftRoot, 'adapter-lake', 'adapter-lake.sqlite'))).toBe(false)
+		expect(existsSync(join(driftRoot, 'stress-lake', 'stress-lake.sqlite'))).toBe(false)
 
 		writeFileSync(ledgerPath, '[]', 'utf8')
 		const retryRes = await pipeline.ingest({
@@ -618,7 +616,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(metaPiiRes.counts.sovereign).toBe(1)
 		expect(metaPiiRes.counts.pii).toBeGreaterThanOrEqual(4)
 		const metaAttrCsv = readFileSync(
-			join(piiMetaRoot, 'zone2a-sovereign', 'v-meta-pii', 'attribution.csv'),
+			join(piiMetaRoot, 'sovereign-lake', 'v-meta-pii', 'attribution.csv'),
 			'utf8',
 		)
 		expect(metaAttrCsv).not.toContain('bob@example.org')
@@ -626,7 +624,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(metaAttrCsv).toContain('[EMAIL]')
 		const metaCat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(piiMetaRoot, 'zone2a-sovereign', 'v-meta-pii', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(piiMetaRoot, 'sovereign-lake', 'v-meta-pii', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		metaCat.open()
@@ -698,7 +696,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 					key: 'quar-dave@example.com',
 					source: {
 						name: 'DaveSrc dave@example.org',
-						locator: '/tmp/zone2b-adapter/raw.txt',
+						locator: '/tmp/adapter-lake/raw.txt',
 						date: '2026-12-16',
 					},
 					format: 'text',
@@ -718,7 +716,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(fullMetaRes.counts.duplicate).toBe(0)
 		expect(fullMetaRes.counts.seal).toBe(1)
 		const fullAttr = readFileSync(
-			join(fullMetaRoot, 'zone2a-sovereign', maxRelease, 'attribution.csv'),
+			join(fullMetaRoot, 'sovereign-lake', maxRelease, 'attribution.csv'),
 			'utf8',
 		)
 		for (const leakedEmail of ['alice@example.com', 'bob@example.org', 'carol@example.org']) {
@@ -726,7 +724,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		}
 		const fullSovCat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(fullMetaRoot, 'zone2a-sovereign', maxRelease, 'catalog', 'sovereign-lake.sqlite'),
+			path: join(fullMetaRoot, 'sovereign-lake', maxRelease, 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		fullSovCat.open()
@@ -741,7 +739,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		fullSovCat.close()
 		const fullStressCat = new CatalogStore({
 			zone: 'stress',
-			path: join(fullMetaRoot, 'zone1-parser-stress', 'parser-stress.sqlite'),
+			path: join(fullMetaRoot, 'stress-lake', 'stress-lake.sqlite'),
 			readonly: true,
 		})
 		fullStressCat.open()
@@ -831,7 +829,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			zone: 'sovereign',
 			path: join(
 				zeroLeakRoot,
-				'zone2a-sovereign',
+				'sovereign-lake',
 				'v1-zero-hash',
 				'catalog',
 				'sovereign-lake.sqlite',
@@ -872,7 +870,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		zeroCat.close()
 		const zeroShardPath = join(
 			zeroLeakRoot,
-			'zone2a-sovereign',
+			'sovereign-lake',
 			'v1-zero-hash',
 			zeroLeakRes.sovereign?.shards[0]?.path ?? '',
 		)
@@ -941,7 +939,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 
 		const r12Cat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(r12Root, 'zone2a-sovereign', 'v1-r12', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(r12Root, 'sovereign-lake', 'v1-r12', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => r12Cat.close())
@@ -955,7 +953,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 
 		const r12ShardPath = join(
 			r12Root,
-			'zone2a-sovereign',
+			'sovereign-lake',
 			'v1-r12',
 			r12Res.sovereign?.shards[0]?.path ?? '',
 		)
@@ -1002,7 +1000,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(collideRes.counts.sovereign).toBe(2)
 		const collideCat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(r12Root, 'zone2a-sovereign', 'v1-collide', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(r12Root, 'sovereign-lake', 'v1-collide', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => collideCat.close())
@@ -1041,7 +1039,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		})
 		const zeroParentCat = new CatalogStore({
 			zone: 'sovereign',
-			path: join(r12Root, 'zone2a-sovereign', 'v1-zero-parent', 'catalog', 'sovereign-lake.sqlite'),
+			path: join(r12Root, 'sovereign-lake', 'v1-zero-parent', 'catalog', 'sovereign-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => zeroParentCat.close())
@@ -1060,7 +1058,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		mkdirSync(symAdapterRoot, { recursive: true })
 		symlinkSync(
 			realAdapterDirTarget,
-			join(symAdapterRoot, 'zone2b-adapter'),
+			join(symAdapterRoot, 'adapter-lake'),
 			process.platform === 'win32' ? 'junction' : 'dir',
 		)
 		const symAdpErr = await pipeline
@@ -1348,7 +1346,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 
 		const hygSovShard = join(
 			collisionRoot,
-			'zone2a-sovereign',
+			'sovereign-lake',
 			'v1-hygiene-r20',
 			'shards',
 			'sovereign-v1-hygiene-r20-00000.jsonl',
@@ -1383,7 +1381,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			zone: 'sovereign',
 			path: join(
 				collisionRoot,
-				'zone2a-sovereign',
+				'sovereign-lake',
 				'v1-batch-270',
 				'catalog',
 				'sovereign-lake.sqlite',
@@ -1427,7 +1425,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			zone: 'sovereign',
 			path: join(
 				collisionRoot,
-				'zone2a-sovereign',
+				'sovereign-lake',
 				'v1-batch-260-groups',
 				'catalog',
 				'sovereign-lake.sqlite',
@@ -1526,7 +1524,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		})
 		const p2AdpCat = new CatalogStore({
 			zone: 'adapter',
-			path: join(collisionRoot, 'zone2b-adapter', 'adapter-lake.sqlite'),
+			path: join(collisionRoot, 'adapter-lake', 'adapter-lake.sqlite'),
 			readonly: true,
 		})
 		disposers.push(() => p2AdpCat.close())

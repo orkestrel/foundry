@@ -61,6 +61,7 @@ import {
 	foldSealTypography,
 	iterateSpoolBatches,
 	matchesSealBloomBit,
+	matchesSealBoilerplateLine,
 	matchesSealEntityText,
 	matchesZoneReleaseShardName,
 	measureExportTokens,
@@ -73,12 +74,14 @@ import {
 	resolveSymlinkChain,
 	resolveWorkerServerModuleURL,
 	resolveZonePaths,
+	SEAL_BOILERPLATE_ABSTAIN_REASONS,
 	SealGuard,
 	setSealBloomBit,
 	splitLakeFeedRow,
 	splitTextWithinTokenLimit,
 	streamSealScanFile,
 	stripAuditControlTags,
+	stripSealBoilerplate,
 	takeIteratorBatch,
 	TarByteQueue,
 	verifyReleaseSumsLedger,
@@ -1757,5 +1760,117 @@ describe('server helper utilities', () => {
 		expect(recordFeedAudit.seal.present).toBe(1)
 		expect(recordFeedAudit.seal.mismatch).toBe(0)
 		expect(recordFeedAudit.unchanged).toBe(true)
+	})
+
+	it('audits closed-domain SFT protocol feeds without boilerplate false positives while catching real leaks', async () => {
+		const tmp = createScratch({ prefix: 'foundry-audit-boilerplate-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedFile = join(tmp.path, 'sealed.txt')
+		const heldPassage = 'Alpha beta gamma delta epsilon zeta eta theta secret holdout window'
+		writeFileSync(sealedFile, `${heldPassage}\nabstain true reason conflict\n`, 'utf8')
+		const ledgerFile = join(tmp.path, 'looks.json')
+		writeFileSync(ledgerFile, '[]', 'utf8')
+
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		const snap = seal.build({ sealed: [sealedFile], ledgers: [ledgerFile], tickers: ['NVDA'] })
+
+		expect(SEAL_BOILERPLATE_ABSTAIN_REASONS).toContain('conflict')
+		expect(
+			matchesSealBoilerplateLine(
+				'Schema: {"abstain":boolean,"serial":number|null,"score":number|null}',
+			),
+		).toBe(true)
+		expect(
+			matchesSealBoilerplateLine('Schema: zorquix_flow=num, vonoul_state=enum(east|west)'),
+		).toBe(false)
+		expect(stripSealBoilerplate('<|bos|>{"abstain":true,"reason":"NVDA"}<|eos|>')).toBe(
+			'{"abstain":true,"reason":"NVDA"}',
+		)
+
+		const schemaPrompt = [
+			'<|bos|>Schema: {"abstain":boolean,"serial":number|null,"score":number|null,"collateral":boolean|null}',
+			'Fields: score=Credit score (points), collateral=Verified collateral (true if present/confirmed, false if absent/negated)',
+			'Document 1: Sovereign municipal loan clearance ledger.',
+			'Reviewed at the counter on 2026-10-17.',
+			'Record:',
+		].join('\n')
+		const abstainComp = 'Check: score 630 680 differ\n{"abstain":true,"reason":"conflict"}<|eos|>'
+		const commitComp = 'Check: none\n{"abstain":false,"serial":7250043}\nVerdict: met<|eos|>'
+		const provMeta = { source: 'sov-sft', licence: 'MIT', generator: 'foundry', date: '2026-12-18' }
+
+		const cleanFeedPath = join(tmp.path, 'clean-sft.jsonl')
+		const cleanRows = [
+			JSON.stringify({
+				prompt: schemaPrompt,
+				completion: abstainComp,
+				seal: snap.digest,
+				provenance: {
+					...provMeta,
+					digest: createHash('sha256')
+						.update(`${schemaPrompt}\n${abstainComp}`, 'utf8')
+						.digest('hex'),
+				},
+			}),
+			JSON.stringify({
+				prompt: schemaPrompt,
+				completion: commitComp,
+				seal: snap.digest,
+				provenance: {
+					...provMeta,
+					digest: createHash('sha256')
+						.update(`${schemaPrompt}\n${commitComp}`, 'utf8')
+						.digest('hex'),
+				},
+			}),
+		]
+		writeFileSync(cleanFeedPath, `${cleanRows.join('\n')}\n`, 'utf8')
+
+		const cleanReport = await auditFoundryFeed({
+			feed: cleanFeedPath,
+			seal,
+			ledgers: [ledgerFile],
+			profile: 'tabular',
+			stripped: true,
+		})
+		expect(cleanReport.passed).toBe(true)
+		expect(cleanReport.seal.hits).toBe(0)
+		expect(cleanReport.unchanged).toBe(true)
+
+		const smuggledPrompt = [
+			'<|bos|>Schema: {"abstain":boolean,"serial":number|null,"score":number|null}',
+			'Fields: score=Credit score (points)',
+			`Document 1: ${heldPassage}`,
+			'Record:',
+		].join('\n')
+		const leakyFeedPath = join(tmp.path, 'leaky-sft.jsonl')
+		const leakyRows = [
+			...cleanRows,
+			JSON.stringify({
+				prompt: smuggledPrompt,
+				completion: abstainComp,
+				seal: snap.digest,
+				provenance: {
+					...provMeta,
+					digest: createHash('sha256')
+						.update(`${smuggledPrompt}\n${abstainComp}`, 'utf8')
+						.digest('hex'),
+				},
+			}),
+		]
+		writeFileSync(leakyFeedPath, `${leakyRows.join('\n')}\n`, 'utf8')
+
+		const leakyReport = await auditFoundryFeed({
+			feed: leakyFeedPath,
+			seal,
+			ledgers: [ledgerFile],
+			profile: 'tabular',
+			stripped: true,
+		})
+		expect(leakyReport.passed).toBe(false)
+		expect(leakyReport.seal.hits).toBe(1)
+		expect(leakyReport.seal.prompt).toBe(1)
+		expect(leakyReport.unchanged).toBe(true)
 	})
 })

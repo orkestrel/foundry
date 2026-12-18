@@ -4,7 +4,12 @@ import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } fr
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FoundryError } from '@src/core'
-import { DEFAULT_SEAL_MAX_ENTITY_WORDS, SealGuard } from '@src/server'
+import {
+	DEFAULT_SEAL_MAX_ENTITY_WORDS,
+	matchesSealBoilerplateLine,
+	SealGuard,
+	stripSealBoilerplate,
+} from '@src/server'
 import { executeRawSQLite } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -1087,5 +1092,109 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(cachedGuard.snapshot().records).toBeGreaterThan(0)
 		expect(cachedGuard.scan('prefix short four word phrase suffix').match).toBe('entity_hmac')
 		expect(cachedGuard.scan('completely disjoint fiscal prose without matches').clean).toBe(true)
+	})
+
+	it('strips closed-domain protocol boilerplate without weakening real leak, open-schema, or ticker detection', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-boilerplate-' })
+		disposers.push(() => tmp.destroy())
+
+		const schemaLine =
+			'Schema: {"abstain":boolean,"serial":number|null,"score":number|null,"collateral":boolean|null}'
+		const fieldsLine =
+			'Fields: score=Credit score (points), collateral=Verified collateral (true if present/confirmed, false if absent/negated)'
+		const closedPrompt = [
+			'<|bos|>' + schemaLine,
+			fieldsLine,
+			'Document 1: Quarterly credit inspection log.',
+			'Reviewed at the counter on 2026-10-17.',
+			'Record:',
+		].join('\n')
+		const closedAbstainComp =
+			'Check: score 650 700 differ\n{"abstain":true,"reason":"conflict"}<|eos|>'
+		const programAbstainComp =
+			'{"op":"divide","operands":[100,25],"answer":4,"abstain":true,"reason":"conflict"}<|eos|>'
+		const commitComp = '{"abstain":false,"serial":7250043}<|eos|>'
+		const openSchemaLine =
+			'Schema: zorquix_flow=num, lieheek_scale=num, vonoul_state=enum(east|west|polar)'
+		const heldPassage = 'Alpha beta gamma delta epsilon zeta eta theta secret holdout window'
+
+		// 1. Newly built vault skips closed-domain boilerplate while indexing held passages & open-schema lines
+		const sealedNew = join(tmp.path, 'sealed-new.ndjson')
+		writeFileSync(
+			sealedNew,
+			[
+				JSON.stringify({ prompt: closedPrompt, completion: closedAbstainComp }),
+				JSON.stringify({ text: `${openSchemaLine}\n${heldPassage}` }),
+			].join('\n') + '\n',
+			'utf8',
+		)
+		const newGuard = new SealGuard({
+			database: join(tmp.path, 'seal-new.sqlite'),
+			key: join(tmp.path, 'seal-new.key'),
+			windows: [8],
+		})
+		disposers.push(() => newGuard.close())
+		newGuard.build({ sealed: [sealedNew], tickers: ['NVDA'], ledgers: [] })
+
+		const freshClosedPrompt = [
+			'<|bos|>' + schemaLine,
+			fieldsLine,
+			'Document 1: Fresh sovereign loan schedule notice.',
+			'Stamped by intake counter on 2026-11-04.',
+			'Record:',
+		].join('\n')
+		expect(newGuard.scan(freshClosedPrompt).clean).toBe(true)
+		expect(newGuard.scan(closedAbstainComp).clean).toBe(true)
+		expect(newGuard.scan(programAbstainComp).clean).toBe(true)
+		expect(newGuard.scan(`${freshClosedPrompt}\n${commitComp}`).clean).toBe(true)
+
+		expect(newGuard.scan(`Document 1: ${heldPassage}`).clean).toBe(false)
+		expect(newGuard.scan(openSchemaLine).clean).toBe(false)
+		expect(
+			newGuard.scan(`Fields: secret ${heldPassage} inside malformed glossary header`).clean,
+		).toBe(false)
+		expect(newGuard.scan(`Schema: {"secret":"${heldPassage}"}`).clean).toBe(false)
+		expect(newGuard.scan(`Check: ${heldPassage}`).clean).toBe(false)
+		expect(newGuard.scan('{"abstain":true,"reason":"NVDA"}').clean).toBe(false)
+		expect(
+			newGuard.scan(`{"note":"${heldPassage}","abstain":true,"reason":"conflict"}`).clean,
+		).toBe(false)
+		expect(newGuard.scan(stripSealBoilerplate(`${closedPrompt}\n${commitComp}`)).clean).toBe(false)
+		expect(newGuard.scan(stripSealBoilerplate(`${freshClosedPrompt}\n${commitComp}`)).clean).toBe(
+			true,
+		)
+
+		// 2. Simulated legacy vault containing indexed boilerplate words passes closed-domain boilerplate cleanly while still catching split leaks
+		const legacyFile = join(tmp.path, 'legacy-vault.txt')
+		const legacySafeWords = [
+			'schema abstain boolean serial number null collateral',
+			'fields score credit score points verified collateral true if present',
+			'abstain true reason conflict',
+			'on 2026 10 17 record abstain false serial',
+		]
+		writeFileSync(legacyFile, [...legacySafeWords, heldPassage].join('\n') + '\n', 'utf8')
+		const legacyGuard = new SealGuard({
+			database: join(tmp.path, 'legacy-seal.sqlite'),
+			key: join(tmp.path, 'legacy.key'),
+			windows: [8],
+		})
+		disposers.push(() => legacyGuard.close())
+		// Build vault directly without pre-stripping only applies when plain tokens don't match stripSealBoilerplate
+		legacyGuard.build({ sealed: [legacyFile], tickers: ['NVDA'], ledgers: [] })
+		expect(legacyGuard.scan(freshClosedPrompt).clean).toBe(true)
+		expect(legacyGuard.scan(closedAbstainComp).clean).toBe(true)
+		expect(legacyGuard.scan(programAbstainComp).clean).toBe(true)
+		expect(
+			legacyGuard.scan(
+				'Reviewed at the counter on 2026-10-17.\nRecord:\n{"abstain":false,"serial":7250043}',
+			).clean,
+		).toBe(true)
+		expect(
+			legacyGuard.scan(
+				'Alpha beta gamma delta\nRecord:\nepsilon zeta eta theta secret holdout window',
+			).clean,
+		).toBe(false)
+		expect(matchesSealBoilerplateLine(schemaLine)).toBe(true)
+		expect(matchesSealBoilerplateLine(openSchemaLine)).toBe(false)
 	})
 })

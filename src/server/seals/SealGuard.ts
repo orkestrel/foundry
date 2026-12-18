@@ -65,6 +65,7 @@ import {
 	readSQLiteString,
 	resolveSymlinkChain,
 	setSealBloomBit,
+	stripSealBoilerplate,
 	verifySealVaultSchema,
 } from '../helpers.js'
 import { isSealWindowWidth } from '../validators.js'
@@ -368,11 +369,13 @@ export class SealGuard implements SealGuardInterface {
 				fileDigestPairs.push(fileDigest)
 				const recordGroups = collectSealedFileGroups(filePath)
 				const rawText = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(filePath))
-				const rawWords = extractNormalizedWords(foldSealTypography(rawText))
+				const rawWords = extractNormalizedWords(foldSealTypography(stripSealBoilerplate(rawText)))
 				const groupWordLists = recordGroups
 					.map((group) =>
 						group
-							.map((entryText) => extractNormalizedWords(foldSealTypography(entryText)))
+							.map((entryText) =>
+								extractNormalizedWords(foldSealTypography(stripSealBoilerplate(entryText))),
+							)
 							.filter((words) => words.length > 0),
 					)
 					.filter((group) => group.length > 0)
@@ -667,7 +670,7 @@ export class SealGuard implements SealGuardInterface {
 	/** Scans candidate text using the keyed Bloom prefilter, exact/shingle HMAC sets, and normalized entities. */
 	scan(candidate: string): SealCheckResult {
 		const cache = this.#ensureCache(true)
-		const normalizedCandidate = foldSealTypography(candidate)
+		const normalizedCandidate = foldSealTypography(stripSealBoilerplate(candidate))
 		const words = extractNormalizedWords(normalizedCandidate)
 		if (words.length > 0) {
 			const exactHMAC = computeKeyedHMAC(cache.key, words.join(' '))

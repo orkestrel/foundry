@@ -154,6 +154,7 @@ import {
 	DEFAULT_SEAL_MAX_ENTITY_WORDS,
 	EMPTY_LAYOUT_DOCUMENT,
 	PDF_MAGIC_PREFIX,
+	SEAL_BOILERPLATE_ABSTAIN_REASONS,
 	SEAL_IGNORED_METADATA_KEYS,
 	SEAL_PRIMARY_TEXT_KEYS,
 	TAR_BLOCK_BYTES,
@@ -5288,6 +5289,99 @@ export function stripAuditControlTags(text: string): string {
 	return text.replace(/^<\|bos\|>/u, '').replace(/<\|(?:eos|im_end)\|>$/u, '')
 }
 
+/** Matches bounded closed-domain protocol boilerplate lines that carry zero proprietary corpus text. */
+export function matchesSealBoilerplateLine(line: string): boolean {
+	const trimmed = line.trim()
+	if (trimmed.length === 0) return false
+	if (
+		/^(?:(?:Output|Compute|Extract|Solve|Return|Answer)\s+)?JSON:\s*$/iu.test(trimmed) ||
+		/^Record:\s*$/iu.test(trimmed)
+	) {
+		return true
+	}
+	if (
+		/^Check:\s+(?:none|[a-zA-Z0-9_.-]{1,40}\s+\S{1,32}\s+\S{1,32}\s+(?:same|differ))$/u.test(
+			trimmed,
+		)
+	) {
+		return true
+	}
+	if (/^Schema:\s*\{.+\}\s*$/u.test(trimmed)) {
+		const openIdx = trimmed.indexOf('{')
+		const closeIdx = trimmed.lastIndexOf('}')
+		if (openIdx >= 0 && closeIdx > openIdx) {
+			const entries = trimmed.slice(openIdx + 1, closeIdx).split(',')
+			const entryPattern =
+				/^"[a-zA-Z0-9_-]{1,32}"\s*:\s*(?:boolean|number|string|null|"[a-zA-Z0-9_-]{1,24}")(?:\s*\|\s*(?:boolean|number|string|null|"[a-zA-Z0-9_-]{1,24}"))*$/u
+			if (
+				entries.length >= 1 &&
+				entries.length <= 24 &&
+				entries.every((entry) => entryPattern.test(entry.trim()))
+			) {
+				return true
+			}
+		}
+	}
+	if (/^Fields:\s+/iu.test(trimmed) && trimmed.endsWith(')')) {
+		const body = trimmed.replace(/^Fields:\s+/iu, '')
+		const rawParts = body.split(/\)\s*,\s*/u)
+		if (rawParts.length >= 1 && rawParts.length <= 16) {
+			const fieldPattern =
+				/^[a-z][a-z0-9_]{0,24}=[A-Za-z0-9/-]{1,20}(?: [A-Za-z0-9/-]{1,20}){0,3} \((?:[A-Za-z0-9%$./_-]{1,24}(?: [A-Za-z0-9%$./_-]{1,24}){0,2}|[a-z0-9_-]{1,20}(?:\|[a-z0-9_-]{1,20}){1,7}|true if present\/confirmed,\s*false if absent\/negated)\)$/u
+			const allMatch = rawParts.every((part, idx) => {
+				const normalized = idx < rawParts.length - 1 ? `${part.trim()})` : part.trim()
+				return fieldPattern.test(normalized)
+			})
+			if (allMatch) return true
+		}
+	}
+	if (trimmed.startsWith('{') && trimmed.endsWith('}') && trimmed.length <= 96) {
+		const parsed = parseFoundryValue(trimmed, isRecord)
+		if (parsed !== undefined && parsed['abstain'] === true) {
+			const keys = Object.keys(parsed)
+			if (keys.length === 1) return true
+			if (
+				keys.length === 2 &&
+				isString(parsed['reason']) &&
+				SEAL_BOILERPLATE_ABSTAIN_REASONS.includes(parsed['reason'].toLowerCase())
+			) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+/** Strips control tags, bounded closed-domain protocol boilerplate lines, and constant abstain properties before seal scanning. */
+export function stripSealBoilerplate(text: string): string {
+	const kept: string[] = []
+	for (const rawLine of text.split(/\r?\n/u)) {
+		const line = stripAuditControlTags(rawLine)
+		if (matchesSealBoilerplateLine(line)) continue
+		const trimmed = line.trim()
+		if (trimmed.length === 0) continue
+		if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+			const parsed = parseFoundryValue(trimmed, isRecord)
+			if (
+				parsed !== undefined &&
+				parsed['abstain'] === true &&
+				isString(parsed['reason']) &&
+				SEAL_BOILERPLATE_ABSTAIN_REASONS.includes(parsed['reason'].toLowerCase())
+			) {
+				const remaining = Object.entries(parsed).filter(
+					([key]) => key !== 'abstain' && key !== 'reason',
+				)
+				if (remaining.length > 0) {
+					kept.push(JSON.stringify(Object.fromEntries(remaining)))
+				}
+				continue
+			}
+		}
+		kept.push(line)
+	}
+	return kept.join('\n')
+}
+
 /**
  * Audits a JSONL or NDJSON training feed against active local seals, content-bound provenance,
  * mandatory row seals, hygiene profiles, and context-safe PII rules without reading sealed plaintext.
@@ -5483,11 +5577,8 @@ export async function auditFoundryFeed(
 			const hitTracker = { anyRowHit: false }
 			for (const target of fieldTargets) {
 				if (target.field === 'combined' && hitTracker.anyRowHit) continue
-				const rawScan = input.seal.scan(target.value)
-				const strippedValue = stripped ? stripAuditControlTags(target.value) : target.value
-				const effScan =
-					stripped && strippedValue !== target.value ? input.seal.scan(strippedValue) : rawScan
-				const matchedScan = !rawScan.clean ? rawScan : !effScan.clean ? effScan : undefined
+				const scanTarget = stripped ? stripSealBoilerplate(target.value) : target.value
+				const matchedScan = scanTarget.length > 0 ? input.seal.scan(scanTarget) : undefined
 				if (matchedScan !== undefined && !matchedScan.clean) {
 					hitTracker.anyRowHit = true
 					if (target.field === 'prompt') sealStats.prompt += 1

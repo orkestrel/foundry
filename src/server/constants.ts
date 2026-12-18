@@ -157,6 +157,20 @@ export const SEAL_IGNORED_METADATA_KEYS: readonly string[] = Object.freeze([
 /** Holds the canonical Google Drive root prefix for immutable sovereign releases. */
 export const DEFAULT_DRIVE_RELEASE_PREFIX = 'foundry/v1/sovereign'
 
+/** Lists closed-vocabulary protocol abstention reasons permitted in constant abstention boilerplate. */
+export const SEAL_BOILERPLATE_ABSTAIN_REASONS: readonly string[] = Object.freeze([
+	'conflict',
+	'missing',
+	'ambiguous',
+	'ungrounded',
+	'insufficient',
+	'incomplete',
+	'invalid',
+	'refused',
+	'out_of_scope',
+	'none',
+])
+
 /** Lists ordered primary content property names concatenated first when screening sealed records. */
 export const SEAL_PRIMARY_TEXT_KEYS: readonly string[] = Object.freeze([
 	'text',

@@ -14,6 +14,7 @@ import type {
 	FoundryEvidence,
 	FoundryFinding,
 	FoundryGrade,
+	FoundryHygieneOptions,
 	FoundryManifest,
 	FoundryManifestInput,
 	FoundryMinHashOptions,
@@ -81,13 +82,14 @@ import {
 	FOUNDRY_SECRET_PII_PATTERN,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FOUNDRY_SSN_PII_PATTERN,
+	FOUNDRY_TABULAR_SPACING_PATTERN,
 	FOUNDRY_TIERS,
 	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FOUNDRY_VERSION_PREFIX_PATTERN,
 	FOUNDRY_ZERO_DIGEST,
 } from './constants.js'
 import { FoundryError, isFoundryError } from './errors.js'
-import { isFoundryDigestString, isLakeSourceFormat } from './validators.js'
+import { isFoundryDigestString, isFoundryHygieneProfile, isLakeSourceFormat } from './validators.js'
 
 /** Computes the canonical SHA-256 hex digest of any JSON-canonicalizable Foundry payload. */
 export async function computeCanonicalDigest(payload: unknown): Promise<Digest> {
@@ -836,7 +838,7 @@ export function renderAttribution(records: readonly FoundryRecord[]): string {
 /** Scans text across every deterministic Foundry hygiene dimension and returns sorted findings. */
 export function scanHygiene(
 	text: string,
-	options?: { readonly format?: LakeSourceFormat },
+	options?: FoundryHygieneOptions,
 ): readonly FoundryFinding[] {
 	if (!isString(text)) {
 		throw new FoundryError('Hygiene scan input must be a string.', { code: 'ARGUMENT' })
@@ -849,7 +851,20 @@ export function scanHygiene(
 			code: 'ARGUMENT',
 		})
 	}
-	const isCode = options?.format === 'code'
+	if (options?.profile !== undefined && !isFoundryHygieneProfile(options.profile)) {
+		throw new FoundryError('Hygiene scan options profile must be a valid FoundryHygieneProfile.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const profile =
+		options?.profile ??
+		(options?.format === 'code'
+			? 'code'
+			: options?.format === 'csv' || options?.format === 'tsv'
+				? 'tabular'
+				: 'default')
+	const isCode = profile === 'code'
+	const isTabular = profile === 'tabular'
 	if (text.trim().length === 0) {
 		return Object.freeze([
 			Object.freeze({ code: 'empty', span: Object.freeze([0, text.length] as const) }),
@@ -966,7 +981,11 @@ export function scanHygiene(
 	const ruleFindings = FOUNDRY_HYGIENE_RULES.flatMap((rule): readonly FoundryFinding[] => {
 		if (isCode && rule.code === 'markup') return []
 		const sourcePattern =
-			isCode && rule.code === 'spacing' ? FOUNDRY_CODE_SPACING_PATTERN : rule.pattern
+			isCode && rule.code === 'spacing'
+				? FOUNDRY_CODE_SPACING_PATTERN
+				: isTabular && rule.code === 'spacing'
+					? FOUNDRY_TABULAR_SPACING_PATTERN
+					: rule.pattern
 		const cloned = new RegExp(sourcePattern.source, sourcePattern.flags)
 		return [...text.matchAll(cloned)].flatMap((match) => {
 			const start = match.index

@@ -7,6 +7,7 @@ import type {
 	FOUNDRY_ERROR_CODES,
 	FOUNDRY_FORMATS,
 	FOUNDRY_HYGIENE,
+	FOUNDRY_HYGIENE_PROFILES,
 	FOUNDRY_OPERATIONS,
 	FOUNDRY_ORIGINS,
 	FOUNDRY_REVOCATIONS,
@@ -52,6 +53,15 @@ export type FoundryTier = (typeof FOUNDRY_TIERS)[number]
 
 /** Names one deterministic hygiene finding dimension scanned by Foundry. */
 export type FoundryHygiene = (typeof FOUNDRY_HYGIENE)[number]
+
+/** Names one supported Foundry hygiene rule profile. */
+export type FoundryHygieneProfile = (typeof FOUNDRY_HYGIENE_PROFILES)[number]
+
+/** Configures source format and rule profile overrides for deterministic `scanHygiene` evaluation. */
+export interface FoundryHygieneOptions {
+	readonly format?: LakeSourceFormat
+	readonly profile?: FoundryHygieneProfile
+}
 
 /** Names one append-only revocation cause recorded on a tombstone. */
 export type FoundryRevocation = (typeof FOUNDRY_REVOCATIONS)[number]

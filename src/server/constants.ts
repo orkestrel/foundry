@@ -87,6 +87,19 @@ export const DEFAULT_ZSTD_LEVEL = 6
 /** Holds the default SQLite busy timeout in milliseconds. */
 export const DEFAULT_CATALOG_TIMEOUT = 5_000
 
+/** Holds the default number of cleaner worker threads spawned by `LakePipeline`. */
+export const DEFAULT_PIPELINE_WORKERS = 1
+
+/** Holds the default batch row ceiling dispatched per worker-pool cleaning request. */
+export const DEFAULT_PIPELINE_WORKER_BATCH = 64
+
+/** Holds the default UTF-8 byte ceiling per worker-pool cleaning batch (`512 KiB`). */
+export const DEFAULT_PIPELINE_WORKER_BYTES = 524_288
+
+/** Holds the inline bootstrap script evaluated inside `LakeWorkerPool` threads. */
+export const DEFAULT_CLEANER_WORKER_SOURCE =
+	"import { parentPort, workerData } from 'node:worker_threads'; const mod = await import(workerData.module); await mod.serveLakeCleanWorker(parentPort, workerData);"
+
 /** Holds the default SQLite transaction batch size during ingestion and re-cleaning. */
 export const DEFAULT_CATALOG_BATCH = 5_000
 

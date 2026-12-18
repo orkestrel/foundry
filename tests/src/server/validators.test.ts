@@ -1,7 +1,9 @@
 import { createScratch } from '@orkestrel/test/server'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+	buildFoundryIntake,
 	createGDriveClient,
 	createSealGuard,
 	createTarByteQueue,
@@ -14,8 +16,14 @@ import {
 	isExternalCommandFunction,
 	isGDriveBufferLimit,
 	isGDriveTimeout,
+	isIntakeObject,
+	isLakeCleanChunkRecord,
+	isLakeCleanResultRecord,
 	isLakeLicenceProof,
 	isLakeParquetFunction,
+	isLakeRawInputRecord,
+	isNonEmptyInputString,
+	isPipelineWorkerCount,
 	isSafeArchiveMember,
 	isSafeReleaseName,
 	isSealGuardInterface,
@@ -24,10 +32,13 @@ import {
 	isShardLimit,
 	isShardStoreOptions,
 	isTarByteQueue,
+	isTokenizerBinding,
 	isValidInterpretCoverage,
 	isValidInterpretLength,
 	isZstdLevel,
 } from '@src/server'
+import { buildFoundryTokenizer } from '../../setup.js'
+import { buildLakeShardRowFixture, buildRawLakeInputFixture } from '../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -120,5 +131,64 @@ describe('server type guards and option validators', () => {
 		expect(isShardIndex(12)).toBe(true)
 		expect(isShardIndex(-1)).toBe(false)
 		expect(isShardIndex(1.5)).toBe(false)
+
+		expect(isPipelineWorkerCount(1)).toBe(true)
+		expect(isPipelineWorkerCount(64)).toBe(true)
+		expect(isPipelineWorkerCount(0)).toBe(false)
+		expect(isPipelineWorkerCount(65)).toBe(false)
+		expect(isNonEmptyInputString('valid')).toBe(true)
+		expect(isNonEmptyInputString('  ')).toBe(false)
+		expect(isNonEmptyInputString('bad\n')).toBe(false)
+
+		const realIntake = buildFoundryIntake()
+		disposers.push(() => realIntake.destroy())
+		expect(isIntakeObject(realIntake)).toBe(true)
+		expect(isIntakeObject({ extract: () => undefined })).toBe(false)
+
+		const tok = buildFoundryTokenizer()
+		const hex64 = createHash('sha256').update('tok', 'utf8').digest('hex')
+		expect(isTokenizerBinding({ instance: tok, digest: hex64 })).toBe(true)
+		expect(isTokenizerBinding({ instance: {}, digest: hex64 })).toBe(false)
+
+		const sampleRaw = buildRawLakeInputFixture({ key: 'val-raw-1' })
+		expect(isLakeRawInputRecord(sampleRaw)).toBe(true)
+		expect(isLakeRawInputRecord({ key: 'only-key' })).toBe(false)
+
+		const sampleChunk = {
+			zone: 'sovereign' as const,
+			canonical: false,
+			deferred: false,
+			source: {
+				id: hex64,
+				name: 'src',
+				locator: 'https://example.org/src',
+				digest: hex64,
+				date: '2026-12-17',
+				publisher: 'Org',
+				licence: 'MIT',
+				evidence: 'LICENSE',
+				verified: true,
+			},
+			key: 'val-chunk-1',
+			origin: 0,
+			subchunk: 0,
+			digest: hex64,
+			signature: new Uint32Array(128),
+			tokens: 12,
+			row: buildLakeShardRowFixture(hex64, 'Clean sample prose.'),
+			document: { id: hex64 },
+			characters: 19,
+		}
+		expect(isLakeCleanChunkRecord(sampleChunk)).toBe(true)
+		expect(isLakeCleanChunkRecord({ ...sampleChunk, signature: [] })).toBe(false)
+		expect(
+			isLakeCleanResultRecord({
+				chunks: [sampleChunk],
+				quarantines: [{ key: 'k', stage: 'licence' }],
+				seal: 0,
+				pii: 0,
+			}),
+		).toBe(true)
+		expect(isLakeCleanResultRecord({ chunks: [], quarantines: [], seal: -1, pii: 0 })).toBe(false)
 	})
 })

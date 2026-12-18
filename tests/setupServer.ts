@@ -827,6 +827,12 @@ export function createCommitDriftSealGuard(
 	orphanShardPath?: string,
 ): SealGuardInterface {
 	return {
+		get database() {
+			return inner.database
+		},
+		get key() {
+			return inner.key
+		},
 		get digest() {
 			return inner.digest
 		},

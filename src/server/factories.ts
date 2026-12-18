@@ -12,12 +12,16 @@ import type {
 	ExportScratchIndexInterface,
 	FoundryInterpretScorerOptions,
 	GDriveClientOptions,
+	LakeCleanerInterface,
+	LakeCleanerOptions,
 	LakeExporterInterface,
 	LakeExporterOptions,
 	LakePipelineInterface,
 	LakePipelineOptions,
 	LakeRecleanerInterface,
 	LakeRecleanerOptions,
+	LakeWorkerPoolInterface,
+	LakeWorkerPoolOptions,
 	PublishSeenIndexInterface,
 	RecleanScratchIndexInterface,
 	SealGuardInterface,
@@ -50,9 +54,11 @@ import { RecleanScratchIndex } from './indexes/RecleanScratchIndex.js'
 import { SourceAccumulator } from './indexes/SourceAccumulator.js'
 import { StreamingDedupIndex } from './indexes/StreamingDedupIndex.js'
 import { AsyncRowChannel } from './pipelines/AsyncRowChannel.js'
+import { LakeCleaner } from './pipelines/LakeCleaner.js'
 import { LakeExporter } from './pipelines/LakeExporter.js'
 import { LakePipeline } from './pipelines/LakePipeline.js'
 import { LakeRecleaner } from './pipelines/LakeRecleaner.js'
+import { LakeWorkerPool } from './pipelines/LakeWorkerPool.js'
 import { DrivePublisher } from './publishers/DrivePublisher.js'
 import { GDriveClient } from './publishers/GDriveClient.js'
 import { InterpretScorer } from './scorers/InterpretScorer.js'
@@ -88,6 +94,16 @@ export function createShardStore(options?: ShardStoreOptions): ShardStoreInterfa
 /** Creates a streaming ingestion pipeline routing raw inputs into zone-isolated catalogs and shards. */
 export function createLakePipeline(options?: LakePipelineOptions): LakePipelineInterface {
 	return new LakePipeline(options)
+}
+
+/** Creates a reusable single-record lake cleaner bound to a seal guard snapshot and timestamp. */
+export function createLakeCleaner(options: LakeCleanerOptions): LakeCleanerInterface {
+	return new LakeCleaner(options)
+}
+
+/** Creates a fixed-size worker-thread pool cleaning batches of raw lake records in order. */
+export function createLakeWorkerPool(options: LakeWorkerPoolOptions): LakeWorkerPoolInterface {
+	return new LakeWorkerPool(options)
 }
 
 /** Creates an immutable versioned lake re-cleaner emitting upgraded `v(N+1)` releases. */

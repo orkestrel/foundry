@@ -1,8 +1,13 @@
+import type { Digest, TokenizerInterface } from '@orkestrel/infer'
+import type { IntakeInterface } from '@orkestrel/intake'
 import type {
 	ArchiveReaderOptions,
 	DriveClientInterface,
 	ExternalCommandFunction,
+	LakeCleanChunk,
+	LakeCleanResult,
 	LakeParquetFunction,
+	LakeRawInput,
 	SealGuardInterface,
 	ShardStoreOptions,
 	TarByteQueueInterface,
@@ -18,8 +23,92 @@ import {
 	isSafeInteger,
 	isString,
 } from '@orkestrel/contract'
-import { isFoundryDigestString } from '@src/core'
+import { isFoundryDigestString, isFoundryTokenizer, isFoundryZone } from '@src/core'
 import { DEFAULT_CATALOG_BATCH_LIMIT, FOUNDRY_INTERPRET_LENGTH } from './constants.js'
+
+/** Checks whether an unknown value is a valid bounded worker-thread pool size (`1..64`). */
+export function isPipelineWorkerCount(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 1 && value <= 64
+}
+
+/** Checks whether an unknown value is a non-empty string without ASCII or Unicode control characters. */
+export function isNonEmptyInputString(value: unknown): value is string {
+	return isString(value) && value.trim().length > 0 && !/\p{Cc}/u.test(value)
+}
+
+/** Checks whether an unknown value satisfies the `IntakeInterface` admission gate contract. */
+export function isIntakeObject(value: unknown): value is IntakeInterface {
+	return holds(
+		() =>
+			isObject(value) &&
+			isFunction(Reflect.get(value, 'admit')) &&
+			isFunction(Reflect.get(value, 'destroy')),
+	)
+}
+
+/** Checks whether an unknown value binds a valid Foundry tokenizer instance with its 64-hex digest. */
+export function isTokenizerBinding(
+	value: unknown,
+): value is { readonly instance: TokenizerInterface; readonly digest: Digest } {
+	return (
+		isRecord(value) &&
+		isFoundryTokenizer(value['instance']) &&
+		isFoundryDigestString(value['digest'])
+	)
+}
+
+/** Checks whether an unknown value matches the structural shape of a `LakeRawInput` record. */
+export function isLakeRawInputRecord(value: unknown): value is LakeRawInput {
+	return (
+		isRecord(value) &&
+		isString(value['key']) &&
+		isRecord(value['source']) &&
+		isRecord(value['licence'])
+	)
+}
+
+/** Checks whether an unknown value conforms to one serialized `LakeCleanChunk` emitted by `LakeCleaner`. */
+export function isLakeCleanChunkRecord(value: unknown): value is LakeCleanChunk {
+	return (
+		isRecord(value) &&
+		isFoundryZone(value['zone']) &&
+		isBoolean(value['canonical']) &&
+		isBoolean(value['deferred']) &&
+		isRecord(value['source']) &&
+		isString(value['key']) &&
+		isSafeInteger(value['origin']) &&
+		value['origin'] >= 0 &&
+		isSafeInteger(value['subchunk']) &&
+		value['subchunk'] >= 0 &&
+		isFoundryDigestString(value['digest']) &&
+		value['signature'] instanceof Uint32Array &&
+		isSafeInteger(value['tokens']) &&
+		value['tokens'] >= 0 &&
+		isRecord(value['row']) &&
+		isRecord(value['document']) &&
+		isSafeInteger(value['characters']) &&
+		value['characters'] >= 0
+	)
+}
+
+/** Checks whether an unknown value conforms to one `LakeCleanResult` payload returned across worker threads. */
+export function isLakeCleanResultRecord(value: unknown): value is LakeCleanResult {
+	const chunks = isRecord(value) ? value['chunks'] : undefined
+	const quarantines = isRecord(value) ? value['quarantines'] : undefined
+	return (
+		isRecord(value) &&
+		Array.isArray(chunks) &&
+		chunks.every(isLakeCleanChunkRecord) &&
+		Array.isArray(quarantines) &&
+		quarantines.every(
+			(item) => isRecord(item) && isString(item['key']) && isString(item['stage']),
+		) &&
+		isSafeInteger(value['seal']) &&
+		value['seal'] >= 0 &&
+		isSafeInteger(value['pii']) &&
+		value['pii'] >= 0
+	)
+}
 
 /** Checks whether an unknown value is a non-negative integer busy timeout. */
 export function isCatalogTimeout(value: unknown): value is number {

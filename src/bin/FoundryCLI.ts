@@ -7,8 +7,8 @@ import type {
 	FoundryOutputHandler,
 } from './types.js'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { lstatSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { lstatSync, mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import {
 	attempt,
 	defaultOption,
@@ -21,6 +21,7 @@ import {
 import { FoundryError } from '@src/core'
 import {
 	assertNoSymlinkPath,
+	auditFoundryFeed,
 	createCatalogStore,
 	createDrivePublisher,
 	createGDriveClient,
@@ -37,7 +38,7 @@ import {
 	verifyReleaseManifestChecksums,
 	verifyReleaseSumsLedger,
 } from '@src/server'
-import { FOUNDRY_EXIT_CLEAN } from './constants.js'
+import { FOUNDRY_EXIT_CLEAN, FOUNDRY_EXIT_REFUSAL } from './constants.js'
 import { FoundryInputStream } from './FoundryInputStream.js'
 import { FoundryVerifier } from './FoundryVerifier.js'
 import {
@@ -224,6 +225,38 @@ export class FoundryCLI implements FoundryCLIInterface {
 
 			case 'audit': {
 				const ledgers = this.#resolveLedgers(command.ledger)
+				if ('feed' in command) {
+					const seal = createSealGuard({
+						database: resolve(this.#cwd, command.database),
+						...pickDefined({
+							key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
+						}),
+					})
+					try {
+						const result = await auditFoundryFeed({
+							feed: resolve(this.#cwd, command.feed),
+							seal,
+							...pickDefined({
+								ledgers,
+								profile: command.profile,
+								stripped: command.strip,
+								limit: command.limit,
+							}),
+						})
+						if (command.out !== undefined) {
+							const outPath = resolve(this.#cwd, command.out)
+							assertNoSymlinkPath(dirname(outPath))
+							assertNoSymlinkPath(outPath)
+							seal.guard(outPath)
+							mkdirSync(dirname(outPath), { recursive: true })
+							writeFileSync(outPath, `${JSON.stringify(result, null, '\t')}\n`, 'utf8')
+						}
+						this.#emit({ verb: 'audit', ...result }, command.json)
+						return result.passed ? FOUNDRY_EXIT_CLEAN : FOUNDRY_EXIT_REFUSAL
+					} finally {
+						seal.close()
+					}
+				}
 				const audit = this.#auditRelease({
 					root: resolve(this.#cwd, command.root),
 					release: command.release,

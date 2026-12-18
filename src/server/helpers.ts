@@ -19,11 +19,15 @@ import type {
 	LakeStructure,
 	LakeTokenCount,
 } from '@src/core'
+import type { FoundryHygieneProfile, PIIScrubOptions } from '@src/core'
 import type {
 	CatalogQuarantine,
 	CatalogQuery,
 	CatalogStoreInterface,
 	DriveRemoteEntry,
+	FoundryFeedAuditFailure,
+	FoundryFeedAuditInput,
+	FoundryFeedAuditResult,
 	FoundryGroundInput,
 	FoundryGroundResult,
 	FoundryNumericAuditInput,
@@ -78,7 +82,7 @@ import {
 	inferPDFPageCategory,
 	renderPDFText,
 } from '@orkestrel/pdf'
-import { extractNormalizedWords } from '@orkestrel/train'
+import { checkRowProvenance, extractNormalizedWords, isRowProvenance } from '@orkestrel/train'
 import { execute } from '@orkestrel/process/server'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
@@ -113,6 +117,8 @@ import {
 	resolve,
 	sep as pathSep,
 } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
 	classifyTokenBucket,
 	computeSampleKey,
@@ -121,9 +127,11 @@ import {
 	FOUNDRY_CHUNK_CHAR_LIMIT,
 	FOUNDRY_EVALUATION_LICENCES,
 	FOUNDRY_SOVEREIGN_LICENCES,
+	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
 	isFoundryDigestString,
 	isFoundryError,
+	isFoundryHygieneProfile,
 	isLakeReleaseManifest,
 	isSafeRelativeManifestPath,
 	normalizeFoundryText,
@@ -174,7 +182,7 @@ import {
 	parseTarHeaderBlock,
 	parseTokenModeValue,
 } from './parsers.js'
-import { isSafeArchiveMember, isSafeReleaseName } from './validators.js'
+import { isSafeArchiveMember, isSafeReleaseName, isSealGuardInterface } from './validators.js'
 
 /** Formats string literals into an SQLite `IN (...)` clause list. */
 export function buildSQLStringList(values: readonly string[]): string {
@@ -3070,7 +3078,7 @@ export function verifyReleaseSumsLedger(
 	return Object.freeze({ entries, content, attribution })
 }
 
-/** Builds a frozen training feed row carrying verified source provenance. */
+/** Builds a frozen training feed row carrying verified source provenance bound to chunk content SHA-256. */
 export function buildLakeFeedRow(row: LakeShardRow): LakeFeedRow {
 	return Object.freeze({
 		text: row.text,
@@ -3082,7 +3090,7 @@ export function buildLakeFeedRow(row: LakeShardRow): LakeFeedRow {
 			licence: row.licence,
 			generator: row.generator,
 			date: row.date,
-			digest: row.digest,
+			digest: row.content,
 		}),
 	})
 }
@@ -3206,6 +3214,13 @@ export async function splitLakeFeedRow(
 			Object.freeze({
 				...baseFeed,
 				text: textPiece,
+				provenance:
+					textPiece === row.text
+						? baseFeed.provenance
+						: Object.freeze({
+								...baseFeed.provenance,
+								digest: createHash('sha256').update(textPiece, 'utf8').digest('hex'),
+							}),
 				record:
 					pieces.length === 1
 						? row.record
@@ -5245,5 +5260,352 @@ export function auditFoundryNumericSample(
 		defects: frozenDefects,
 		ground,
 		percent: auditState.percent,
+	})
+}
+
+/** Resolves the worker server entrypoint module file URL from built dist artifacts or live bundle. */
+export function resolveWorkerServerModuleURL(callerMetaURL: string): string {
+	const currentFile = fileURLToPath(callerMetaURL)
+	if (currentFile.endsWith('.js')) {
+		return pathToFileURL(currentFile).href
+	}
+	if (currentFile.endsWith('.cjs')) {
+		const esmSibling = `${currentFile.slice(0, -4)}.js`
+		return pathToFileURL(existsSync(esmSibling) ? esmSibling : currentFile).href
+	}
+	const builtServer = resolve(dirname(currentFile), '../../../dist/src/server/index.js')
+	if (!existsSync(builtServer)) {
+		throw new FoundryError(
+			`LakeWorkerPool requires built server bundle at "${builtServer}"; run build before multi-worker ingestion.`,
+			{ code: 'ARCHIVE' },
+		)
+	}
+	return pathToFileURL(builtServer).href
+}
+
+/** Strips leading `<|bos|>` and trailing `<|eos|>` / `<|im_end|>` control wrappers when auditing raw SFT rows. */
+export function stripAuditControlTags(text: string): string {
+	return text.replace(/^<\|bos\|>/u, '').replace(/<\|(?:eos|im_end)\|>$/u, '')
+}
+
+/**
+ * Audits a JSONL or NDJSON training feed against active Zone-0 seals, content-bound provenance,
+ * mandatory row seals, hygiene profiles, and context-safe PII rules without reading sealed plaintext.
+ */
+export async function auditFoundryFeed(
+	input: FoundryFeedAuditInput,
+): Promise<FoundryFeedAuditResult> {
+	if (
+		!isRecord(input) ||
+		!isString(input.feed) ||
+		input.feed.trim().length === 0 ||
+		/\p{Cc}/u.test(input.feed)
+	) {
+		throw new FoundryError('Foundry feed audit requires a non-empty feed file path.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (!isSealGuardInterface(input.seal)) {
+		throw new FoundryError('Foundry feed audit requires a valid SealGuardInterface.', {
+			code: 'SEAL',
+		})
+	}
+	if (input.profile !== undefined && !isFoundryHygieneProfile(input.profile)) {
+		throw new FoundryError(`Invalid feed audit hygiene profile "${String(input.profile)}".`, {
+			code: 'ARGUMENT',
+		})
+	}
+	if (input.limit !== undefined && (!isSafeInteger(input.limit) || input.limit < 1)) {
+		throw new FoundryError('Foundry feed audit limit must be a positive safe integer.', {
+			code: 'ARGUMENT',
+		})
+	}
+
+	const feedPath = resolve(input.feed)
+	assertNoSymlinkPath(feedPath)
+	input.seal.guard(feedPath)
+	if (!existsSync(feedPath) || !lstatSync(feedPath).isFile()) {
+		throw new FoundryError(`Missing Foundry feed file "${feedPath}".`, {
+			code: 'ARGUMENT',
+		})
+	}
+
+	const beforeLedgers = input.seal.ledgers(input.ledgers)
+	const snap = input.seal.snapshot()
+	const profile: FoundryHygieneProfile = input.profile ?? 'default'
+	const stripped = input.stripped === true
+	const partial = input.limit !== undefined
+
+	const sealReasons: Record<string, number> = {}
+	const hygieneCodes: Record<string, number> = {}
+	const rawHygieneCodes: Record<string, number> = {}
+	const samples: FoundryFeedAuditFailure[] = []
+	const rows = { total: 0, malformed: 0, missing: 0 }
+	const provenance = { valid: 0, missing: 0, invalid: 0, unbound: 0 }
+	const sealStats = {
+		present: 0,
+		missing: 0,
+		mismatch: 0,
+		hits: 0,
+		prompt: 0,
+		completion: 0,
+		combined: 0,
+	}
+	const hygieneStats = { hits: 0, rawHits: 0 }
+	const piiStats = { rows: 0, replacements: 0 }
+	const cursor = { lineNumber: 0 }
+	const piiOptions: PIIScrubOptions =
+		profile === 'tabular' ? { tables: true, modality: 'tabular' } : { tables: true }
+
+	const stream = createReadStream(feedPath, { encoding: 'utf8' })
+	const reader = createInterface({ input: stream, crlfDelay: Infinity })
+	try {
+		for await (const rawLine of reader) {
+			cursor.lineNumber += 1
+			if (rawLine.trim().length === 0) continue
+			if (input.limit !== undefined && rows.total >= input.limit) {
+				break
+			}
+			rows.total += 1
+			const parsedOutcome = attempt(() => parseJSON(rawLine))
+			if (!parsedOutcome.success || !isRecord(parsedOutcome.value)) {
+				rows.malformed += 1
+				if (samples.length < 20) {
+					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'malformed_json' }))
+				}
+				continue
+			}
+			const parsed = parsedOutcome.value
+			const rawText = isString(parsed['text']) ? parsed['text'] : undefined
+			const rawPrompt = isString(parsed['prompt']) ? parsed['prompt'] : undefined
+			const rawCompletion = isString(parsed['completion']) ? parsed['completion'] : undefined
+			const rawNotes = isArray(parsed['notes']) ? parsed['notes'].filter(isString) : []
+
+			if (rawText === undefined && rawPrompt === undefined && rawCompletion === undefined) {
+				rows.missing += 1
+				if (samples.length < 20) {
+					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'missing_body' }))
+				}
+				continue
+			}
+
+			const hasDistinctRawText =
+				rawText !== undefined && rawText !== rawPrompt && rawText !== rawCompletion
+			const combinedParts: string[] = []
+			if (hasDistinctRawText) combinedParts.push(rawText)
+			if (rawPrompt !== undefined) combinedParts.push(rawPrompt)
+			for (const note of rawNotes) combinedParts.push(note)
+			if (rawCompletion !== undefined) combinedParts.push(rawCompletion)
+			const combinedText = combinedParts.length > 0 ? combinedParts.join('\n') : (rawText ?? '')
+
+			const rawProv = parsed['provenance']
+			if (rawProv === undefined) {
+				provenance.missing += 1
+				if (samples.length < 20) {
+					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_missing' }))
+				}
+			} else if (!isRowProvenance(rawProv) || !attempt(() => checkRowProvenance(rawProv)).success) {
+				provenance.invalid += 1
+				if (samples.length < 20) {
+					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_invalid' }))
+				}
+			} else {
+				provenance.valid += 1
+				const digestCandidates: string[] = []
+				if (hasDistinctRawText && (rawPrompt !== undefined || rawCompletion !== undefined)) {
+					digestCandidates.push(createHash('sha256').update(combinedText, 'utf8').digest('hex'))
+				} else if (rawPrompt !== undefined || rawCompletion !== undefined) {
+					if (rawPrompt !== undefined) {
+						const joinedNotes = [
+							...rawNotes,
+							...(rawCompletion === undefined ? [] : [rawCompletion]),
+						]
+						digestCandidates.push(
+							createHash('sha256')
+								.update([rawPrompt, ...joinedNotes].join('\n'), 'utf8')
+								.digest('hex'),
+						)
+						if (rawCompletion !== undefined && rawNotes.length > 0) {
+							digestCandidates.push(
+								createHash('sha256').update(`${rawPrompt}\n${rawCompletion}`, 'utf8').digest('hex'),
+							)
+						}
+					} else if (rawCompletion !== undefined) {
+						digestCandidates.push(createHash('sha256').update(rawCompletion, 'utf8').digest('hex'))
+					}
+				} else if (rawText !== undefined) {
+					digestCandidates.push(createHash('sha256').update(rawText, 'utf8').digest('hex'))
+				}
+				if (!digestCandidates.includes(rawProv.digest)) {
+					provenance.unbound += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_unbound' }))
+					}
+				}
+			}
+
+			const rawSeal = parsed['seal']
+			if (!isString(rawSeal) || rawSeal.length === 0) {
+				sealStats.missing += 1
+				if (samples.length < 20) {
+					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'row_seal_missing' }))
+				}
+			} else {
+				sealStats.present += 1
+				if (rawSeal === FOUNDRY_ZERO_DIGEST || rawSeal !== snap.digest) {
+					sealStats.mismatch += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'row_seal_mismatch' }))
+					}
+				}
+			}
+
+			const fieldTargets: Array<{
+				readonly field: 'text' | 'prompt' | 'completion' | 'combined'
+				readonly value: string
+			}> = []
+			if (rawPrompt !== undefined) fieldTargets.push({ field: 'prompt', value: rawPrompt })
+			if (rawCompletion !== undefined) {
+				fieldTargets.push({ field: 'completion', value: rawCompletion })
+			}
+			if (hasDistinctRawText) {
+				fieldTargets.push({ field: 'text', value: rawText })
+			}
+			if (
+				hasDistinctRawText ||
+				(rawPrompt !== undefined && (rawCompletion !== undefined || rawNotes.length > 0))
+			) {
+				if (!(fieldTargets.length === 1 && fieldTargets[0]?.value === combinedText)) {
+					fieldTargets.push({ field: 'combined', value: combinedText })
+				}
+			}
+
+			const hitTracker = { anyRowHit: false }
+			for (const target of fieldTargets) {
+				if (target.field === 'combined' && hitTracker.anyRowHit) continue
+				const rawScan = input.seal.scan(target.value)
+				const strippedValue = stripped ? stripAuditControlTags(target.value) : target.value
+				const effScan =
+					stripped && strippedValue !== target.value ? input.seal.scan(strippedValue) : rawScan
+				const matchedScan = !rawScan.clean ? rawScan : !effScan.clean ? effScan : undefined
+				if (matchedScan !== undefined && !matchedScan.clean) {
+					hitTracker.anyRowHit = true
+					if (target.field === 'prompt') sealStats.prompt += 1
+					if (target.field === 'completion') sealStats.completion += 1
+					if (target.field === 'combined') sealStats.combined += 1
+					const matchReason = matchedScan.match ?? 'unknown'
+					sealReasons[matchReason] = (sealReasons[matchReason] ?? 0) + 1
+					if (samples.length < 20) {
+						samples.push(
+							Object.freeze({
+								line: cursor.lineNumber,
+								reason: `seal:${matchReason}`,
+								field: target.field,
+							}),
+						)
+					}
+				}
+			}
+			if (hitTracker.anyRowHit) {
+				sealStats.hits += 1
+			}
+
+			const effectiveCombined = stripped
+				? combinedParts.length > 0
+					? [
+							...(hasDistinctRawText ? [stripAuditControlTags(rawText)] : []),
+							...(rawPrompt === undefined ? [] : [stripAuditControlTags(rawPrompt)]),
+							...rawNotes.map(stripAuditControlTags),
+							...(rawCompletion === undefined ? [] : [stripAuditControlTags(rawCompletion)]),
+						].join('\n')
+					: stripAuditControlTags(combinedText)
+				: combinedText
+
+			const rawFindings = scanHygiene(combinedText, { profile })
+			if (rawFindings.length > 0) {
+				hygieneStats.rawHits += 1
+				for (const finding of rawFindings) {
+					rawHygieneCodes[finding.code] = (rawHygieneCodes[finding.code] ?? 0) + 1
+				}
+			}
+			const effFindings = stripped ? scanHygiene(effectiveCombined, { profile }) : rawFindings
+			if (effFindings.length > 0) {
+				hygieneStats.hits += 1
+				for (const finding of effFindings) {
+					hygieneCodes[finding.code] = (hygieneCodes[finding.code] ?? 0) + 1
+				}
+				if (samples.length < 20) {
+					samples.push(
+						Object.freeze({
+							line: cursor.lineNumber,
+							reason: `hygiene:${effFindings[0]?.code ?? 'unknown'}`,
+						}),
+					)
+				}
+			}
+
+			const piiRes = scrubFoundryPII(effectiveCombined, piiOptions)
+			if (piiRes.replacements > 0) {
+				piiStats.rows += 1
+				piiStats.replacements += piiRes.replacements
+				if (samples.length < 20) {
+					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'pii_replacements' }))
+				}
+			}
+		}
+	} finally {
+		reader.close()
+		stream.destroy()
+	}
+
+	const afterLedgers = input.seal.ledgers(input.ledgers, beforeLedgers)
+	const unchanged = canonicalStringify(beforeLedgers) === canonicalStringify(afterLedgers)
+	const failures: string[] = []
+	if (partial) failures.push('partialSample')
+	if (rows.total === 0) failures.push('emptyFeed')
+	if (rows.malformed > 0) failures.push(`malformedJsonRows(${String(rows.malformed)})`)
+	if (rows.missing > 0) failures.push(`missingBodyRows(${String(rows.missing)})`)
+	if (provenance.missing > 0) failures.push(`provenanceMissing(${String(provenance.missing)})`)
+	if (provenance.invalid > 0) failures.push(`provenanceInvalid(${String(provenance.invalid)})`)
+	if (provenance.unbound > 0) failures.push(`provenanceUnbound(${String(provenance.unbound)})`)
+	if (sealStats.missing > 0) failures.push(`rowSealMissing(${String(sealStats.missing)})`)
+	if (sealStats.mismatch > 0) failures.push(`rowSealMismatch(${String(sealStats.mismatch)})`)
+	if (sealStats.hits > 0) failures.push(`sealHits(${String(sealStats.hits)})`)
+	if (hygieneStats.hits > 0) failures.push(`hygieneHits(${String(hygieneStats.hits)})`)
+	if (piiStats.replacements > 0) failures.push(`piiReplacements(${String(piiStats.replacements)})`)
+	if (!unchanged) failures.push('ledgersChanged')
+
+	return Object.freeze({
+		path: feedPath,
+		vault: snap.digest,
+		passed: failures.length === 0,
+		partial,
+		unchanged,
+		profile,
+		stripped,
+		...(input.limit === undefined ? {} : { limit: input.limit }),
+		failures: Object.freeze(failures),
+		samples: Object.freeze(samples),
+		rows: Object.freeze({ ...rows }),
+		provenance: Object.freeze({ ...provenance }),
+		seal: Object.freeze({
+			present: sealStats.present,
+			missing: sealStats.missing,
+			mismatch: sealStats.mismatch,
+			hits: sealStats.hits,
+			prompt: sealStats.prompt,
+			completion: sealStats.completion,
+			combined: sealStats.combined,
+			reasons: Object.freeze({ ...sealReasons }),
+		}),
+		hygiene: Object.freeze({
+			hits: hygieneStats.hits,
+			codes: Object.freeze({ ...hygieneCodes }),
+			raw: Object.freeze({
+				hits: hygieneStats.rawHits,
+				codes: Object.freeze({ ...rawHygieneCodes }),
+			}),
+		}),
+		pii: Object.freeze({ ...piiStats }),
 	})
 }

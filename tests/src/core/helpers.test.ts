@@ -28,13 +28,17 @@ import {
 	FOUNDRY_CODE_SPACING_PATTERN,
 	FOUNDRY_HYGIENE,
 	FOUNDRY_HYGIENE_CONFIG,
+	FOUNDRY_HYGIENE_PROFILES,
 	FOUNDRY_HYGIENE_RULES,
+	FOUNDRY_HYGIENE_TABULAR_VERSION,
 	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_TABULAR_SPACING_PATTERN,
 	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
 	freezeFoundryRecord,
 	inferLicenceScope,
+	isFoundryHygieneProfile,
 	isFoundryRecord,
 	matchesFoundryScope,
 	measureMinHashSimilarity,
@@ -159,6 +163,42 @@ describe('foundry core helpers', () => {
 		expect(dirtyFindings.map((finding) => finding.code)).toStrictEqual(['mojibake', 'spacing'])
 		expect(() => Reflect.apply(scanHygiene, undefined, ['ok', { format: 'invalid' }])).toThrow(
 			'Hygiene scan options format must be a valid LakeSourceFormat.',
+		)
+
+		expect(FOUNDRY_HYGIENE_PROFILES).toStrictEqual(['default', 'code', 'tabular'])
+		expect(FOUNDRY_HYGIENE_TABULAR_VERSION).toBe('1.3.0-tabular')
+		expect(FOUNDRY_TABULAR_SPACING_PATTERN.test('a   b')).toBe(false)
+		expect(isFoundryHygieneProfile('tabular')).toBe(true)
+		expect(isFoundryHygieneProfile('unknown')).toBe(false)
+
+		const alignedTable = [
+			'Year   2022   2023',
+			'Rev     100    120',
+			'| Metric | Value |',
+			'| --- | --- |',
+			'| Cash | 42 |',
+		].join('\n')
+		expect(scanHygiene(alignedTable).some((finding) => finding.code === 'spacing')).toBe(true)
+		expect(scanHygiene(alignedTable, { profile: 'tabular' })).toStrictEqual([])
+		expect(scanHygiene(alignedTable, { format: 'csv' })).toStrictEqual([])
+		expect(scanHygiene(alignedTable, { format: 'tsv' })).toStrictEqual([])
+
+		const dirtyTabular = [
+			'| Metric | Metric |',
+			'| --- | --- |',
+			'| Cash | 42 |',
+			'All rights reserved\r\n\n\n\u00a0\u00a0<|bos|>sealed-l1-l2',
+		].join('\n')
+		const tabularFindings = scanHygiene(dirtyTabular, { profile: 'tabular' }).map(
+			(finding) => finding.code,
+		)
+		expect(tabularFindings).toContain('table')
+		expect(tabularFindings).toContain('boilerplate')
+		expect(tabularFindings).toContain('spacing')
+		expect(tabularFindings).toContain('marker')
+		expect(tabularFindings).toContain('leak')
+		expect(() => Reflect.apply(scanHygiene, undefined, ['ok', { profile: 'unknown' }])).toThrow(
+			'Hygiene scan options profile must be a valid FoundryHygieneProfile.',
 		)
 	})
 

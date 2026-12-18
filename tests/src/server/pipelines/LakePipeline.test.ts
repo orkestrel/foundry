@@ -1452,5 +1452,176 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(rootCtrlErr instanceof FoundryError && rootCtrlErr.code).toBe('ARGUMENT')
+
+		// P2 regression: when canonical renumbering skips an already-claimed chunkIdx, state.count advances so subsequent chunks resolve
+		const p2Parent = createHash('sha256').update('p2-advance-parent', 'utf8').digest('hex')
+		const p2Seed = await pipeline.ingest({
+			release: 'v3-p2-seed',
+			root: collisionRoot,
+			seal: r20Seal,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({
+						key: 'p2-multi',
+						payload:
+							'Existing adapter record occupying final index zero before canonical resolution.',
+					}),
+					source: sharedSource,
+					licence: lgplLicence,
+					canonical: false,
+				},
+			],
+		})
+		expect(p2Seed.counts.adapter).toBe(1)
+		const p2Next = await pipeline.ingest({
+			release: 'v4-p2-next',
+			root: collisionRoot,
+			seal: r20Seal,
+			inputs: [
+				{
+					...buildRawLakeInputFixture({ key: 'p2-multi', payload: sealedTrigger }),
+					source: sharedSource,
+					licence: lgplLicence,
+					canonical: true,
+					parent: p2Parent,
+					chunk: { index: 0, count: 3 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'p2-multi',
+						payload: 'Surviving adapter chunk one collides with seeded index zero.',
+					}),
+					source: sharedSource,
+					licence: lgplLicence,
+					canonical: true,
+					parent: p2Parent,
+					chunk: { index: 1, count: 3 },
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'p2-multi',
+						payload: 'Surviving adapter chunk two advances to index one cleanly.',
+					}),
+					source: sharedSource,
+					licence: lgplLicence,
+					canonical: true,
+					parent: p2Parent,
+					chunk: { index: 2, count: 3 },
+				},
+			],
+		})
+		expect(p2Next.counts.adapter).toBe(1)
+		expect(p2Next.counts.duplicate).toBe(1)
+		const p2SourceAccId = await computeCanonicalDigest({
+			name: sharedSource.name,
+			locator: sharedSource.locator,
+			licence: lgplLicence.identifier,
+			evidence: lgplLicence.evidence,
+			attribution: lgplLicence.attribution,
+		})
+		const p2ExpectedId = await computeCanonicalDigest({
+			source: p2SourceAccId,
+			key: 'p2-multi',
+			chunkIndex: 1,
+		})
+		const p2AdpCat = new CatalogStore({
+			zone: 'adapter',
+			path: join(collisionRoot, 'zone2b-adapter', 'adapter-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => p2AdpCat.close())
+		p2AdpCat.open()
+		const p2Doc = p2AdpCat.record(p2ExpectedId)
+		expect(p2Doc?.chunk).toStrictEqual({ index: 1, count: 2 })
+
+		// Worker-pool validation and bit-exact workers=1 vs workers=2 parity
+		expect(() => Reflect.construct(LakePipeline, [{ workers: 0 }])).toThrow(FoundryError)
+		expect(() => Reflect.construct(LakePipeline, [{ workers: 65 }])).toThrow(FoundryError)
+
+		const parityParent = createHash('sha256').update('parity-parent', 'utf8').digest('hex')
+		const parityInputs = [
+			buildRawLakeInputFixture({
+				key: 'par-sov-1',
+				payload: 'Operating revenue for contact bob@example.org increased twelve percent cleanly.',
+			}),
+			buildRawLakeInputFixture({
+				key: 'par-code-1',
+				format: 'code',
+				payload: 'export function add(a: number, b: number): number {\n\treturn a + b\n}\n',
+			}),
+			buildRawLakeInputFixture({
+				key: 'par-csv-1',
+				format: 'csv',
+				payload: 'year,revenue\n2024,100\n2025,120\n',
+			}),
+			buildRawLakeInputFixture({
+				key: 'par-adp-1',
+				identifier: 'GPL-3.0-only',
+				evidence: 'COPYING',
+				payload: 'Copyleft adapter training narrative with clean technical wording.',
+			}),
+			buildRawLakeInputFixture({
+				key: 'par-str-1',
+				identifier: 'CC-BY-NC-4.0',
+				evidence: 'LICENSE-NC',
+				payload: 'Non-commercial stress evaluation prose diverted from sovereign.',
+			}),
+			buildRawLakeInputFixture({
+				key: 'par-seal-1',
+				payload: sealedTrigger,
+			}),
+			buildRawLakeInputFixture({
+				key: 'par-exact-dup',
+				payload: 'Operating revenue for contact bob@example.org increased twelve percent cleanly.',
+			}),
+			{
+				...buildRawLakeInputFixture({
+					key: 'par-canon',
+					payload: 'First canonical sovereign filing segment across fiscal quarter one.',
+				}),
+				source: sharedSource,
+				canonical: true,
+				parent: parityParent,
+				chunk: { index: 0, count: 2 },
+			},
+			{
+				...buildRawLakeInputFixture({
+					key: 'par-canon',
+					payload: 'Second canonical sovereign filing segment across fiscal quarter two.',
+				}),
+				source: sharedSource,
+				canonical: true,
+				parent: parityParent,
+				chunk: { index: 1, count: 2 },
+			},
+		]
+
+		const singleRoot = join(tmp.path, 'parity-w1')
+		const workerRoot = join(tmp.path, 'parity-w2')
+		const singleRes = await new LakePipeline({
+			workers: 1,
+			shards: { compress: false },
+		}).ingest({
+			release: 'v1-parity',
+			root: singleRoot,
+			seal: r20Seal,
+			compress: false,
+			inputs: parityInputs,
+		})
+		const workerRes = await new LakePipeline({
+			workers: 2,
+			shards: { compress: false },
+		}).ingest({
+			release: 'v1-parity',
+			root: workerRoot,
+			seal: r20Seal,
+			compress: false,
+			inputs: parityInputs,
+		})
+		expect(workerRes.counts).toStrictEqual(singleRes.counts)
+		expect(workerRes.sovereign?.totals).toStrictEqual(singleRes.sovereign?.totals)
+		expect(workerRes.sovereign?.shards[0]?.digest.raw).toBe(
+			singleRes.sovereign?.shards[0]?.digest.raw,
+		)
 	}, 60_000)
 })

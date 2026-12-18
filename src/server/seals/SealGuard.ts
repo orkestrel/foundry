@@ -161,6 +161,16 @@ export class SealGuard implements SealGuardInterface {
 		this.#recheck = resolved.recheck
 	}
 
+	/** Exposes the normalized SQLite exclusion vault path backing this guard. */
+	get database(): string {
+		return this.#dbPath
+	}
+
+	/** Exposes the normalized HMAC key file path backing this guard. */
+	get key(): string {
+		return this.#keyPath
+	}
+
 	/** Exposes the active cryptographic seal index digest computed over suites, entities, and ledgers. */
 	get digest(): Digest {
 		this.#refreshIfVaultStale()

@@ -565,4 +565,192 @@ describe('FoundryCLI', () => {
 			hostCwdScratch.destroy()
 		}
 	})
+
+	it('audits JSONL feeds via --feed, --limit, --profile, --strip, and --out', async () => {
+		const scratch = createScratch({ prefix: 'foundry-cli-feed-' })
+		try {
+			const sealedFile = join(scratch.path, 'sealed.txt')
+			writeFileSync(
+				sealedFile,
+				'Alpha proprietary benchmark question spanning eight normalized tokens.',
+				'utf8',
+			)
+			const validNdjson = join(scratch.path, 'valid.ndjson')
+			writeFileSync(
+				validNdjson,
+				`${JSON.stringify({
+					key: 'feed-cli-1',
+					source: { name: 'cli-src', locator: 'local://cli-1', date: '2026-12-17' },
+					format: 'text',
+					origin: 'human',
+					licence: {
+						identifier: 'CC0-1.0',
+						evidence: 'Public domain dedication',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: 'Audited operating margin reached twenty percent in fiscal 2025.',
+				})}\n`,
+				'utf8',
+			)
+
+			const out: string[] = []
+			const diag: string[] = []
+			const cli = new FoundryCLI({
+				cwd: scratch.path,
+				output: (line) => out.push(line),
+				diagnostic: (line) => diag.push(line),
+			})
+
+			expect(
+				await cli.execute([
+					'seal',
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--sealed',
+					'sealed.txt',
+				]),
+			).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(
+				await cli.execute([
+					'ingest',
+					'--root',
+					'lake',
+					'--release',
+					'v-feed',
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--inputs',
+					'valid.ndjson',
+					'--no-compress',
+				]),
+			).toBe(FOUNDRY_EXIT_CLEAN)
+
+			expect(await cli.execute(['audit', '--feed', 'valid.ndjson'])).toBe(FOUNDRY_EXIT_USAGE)
+			expect(
+				await cli.execute([
+					'audit',
+					'--feed',
+					'valid.ndjson',
+					'--root',
+					'lake',
+					'--database',
+					'seal/seal.sqlite',
+				]),
+			).toBe(FOUNDRY_EXIT_USAGE)
+			expect(await cli.execute(['audit', '--root', 'lake', '--release', 'v-feed', '--strip'])).toBe(
+				FOUNDRY_EXIT_USAGE,
+			)
+
+			const exportedFeed = join(scratch.path, 'exported-cli-feed.jsonl')
+			expect(
+				await cli.execute([
+					'export',
+					'--root',
+					'lake',
+					'--release',
+					'v-feed',
+					'--out',
+					exportedFeed,
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--budget',
+					'10000',
+				]),
+			).toBe(FOUNDRY_EXIT_CLEAN)
+
+			const feedAuditOut: string[] = []
+			const feedAuditCli = new FoundryCLI({
+				cwd: scratch.path,
+				output: (line) => feedAuditOut.push(line),
+				diagnostic: (line) => diag.push(line),
+			})
+			expect(
+				await feedAuditCli.execute([
+					'audit',
+					'--feed',
+					exportedFeed,
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--json',
+				]),
+			).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(parseJSON(feedAuditOut.join('\n'))).toMatchObject({
+				verb: 'audit',
+				passed: true,
+				partial: false,
+				unchanged: true,
+			})
+
+			expect(
+				await feedAuditCli.execute([
+					'audit',
+					'--feed',
+					exportedFeed,
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--limit',
+					'1',
+					'--json',
+				]),
+			).toBe(FOUNDRY_EXIT_REFUSAL)
+
+			const reportFile = join(scratch.path, 'feed-audit-report.json')
+			const badFeedFile = join(scratch.path, 'bad-cli-feed.jsonl')
+			writeFileSync(
+				badFeedFile,
+				`${JSON.stringify({ prompt: 'Unsealed test', completion: 'Missing seal & provenance' })}\n`,
+				'utf8',
+			)
+			expect(
+				await feedAuditCli.execute([
+					'audit',
+					'--feed',
+					badFeedFile,
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--out',
+					reportFile,
+					'--profile',
+					'tabular',
+					'--strip',
+					'--json',
+				]),
+			).toBe(FOUNDRY_EXIT_REFUSAL)
+			expect(existsSync(reportFile)).toBe(true)
+			expect(parseJSON(readFileSync(reportFile, 'utf8'))).toMatchObject({
+				passed: false,
+				profile: 'tabular',
+				stripped: true,
+			})
+
+			expect(
+				await feedAuditCli.execute([
+					'audit',
+					'--feed',
+					exportedFeed,
+					'--database',
+					'seal/seal.sqlite',
+					'--key',
+					'seal/seal.key',
+					'--out',
+					join(scratch.path, 'holdout', 'forbidden-audit.json'),
+				]),
+			).toBe(FOUNDRY_EXIT_REFUSAL)
+		} finally {
+			scratch.destroy()
+		}
+	})
 })

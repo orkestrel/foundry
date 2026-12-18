@@ -28,12 +28,14 @@ import {
 	assertLakeWorkspaceStable,
 	assertNoSymlinkPath,
 	attachSpoolEntryLocation,
+	auditFoundryFeed,
 	auditFoundryNumericSample,
 	buildCatalogQuerySQL,
 	buildCatalogWhereClause,
 	buildEmptySealBloom,
 	buildExportProjectionSQL,
 	buildFoundryIntake,
+	buildLakeFeedRow,
 	buildZoneCatalogDDL,
 	checkFoundryGround,
 	chunkFoundryTextSync,
@@ -45,6 +47,9 @@ import {
 	drainByteQueueLines,
 	computeFileDigestSync,
 	createAsyncRowChannel,
+	createLakeExporter,
+	createLakePipeline,
+	createSealGuard,
 	deriveSealBloomSeeds,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
@@ -66,12 +71,14 @@ import {
 	resolveContainedReleasePath,
 	resolveSovereignCatalogPath,
 	resolveSymlinkChain,
+	resolveWorkerServerModuleURL,
 	resolveZonePaths,
 	SealGuard,
 	setSealBloomBit,
 	splitLakeFeedRow,
 	splitTextWithinTokenLimit,
 	streamSealScanFile,
+	stripAuditControlTags,
 	takeIteratorBatch,
 	TarByteQueue,
 	verifyReleaseSumsLedger,
@@ -697,19 +704,20 @@ describe('server helper utilities', () => {
 			tokens: 400,
 		})
 		await expect(splitLakeFeedRow(denseRow, 32)).rejects.toThrow(/safe integer >= 64/i)
-		const unchangedSplit = await splitLakeFeedRow(
-			buildLakeShardRowFixture('8'.repeat(64), 'Short clean row.'),
-			128,
-		)
+		const unchangedBaseRow = buildLakeShardRowFixture('8'.repeat(64), 'Short clean row.')
+		const unchangedSplit = await splitLakeFeedRow(unchangedBaseRow, 128)
 		expect(unchangedSplit).toHaveLength(1)
 		expect(unchangedSplit[0]?.record).toBe('8'.repeat(64))
+		expect(unchangedSplit[0]?.provenance.digest).toBe(unchangedBaseRow.content)
 
 		const splitRows = await splitLakeFeedRow(denseRow, 64)
 		expect(splitRows.length).toBeGreaterThan(1)
 		for (const piece of splitRows) {
 			expect(Buffer.byteLength(piece.text, 'utf8')).toBeLessThanOrEqual(62)
 			expect(piece.seal).toBe(denseRow.seal)
-			expect(piece.provenance.digest).toBe(denseRow.digest)
+			expect(piece.provenance.digest).toBe(
+				createHash('sha256').update(piece.text, 'utf8').digest('hex'),
+			)
 		}
 
 		const denseRunRow = buildLakeShardRowFixture('9'.repeat(64), `intro prose ${'X'.repeat(150)}`)
@@ -1559,5 +1567,171 @@ describe('server helper utilities', () => {
 				single: (tok) => tok === 'at' || tok === 'cik:320193',
 			}),
 		).toBe(true)
+	})
+
+	it('resolves worker entrypoint URLs, strips control tags, and audits feeds against all 7 hardening checks', async () => {
+		const tmp = createScratch({ prefix: 'foundry-audit-feed-' })
+		disposers.push(() => tmp.destroy())
+
+		expect(resolveWorkerServerModuleURL('file:///C:/pkg/dist/src/server/index.js')).toBe(
+			'file:///C:/pkg/dist/src/server/index.js',
+		)
+		const cjsSiblingDir = join(tmp.path, 'cjs-sibling')
+		mkdirSync(cjsSiblingDir, { recursive: true })
+		writeFileSync(join(cjsSiblingDir, 'index.js'), 'export {}\n', 'utf8')
+		const cjsURL = `file:///${join(cjsSiblingDir, 'index.cjs').replace(/\\/gu, '/')}`
+		expect(resolveWorkerServerModuleURL(cjsURL)).toMatch(/\/index\.js$/u)
+
+		expect(stripAuditControlTags('<|bos|>hello world<|im_end|>')).toBe('hello world')
+		expect(stripAuditControlTags('<|bos|>hello world<|eos|>')).toBe('hello world')
+
+		const sealedFile = join(tmp.path, 'sealed.txt')
+		const sealedPhrase = 'Alpha beta gamma delta epsilon zeta eta theta secret holdout window'
+		writeFileSync(sealedFile, sealedPhrase, 'utf8')
+		const ledgerFile = join(tmp.path, 'looks.json')
+		writeFileSync(ledgerFile, '[]', 'utf8')
+
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		const snap = seal.build({ sealed: [sealedFile], ledgers: [ledgerFile] })
+
+		// 1. Clean sovereign pipeline export passes full audit
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = createLakePipeline({ shards: { compress: false } })
+		await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			compress: false,
+			seal,
+			ledgers: [ledgerFile],
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'audit-clean-1',
+					payload: 'Audited operating cash flow reached 42 million dollars in fiscal 2025.',
+				}),
+			],
+		})
+		const exportedFeed = join(tmp.path, 'clean-feed.jsonl')
+		await createLakeExporter().export({
+			root: lakeRoot,
+			release: 'v1',
+			out: exportedFeed,
+			seal,
+			budget: 10_000,
+			ledgers: [ledgerFile],
+		})
+		const cleanReport = await auditFoundryFeed({
+			feed: exportedFeed,
+			seal,
+			ledgers: [ledgerFile],
+		})
+		expect(cleanReport.passed).toBe(true)
+		expect(cleanReport.partial).toBe(false)
+		expect(cleanReport.unchanged).toBe(true)
+		expect(cleanReport.provenance.valid).toBe(1)
+		expect(cleanReport.provenance.unbound).toBe(0)
+		expect(cleanReport.seal.present).toBe(1)
+		expect(cleanReport.seal.mismatch).toBe(0)
+
+		// Fix 4: --limit partial sample always fails closed
+		const partialReport = await auditFoundryFeed({
+			feed: exportedFeed,
+			seal,
+			ledgers: [ledgerFile],
+			limit: 1,
+		})
+		expect(partialReport.partial).toBe(true)
+		expect(partialReport.passed).toBe(false)
+		expect(partialReport.failures).toContain('partialSample')
+		expect(partialReport.unchanged).toBe(true)
+
+		// Fixes 1, 2, 3, 5, 6, 7: prompt/completion/combined seal hits, unbound provenance, missing/zero/mismatch seals, stripped control tags, tabular vs default profile
+		const sftPrompt =
+			'<|bos|>Prompt Alpha beta gamma delta epsilon zeta eta theta secret holdout window'
+		const sftComp = 'Clean short completion.<|im_end|>'
+		const boundaryPrompt = 'Alpha beta gamma delta'
+		const boundaryComp = 'epsilon zeta eta theta secret holdout window'
+		const tabularBody = 'Year   2022   2023\nRev     100    120'
+		const baseProv = { source: 'src', licence: 'MIT', generator: 'foundry', date: '2026-12-17' }
+		const dirtyRows = [
+			JSON.stringify({
+				prompt: sftPrompt,
+				completion: sftComp,
+				seal: snap.digest,
+				provenance: {
+					...baseProv,
+					digest: createHash('sha256').update(`${sftPrompt}\n${sftComp}`, 'utf8').digest('hex'),
+				},
+			}),
+			JSON.stringify({
+				prompt: 'Benign prompt line.',
+				completion:
+					'Completion Alpha beta gamma delta epsilon zeta eta theta secret holdout window',
+				seal: '0'.repeat(64),
+				provenance: { ...baseProv, digest: '1'.repeat(64) },
+			}),
+			JSON.stringify({
+				prompt: boundaryPrompt,
+				completion: boundaryComp,
+				provenance: {
+					...baseProv,
+					digest: createHash('sha256')
+						.update(`${boundaryPrompt}\n${boundaryComp}`, 'utf8')
+						.digest('hex'),
+				},
+			}),
+			JSON.stringify({
+				...buildLakeFeedRow(
+					buildLakeShardRowFixture('b'.repeat(64), tabularBody, { seal: snap.digest }),
+				),
+				provenance: {
+					...baseProv,
+					digest: createHash('sha256').update(tabularBody, 'utf8').digest('hex'),
+				},
+			}),
+		]
+		const dirtyFeedPath = join(tmp.path, 'dirty-feed.jsonl')
+		writeFileSync(dirtyFeedPath, `${dirtyRows.join('\n')}\n`, 'utf8')
+
+		const defaultReport = await auditFoundryFeed({
+			feed: dirtyFeedPath,
+			seal,
+			ledgers: [ledgerFile],
+			stripped: true,
+		})
+		expect(defaultReport.passed).toBe(false)
+		expect(defaultReport.unchanged).toBe(true)
+		expect(defaultReport.seal.hits).toBe(3)
+		expect(defaultReport.seal.prompt).toBe(1)
+		expect(defaultReport.seal.completion).toBe(1)
+		expect(defaultReport.seal.combined).toBe(1)
+		expect(defaultReport.seal.missing).toBe(1)
+		expect(defaultReport.seal.mismatch).toBe(1)
+		expect(defaultReport.provenance.unbound).toBe(1)
+		expect(defaultReport.hygiene.raw.hits).toBe(2)
+		expect(defaultReport.hygiene.hits).toBe(1)
+		expect(defaultReport.hygiene.codes['spacing']).toBe(4)
+
+		const tabularReport = await auditFoundryFeed({
+			feed: dirtyFeedPath,
+			seal,
+			ledgers: [ledgerFile],
+			profile: 'tabular',
+			stripped: true,
+		})
+		expect(tabularReport.hygiene.hits).toBe(0)
+		expect(tabularReport.hygiene.raw.hits).toBe(1)
+
+		// Fix 6: symlink/junction feed directory & sealed/forbidden path refusal
+		const realFeedDir = join(tmp.path, 'real-feed-dir')
+		mkdirSync(realFeedDir, { recursive: true })
+		writeFileSync(join(realFeedDir, 'clean-feed.jsonl'), readFileSync(exportedFeed, 'utf8'), 'utf8')
+		const symlinkFeedDir = join(tmp.path, 'symlink-feed-dir')
+		symlinkSync(realFeedDir, symlinkFeedDir, process.platform === 'win32' ? 'junction' : 'dir')
+		await expect(
+			auditFoundryFeed({ feed: join(symlinkFeedDir, 'clean-feed.jsonl'), seal }),
+		).rejects.toThrow(/symlink/i)
+		await expect(auditFoundryFeed({ feed: sealedFile, seal })).rejects.toThrow(/sealed/i)
+		expect(readFileSync(ledgerFile, 'utf8')).toBe('[]')
 	})
 })

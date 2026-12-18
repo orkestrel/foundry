@@ -96,6 +96,7 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 	classify(
 		contentDigestHex: string,
 		text: string,
+		signature?: Uint32Array,
 	): {
 		readonly duplicate: boolean
 		readonly cause?: 'exact' | 'near'
@@ -105,7 +106,7 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 		if (hit !== undefined) {
 			return { duplicate: true, cause: 'exact', detail: contentDigestHex }
 		}
-		const sig = computeMinHashSignature(text)
+		const sig = signature ?? computeMinHashSignature(text)
 		const bandCount = Math.floor(sig.length / DEFAULT_MINHASH_BAND_WIDTH)
 		const bandKeys = Array.from({ length: bandCount }, (_, bandIndex) => {
 			const offset = bandIndex * DEFAULT_MINHASH_BAND_WIDTH

@@ -1,6 +1,7 @@
 import type { LakeRawInput } from '@src/server'
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { getHeapSpaceStatistics } from 'node:v8'
 import { describe, expect, it } from 'vitest'
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createScratch } from '@orkestrel/test/server'
@@ -86,12 +87,16 @@ const STREAM_OUTCOMES = [
 async function* generateK1Stream(
 	count: number,
 	tag: string,
-	onSample: (heapUsed: number) => void,
+	onSample: (heapUsed: number, retainedHeapUsed: number) => void,
 	onPayloadBytes?: (bytes: number) => void,
 ): AsyncGenerator<LakeRawInput> {
 	for (let index = 0; index < count; index += 1) {
 		if (index % 25 === 0) {
-			onSample(process.memoryUsage().heapUsed)
+			const heapUsed = process.memoryUsage().heapUsed
+			const newSpaceUsed =
+				getHeapSpaceStatistics().find((space) => space.space_name === 'new_space')
+					?.space_used_size ?? 0
+			onSample(heapUsed, Math.max(0, heapUsed - newSpaceUsed))
 		}
 		const subject = STREAM_SUBJECTS[index % STREAM_SUBJECTS.length] ?? 'general science'
 		const method = STREAM_METHODS[Math.floor(index / 10) % STREAM_METHODS.length] ?? 'analysis'
@@ -129,7 +134,10 @@ async function* generateK1Stream(
 		})
 		yield row
 	}
-	onSample(process.memoryUsage().heapUsed)
+	const heapUsed = process.memoryUsage().heapUsed
+	const newSpaceUsed =
+		getHeapSpaceStatistics().find((space) => space.space_name === 'new_space')?.space_used_size ?? 0
+	onSample(heapUsed, Math.max(0, heapUsed - newSpaceUsed))
 }
 
 describe('Foundry end-to-end curation and K-1 parity integration', () => {
@@ -881,15 +889,21 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 				)
 
 				const payloadByteLog: number[] = []
-				const largeHeapSamples = [process.memoryUsage().heapUsed]
+				const initialLargeHeap = process.memoryUsage().heapUsed
+				const initialLargeNewSpace =
+					getHeapSpaceStatistics().find((space) => space.space_name === 'new_space')
+						?.space_used_size ?? 0
+				const largeHeapSamples = [initialLargeHeap]
+				const largeRetainedSamples = [Math.max(0, initialLargeHeap - initialLargeNewSpace)]
 				const streamResult = await pipeline.ingest({
 					release: 'v1-large',
 					root: join(scratch.path, 'lake-large'),
 					inputs: generateK1Stream(
 						3600,
 						'large',
-						(sample) => {
+						(sample, retained) => {
 							largeHeapSamples.push(sample)
+							largeRetainedSamples.push(retained)
 						},
 						(bytes) => {
 							payloadByteLog.push(bytes)
@@ -898,16 +912,23 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 					seal,
 					compress: true,
 				})
-				largeHeapSamples.push(process.memoryUsage().heapUsed)
+				const finalLargeHeap = process.memoryUsage().heapUsed
+				const finalLargeNewSpace =
+					getHeapSpaceStatistics().find((space) => space.space_name === 'new_space')
+						?.space_used_size ?? 0
+				largeHeapSamples.push(finalLargeHeap)
+				largeRetainedSamples.push(Math.max(0, finalLargeHeap - finalLargeNewSpace))
 				const totalStreamedBytes = payloadByteLog.reduce((acc, value) => acc + value, 0)
 				const heapDeltaLarge = Math.max(
 					0,
 					Math.max(...largeHeapSamples) - (largeHeapSamples[0] ?? 0),
 				)
-				const secondHalfSamples = largeHeapSamples.slice(Math.floor(largeHeapSamples.length / 2))
+				const secondHalfRetainedSamples = largeRetainedSamples.slice(
+					Math.floor(largeRetainedSamples.length / 2),
+				)
 				const retainedFloorSecondHalf = Math.max(
 					0,
-					Math.min(...secondHalfSamples) - (largeHeapSamples[0] ?? 0),
+					Math.min(...secondHalfRetainedSamples) - (largeRetainedSamples[0] ?? 0),
 				)
 
 				const sumsLines = readFileSync(

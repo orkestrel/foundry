@@ -1,6 +1,8 @@
+import type { IntakeInterface } from '@orkestrel/intake'
 import type { Digest, TokenizerInterface } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type {
+	FoundryHygieneProfile,
 	FoundryRevocation,
 	FoundryScorerOptions,
 	FoundryZone,
@@ -207,6 +209,8 @@ export interface SymlinkResolution {
 
 /** Guards against accidental sealed evaluation contamination in cleaned shards and cloud exports. */
 export interface SealGuardInterface {
+	readonly database: string
+	readonly key: string
 	readonly digest: Digest
 	/** Hashes sealed files, ledgers, and tickers into the local seal vault. */
 	build(input: SealBuildInput): SealSnapshot
@@ -403,6 +407,7 @@ export type LakeParquetFunction = (path: string) => AsyncIterable<LakeRawInput>
 /** Configures `LakePipeline` defaults and optional external Parquet stream adapter. */
 export interface LakePipelineOptions {
 	readonly batch?: number
+	readonly workers?: number
 	readonly shards?: ShardStoreOptions
 	readonly parquet?: LakeParquetFunction
 }
@@ -696,6 +701,7 @@ export interface StreamingDedupIndexInterface {
 	classify(
 		contentDigestHex: string,
 		text: string,
+		signature?: Uint32Array,
 	): {
 		readonly duplicate: boolean
 		readonly cause?: 'exact' | 'near'
@@ -939,4 +945,127 @@ export interface FoundryNumericAuditResult {
 	readonly defects: readonly FoundryNumericDefect[]
 	readonly ground: FoundryGroundResult
 	readonly percent: FoundryPercentScale
+}
+
+/** Carries one cleaned, chunked lake item ready for sequential deduplication and catalog assembly. */
+export interface LakeCleanChunk {
+	readonly zone: FoundryZone
+	readonly canonical: boolean
+	readonly deferred: boolean
+	readonly group?: string
+	readonly source: LakeSource
+	readonly key: string
+	readonly origin: number
+	readonly subchunk: number
+	readonly digest: Digest
+	readonly signature: Uint32Array
+	readonly tokens: number
+	readonly row: LakeShardRow
+	readonly document: Omit<LakeDocument, 'location'>
+	readonly characters: number
+}
+
+/** Summarizes cleaned chunks, quarantine records, seal hits, and PII redactions for one raw input. */
+export interface LakeCleanResult {
+	readonly chunks: readonly LakeCleanChunk[]
+	readonly quarantines: readonly CatalogQuarantine[]
+	readonly seal: number
+	readonly pii: number
+}
+
+/** Configures a stateful `LakeCleaner` instance for worker-thread or single-process record cleaning. */
+export interface LakeCleanerOptions {
+	readonly seal: SealGuardInterface
+	readonly digest: Digest
+	readonly now: string
+	readonly intake?: IntakeInterface
+	readonly tokenizer?: { readonly instance: TokenizerInterface; readonly digest: Digest }
+}
+
+/** Cleans, scrubs, chunks, and hashes individual raw lake inputs against an active `SealGuard`. */
+export interface LakeCleanerInterface {
+	/** Processes one raw input item through licence, seal, extraction, PII, hygiene, and signature gates. */
+	clean(raw: LakeRawInput): Promise<LakeCleanResult>
+}
+
+/** Configures a fixed-size worker thread pool running parallel `LakeCleaner` instances. */
+export interface LakeWorkerPoolOptions {
+	readonly workers: number
+	readonly database: string
+	readonly key?: string
+	readonly digest: Digest
+	readonly now: string
+	readonly recheck?: number
+}
+
+/** Executes batches of raw lake inputs across worker threads in deterministic input order. */
+export interface LakeWorkerPoolInterface {
+	/** Cleans a batch of raw inputs across worker threads and returns ordered per-item results. */
+	clean(batch: readonly LakeRawInput[]): Promise<readonly LakeCleanResult[]>
+	/** Terminates every worker thread cleanly and rejects pending work if still active. */
+	close(): Promise<void>
+}
+
+/** Captures one sample defect line, failure reason, and offending field during feed auditing. */
+export interface FoundryFeedAuditFailure {
+	readonly line: number
+	readonly reason: string
+	readonly field?: 'text' | 'prompt' | 'completion' | 'combined'
+}
+
+/** Configures zero-leak, provenance, row-seal, hygiene, and PII auditing over a JSONL/NDJSON feed file. */
+export interface FoundryFeedAuditInput {
+	readonly feed: string
+	readonly seal: SealGuardInterface
+	readonly ledgers?: readonly string[]
+	readonly profile?: FoundryHygieneProfile
+	readonly stripped?: boolean
+	readonly limit?: number
+}
+
+/** Summarizes deterministic seal, provenance, hygiene, PII, and sampling checks for one feed file. */
+export interface FoundryFeedAuditResult {
+	readonly path: string
+	readonly vault: Digest
+	readonly passed: boolean
+	readonly partial: boolean
+	readonly unchanged: boolean
+	readonly profile: FoundryHygieneProfile
+	readonly stripped: boolean
+	readonly limit?: number
+	readonly failures: readonly string[]
+	readonly samples: readonly FoundryFeedAuditFailure[]
+	readonly rows: {
+		readonly total: number
+		readonly malformed: number
+		readonly missing: number
+	}
+	readonly provenance: {
+		readonly valid: number
+		readonly missing: number
+		readonly invalid: number
+		readonly unbound: number
+	}
+	readonly seal: {
+		readonly present: number
+		readonly missing: number
+		readonly mismatch: number
+		readonly hits: number
+		readonly prompt: number
+		readonly completion: number
+		readonly combined: number
+		readonly reasons: Readonly<Record<string, number>>
+	}
+	readonly hygiene: {
+		readonly hits: number
+		readonly codes: Readonly<Record<string, number>>
+		readonly raw: {
+			readonly hits: number
+			readonly codes: Readonly<Record<string, number>>
+		}
+	}
+	readonly pii: {
+		readonly rows: number
+		readonly replacements: number
+	}
 }

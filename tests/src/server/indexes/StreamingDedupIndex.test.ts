@@ -1,4 +1,5 @@
 import { createScratch } from '@orkestrel/test/server'
+import { computeMinHashSignature } from '@orkestrel/train'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createStreamingDedupIndex, StreamingDedupIndex } from '@src/server'
@@ -25,13 +26,19 @@ describe('StreamingDedupIndex exact and near-duplicate classification', () => {
 		const nearText =
 			'Consolidated balance sheet revenue and operating cash flow climbed steadily across regulated commercial banking segments during fiscal quarter four of the audited annual report cycle.'
 
-		expect(dedup.classify('1'.repeat(64), baseText)).toStrictEqual({ duplicate: false })
+		const sigA = computeMinHashSignature(baseText)
+		const sigB = computeMinHashSignature(baseText)
+		expect(sigA).toStrictEqual(sigB)
+
+		expect(dedup.classify('1'.repeat(64), baseText, sigA)).toStrictEqual({ duplicate: false })
 		expect(dedup.classify('1'.repeat(64), 'completely different filler words')).toStrictEqual({
 			duplicate: true,
 			cause: 'exact',
 			detail: '1'.repeat(64),
 		})
-		expect(dedup.classify('2'.repeat(64), nearText)).toStrictEqual({
+		expect(
+			dedup.classify('2'.repeat(64), nearText, computeMinHashSignature(nearText)),
+		).toStrictEqual({
 			duplicate: true,
 			cause: 'near',
 			detail: 'row=1',

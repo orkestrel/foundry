@@ -1,6 +1,7 @@
 import type { OptionFault } from '@orkestrel/contract'
 import type {
 	FoundryErrorCode,
+	FoundryHygieneProfile,
 	FoundryZone,
 	LakeDensityClass,
 	LakeModality,
@@ -25,6 +26,7 @@ import {
 	isFoundryDateString,
 	isFoundryDigestString,
 	isFoundryError,
+	isFoundryHygieneProfile,
 	isFoundryZone,
 	isLakeDensityClass,
 	isLakeModality,
@@ -297,6 +299,18 @@ export function validateBucketFlag(value: unknown): LakeTokenBucket | undefined 
 	return raw
 }
 
+/** Validates an optional `--profile` hygiene profile flag against `FOUNDRY_HYGIENE_PROFILES`. */
+export function validateProfileFlag(value: unknown): FoundryHygieneProfile | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'profile')
+	if (!isFoundryHygieneProfile(raw)) {
+		throw new UsageError(
+			`Unsupported profile "${raw}" for --profile; expected default, code, or tabular.`,
+		)
+	}
+	return raw
+}
+
 /** Validates an optional `--density` export filter against `FOUNDRY_DENSITY_CLASSES`. */
 export function validateDensityFlag(value: unknown): LakeDensityClass | undefined {
 	if (value === undefined) return undefined
@@ -402,21 +416,66 @@ export function validateRecleanVerbArgs(
 	})
 }
 
-/** Validates parsed `audit` options into a frozen execution payload. */
+/** Validates parsed `audit` options into a frozen execution payload for release or feed verification. */
 export function validateAuditVerbArgs(
 	values: Readonly<Record<string, unknown>>,
 	json: boolean,
-): {
-	readonly help: false
-	readonly json: boolean
-	readonly verb: 'audit'
-	readonly root: string
-	readonly release: string
-	readonly zone: FoundryZone
-	readonly database?: string
-	readonly key?: string
-	readonly ledger: readonly string[]
-} {
+):
+	| {
+			readonly help: false
+			readonly json: boolean
+			readonly verb: 'audit'
+			readonly feed: string
+			readonly database: string
+			readonly key?: string
+			readonly ledger: readonly string[]
+			readonly out?: string
+			readonly limit?: number
+			readonly profile?: FoundryHygieneProfile
+			readonly strip?: boolean
+	  }
+	| {
+			readonly help: false
+			readonly json: boolean
+			readonly verb: 'audit'
+			readonly root: string
+			readonly release: string
+			readonly zone: FoundryZone
+			readonly database?: string
+			readonly key?: string
+			readonly ledger: readonly string[]
+	  } {
+	const feed = validateOptionalStringFlag(values.feed, 'feed')
+	if (feed !== undefined) {
+		if (values.root !== undefined || values.release !== undefined || values.zone !== undefined) {
+			throw new UsageError(
+				'Subcommand "audit --feed" cannot be combined with --root, --release, or --zone.',
+			)
+		}
+		return Object.freeze({
+			help: false,
+			json,
+			verb: 'audit',
+			feed,
+			database: requireStringFlag(values.database, 'database'),
+			...pickDefined({
+				key: validateOptionalStringFlag(values.key, 'key'),
+				out: validateOptionalStringFlag(values.out, 'out'),
+				limit: validateOptionalIntegerFlag(values.limit, 'limit', { min: 1 }),
+				profile: validateProfileFlag(values.profile),
+				strip: validateBooleanFlag(values.strip, 'strip'),
+			}),
+			ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
+		})
+	}
+	if (
+		values.out !== undefined ||
+		values.limit !== undefined ||
+		values.profile !== undefined ||
+		values.strip !== undefined
+	) {
+		throw new UsageError('Options --out, --limit, --profile, and --strip require --feed.')
+	}
 	const database = validateOptionalStringFlag(values.database, 'database')
 	const key = validateOptionalStringFlag(values.key, 'key')
 	const ledger = validateRepeatedStringFlag(values.ledger, 'ledger')

@@ -38,6 +38,7 @@ import {
 	FOUNDRY_ERROR_CODES,
 	FOUNDRY_FORMATS,
 	FOUNDRY_HYGIENE,
+	FOUNDRY_HYGIENE_PROFILES,
 	FOUNDRY_OPERATIONS,
 	FOUNDRY_ORIGINS,
 	FOUNDRY_REVOCATIONS,
@@ -148,6 +149,9 @@ export const isFoundryTier = literalOf(FOUNDRY_TIERS)
 
 /** Checks whether a value is a declared `FoundryHygiene` literal. */
 export const isFoundryHygiene = literalOf(FOUNDRY_HYGIENE)
+
+/** Checks whether a value is a declared `FoundryHygieneProfile` literal. */
+export const isFoundryHygieneProfile = literalOf(FOUNDRY_HYGIENE_PROFILES)
 
 /** Checks whether a value is a declared `FoundryDiagnosticBucket` literal. */
 export const isFoundryDiagnosticBucket = literalOf(FOUNDRY_DIAGNOSTIC_BUCKETS)

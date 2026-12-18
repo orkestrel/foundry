@@ -96,6 +96,9 @@ export const FOUNDRY_HYGIENE = Object.freeze([
 	'table',
 ] as const)
 
+/** Lists supported deterministic hygiene rule profiles (`default`, `code`, or `tabular`). */
+export const FOUNDRY_HYGIENE_PROFILES = Object.freeze(['default', 'code', 'tabular'] as const)
+
 /** Lists append-only tombstone revocation reasons. */
 export const FOUNDRY_REVOCATIONS = Object.freeze([
 	'takedown',
@@ -204,6 +207,9 @@ export const FOUNDRY_ZERO_DIGEST = '0'.repeat(64)
 /** Holds the active version string reported by `HygieneScorer`. */
 export const FOUNDRY_HYGIENE_VERSION = '1.3.0'
 
+/** Holds the versioned tabular hygiene profile identifier permitting multi-space alignment while enforcing CRLF, repetition, table, and marker rules. */
+export const FOUNDRY_HYGIENE_TABULAR_VERSION = '1.3.0-tabular'
+
 /** Holds the SHA-256 digest of `{"name":"hygiene","version":"1.3.0"}`. */
 export const FOUNDRY_HYGIENE_CONFIG =
 	'a611a9b654c92e4357f9c2b8ca3b623642e502ca3f06defb3b16d21812fcd52a'
@@ -254,6 +260,9 @@ export const FOUNDRY_VERSION_PREFIX_PATTERN =
 
 /** Matches CRLF/lone-CR line endings and excessive blank lines inside code-formatted hygiene scans. */
 export const FOUNDRY_CODE_SPACING_PATTERN = /\r\n|\r|\n{3,}/gu
+
+/** Matches CRLF/lone-CR, excessive blank lines, and multi-NBSP runs inside tabular hygiene scans while permitting space alignment. */
+export const FOUNDRY_TABULAR_SPACING_PATTERN = /\r\n|\r|\n{3,}|\u00a0{2,}/gu
 
 /** Lists regular-expression hygiene rules evaluated by `scanHygiene`. */
 export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freeze([

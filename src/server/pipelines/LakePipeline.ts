@@ -10,15 +10,16 @@ import type {
 import type {
 	AsyncRowChannelInterface,
 	CatalogQuarantine,
+	LakeCleanResult,
 	LakeIngestInput,
 	LakeIngestResult,
 	LakeParquetFunction,
 	LakePipelineInterface,
 	LakePipelineOptions,
 	LakeRawInput,
-	SealCheckResult,
-	SealGuardInterface,
+	LakeWorkerPoolInterface,
 	SourceAccumulatorInterface,
+	StreamingDedupIndexInterface,
 } from '../types.js'
 import {
 	attempt,
@@ -31,50 +32,42 @@ import {
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { checkRowProvenance } from '@orkestrel/train'
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, rmSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
-	classifyFoundryLicence,
 	computeSampleKey,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
-	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
-	isFoundryDateString,
 	isFoundryError,
-	normalizeFoundryText,
-	normalizeUSGovEvidence,
 	parseFoundryValue,
-	scrubFoundryPII,
 } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
-import { DEFAULT_CATALOG_BATCH, DEFAULT_CHANNEL_HIGH_WATER } from '../constants.js'
+import {
+	DEFAULT_CATALOG_BATCH,
+	DEFAULT_CHANNEL_HIGH_WATER,
+	DEFAULT_PIPELINE_WORKER_BATCH,
+	DEFAULT_PIPELINE_WORKER_BYTES,
+	DEFAULT_PIPELINE_WORKERS,
+} from '../constants.js'
 import {
 	createAsyncRowChannel,
+	createLakeCleaner,
+	createLakeWorkerPool,
 	createSourceAccumulator,
 	createStreamingDedupIndex,
 } from '../factories.js'
 import {
 	acquireLakeWriteLock,
-	assembleChunkRecords,
 	assertNoSymlinkPath,
 	attachSpoolEntryLocation,
 	buildFoundryIntake,
-	buildLakeFeedRow,
-	buildQuarantineRecord,
-	chunkFoundryTextSync,
 	commitLakeZoneSwap,
 	computeCanonicalDigestSync,
 	computeFileDigestSync,
-	evaluateChunkHygiene,
-	evaluateChunkSignals,
-	extractRawInputContent,
 	iterateExpandedRawInputs,
 	iterateLocationBatches,
 	iterateSpoolBatches,
@@ -95,8 +88,8 @@ import {
 } from '../parsers.js'
 import {
 	isCatalogBatchSize,
-	isLakeLicenceProof,
 	isLakeParquetFunction,
+	isPipelineWorkerCount,
 	isSafeReleaseName,
 	isSealGuardInterface,
 	isShardStoreOptions,
@@ -114,6 +107,7 @@ import {
  */
 export class LakePipeline implements LakePipelineInterface {
 	readonly #batch: number
+	readonly #workers: number
 	readonly #shards: ShardStore
 	readonly #parquet: LakeParquetFunction | undefined
 	readonly #preparedMetrics = new WeakMap<
@@ -125,12 +119,13 @@ export class LakePipeline implements LakePipelineInterface {
 		}
 	>()
 
-	/** Creates a streaming ingestion pipeline configured with batch size, shard, and Parquet options. */
+	/** Creates a streaming ingestion pipeline configured with batch size, worker count, shard, and Parquet options. */
 	constructor(options?: LakePipelineOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
 				batch: defaultOption(isCatalogBatchSize, DEFAULT_CATALOG_BATCH),
+				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
 				shards: defaultOption(isShardStoreOptions, {}),
 				parquet: optionalOption(isLakeParquetFunction),
 			},
@@ -144,6 +139,7 @@ export class LakePipeline implements LakePipelineInterface {
 			},
 		)
 		this.#batch = resolved.batch
+		this.#workers = resolved.workers
 		this.#shards = new ShardStore(resolved.shards)
 		this.#parquet = resolved.parquet
 	}
@@ -251,7 +247,6 @@ export class LakePipeline implements LakePipelineInterface {
 			const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>()
 			const shardPromises: Array<Promise<unknown>> = []
 			const closers: Array<() => void> = []
-			const locatorGuardCache = new Map<string, boolean>()
 
 			try {
 				mkdirSync(tmpDir, { recursive: true })
@@ -395,529 +390,95 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 				existingAdpCatalog?.open()
 				existingStrCatalog?.open()
-				const sourceIdCache = new Map<string, Digest>()
-				for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
-					if (!isString(raw.key) || raw.key.trim().length === 0) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'key',
-								'invalid_record_key',
-								nowIso,
-								undefined,
-								raw.format,
-							),
-							true,
-						)
-						continue
-					}
-					if (!isString(raw.source.name) || raw.source.name.trim().length === 0) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'source',
-								'invalid_source_name',
-								nowIso,
-								undefined,
-								raw.format,
-							),
-							true,
-						)
-						continue
-					}
-					if (
-						raw.domain !== undefined &&
-						(!isString(raw.domain) || raw.domain.trim().length === 0)
-					) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'taxonomy',
-								'invalid_empty_domain',
-								nowIso,
-								undefined,
-								raw.format,
-							),
-							true,
-						)
-						continue
-					}
-					if (
-						raw.language !== undefined &&
-						(!isString(raw.language) || raw.language.trim().length === 0)
-					) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'taxonomy',
-								'invalid_empty_language',
-								nowIso,
-								undefined,
-								raw.format,
-							),
-							true,
-						)
-						continue
-					}
-					if (!isLakeLicenceProof(raw.licence.proof)) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'licence',
-								'licence_missing_proof',
-								nowIso,
-								raw.licence.identifier,
-								raw.format,
-							),
-							true,
-						)
-						continue
-					}
-
-					const licenceClass = classifyFoundryLicence({
-						identifier: raw.licence.identifier,
-						evidence: raw.licence.evidence,
-						...(raw.licence.attribution === undefined
-							? {}
-							: { attribution: raw.licence.attribution }),
-						verified: raw.licence.verified === true,
+				const commitContext = {
+					metricsDB,
+					nowIso,
+					tokenizer: input.tokenizer,
+					existingAdpCatalog,
+					existingStrCatalog,
+					sovDedup,
+					adpDedup,
+					strDedup,
+					sovSourceAcc,
+					adpSourceAcc,
+					strSourceAcc,
+					sovChannel,
+					adpChannel,
+					strChannel,
+					sovSpoolFd,
+					adpSpoolFd,
+					strSpoolFd,
+					canonicalSpoolFd,
+					stmtInsertGroup,
+					stmtInsertClaimed,
+					stmtInsertSource,
+					stmtInsertChunk,
+					groupOrder,
+				}
+				const useWorkerPool = this.#workers > 1 && input.tokenizer === undefined
+				if (!useWorkerPool) {
+					const cleaner = createLakeCleaner({
+						seal: input.seal,
+						digest: sealDigest,
+						now: nowIso,
+						intake,
+						...(input.tokenizer === undefined ? {} : { tokenizer: input.tokenizer }),
 					})
-					if (licenceClass.zone === 'quarantine') {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'licence',
-								licenceClass.reason ?? 'licence_quarantined',
-								nowIso,
-								raw.licence.identifier,
-								raw.format,
-							),
-							true,
-						)
-						continue
+					for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
+						const cleaned = await cleaner.clean(raw)
+						await this.#commitCleanedItem(cleaned, commitContext)
 					}
-
-					const matchedMetaSeal = this.#findMetadataSealMatch(input.seal, raw)
-					if (matchedMetaSeal !== undefined) {
-						this.#bumpMetric(metricsDB, 'seal', 1)
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'seal',
-								matchedMetaSeal.match ?? 'seal_match',
-								nowIso,
-								matchedMetaSeal.detail,
-								raw.format,
-							),
-							false,
-						)
-						continue
-					}
-
-					if (licenceClass.zone === 'sovereign') {
-						const isFileURL = /^file:/iu.test(raw.source.locator)
-						const isURLLocator =
-							!isFileURL && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw.source.locator)
-						const guardTargetOutcome = isFileURL
-							? attempt(() => fileURLToPath(raw.source.locator))
-							: ({ success: true, value: raw.source.locator } as const)
-						if (!guardTargetOutcome.success) {
-							this.#stageQuarantine(
-								metricsDB,
-								buildQuarantineRecord(
-									raw,
-									'locator',
-									'invalid_file_locator',
-									nowIso,
-									raw.source.locator,
-									raw.format,
-								),
-								true,
-							)
-							continue
-						}
-						if (
-							!isURLLocator &&
-							!this.#passesLocatorGuard(
-								input.seal,
-								raw.source.locator,
-								guardTargetOutcome.value,
-								locatorGuardCache,
-							)
-						) {
-							this.#bumpMetric(metricsDB, 'seal', 1)
-							this.#stageQuarantine(
-								metricsDB,
-								buildQuarantineRecord(
-									raw,
-									'seal',
-									'forbidden_locator_path',
-									nowIso,
-									raw.source.locator,
-									raw.format,
-								),
-								false,
-							)
-							continue
-						}
-					}
-
-					const extracted = await extractRawInputContent(raw, intake, { layout: false })
-					if (!extracted.ok) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								extracted.stage,
-								extracted.reason,
-								nowIso,
-								extracted.detail,
-								extracted.format,
-							),
-							true,
-						)
-						continue
-					}
-
-					const initialNormalized = normalizeFoundryText(extracted.text, {
-						format: extracted.format,
+				} else {
+					const pool: LakeWorkerPoolInterface = createLakeWorkerPool({
+						workers: this.#workers,
+						database: input.seal.database,
+						...(input.seal.key.length > 0 ? { key: input.seal.key } : {}),
+						digest: sealDigest,
+						now: nowIso,
 					})
-					if (initialNormalized.length === 0) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'normalize',
-								'extract_empty',
-								nowIso,
-								undefined,
-								extracted.format,
-							),
-							true,
-						)
-						continue
-					}
-
-					const preScrubSeal = input.seal.scan(initialNormalized)
-					if (!preScrubSeal.clean) {
-						this.#bumpMetric(metricsDB, 'seal', 1)
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								raw,
-								'seal',
-								preScrubSeal.match ?? 'seal_match',
-								nowIso,
-								preScrubSeal.detail,
-								extracted.format,
-							),
-							false,
-						)
-						continue
-					}
-
-					const isTabular = extracted.format === 'csv' || extracted.format === 'tsv'
-					const piiResult = scrubFoundryPII(initialNormalized, {
-						...(isTabular ? { modality: 'tabular' } : {}),
-					})
-					const normalizedEvidence = normalizeUSGovEvidence(
-						raw.licence.identifier.trim(),
-						raw.licence.evidence,
-					)
-					const { scrubbed: scrubbedRaw, replacements: metaPIIReplacements } =
-						this.#scrubRawMetadata(raw, normalizedEvidence, piiResult.text)
-
-					if (
-						scrubbedRaw.source.date !== undefined &&
-						!isFoundryDateString(scrubbedRaw.source.date)
-					) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								scrubbedRaw,
-								'source',
-								'invalid_source_date',
-								nowIso,
-								scrubbedRaw.source.date,
-								extracted.format,
-							),
-							true,
-						)
-						continue
-					}
-
-					const totalPIIReplacements = metaPIIReplacements + piiResult.replacements
-					if (totalPIIReplacements > 0) {
-						this.#bumpMetric(metricsDB, 'pii', totalPIIReplacements)
-					}
-
-					const sourceDigest = computeCanonicalDigestSync({
-						locator: scrubbedRaw.source.locator,
-						key: scrubbedRaw.key,
-						text: piiResult.text,
-					})
-					const sourceIdKey = `${scrubbedRaw.source.name}\0${scrubbedRaw.source.locator}\0${scrubbedRaw.licence.identifier.trim()}\0${scrubbedRaw.licence.evidence}\0${scrubbedRaw.licence.attribution ?? ''}`
-					const cachedSourceId = sourceIdCache.get(sourceIdKey)
-					const sourceId =
-						cachedSourceId ??
-						computeCanonicalDigestSync({
-							name: scrubbedRaw.source.name,
-							locator: scrubbedRaw.source.locator,
-							licence: scrubbedRaw.licence.identifier.trim(),
-							evidence: scrubbedRaw.licence.evidence,
-							attribution: scrubbedRaw.licence.attribution ?? '',
-						})
-					if (cachedSourceId === undefined) {
-						if (sourceIdCache.size >= 4096) sourceIdCache.clear()
-						sourceIdCache.set(sourceIdKey, sourceId)
-					}
-					const sourceTemplate: LakeSource = Object.freeze({
-						id: sourceId,
-						name: scrubbedRaw.source.name,
-						locator: scrubbedRaw.source.locator,
-						digest: sourceDigest,
-						date: scrubbedRaw.source.date ?? nowIso.slice(0, 10),
-						publisher: scrubbedRaw.source.publisher ?? scrubbedRaw.source.name,
-						licence: scrubbedRaw.licence.identifier.trim(),
-						evidence: scrubbedRaw.licence.evidence,
-						...(scrubbedRaw.licence.attribution === undefined
-							? {}
-							: { attribution: scrubbedRaw.licence.attribution }),
-						...(scrubbedRaw.licence.compilation === undefined
-							? {}
-							: { compilation: scrubbedRaw.licence.compilation }),
-						verified: scrubbedRaw.licence.verified === true,
-					})
-
-					const chunks = chunkFoundryTextSync(piiResult.text)
-					if (chunks.length === 0) {
-						this.#stageQuarantine(
-							metricsDB,
-							buildQuarantineRecord(
-								scrubbedRaw,
-								'chunk',
-								'extract_empty',
-								nowIso,
-								undefined,
-								extracted.format,
-							),
-							true,
-						)
-						continue
-					}
-
-					const isCanonical = raw.canonical === true
-					const isMultiChunkGroup =
-						raw.chunk !== undefined &&
-						raw.chunk.count > 1 &&
-						raw.parent !== undefined &&
-						raw.parent !== FOUNDRY_ZERO_DIGEST
-					const canonicalGroupKey = isCanonical
-						? JSON.stringify(
-								isMultiChunkGroup ? ['p', sourceId, raw.parent] : ['k', sourceId, scrubbedRaw.key],
-							)
-						: undefined
-					if (isCanonical && canonicalGroupKey !== undefined) {
-						stmtInsertGroup.execute([canonicalGroupKey, sourceId, (groupOrder.next += 1)])
-					}
-
-					for (const chunk of chunks) {
-						if (!(chunks.length === 1 && chunk.text === initialNormalized)) {
-							const sealScan = input.seal.scan(chunk.text)
-							if (!sealScan.clean) {
-								this.#bumpMetric(metricsDB, 'seal', 1)
-								this.#stageQuarantine(
-									metricsDB,
-									buildQuarantineRecord(
-										scrubbedRaw,
-										'seal',
-										sealScan.match ?? 'seal_match',
-										nowIso,
-										sealScan.detail,
-										extracted.format,
-									),
-									false,
-								)
-								continue
+					const inFlight: Array<Promise<readonly LakeCleanResult[]>> = []
+					try {
+						const pendingBatch: LakeRawInput[] = []
+						const batchBytesState = { bytes: 0 }
+						for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
+							pendingBatch.push(raw)
+							batchBytesState.bytes +=
+								typeof raw.payload === 'string'
+									? Buffer.byteLength(raw.payload, 'utf8')
+									: raw.payload.byteLength
+							if (
+								pendingBatch.length >= DEFAULT_PIPELINE_WORKER_BATCH ||
+								batchBytesState.bytes >= DEFAULT_PIPELINE_WORKER_BYTES
+							) {
+								const dispatched = pendingBatch.splice(0, pendingBatch.length)
+								batchBytesState.bytes = 0
+								inFlight.push(pool.clean(dispatched))
+								if (inFlight.length >= this.#workers * 2) {
+									const headPromise = inFlight.shift()
+									if (headPromise !== undefined) {
+										const headResults = await headPromise
+										for (const cleaned of headResults) {
+											await this.#commitCleanedItem(cleaned, commitContext)
+										}
+									}
+								}
 							}
 						}
-
-						const hygiene = evaluateChunkHygiene(chunk.text, extracted.format)
-						if (licenceClass.zone === 'sovereign' && hygiene.status === 'quarantined') {
-							this.#stageQuarantine(
-								metricsDB,
-								buildQuarantineRecord(
-									scrubbedRaw,
-									'hygiene',
-									'hygiene_quarantined',
-									nowIso,
-									`findings=${String(hygiene.total)}`,
-									extracted.format,
-								),
-								true,
-							)
-							continue
+						if (pendingBatch.length > 0) {
+							inFlight.push(pool.clean(pendingBatch.splice(0, pendingBatch.length)))
 						}
-
-						const targetZone =
-							licenceClass.zone === 'sovereign' && hygiene.status !== 'clean'
-								? 'stress'
-								: licenceClass.zone
-						const targetEligible = targetZone === 'sovereign'
-
-						const exactTokens =
-							input.tokenizer !== undefined
-								? Math.max(1, input.tokenizer.instance.encode(chunk.text).length)
-								: undefined
-						const tokenCount = exactTokens ?? Math.max(1, Math.ceil(chunk.text.length / 4))
-						const tokenMode = exactTokens !== undefined ? 'exact' : 'estimated'
-
-						const [chunkLayout] = parseLayoutProvenance(
-							extracted.format === 'code' ? chunk.text.slice(0, 8192) : chunk.text,
-						)
-						const signals = evaluateChunkSignals(
-							scrubbedRaw,
-							extracted.format,
-							chunk.text,
-							chunkLayout,
-						)
-						const assembled = await assembleChunkRecords({
-							raw: scrubbedRaw,
-							sourceRecord: sourceTemplate,
-							format: extracted.format,
-							zone: targetZone,
-							eligible: targetEligible,
-							sealedDigest: sealDigest,
-							cleanedText: chunk.text,
-							chunkIndex: chunk.index,
-							chunkCount: chunk.count,
-							chunkDigest: chunk.digest,
-							parentDigest: sourceDigest,
-							piiReplacements: piiResult.replacements + metaPIIReplacements,
-							hygiene,
-							signals,
-							tokenCount,
-							tokenMode,
-							...(input.tokenizer === undefined ? {} : { tokenizerDigest: input.tokenizer.digest }),
-							nowIso,
-						})
-
-						const provenanceCheck = attempt(() => {
-							checkRowProvenance(buildLakeFeedRow(assembled.shardRow).provenance)
-						})
-						if (!provenanceCheck.success) {
-							this.#stageQuarantine(
-								metricsDB,
-								buildQuarantineRecord(
-									scrubbedRaw,
-									'provenance',
-									'provenance_refused',
-									nowIso,
-									provenanceCheck.error instanceof Error
-										? provenanceCheck.error.message
-										: String(provenanceCheck.error),
-									extracted.format,
-								),
-								true,
-							)
-							continue
-						}
-
-						if (
-							(targetZone === 'adapter' &&
-								existingAdpCatalog?.has(
-									assembled.document.id,
-									assembled.document.digests.content,
-								) === true) ||
-							(targetZone === 'stress' &&
-								existingStrCatalog?.has(
-									assembled.document.id,
-									assembled.document.digests.content,
-								) === true)
-						) {
-							this.#bumpMetric(metricsDB, 'duplicate', 1)
-							continue
-						}
-
-						const zoneDedup =
-							targetZone === 'sovereign' ? sovDedup : targetZone === 'adapter' ? adpDedup : strDedup
-						if (!zoneDedup.claim(assembled.document.id)) {
-							this.#bumpMetric(metricsDB, 'duplicate', 1)
-							continue
-						}
-						const dedupDecision = zoneDedup.classify(chunk.digest, chunk.text)
-						if (dedupDecision.duplicate) {
-							this.#bumpMetric(metricsDB, 'duplicate', 1)
-							continue
-						}
-
-						const tokenEntry: LakeTokenCount | undefined =
-							input.tokenizer === undefined
-								? undefined
-								: Object.freeze({
-										record: assembled.document.id,
-										tokenizer: input.tokenizer.digest,
-										tokens: tokenCount,
-										date: nowIso,
-									})
-						const spoolPayload = {
-							document: assembled.document,
-							characters: chunk.text.length,
-							...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
-						}
-
-						if (isCanonical && canonicalGroupKey !== undefined) {
-							stmtInsertSource.execute([sourceTemplate.id, JSON.stringify(sourceTemplate)])
-							const originChunkIndex = raw.chunk !== undefined ? raw.chunk.index : 0
-							const insertChunkRes = stmtInsertChunk.execute([
-								canonicalGroupKey,
-								targetZone,
-								originChunkIndex,
-								chunk.index,
-								scrubbedRaw.key,
-								chunk.digest,
-							])
-							const seq = Number(insertChunkRes.rowid)
-							writeJSONLineSync(canonicalSpoolFd, {
-								seq,
-								zone: targetZone,
-								groupKey: canonicalGroupKey,
-								sourceId: sourceTemplate.id,
-								shardRow: assembled.shardRow,
-								spoolPayload,
-							})
-						} else {
-							stmtInsertClaimed.execute([targetZone, assembled.document.id])
-							const sourceAcc =
-								targetZone === 'sovereign'
-									? sovSourceAcc
-									: targetZone === 'adapter'
-										? adpSourceAcc
-										: strSourceAcc
-							sourceAcc.record(sourceTemplate, scrubbedRaw.key, chunk.digest)
-
-							if (targetZone === 'sovereign') {
-								await sovChannel.push(assembled.shardRow)
-								writeJSONLineSync(sovSpoolFd, spoolPayload)
-								this.#bumpMetric(metricsDB, 'sovereign', 1)
-								this.#bumpMetric(metricsDB, 'sovereignTokens', tokenCount)
-							} else if (targetZone === 'adapter') {
-								await adpChannel.push(assembled.shardRow)
-								writeJSONLineSync(adpSpoolFd, spoolPayload)
-								this.#bumpMetric(metricsDB, 'adapter', 1)
-							} else {
-								await strChannel.push(assembled.shardRow)
-								writeJSONLineSync(strSpoolFd, spoolPayload)
-								this.#bumpMetric(metricsDB, 'stress', 1)
+						while (inFlight.length > 0) {
+							const nextPromise = inFlight.shift()
+							if (nextPromise !== undefined) {
+								const nextResults = await nextPromise
+								for (const cleaned of nextResults) {
+									await this.#commitCleanedItem(cleaned, commitContext)
+								}
 							}
 						}
+					} finally {
+						for (const pending of inFlight) void pending.catch(() => undefined)
+						await pool.close()
 					}
 				}
 
@@ -1352,6 +913,7 @@ export class LakePipeline implements LakePipelineInterface {
 									existingCatalogs.stress?.record(finalRecordId) !== undefined)
 							if (alreadyClaimed) {
 								pendingSkipped.push(seq)
+								state.count += 1
 								continue
 							}
 							pendingClaimed.add(finalRecordId)
@@ -1623,26 +1185,135 @@ export class LakePipeline implements LakePipelineInterface {
 		}
 	}
 
-	#passesLocatorGuard(
-		seal: LakeIngestInput['seal'],
-		locator: string,
-		guardTarget: string,
-		cache: Map<string, boolean>,
-	): boolean {
-		const cached = cache.get(locator)
-		if (cached !== undefined) return cached
-		try {
-			seal.guard(guardTarget)
-			if (cache.size >= 10_000) cache.clear()
-			cache.set(locator, true)
-			return true
-		} catch (error) {
-			if (isFoundryError(error) && error.code === 'SEAL') {
-				if (cache.size >= 10_000) cache.clear()
-				cache.set(locator, false)
-				return false
+	async #commitCleanedItem(
+		cleaned: LakeCleanResult,
+		ctx: {
+			readonly metricsDB: SQLiteDatabaseInterface
+			readonly nowIso: string
+			readonly tokenizer: LakeIngestInput['tokenizer']
+			readonly existingAdpCatalog: CatalogStore | undefined
+			readonly existingStrCatalog: CatalogStore | undefined
+			readonly sovDedup: StreamingDedupIndexInterface
+			readonly adpDedup: StreamingDedupIndexInterface
+			readonly strDedup: StreamingDedupIndexInterface
+			readonly sovSourceAcc: SourceAccumulatorInterface
+			readonly adpSourceAcc: SourceAccumulatorInterface
+			readonly strSourceAcc: SourceAccumulatorInterface
+			readonly sovChannel: AsyncRowChannelInterface<LakeShardRow>
+			readonly adpChannel: AsyncRowChannelInterface<LakeShardRow>
+			readonly strChannel: AsyncRowChannelInterface<LakeShardRow>
+			readonly sovSpoolFd: number
+			readonly adpSpoolFd: number
+			readonly strSpoolFd: number
+			readonly canonicalSpoolFd: number
+			readonly stmtInsertGroup: SQLiteStatementInterface
+			readonly stmtInsertClaimed: SQLiteStatementInterface
+			readonly stmtInsertSource: SQLiteStatementInterface
+			readonly stmtInsertChunk: SQLiteStatementInterface
+			readonly groupOrder: { next: number }
+		},
+	): Promise<void> {
+		if (cleaned.pii > 0) {
+			this.#bumpMetric(ctx.metricsDB, 'pii', cleaned.pii)
+		}
+		if (cleaned.seal > 0) {
+			this.#bumpMetric(ctx.metricsDB, 'seal', cleaned.seal)
+		}
+		for (const q of cleaned.quarantines) {
+			this.#stageQuarantine(ctx.metricsDB, q, q.stage !== 'seal')
+		}
+		const registeredGroups = new Set<string>()
+		for (const chunk of cleaned.chunks) {
+			if (
+				(chunk.zone === 'adapter' &&
+					ctx.existingAdpCatalog?.has(chunk.document.id, chunk.document.digests.content) ===
+						true) ||
+				(chunk.zone === 'stress' &&
+					ctx.existingStrCatalog?.has(chunk.document.id, chunk.document.digests.content) === true)
+			) {
+				this.#bumpMetric(ctx.metricsDB, 'duplicate', 1)
+				continue
 			}
-			throw error
+
+			const zoneDedup =
+				chunk.zone === 'sovereign'
+					? ctx.sovDedup
+					: chunk.zone === 'adapter'
+						? ctx.adpDedup
+						: ctx.strDedup
+			if (!zoneDedup.claim(chunk.document.id)) {
+				this.#bumpMetric(ctx.metricsDB, 'duplicate', 1)
+				continue
+			}
+			const dedupDecision = zoneDedup.classify(chunk.digest, chunk.row.text, chunk.signature)
+			if (dedupDecision.duplicate) {
+				this.#bumpMetric(ctx.metricsDB, 'duplicate', 1)
+				continue
+			}
+
+			const tokenEntry: LakeTokenCount | undefined =
+				ctx.tokenizer === undefined
+					? undefined
+					: Object.freeze({
+							record: chunk.document.id,
+							tokenizer: ctx.tokenizer.digest,
+							tokens: chunk.tokens,
+							date: ctx.nowIso,
+						})
+			const spoolPayload = {
+				document: chunk.document,
+				characters: chunk.characters,
+				...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
+			}
+
+			if (chunk.canonical && chunk.deferred && chunk.group !== undefined) {
+				if (!registeredGroups.has(chunk.group)) {
+					registeredGroups.add(chunk.group)
+					ctx.stmtInsertGroup.execute([chunk.group, chunk.source.id, (ctx.groupOrder.next += 1)])
+				}
+				ctx.stmtInsertSource.execute([chunk.source.id, JSON.stringify(chunk.source)])
+				const insertChunkRes = ctx.stmtInsertChunk.execute([
+					chunk.group,
+					chunk.zone,
+					chunk.origin,
+					chunk.subchunk,
+					chunk.key,
+					chunk.digest,
+				])
+				const seq = Number(insertChunkRes.rowid)
+				writeJSONLineSync(ctx.canonicalSpoolFd, {
+					seq,
+					zone: chunk.zone,
+					groupKey: chunk.group,
+					sourceId: chunk.source.id,
+					shardRow: chunk.row,
+					spoolPayload,
+				})
+			} else {
+				ctx.stmtInsertClaimed.execute([chunk.zone, chunk.document.id])
+				const sourceAcc =
+					chunk.zone === 'sovereign'
+						? ctx.sovSourceAcc
+						: chunk.zone === 'adapter'
+							? ctx.adpSourceAcc
+							: ctx.strSourceAcc
+				sourceAcc.record(chunk.source, chunk.key, chunk.digest)
+
+				if (chunk.zone === 'sovereign') {
+					await ctx.sovChannel.push(chunk.row)
+					writeJSONLineSync(ctx.sovSpoolFd, spoolPayload)
+					this.#bumpMetric(ctx.metricsDB, 'sovereign', 1)
+					this.#bumpMetric(ctx.metricsDB, 'sovereignTokens', chunk.tokens)
+				} else if (chunk.zone === 'adapter') {
+					await ctx.adpChannel.push(chunk.row)
+					writeJSONLineSync(ctx.adpSpoolFd, spoolPayload)
+					this.#bumpMetric(ctx.metricsDB, 'adapter', 1)
+				} else {
+					await ctx.strChannel.push(chunk.row)
+					writeJSONLineSync(ctx.strSpoolFd, spoolPayload)
+					this.#bumpMetric(ctx.metricsDB, 'stress', 1)
+				}
+			}
 		}
 	}
 
@@ -1772,87 +1443,5 @@ export class LakePipeline implements LakePipelineInterface {
 		})
 		writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
 		return manifest
-	}
-
-	#scrubRawMetadata(
-		raw: LakeRawInput,
-		normalizedEvidence: string,
-		scrubbedBodyText: string,
-	): { readonly scrubbed: LakeRawInput; readonly replacements: number } {
-		const keyPII = scrubFoundryPII(raw.key, { modality: 'tabular' })
-		const disambiguatedKey =
-			keyPII.replacements > 0
-				? `${keyPII.text}#${createHash('sha256').update(scrubbedBodyText, 'utf8').digest('hex').slice(0, 12)}`
-				: keyPII.text
-		const namePII = scrubFoundryPII(raw.source.name)
-		const locatorPII = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
-		const publisherPII =
-			raw.source.publisher === undefined ? undefined : scrubFoundryPII(raw.source.publisher)
-		const evidencePII = scrubFoundryPII(normalizedEvidence, { modality: 'tabular' })
-		const attributionPII =
-			raw.licence.attribution === undefined ? undefined : scrubFoundryPII(raw.licence.attribution)
-		const compilationPII =
-			raw.licence.compilation === undefined ? undefined : scrubFoundryPII(raw.licence.compilation)
-		const domainPII = raw.domain === undefined ? undefined : scrubFoundryPII(raw.domain)
-		const subdomainPII = raw.subdomain === undefined ? undefined : scrubFoundryPII(raw.subdomain)
-		const languagePII = raw.language === undefined ? undefined : scrubFoundryPII(raw.language)
-		const generatorPII = raw.generator === undefined ? undefined : scrubFoundryPII(raw.generator)
-		const replacements =
-			keyPII.replacements +
-			namePII.replacements +
-			locatorPII.replacements +
-			(publisherPII?.replacements ?? 0) +
-			evidencePII.replacements +
-			(attributionPII?.replacements ?? 0) +
-			(compilationPII?.replacements ?? 0) +
-			(domainPII?.replacements ?? 0) +
-			(subdomainPII?.replacements ?? 0) +
-			(languagePII?.replacements ?? 0) +
-			(generatorPII?.replacements ?? 0)
-		return Object.freeze({
-			scrubbed: Object.freeze({
-				...raw,
-				key: disambiguatedKey,
-				source: Object.freeze({
-					...raw.source,
-					name: namePII.text,
-					locator: locatorPII.text,
-					...(publisherPII === undefined ? {} : { publisher: publisherPII.text }),
-				}),
-				licence: Object.freeze({
-					...raw.licence,
-					evidence: evidencePII.text,
-					...(attributionPII === undefined ? {} : { attribution: attributionPII.text }),
-					...(compilationPII === undefined ? {} : { compilation: compilationPII.text }),
-				}),
-				...(domainPII === undefined ? {} : { domain: domainPII.text }),
-				...(subdomainPII === undefined ? {} : { subdomain: subdomainPII.text }),
-				...(languagePII === undefined ? {} : { language: languagePII.text }),
-				...(generatorPII === undefined ? {} : { generator: generatorPII.text }),
-			}),
-			replacements,
-		})
-	}
-
-	#findMetadataSealMatch(seal: SealGuardInterface, raw: LakeRawInput): SealCheckResult | undefined {
-		for (const value of [
-			raw.source.name,
-			raw.source.locator,
-			raw.source.publisher,
-			raw.key,
-			raw.domain,
-			raw.subdomain,
-			raw.language,
-			raw.generator,
-			raw.licence.evidence,
-			raw.licence.attribution,
-			raw.licence.compilation,
-		]) {
-			if (isString(value) && value.length > 0) {
-				const scan = seal.scan(value)
-				if (!scan.clean) return scan
-			}
-		}
-		return undefined
 	}
 }

@@ -1788,6 +1788,15 @@ describe('server helper utilities', () => {
 		expect(stripSealBoilerplate('<|bos|>{"abstain":true,"reason":"NVDA"}<|eos|>')).toBe(
 			'{"abstain":true,"reason":"NVDA"}',
 		)
+		expect(
+			stripSealBoilerplate(
+				'{"abstain":true,"serial":null,"reference":null,"area":null,"noise":null,"hours":null,"district":null,"bonded":null}\nVerdict: abstain<|eos|>',
+			),
+		).toBe('')
+		expect(matchesSealBoilerplateLine('{"abstain":true,"NVDA":null}')).toBe(false)
+		expect(matchesSealBoilerplateLine('{"abstain":true,"serial":123}')).toBe(false)
+		expect(matchesSealBoilerplateLine('Verdict: met')).toBe(true)
+		expect(matchesSealBoilerplateLine('Verdict: conflict')).toBe(false)
 
 		const schemaPrompt = [
 			'<|bos|>Schema: {"abstain":boolean,"serial":number|null,"score":number|null,"collateral":boolean|null}',

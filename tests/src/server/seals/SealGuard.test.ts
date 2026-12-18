@@ -1196,5 +1196,21 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		).toBe(false)
 		expect(matchesSealBoilerplateLine(schemaLine)).toBe(true)
 		expect(matchesSealBoilerplateLine(openSchemaLine)).toBe(false)
+
+		// Closed-domain all-null abstain JSON (>96 chars) and Verdict lines strip cleanly without allowing smuggling
+		const wideNullAbstain =
+			'Check: area 2774 2274 differ\n{"abstain":true,"serial":null,"reference":null,"area":null,"noise":null,"hours":null,"district":null,"bonded":null}\nVerdict: abstain<|eos|>'
+		expect(matchesSealBoilerplateLine('Verdict: met')).toBe(true)
+		expect(matchesSealBoilerplateLine('Verdict: unmet')).toBe(true)
+		expect(matchesSealBoilerplateLine('Verdict: abstain')).toBe(true)
+		expect(matchesSealBoilerplateLine(`Verdict: ${heldPassage}`)).toBe(false)
+		expect(stripSealBoilerplate(wideNullAbstain)).toBe('')
+		expect(newGuard.scan(wideNullAbstain).clean).toBe(true)
+		expect(legacyGuard.scan(wideNullAbstain).clean).toBe(true)
+		expect(legacyGuard.scan(`${commitComp}\nVerdict: met<|eos|>`).clean).toBe(true)
+		expect(newGuard.scan('{"abstain":true,"NVDA":null}').clean).toBe(false)
+		expect(matchesSealBoilerplateLine('{"abstain":true,"serial":7250043}')).toBe(false)
+		expect(matchesSealBoilerplateLine('{"abstain":true,"bonded":true}')).toBe(false)
+		expect(matchesSealBoilerplateLine(`{"abstain":true,"note":"${heldPassage}"}`)).toBe(false)
 	})
 })

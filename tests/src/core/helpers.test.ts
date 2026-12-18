@@ -167,7 +167,7 @@ describe('foundry core helpers', () => {
 		)
 
 		expect(FOUNDRY_HYGIENE_PROFILES).toStrictEqual(['default', 'code', 'tabular'])
-		expect(FOUNDRY_HYGIENE_TABULAR_VERSION).toBe('1.3.0-tabular')
+		expect(FOUNDRY_HYGIENE_TABULAR_VERSION).toBe('1.4.0-tabular')
 		expect(FOUNDRY_TABULAR_SPACING_PATTERN.test('a   b')).toBe(false)
 		expect(isFoundryHygieneProfile('tabular')).toBe(true)
 		expect(isFoundryHygieneProfile('unknown')).toBe(false)
@@ -946,6 +946,45 @@ describe('foundry core helpers', () => {
 		expect(crlfRepeat.slice(crlfRep?.span[0], crlfRep?.span[1])).toBe(
 			'Repeat line\r\nRepeat line\r\nRepeat line\r\nRepeat line',
 		)
+
+		// Hygiene 1.4.0: indented block closers in code profile, hex escapes, mathematical inequalities, ReDoS guard, and non-commercial boilerplate
+		expect(
+			scanHygiene('function test()\n    end\n  end\nend\nend\n', { format: 'code' }),
+		).toStrictEqual([])
+		expect(
+			scanHygiene('WARNING WARNING WARNING WARNING\n', { format: 'code' }).map((f) => f.code),
+		).toStrictEqual(['repetition'])
+		expect(scanHygiene('end\nend\nend\nend').map((f) => f.code)).toContain('repetition')
+		expect(
+			scanHygiene(
+				'const quotes = "\\u201c\\u201d"; const hex = [0x201C, 0x201d]; const code = "U+201D 16#201C# &#x201c;";',
+				{ format: 'code' },
+			),
+		).toStrictEqual([])
+		expect(scanHygiene('Escape codes: \\u201c and \\u201d and U+201C.')).toStrictEqual([])
+		expect(scanHygiene('word 201cif and 201d. and word201cword').map((f) => f.code)).toStrictEqual([
+			'mojibake',
+			'mojibake',
+			'mojibake',
+		])
+		expect(
+			scanHygiene(
+				'Levels: low (<USD 200), high (>USD 200). Events were <Grade 3) and >0.\n| <T WALL <=10.5 in. | >20 |\nIf <max (LCL 2, 0.95), >1\n<field_name> -> 42 and HashSet<ns::Id>',
+			),
+		).toStrictEqual([])
+		expect(
+			scanHygiene(
+				'<div>\n</div>\n<p/>\n<br/>\n<a href="https://example.org" rel="nofollow">\n<span data-id=42 disabled>\n<DW36>\n<!-- note -->',
+			).filter((f) => f.code === 'markup').length,
+		).toBe(8)
+		const redosStart = performance.now()
+		const redosAttrs = Array.from({ length: 2000 }, (_, idx) => ` attr${String(idx)}`).join('')
+		const redosFindings = scanHygiene(`<div${redosAttrs}`)
+		expect(redosFindings).toStrictEqual([])
+		expect(performance.now() - redosStart).toBeLessThan(50)
+		expect(
+			scanHygiene('May not be distributed commercially; for personal use only.').map((f) => f.code),
+		).toStrictEqual(['boilerplate', 'boilerplate'])
 
 		// FoundryRecord.notes support across freeze, guard, hygiene scan, metrics, and overlap
 		const baseRec = await buildFoundryRecordFixture('Audited debt fell 5 percent.')

@@ -205,14 +205,14 @@ export const FOUNDRY_ERROR_BRAND: unique symbol = Symbol.for('@orkestrel/foundry
 export const FOUNDRY_ZERO_DIGEST = '0'.repeat(64)
 
 /** Holds the active version string reported by `HygieneScorer`. */
-export const FOUNDRY_HYGIENE_VERSION = '1.3.0'
+export const FOUNDRY_HYGIENE_VERSION = '1.4.0'
 
 /** Holds the versioned tabular hygiene profile identifier permitting multi-space alignment while enforcing CRLF, repetition, table, and marker rules. */
-export const FOUNDRY_HYGIENE_TABULAR_VERSION = '1.3.0-tabular'
+export const FOUNDRY_HYGIENE_TABULAR_VERSION = '1.4.0-tabular'
 
-/** Holds the SHA-256 digest of `{"name":"hygiene","version":"1.3.0"}`. */
+/** Holds the SHA-256 digest of `{"name":"hygiene","version":"1.4.0"}`. */
 export const FOUNDRY_HYGIENE_CONFIG =
-	'a611a9b654c92e4357f9c2b8ca3b623642e502ca3f06defb3b16d21812fcd52a'
+	'f000327128523690059f2ba6a7c07d2680a92d16d77aa7382e5e3c93b59dfb96'
 
 /** Holds the active context-safe PII scrubber version. */
 export const FOUNDRY_PII_VERSION = '1.2.0'
@@ -258,6 +258,9 @@ export const FOUNDRY_SECRET_PII_PATTERN =
 export const FOUNDRY_VERSION_PREFIX_PATTERN =
 	/(?:^|[\s([{"',:-])(?:v\.?|ver\.?|version|release|rev\.?|build)\s*$/iu
 
+/** Matches horizontal same-line repeated word runs inside code-formatted hygiene scans without flagging indented block closers. */
+export const FOUNDRY_CODE_REPETITION_PATTERN = /\b([A-Za-z0-9]{2,})(?:[ \t]+\1){3,}\b/gu
+
 /** Matches CRLF/lone-CR line endings and excessive blank lines inside code-formatted hygiene scans. */
 export const FOUNDRY_CODE_SPACING_PATTERN = /\r\n|\r|\n{3,}/gu
 
@@ -272,13 +275,20 @@ export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freez
 		pattern:
 			/\u00e2\u20ac[\u0093\u0094\u0098\u0099\u009c\u009d\u00a2\u00a6\u0153\u02dc\u2013\u2014\u201c\u201d\u2022\u2122]|\u00e2\u0080[\u0093\u0094\u0098\u0099\u009c\u009d\u00a2\u00a6]|\u00c2[\u00a0\u00a2-\u00bf]|\u00ef\u00bb\u00bf/gu,
 	}),
-	Object.freeze({ code: 'mojibake', pattern: /(?<![\d.,])201[cd]/giu }),
+	Object.freeze({
+		code: 'mojibake',
+		pattern: /(?<![\d.,])(?<!\\u)(?<!0[xX])(?<![uU]\+)(?<!16#)(?<!#[xX])201[cd]/giu,
+	}),
 	Object.freeze({ code: 'mojibake', pattern: /(?<![\w.])20ac\s?(?=\d)/giu }),
 	Object.freeze({
 		code: 'mojibake',
 		pattern: /(?<![a-z])a0(?=(?:million|billion|thousand|percent)\b)/giu,
 	}),
-	Object.freeze({ code: 'markup', pattern: /<!--[\s\S]*?-->|<\/?[a-z][a-z0-9]*(?:\s[^>]*)?>/giu }),
+	Object.freeze({
+		code: 'markup',
+		pattern:
+			/<!--[\s\S]*?-->|<\/[a-z][a-z0-9]*[ \t]*>|<[a-z][a-z0-9]*(?:[ \t]+[a-z_:@][a-z0-9_.:-]*(?:[ \t]*=[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'=<>`|\r\n]+))?)*[ \t]*\/?>/giu,
+	}),
 	Object.freeze({
 		code: 'markup',
 		pattern:
@@ -287,7 +297,7 @@ export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freez
 	Object.freeze({
 		code: 'boilerplate',
 		pattern:
-			/\b(?:all rights reserved|confidential(?:ity)? notice|do not distribute|page \d+ of \d+|generated automatically)\b/giu,
+			/\b(?:all rights reserved|confidential(?:ity)? notice|do not distribute|not (?:be )?(?:distributed|used) commercially|personal use only|page \d+ of \d+|generated automatically)\b/giu,
 	}),
 	Object.freeze({ code: 'repetition', pattern: /\b([A-Za-z0-9]{2,})(?:\s+\1){3,}\b/gu }),
 	Object.freeze({ code: 'truncation', pattern: /(?:\.\.\.|\[\.\.\.\]|\u2026)\s*$/gu }),

@@ -5295,7 +5295,8 @@ export function matchesSealBoilerplateLine(line: string): boolean {
 	if (trimmed.length === 0) return false
 	if (
 		/^(?:(?:Output|Compute|Extract|Solve|Return|Answer)\s+)?JSON:\s*$/iu.test(trimmed) ||
-		/^Record:\s*$/iu.test(trimmed)
+		/^Record:\s*$/iu.test(trimmed) ||
+		/^Verdict:\s+(?:met|unmet|abstain)$/iu.test(trimmed)
 	) {
 		return true
 	}
@@ -5335,15 +5336,23 @@ export function matchesSealBoilerplateLine(line: string): boolean {
 			if (allMatch) return true
 		}
 	}
-	if (trimmed.startsWith('{') && trimmed.endsWith('}') && trimmed.length <= 96) {
+	if (trimmed.startsWith('{') && trimmed.endsWith('}') && trimmed.length <= 512) {
 		const parsed = parseFoundryValue(trimmed, isRecord)
 		if (parsed !== undefined && parsed['abstain'] === true) {
-			const keys = Object.keys(parsed)
-			if (keys.length === 1) return true
+			const entries = Object.entries(parsed)
 			if (
-				keys.length === 2 &&
-				isString(parsed['reason']) &&
-				SEAL_BOILERPLATE_ABSTAIN_REASONS.includes(parsed['reason'].toLowerCase())
+				entries.length >= 1 &&
+				entries.length <= 24 &&
+				entries.every(([key, value]) => {
+					if (key === 'abstain') return true
+					if (!/^[a-z][a-z0-9_-]{0,31}$/u.test(key)) return false
+					if (value === null) return true
+					return (
+						key === 'reason' &&
+						isString(value) &&
+						SEAL_BOILERPLATE_ABSTAIN_REASONS.includes(value.toLowerCase())
+					)
+				})
 			) {
 				return true
 			}

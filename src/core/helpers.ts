@@ -73,6 +73,7 @@ import {
 import {
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_CHUNK_CHAR_LIMIT,
+	FOUNDRY_CODE_REPETITION_PATTERN,
 	FOUNDRY_CODE_SPACING_PATTERN,
 	FOUNDRY_DIGEST_PATTERN,
 	FOUNDRY_EMAIL_PII_PATTERN,
@@ -991,9 +992,11 @@ export function scanHygiene(
 		const sourcePattern =
 			isCode && rule.code === 'spacing'
 				? FOUNDRY_CODE_SPACING_PATTERN
-				: isTabular && rule.code === 'spacing'
-					? FOUNDRY_TABULAR_SPACING_PATTERN
-					: rule.pattern
+				: isCode && rule.code === 'repetition'
+					? FOUNDRY_CODE_REPETITION_PATTERN
+					: isTabular && rule.code === 'spacing'
+						? FOUNDRY_TABULAR_SPACING_PATTERN
+						: rule.pattern
 		const cloned = new RegExp(sourcePattern.source, sourcePattern.flags)
 		return [...text.matchAll(cloned)].flatMap((match) => {
 			const start = match.index

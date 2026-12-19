@@ -1,3 +1,4 @@
+import type { TLACase } from '@orkestrel/test'
 import type {
 	FoundryZone,
 	LakeDocument,
@@ -852,3 +853,238 @@ export function createCommitDriftSealGuard(
 		close: () => inner.close(),
 	}
 }
+
+/** Declares all tracked Foundry TLA-ts specifications, invariants, state caps, and negative controls. */
+export const TLA_CASES: readonly TLACase[] = Object.freeze([
+	{
+		name: 'asyncRowChannel',
+		subjects: ['src/server/pipelines/AsyncRowChannel.ts'],
+		deadlock: true,
+		invariants: [
+			'noLostWakeupOnTerminal',
+			'boundedBackpressure',
+			'terminalErrorSticky',
+			'queueBound',
+		],
+		states: 1_000,
+		controls: [
+			{
+				target: 'noLostWakeupOnTerminal',
+				from: 'if (state.done || state.consumerWaiters !== 0) return\n\tstate.done = true\n\tstate.drainWaiters = 0',
+				to: 'if (state.done || state.consumerWaiters !== 0) return\n\tstate.done = true',
+			},
+			{
+				target: 'boundedBackpressure',
+				from: 'if (state.queue < 2) {\n\t\t\tstate.drainWaiters = 0\n\t\t}',
+				to: 'if (state.queue < 0) {\n\t\t\tstate.drainWaiters = 0\n\t\t}',
+			},
+			{
+				target: 'terminalErrorSticky',
+				from: 'export function failChannel(): void {\n\tif (state.errorSet) return\n\tstate.errorSet = true\n\tstate.done = true',
+				to: 'export function failChannel(): void {\n\tif (state.errorSet) return\n\tstate.errorSet = true',
+			},
+			{
+				target: 'queueBound',
+				from: 'if (state.done || state.errorSet || state.enqueued >= 2) return',
+				to: 'if (state.done || state.errorSet || state.enqueued >= 3) return',
+			},
+			{
+				target: 'deadlock',
+				from: 'if (!state.done || state.queue !== 0 || state.consumerWaiters !== 0 || state.drainWaiters !== 0) {',
+				to: 'if (true) {',
+			},
+		],
+	},
+	{
+		name: 'shardWriterLifecycle',
+		subjects: ['src/server/archives/ShardWriter.ts'],
+		deadlock: true,
+		invariants: ['noDanglingLocations', 'noOrphanShardOnDisk', 'cleanAfterAbortOrFinish'],
+		states: 1_000,
+		controls: [
+			{
+				target: 'noDanglingLocations',
+				from: 'state.locations -= state.activeRows\n\tstate.activeRows = 0\n\tstate.tmpZstExists = false',
+				to: 'state.activeRows = 0\n\tstate.tmpZstExists = false',
+			},
+			{
+				target: 'noOrphanShardOnDisk',
+				from: 'state.shards += state.activeRows',
+				to: 'state.shards += 0',
+			},
+			{
+				target: 'cleanAfterAbortOrFinish',
+				from: 'state.stagingExists = false\n\tstate.tmpZstExists = false\n\tstate.failed = true',
+				to: 'state.tmpZstExists = false\n\tstate.failed = true',
+			},
+			{
+				target: 'deadlock',
+				from: 'if (!state.finished && !state.failed) return',
+				to: 'if (true) return',
+			},
+		],
+	},
+	{
+		name: 'lakeWorkerPool',
+		subjects: ['src/server/pipelines/LakeWorkerPool.ts'],
+		deadlock: true,
+		invariants: ['noDeadWorkerIdleOrActive', 'closedPoolHasNoPending', 'noLiveWorkersRejectsAll'],
+		states: 2_000,
+		controls: [
+			{
+				target: 'noDeadWorkerIdleOrActive',
+				from: "state.w0 = 'dead'\n\t\tstate.active0 = false",
+				to: "state.w0 = 'dead'",
+			},
+			{
+				target: 'closedPoolHasNoPending',
+				from: 'state.closed = true\n\tstate.readyWaiters = 0',
+				to: 'state.closed = true',
+			},
+			{
+				target: 'noLiveWorkersRejectsAll',
+				from: "if (state.w1 === 'dead') {\n\t\t\tstate.fatal = true\n\t\t}",
+				to: "if (state.w1 === 'dead') {\n\t\t\tstate.fatal = false\n\t\t}",
+			},
+			{
+				target: 'deadlock',
+				from: 'if (!state.closed && !state.fatal) return',
+				to: 'if (true) return',
+			},
+		],
+	},
+	{
+		name: 'lakeWriteLock',
+		subjects: ['src/server/helpers.ts'],
+		deadlock: true,
+		invariants: ['lockMutualExclusion', 'reclaimMutualExclusion', 'noLiveOwnerOverwritten'],
+		states: 2_000,
+		controls: [
+			{
+				target: 'lockMutualExclusion',
+				from: "if (state.lockOwner !== 'none') return",
+				to: "if (state.lockOwner === 'dead') return",
+			},
+			{
+				target: 'reclaimMutualExclusion',
+				from: "if (proc === 1 && state.p1 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead') {",
+				to: "if (proc === 1 && state.p1 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead' || state.reclaimOwner === 'p0') {",
+			},
+			{
+				target: 'noLiveOwnerOverwritten',
+				from: "if (proc === 0 && state.p0 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead') {",
+				to: "if (proc === 0 && state.p0 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead' || state.reclaimOwner === 'p1') {",
+			},
+			{
+				target: 'deadlock',
+				from: "if (proc === 0 && state.p0 === 'ownsLock' && state.lockOwner === 'p0') {",
+				to: "if (proc === 0 && state.p0 === 'idle' && state.lockOwner === 'p0') {",
+			},
+		],
+	},
+	{
+		name: 'lakeZoneSwapCommit',
+		subjects: ['src/server/helpers.ts', 'src/server/pipelines/LakePipeline.ts'],
+		deadlock: true,
+		invariants: [
+			'noSplitBrainAfterRecovery',
+			'sealDriftNeverMutatesLive',
+			'journalGuardsPartialSwap',
+		],
+		states: 1_000,
+		controls: [
+			{
+				target: 'noSplitBrainAfterRecovery',
+				from: "state.adapter = 'old'\n\tstate.stress = 'old'\n\tstate.sovereign = 'absent'\n\tstate.journalExists = false\n\tstate.phase = 'recovered'",
+				to: "state.stress = 'old'\n\tstate.sovereign = 'absent'\n\tstate.journalExists = false\n\tstate.phase = 'recovered'",
+			},
+			{
+				target: 'sealDriftNeverMutatesLive',
+				from: "if (state.sealDrifted) {\n\t\tstate.phase = 'aborted'\n\t\treturn\n\t}",
+				to: 'if (state.sealDrifted) {\n\t\tstate.journalExists = true\n\t}',
+			},
+			{
+				target: 'journalGuardsPartialSwap',
+				from: "state.journalExists = true\n\tstate.phase = 'journaled'",
+				to: "state.phase = 'journaled'",
+			},
+			{
+				target: 'deadlock',
+				from: "if (state.phase !== 'committed' && state.phase !== 'recovered' && state.phase !== 'aborted') {",
+				to: 'if (true) {',
+			},
+		],
+	},
+	{
+		name: 'drivePublishResume',
+		subjects: ['src/server/publishers/DrivePublisher.ts'],
+		deadlock: true,
+		invariants: [
+			'manifestUploadedStrictlyLast',
+			'existingManifestAlwaysRefused',
+			'resumeRefusesDigestMismatch',
+			'sealOrWorkspaceDriftBlocksManifest',
+		],
+		states: 1_500,
+		controls: [
+			{
+				target: 'manifestUploadedStrictlyLast',
+				from: "if (state.step !== 'rechecked') return",
+				to: "if (state.step !== 'rechecked' && state.step !== 'listed') return",
+			},
+			{
+				target: 'existingManifestAlwaysRefused',
+				from: 'if ((state.remotePartial || state.remoteManifest) && (!state.resume || state.remoteManifest)) {',
+				to: 'if (state.remotePartial && !state.resume) {',
+			},
+			{
+				target: 'resumeRefusesDigestMismatch',
+				from: "if (state.remotePartial && state.remoteMismatch) {\n\t\tstate.step = 'refused'\n\t\treturn\n\t}",
+				to: "if (state.remotePartial && state.remoteMismatch && !state.resume) {\n\t\tstate.step = 'refused'\n\t\treturn\n\t}",
+			},
+			{
+				target: 'sealOrWorkspaceDriftBlocksManifest',
+				from: 'if (state.sealDrifted || state.workspaceDirty) {',
+				to: 'if (state.workspaceDirty) {',
+			},
+			{
+				target: 'deadlock',
+				from: "if (state.step !== 'committed' && state.step !== 'refused') return",
+				to: 'if (true) return',
+			},
+		],
+	},
+	{
+		name: 'sealGuardCache',
+		subjects: ['src/server/seals/SealGuard.ts'],
+		deadlock: true,
+		invariants: [
+			'closedClearsSensitiveState',
+			'rebuildAlwaysClosesCache',
+			'unthrottledReadNeverServesStale',
+		],
+		states: 1_500,
+		controls: [
+			{
+				target: 'closedClearsSensitiveState',
+				from: "state.dbOpen = false\n\tstate.keyLoaded = false\n\tstate.cacheValid = false\n\tstate.withinRecheck = false\n\tstate.servedStale = false\n\tstate.zeroDigest = true\n\tstate.lastAction = 'other'\n\tstate.phase = 'closed'",
+				to: "state.dbOpen = false\n\tstate.cacheValid = false\n\tstate.withinRecheck = false\n\tstate.servedStale = false\n\tstate.zeroDigest = true\n\tstate.lastAction = 'other'\n\tstate.phase = 'closed'",
+			},
+			{
+				target: 'rebuildAlwaysClosesCache',
+				from: "state.lastAction = 'build'\n\tstate.phase = 'closed'",
+				to: "state.lastAction = 'build'\n\tstate.phase = 'ready'",
+			},
+			{
+				target: 'unthrottledReadNeverServesStale',
+				from: "export function readUnthrottled(): void {\n\tif (state.phase !== 'ready') return\n\tstate.throttle = false\n\tstate.lastAction = 'other'\n\tif (state.vaultStale) {",
+				to: "export function readUnthrottled(): void {\n\tif (state.phase !== 'ready') return\n\tstate.throttle = false\n\tstate.lastAction = 'other'\n\tif (state.vaultStale && !state.withinRecheck) {",
+			},
+			{
+				target: 'deadlock',
+				from: "export function finishServe(): void {\n\tif (state.phase !== 'served') return",
+				to: "export function finishServe(): void {\n\tif (state.phase !== 'closed') return",
+			},
+		],
+	},
+])

@@ -4166,9 +4166,72 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 					)
 				}
 			}
-			attempt(() => {
-				rmSync(reclaimPath, { force: true })
+			const staleReclaimPath = `${reclaimPath}.stale-${token.slice(0, 8)}`
+			const renamedReclaim = attempt(() => {
+				renameSync(reclaimPath, staleReclaimPath)
 			})
+			if (!renamedReclaim.success) {
+				const renameRecCode = isObject(renamedReclaim.error)
+					? Reflect.get(renamedReclaim.error, 'code')
+					: undefined
+				if (renameRecCode !== 'ENOENT') {
+					throw new FoundryError(
+						`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+						{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+					)
+				}
+			} else {
+				const movedRecRaw = attempt(() => readFileSync(staleReclaimPath, 'utf8'))
+				const movedRecParsed = movedRecRaw.success
+					? parseFoundryValue(movedRecRaw.value, isRecord)
+					: undefined
+				const movedRecPid =
+					movedRecParsed !== undefined &&
+					isSafeInteger(movedRecParsed['pid']) &&
+					movedRecParsed['pid'] > 0
+						? movedRecParsed['pid']
+						: undefined
+				const movedRecPing =
+					movedRecPid === undefined ? undefined : attempt(() => process.kill(movedRecPid, 0))
+				const movedRecStat =
+					movedRecPid === undefined && movedRecRaw.success
+						? attempt(() => statSync(staleReclaimPath))
+						: undefined
+				const staleReclaimConfirmed =
+					movedRecPing !== undefined
+						? !movedRecPing.success &&
+							isObject(movedRecPing.error) &&
+							Reflect.get(movedRecPing.error, 'code') === 'ESRCH'
+						: movedRecStat?.success === true && Date.now() - movedRecStat.value.mtimeMs > 5000
+				if (staleReclaimConfirmed) {
+					rmSync(staleReclaimPath, { force: true })
+				} else {
+					const linkedReclaim = attempt(() => {
+						linkSync(staleReclaimPath, reclaimPath)
+					})
+					if (!linkedReclaim.success) {
+						const linkRecCode = isObject(linkedReclaim.error)
+							? Reflect.get(linkedReclaim.error, 'code')
+							: undefined
+						if (linkRecCode !== 'EEXIST' && !existsSync(reclaimPath)) {
+							const restoredReclaim = attempt(() => {
+								renameSync(staleReclaimPath, reclaimPath)
+							})
+							if (restoredReclaim.success) {
+								throw new FoundryError(
+									`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+									{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+								)
+							}
+						}
+					}
+					rmSync(staleReclaimPath, { force: true })
+					throw new FoundryError(
+						`Concurrent Foundry write lock is active on "${rootDir}" (owned by another operation).`,
+						{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
+					)
+				}
+			}
 			const retryAcquire = attempt(() => {
 				const fd = openSync(reclaimPath, 'wx')
 				try {
@@ -4244,7 +4307,14 @@ export function acquireLakeWriteLock(root: string, owner: string): () => void {
 				{ code: 'CATALOG', cause: openOutcome.error, context: { lock: lockPath } },
 			)
 		} finally {
-			rmSync(reclaimPath, { force: true })
+			attempt(() => {
+				assertNoSymlinkPath(reclaimPath, rootDir)
+				if (!existsSync(reclaimPath)) return
+				const parsed = parseFoundryValue(readFileSync(reclaimPath, 'utf8'), isRecord)
+				if (parsed !== undefined && parsed['token'] === token) {
+					rmSync(reclaimPath, { force: true })
+				}
+			})
 		}
 	}
 	throw new FoundryError(

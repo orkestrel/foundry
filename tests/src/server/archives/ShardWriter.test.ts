@@ -141,4 +141,53 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 			leafWriter.write(buildLakeShardRowFixture('6'.repeat(64), 'Refused staging leaf symlink.')),
 		).rejects.toThrow(/Refused symlinked shard staging path/i)
 	})
+
+	it('rolls back unfinalized locations and staging files when shard finalization fails', async () => {
+		const tmp = createScratch({ prefix: 'foundry-sw-rollback-' })
+		disposers.push(() => tmp.destroy())
+		const linkType: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
+		const realTarget = join(tmp.path, 'real-target')
+		mkdirSync(realTarget, { recursive: true })
+
+		const rawDir = join(tmp.path, 'raw-fail')
+		mkdirSync(rawDir, { recursive: true })
+		const rawWriter = createShardWriter({
+			directory: rawDir,
+			release: 'v6',
+			prefix: 'sov-u',
+			zone: 'sovereign',
+			compress: false,
+		})
+		await rawWriter.write(
+			buildLakeShardRowFixture('a'.repeat(64), 'Uncompressed row before finalize failure.'),
+		)
+		symlinkSync(realTarget, join(rawDir, 'sov-u-00000.jsonl'), linkType)
+		await expect(rawWriter.finish()).rejects.toThrow(/Refused symlinked shard staging path/i)
+		expect(existsSync(join(rawDir, '.sov-u-00000.jsonl.tmp'))).toBe(false)
+		const afterRawFail = await rawWriter.finish()
+		expect(afterRawFail.shards).toHaveLength(0)
+		expect(afterRawFail.locations).toHaveLength(0)
+
+		const zstDir = join(tmp.path, 'zst-fail')
+		mkdirSync(zstDir, { recursive: true })
+		const zstWriter = createShardWriter({
+			directory: zstDir,
+			release: 'v6',
+			prefix: 'sov-c',
+			zone: 'sovereign',
+			limit: 600,
+			compress: true,
+			level: 3,
+		})
+		await zstWriter.write(buildLakeShardRowFixture('b'.repeat(64), 'Shard zero '.repeat(45)))
+		await zstWriter.write(buildLakeShardRowFixture('c'.repeat(64), 'Shard one '.repeat(45)))
+		symlinkSync(realTarget, join(zstDir, 'sov-c-00001.jsonl.zst'), linkType)
+		await expect(zstWriter.finish()).rejects.toThrow(/Refused symlinked shard staging path/i)
+		expect(existsSync(join(zstDir, '.sov-c-00001.jsonl.tmp'))).toBe(false)
+		expect(existsSync(join(zstDir, '.sov-c-00001.jsonl.zst.tmp'))).toBe(false)
+		const afterZstFail = await zstWriter.finish()
+		expect(afterZstFail.shards).toHaveLength(1)
+		expect(afterZstFail.locations).toHaveLength(1)
+		expect(afterZstFail.locations[0]?.shard).toBe(afterZstFail.shards[0]?.id)
+	})
 })

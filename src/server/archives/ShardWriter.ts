@@ -168,11 +168,22 @@ export class ShardWriter implements ShardWriterInterface {
 		const segment = this.#active
 		if (segment === undefined) return
 		this.#active = undefined
-		if (this.#locate === undefined && segment.rows > 0) {
-			this.#locations.splice(Math.max(0, this.#locations.length - segment.rows))
-		}
 		segment.close()
-		rmSync(segment.staging, { force: true })
+		this.#rollbackSegment(segment.rows, segment.staging)
+	}
+
+	#rollbackSegment(rowCount: number, stagingPath: string, tmpZstPath?: string): void {
+		if (this.#locate === undefined && rowCount > 0) {
+			this.#locations.splice(Math.max(0, this.#locations.length - rowCount))
+		}
+		if (tmpZstPath !== undefined) {
+			attempt(() => {
+				rmSync(tmpZstPath, { force: true })
+			})
+		}
+		attempt(() => {
+			rmSync(stagingPath, { force: true })
+		})
 	}
 
 	#openNext(): ShardSegmentInterface {
@@ -198,27 +209,30 @@ export class ShardWriter implements ShardWriterInterface {
 		const created = new Date().toISOString()
 
 		if (!this.#compress) {
-			const finalPath = resolve(this.#directory, segment.filename)
-			this.#assertShardPathSafe(finalPath)
-			renameSync(segment.staging, finalPath)
-			return Object.freeze({
-				id: segment.id,
-				release: this.#release,
-				zone: this.#zone,
-				path: `shards/${segment.filename}`,
-				compression: 'none',
-				rows: rowCount,
-				bytes: Object.freeze({ raw: rawBytesCount, compressed: rawBytesCount }),
-				digest: Object.freeze({ raw: rawDigest }),
-				created,
-			})
+			try {
+				const finalPath = resolve(this.#directory, segment.filename)
+				this.#assertShardPathSafe(finalPath)
+				renameSync(segment.staging, finalPath)
+				return Object.freeze({
+					id: segment.id,
+					release: this.#release,
+					zone: this.#zone,
+					path: `shards/${segment.filename}`,
+					compression: 'none',
+					rows: rowCount,
+					bytes: Object.freeze({ raw: rawBytesCount, compressed: rawBytesCount }),
+					digest: Object.freeze({ raw: rawDigest }),
+					created,
+				})
+			} catch (error) {
+				this.#rollbackSegment(rowCount, segment.staging)
+				throw error
+			}
 		}
 
 		const zstName = `${segment.id}.jsonl.zst`
 		const zstPath = resolve(this.#directory, zstName)
 		const tmpZstPath = resolve(this.#directory, `.${zstName}.tmp`)
-		this.#assertShardPathSafe(tmpZstPath)
-		this.#assertShardPathSafe(zstPath)
 		const compressedHash = createHash('sha256')
 		const hasher = new Transform({
 			transform(chunk, _encoding, callback) {
@@ -227,6 +241,8 @@ export class ShardWriter implements ShardWriterInterface {
 			},
 		})
 		try {
+			this.#assertShardPathSafe(tmpZstPath)
+			this.#assertShardPathSafe(zstPath)
 			await pipeline(
 				createReadStream(segment.staging),
 				createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: this.#level } }),
@@ -235,8 +251,8 @@ export class ShardWriter implements ShardWriterInterface {
 			)
 			const compressedDigest = compressedHash.digest('hex')
 			const compressedBytes = statSync(tmpZstPath).size
-			renameSync(tmpZstPath, zstPath)
 			rmSync(segment.staging, { force: true })
+			renameSync(tmpZstPath, zstPath)
 
 			return Object.freeze({
 				id: segment.id,
@@ -250,8 +266,7 @@ export class ShardWriter implements ShardWriterInterface {
 				created,
 			})
 		} catch (error) {
-			rmSync(tmpZstPath, { force: true })
-			rmSync(segment.staging, { force: true })
+			this.#rollbackSegment(rowCount, segment.staging, tmpZstPath)
 			throw error
 		}
 	}

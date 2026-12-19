@@ -78,4 +78,81 @@ describe('LakeWorkerPool worker-threads batch cleaner', () => {
 		await pool.close()
 		await expect(pool.clean([firstFixture])).rejects.toThrow(/closed/i)
 	})
+
+	it('rejects startup close races and subsequent calls after all workers die without hanging', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pool-race-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedFile = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedFile,
+			'Confidential proprietary evaluation sentence spanning more than eight tokens.',
+			'utf8',
+		)
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		const snap = seal.build({ sealed: [sealedFile], ledgers: [] })
+
+		const sampleRow = buildRawLakeInputFixture({
+			key: 'race-1',
+			payload: 'Quarterly balance sheet cash flow stayed positive throughout fiscal year 2025.',
+		})
+
+		const racePool = createLakeWorkerPool({
+			workers: 1,
+			database: seal.database,
+			key: seal.key,
+			digest: snap.digest,
+			now: '2026-12-17T00:00:00.000Z',
+		})
+		const pending = racePool.clean([sampleRow])
+		const raceOutcomePromise = new Promise<{ readonly error: unknown }>((resolveRace) => {
+			const timer = setTimeout(() => {
+				resolveRace({ error: new Error('HANG_TIMEOUT') })
+			}, 3_000)
+			pending.then(
+				() => {
+					clearTimeout(timer)
+					resolveRace({ error: new Error('EXPECTED_REJECTION') })
+				},
+				(error: unknown) => {
+					clearTimeout(timer)
+					resolveRace({ error })
+				},
+			)
+		})
+		await racePool.close()
+		const raceOutcome = await raceOutcomePromise
+		expect(raceOutcome.error).toBeInstanceOf(Error)
+		expect(raceOutcome.error instanceof Error ? raceOutcome.error.message : '').toMatch(/closed/i)
+
+		const deadPool = createLakeWorkerPool({
+			workers: 1,
+			database: seal.database,
+			key: seal.key,
+			digest: '0'.repeat(64),
+			now: '2026-12-17T00:00:00.000Z',
+		})
+		disposers.push(() => deadPool.close())
+		await expect(deadPool.clean([sampleRow])).rejects.toThrow(/digest|drifted|worker/i)
+		const secondOutcome = await new Promise<{ readonly error: unknown }>((resolveSecond) => {
+			const timer = setTimeout(() => {
+				resolveSecond({ error: new Error('HANG_TIMEOUT') })
+			}, 3_000)
+			deadPool.clean([sampleRow]).then(
+				() => {
+					clearTimeout(timer)
+					resolveSecond({ error: new Error('EXPECTED_REJECTION') })
+				},
+				(error: unknown) => {
+					clearTimeout(timer)
+					resolveSecond({ error })
+				},
+			)
+		})
+		expect(secondOutcome.error).toBeInstanceOf(Error)
+		expect(secondOutcome.error instanceof Error ? secondOutcome.error.message : '').not.toBe(
+			'HANG_TIMEOUT',
+		)
+	})
 })

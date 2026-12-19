@@ -10,6 +10,7 @@ import {
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
@@ -907,6 +908,46 @@ describe('server helper utilities', () => {
 		expect(existsSync(preserveLockPath)).toBe(true)
 		expect(readFileSync(preserveLockPath, 'utf8')).toBe(freshMalformed)
 		expect(readdirSync(preserveRoot)).toStrictEqual(['.foundry-write.lock'])
+
+		// Dead-PID lock + .reclaim guards: live PID & fresh malformed stay intact; dead PID & stale malformed reclaim cleanly
+		const reclaimRoot = join(tmp.path, 'reclaim-lock-root')
+		mkdirSync(reclaimRoot, { recursive: true })
+		const deadLockPayload = JSON.stringify({ owner: 'dead', token: 'tok-dead', pid: 2_147_483_640 })
+		const reclaimLockPath = join(reclaimRoot, '.foundry-write.lock')
+		const reclaimGuardPath = join(reclaimRoot, '.foundry-write.lock.reclaim')
+
+		writeFileSync(reclaimLockPath, deadLockPayload, 'utf8')
+		const liveReclaimPayload = JSON.stringify({ pid: process.pid, token: 'live-reclaim' })
+		writeFileSync(reclaimGuardPath, liveReclaimPayload, 'utf8')
+		expect(() => acquireLakeWriteLock(reclaimRoot, 'contender-live-reclaim')).toThrow(
+			/Concurrent Foundry write lock/i,
+		)
+		expect(readFileSync(reclaimGuardPath, 'utf8')).toBe(liveReclaimPayload)
+		expect(readdirSync(reclaimRoot).filter((name) => name.includes('.stale-'))).toStrictEqual([])
+
+		writeFileSync(reclaimLockPath, deadLockPayload, 'utf8')
+		writeFileSync(
+			reclaimGuardPath,
+			JSON.stringify({ pid: 2_147_483_640, token: 'dead-reclaim' }),
+			'utf8',
+		)
+		const releaseDeadReclaim = acquireLakeWriteLock(reclaimRoot, 'recover-dead-reclaim')
+		releaseDeadReclaim()
+		expect(readdirSync(reclaimRoot)).toStrictEqual([])
+
+		writeFileSync(reclaimLockPath, deadLockPayload, 'utf8')
+		writeFileSync(reclaimGuardPath, '{bad', 'utf8')
+		expect(() => acquireLakeWriteLock(reclaimRoot, 'contender-fresh-bad')).toThrow(
+			/Concurrent Foundry write lock/i,
+		)
+		expect(readFileSync(reclaimGuardPath, 'utf8')).toBe('{bad')
+
+		writeFileSync(reclaimLockPath, deadLockPayload, 'utf8')
+		const staleTime = new Date(Date.now() - 10_000)
+		utimesSync(reclaimGuardPath, staleTime, staleTime)
+		const releaseStaleBad = acquireLakeWriteLock(reclaimRoot, 'recover-stale-bad')
+		releaseStaleBad()
+		expect(readdirSync(reclaimRoot)).toStrictEqual([])
 	})
 
 	it('enforces symlink containment, workspace stability, bounded batches, line framing, and catalog schema parity', () => {

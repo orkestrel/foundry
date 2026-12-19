@@ -12,11 +12,13 @@ import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { attempt, settle } from '@orkestrel/contract'
+import * as tla from 'tla'
 import {
 	appendMatrixConflict,
 	buildMatrixSubjects,
 	dropMatrixRow,
 	filterMatrixDistinct,
+	renderTLAFindings,
 	replaceMatrixOutcome,
 	replaceMatrixWhy,
 	scanMatrix,
@@ -28,7 +30,14 @@ import {
 	scanMatrixSpoken,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
-import { createScratch, readMatrix } from '@orkestrel/test/server'
+import {
+	createScratch,
+	listTLASpecs,
+	readMatrix,
+	readTLASpec,
+	scanTLA,
+	scanTLACitations,
+} from '@orkestrel/test/server'
 import {
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_CAUSES,
@@ -65,9 +74,11 @@ import {
 	buildFoundryRecordFixture,
 	buildFoundryTombstoneFixture,
 } from './setup.js'
-import { createStubDriveClient, executeRawSQLite } from './setupServer.js'
+import { createStubDriveClient, executeRawSQLite, TLA_CASES } from './setupServer.js'
 
 const MATRIX_DIRECTORY = join(import.meta.dirname, 'fixtures', 'matrices')
+const TLA_DIRECTORY = join(import.meta.dirname, 'fixtures', 'tla')
+const PACKAGE_ROOT = join(import.meta.dirname, '..')
 const MATRIX_SCOPES = ['admission', 'licence', 'seal', 'reclean', 'publish'] as const
 
 const SPOKEN_RULES: Readonly<
@@ -2939,4 +2950,25 @@ describe('Foundry decision matrices and live contract parity', () => {
 			scratch.destroy()
 		}
 	})
+})
+
+describe('Foundry TLA-ts concurrency models', () => {
+	it('lists every tracked TLA-ts specification 1:1 with TLA_CASES', () => {
+		expect(listTLASpecs(TLA_DIRECTORY)).toStrictEqual(
+			[...TLA_CASES.map((entry) => entry.name)].sort(),
+		)
+	})
+
+	it.for(TLA_CASES)(
+		'verifies $name TLA-ts model and negative controls',
+		{ timeout: 60_000 },
+		async (entry) => {
+			const source = readTLASpec(TLA_DIRECTORY, entry.name)
+			const citationFindings = scanTLACitations(PACKAGE_ROOT, entry, source)
+			expect(renderTLAFindings(citationFindings)).toBe('')
+			const result = await scanTLA(tla, entry, source)
+			expect(renderTLAFindings(result.findings)).toBe('')
+			expect(result.distinct).toBeGreaterThan(0)
+		},
+	)
 })

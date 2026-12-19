@@ -6,6 +6,7 @@ import type {
 	LakeWorkerPoolOptions,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isArray,
 	isRecord,
@@ -57,7 +58,10 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 		}
 	>()
 	readonly #readySet = new Set<Worker>()
+	readonly #live = new Set<Worker>()
+	readonly #readyRejectors = new Set<(reason: unknown) => void>()
 	readonly #readyPromise: Promise<void>
+	#fatal: unknown = undefined
 	#nextBatchId = 0
 	#closed = false
 
@@ -103,15 +107,21 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 				},
 			})
 			spawned.push(worker)
+			this.#live.add(worker)
 			readyPromises.push(
 				new Promise<void>((resolveReady, rejectReady) => {
+					this.#readyRejectors.add(rejectReady)
 					worker.on('message', (message: unknown) => {
 						if (!isRecord(message)) return
-						if (message['ready'] === true && !this.#readySet.has(worker)) {
-							this.#readySet.add(worker)
-							this.#idle.push(worker)
-							this.#dispatchNext()
-							resolveReady()
+						if (message['ready'] === true) {
+							if (this.#closed || !this.#live.has(worker)) return
+							if (!this.#readySet.has(worker)) {
+								this.#readySet.add(worker)
+								this.#readyRejectors.delete(rejectReady)
+								this.#idle.push(worker)
+								this.#dispatchNext()
+								resolveReady()
+							}
 							return
 						}
 						const active = this.#active.get(worker)
@@ -133,29 +143,31 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 								}),
 							)
 						}
-						if (!this.#closed) {
+						if (!this.#closed && this.#live.has(worker)) {
 							this.#idle.push(worker)
 							this.#dispatchNext()
 						}
 					})
 					worker.on('error', (error) => {
-						const active = this.#active.get(worker)
-						this.#active.delete(worker)
-						if (active !== undefined) active.reject(error)
-						if (!this.#readySet.has(worker)) rejectReady(error)
-						this.#rejectQueued(error)
+						this.#retireWorker(worker, error)
+						if (!this.#readySet.has(worker)) {
+							this.#readyRejectors.delete(rejectReady)
+							rejectReady(error)
+						}
 					})
 					worker.on('exit', (code) => {
-						const active = this.#active.get(worker)
-						this.#active.delete(worker)
-						if (!this.#closed && code !== 0) {
-							const err = new FoundryError(
-								`Lake cleaner worker exited unexpectedly with code ${String(code)}.`,
-								{ code: 'ARCHIVE' },
-							)
-							if (active !== undefined) active.reject(err)
-							if (!this.#readySet.has(worker)) rejectReady(err)
-							this.#rejectQueued(err)
+						const exitErr = this.#closed
+							? new FoundryError('LakeWorkerPool closed before worker initialization completed.', {
+									code: 'ARCHIVE',
+								})
+							: new FoundryError(
+									`Lake cleaner worker exited unexpectedly with code ${String(code)}.`,
+									{ code: 'ARCHIVE' },
+								)
+						this.#retireWorker(worker, exitErr)
+						if (!this.#readySet.has(worker)) {
+							this.#readyRejectors.delete(rejectReady)
+							rejectReady(exitErr)
 						}
 					})
 				}),
@@ -172,10 +184,19 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 		if (this.#closed) {
 			throw new FoundryError('LakeWorkerPool is closed.', { code: 'ARCHIVE' })
 		}
+		if (this.#fatal !== undefined) {
+			throw this.#fatal
+		}
 		if (batch.length === 0) return Object.freeze([])
 		await this.#readyPromise
 		if (this.#closed) {
 			throw new FoundryError('LakeWorkerPool is closed.', { code: 'ARCHIVE' })
+		}
+		if (this.#fatal !== undefined) {
+			throw this.#fatal
+		}
+		if (this.#live.size === 0) {
+			throw new FoundryError('LakeWorkerPool has no live workers.', { code: 'ARCHIVE' })
 		}
 		return new Promise<readonly LakeCleanResult[]>((resolvePromise, rejectPromise) => {
 			this.#nextBatchId += 1
@@ -196,6 +217,10 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 		const closeErr = new FoundryError('LakeWorkerPool closed before batch completion.', {
 			code: 'ARCHIVE',
 		})
+		for (const rejectReady of this.#readyRejectors) {
+			rejectReady(closeErr)
+		}
+		this.#readyRejectors.clear()
 		for (const active of this.#active.values()) {
 			active.reject(closeErr)
 		}
@@ -212,6 +237,22 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 				await worker.terminate()
 			}),
 		)
+		this.#live.clear()
+	}
+
+	#retireWorker(worker: Worker, error: unknown): void {
+		this.#live.delete(worker)
+		const idleIndex = this.#idle.indexOf(worker)
+		if (idleIndex >= 0) {
+			this.#idle.splice(idleIndex, 1)
+		}
+		const active = this.#active.get(worker)
+		this.#active.delete(worker)
+		if (active !== undefined) active.reject(error)
+		if (this.#live.size === 0 && this.#fatal === undefined) {
+			this.#fatal = error
+		}
+		this.#rejectQueued(error)
 	}
 
 	#dispatchNext(): void {
@@ -220,8 +261,17 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 			const worker = this.#idle.shift()
 			const req = this.#queue.shift()
 			if (worker === undefined || req === undefined) break
+			if (!this.#live.has(worker)) {
+				this.#queue.unshift(req)
+				continue
+			}
 			this.#active.set(worker, req)
-			worker.postMessage({ batchId: req.id, rows: req.batch })
+			const postOutcome = attempt(() => {
+				worker.postMessage({ batchId: req.id, rows: req.batch })
+			})
+			if (!postOutcome.success) {
+				this.#retireWorker(worker, postOutcome.error)
+			}
 		}
 	}
 

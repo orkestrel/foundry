@@ -549,7 +549,8 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				}),
 				buildRawLakeInputFixture({
 					key: 'single-slash-file-locator',
-					locator: 'file:/etc/passwd',
+					// An encoded slash refuses the single-slash file URL on every host; `file:/etc/passwd` resolves on POSIX.
+					locator: 'file:/etc/%2Fpasswd',
 					payload: 'Benign body paired with single-slash file URI locator.',
 				}),
 				{

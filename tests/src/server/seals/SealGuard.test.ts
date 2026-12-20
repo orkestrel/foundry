@@ -146,7 +146,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		writer.close()
 
 		const wrongKeyPath = join(tmp.path, 'wrong.key')
-		writeFileSync(wrongKeyPath, randomBytes(32))
+		writeFileSync(wrongKeyPath, randomBytes(32), { mode: 0o600 })
 		const wrongKeyGuard = new SealGuard({ database: dbPath, key: wrongKeyPath, windows: [8, 13] })
 		disposers.push(() => wrongKeyGuard.close())
 		expect(() => wrongKeyGuard.scan('Any candidate text.')).toThrow(/key verification failed/i)
@@ -746,7 +746,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => warmed.ledgers([])).toThrow(/Seal HMAC key missing/i)
 		expect(() => warmed.digest).toThrow(/Seal HMAC key missing/i)
 
-		writeFileSync(keyPath, randomBytes(32))
+		writeFileSync(keyPath, randomBytes(32), { mode: 0o600 })
 		expect(() => warmed.snapshot()).toThrow(/key does not match snapshot/i)
 		expect(() => warmed.scan('Standard benign phrase.')).toThrow(/key does not match snapshot/i)
 		expect(() => warmed.guard(benignPath)).toThrow(/key does not match snapshot/i)

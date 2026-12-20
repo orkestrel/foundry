@@ -173,6 +173,7 @@ Exported from `@orkestrel/scaffold`, and reachable from
 | `FOREIGN_NAME_PATTERN`            | const | `RegExp`                                                                                          | Matches the package name syntax for a dependency this package does not publish.                                                                                                        |
 | `FRAMEWORKS`                      | const | `readonly Framework[]`                                                                            | Lists the supported browser frameworks, frozen.                                                                                                                                        |
 | `FRAMEWORK_MATRIX`                | const | `Readonly<Record<Framework, FrameworkDefinition>>`                                                | Describes the tooling and package boundaries of each browser framework, frozen.                                                                                                        |
+| `GATE_PROJECTS`                   | const | `Readonly<Record<string, string>>`                                                                | Maps each direct test script the `test` gate runs to the one Vitest project it selects, frozen.                                                                                        |
 | `GLOBAL_SETUP_PATH`               | const | `"tests/setupGlobal.ts"`                                                                          | Names the shared Vitest global-setup module whose presence makes a workspace `global`.                                                                                                 |
 | `GUIDES_TEST_PATH`                | const | `"tests/guides.test.ts"`                                                                          | Names the package-owned guide-parity entry used by `test:guides` and to select the `guides` project.                                                                                   |
 | `HEX_PATTERN`                     | const | `RegExp`                                                                                          | Matches exact lowercase hexadecimal bytes: two digits per byte, and empty content is valid.                                                                                            |
@@ -352,6 +353,7 @@ Exported from `@orkestrel/scaffold`, and reachable from
 | `blueprintToEntries`                | function | `(blueprint: Blueprint) => ManifestEntrySet`                                                                                                     | Projects a blueprint into the `bin`, `files`, and `exports` entries its manifest carries.                |
 | `blueprintToExports`                | function | `(blueprint: Blueprint) => Readonly<Record<string, unknown>>`                                                                                    | Projects published environments, sheets, and `src/bin` modules into the manifest export map.             |
 | `blueprintToFaces`                  | function | `(blueprint: Blueprint) => readonly BrowserExtension[]`                                                                                          | Projects a blueprint into browser extensions restricted to occupied browser axes.                        |
+| `blueprintToGate`                   | function | `(blueprint: Blueprint) => readonly string[]`                                                                                                    | Lists the direct scripts the `test` gate runs, in the order each runs.                                   |
 | `blueprintToGuideArtifacts`         | function | `(blueprint: Blueprint) => readonly ContentArtifact[]`                                                                                           | Compiles the generated workspace's guide index.                                                          |
 | `blueprintToHostArtifacts`          | function | `(blueprint: Blueprint) => readonly Artifact[]`                                                                                                  | Compiles the vendored host artifacts a workspace plans.                                                  |
 | `blueprintToMachinery`              | function | `(blueprint: Blueprint) => ViteMachinery`                                                                                                        | Derives the host-specific machinery a generated root Vite configuration carries.                         |
@@ -989,8 +991,8 @@ customized command. The rest of the manifest remains birth-owned.
 
 The `skills` fact follows the same rule. The exact-case `configs/agents/tsconfig.skills.json`
 wrapper selects it; the root configuration then defines and registers the `skills` project over
-`tests/agents/**/*.test.ts`, and the manifest gains `test:skills` in the `test` chain and
-`check:skills` in the `check` chain. The scaffold checkout carries that wrapper because it ships the
+`tests/agents/**/*.test.ts`, and the manifest gains `test:skills`, a `--project skills` flag in
+the `test` Vitest invocation, and `check:skills` in the `check` chain. The scaffold checkout carries that wrapper because it ships the
 skill scripts under `.agents/skills/*/scripts/` with their mirrored proofs.
 
 The plan-reading verbs compare the Vitest project set named by the target manifest with the
@@ -1026,7 +1028,7 @@ their Vitest projects, or runs their planned application or journey wrappers thr
 `vitest run --config` calls, the question asks you to remove those invocations and run the suites on demand.
 For reached projects and wrappers, the question includes the caller and its command.
 These advisories belong to `configs`. `repair` and `overwrite` replace a byte-exact former generated
-publishing `test` chain with the planned chain. An authored chain, including one with an extra step,
+`test` chain with the planned chain. An authored chain, including one with an extra step,
 stays report-only; the commands preserve that chain and any unplanned script.
 A configuration emitted by the plan or present in the target does not raise
 the absent configuration advisory.
@@ -1078,18 +1080,25 @@ predecessor form. A workspace with the server application adds `serve:build`, wh
 before `serve` and accepts `npm run build:app:server && npm run serve` as its generated predecessor.
 Its `test:src:<face>` script accepts, as its generated predecessor, the command that ran the project
 without building the face first, and `build:src:styles` accepts the styles-only build as the
-predecessor of the chain that builds themes after it. A publishing `test` chain joins the region when
-it matches byte for byte the planned chain with the generated `test:app`, `test:journey`, and framework
-journey invocations inserted after `test:src`, where that blueprint emitted them before.
-`repair` and `overwrite` remove those helper invocations from that exact predecessor.
+predecessor of the chain that builds themes after it.
+The planned `test` chain runs the source, application, policy, configuration, setup, skills,
+conformance, tree, and integration projects through one `vitest run` with a `--project` flag for
+each, so the runner starts once. The sheet-face builds, journey suites, guides proof, and
+live-service proofs follow as `npm run` steps, in the order `blueprintToGate` lists them, and each
+`test:<project>` script still runs its own project. A `test` chain joins the region when it
+matches byte for byte the former chain, which calls each script `blueprintToGate` lists through
+`npm run` and joins the calls with `&&`. A publishing `test` chain also joins when it matches that
+former chain with the generated `test:app`, `test:journey`, and framework journey invocations
+inserted after `test:src`. `repair` and `overwrite` write the planned chain in place of either.
 When the `test`, `test:src`, `check:src`, `build:src`, or `build:app` chain is a generated
-predecessor, which runs fewer steps or names fewer `--project` values than the planned chain and
-runs only planned steps and projects in the planned order, that chain joins the region and `repair`
-and `overwrite` write the planned chain in its place. That write lands only when every step the
-planned chain adds runs a Vitest command or a script the manifest declares or the region writes. An
-absent aggregate is never written, and `test:app` sits outside the region. Only a private
-workspace's planned chain invokes `test:app`. A chain whose planned form adds an
-aggregate the manifest lacks stays with the package, and the `projects` question keeps its remedy.
+predecessor, which runs fewer steps or names fewer `--project` values than the planned chain (for
+`test`, than the planned or the former chain) and runs only planned steps and projects in the
+planned order, that chain joins the region and `repair` and `overwrite` write the planned chain in
+its place. That write lands only when every step the expected chain adds runs a Vitest command or
+a script the manifest declares or the region writes. An absent aggregate is never written, and
+`test:src` and `test:app` sit outside the region. A former `test` chain that adds a `test:src` or
+`test:app` step the manifest lacks stays with the package, and the `projects` question keeps its
+remedy.
 `audit` reports this `test` chain write only through the `projects` question, so a planned step that
 registers no Vitest project, such as `npm run test:guides`, lands on the next `repair` without an
 earlier advisory. `audit` reports no `build:app` chain write, so `repair` rewrites a predecessor
@@ -1451,7 +1460,7 @@ predecessor `test` chain it writes the planned chain too, so it registers the pr
 still refuses to register a project that a maintainer-owned gate chain does not reach.
 
 When you add a structural proof to a workspace whose `test` chain the package owns, write the file
-and invoke its planned `test:<project>` script from a gate chain. Then run `repair`; it appends the
+and add `--project <project>` to the gate's single `vitest run` step. Then run `repair`; it appends the
 direct script, regenerates the root configuration, and registers the project. Over a generated
 predecessor `test` chain, write the file and run `repair`. `audit` reports whichever piece is still
 outstanding at each step.
@@ -2429,7 +2438,7 @@ row entering or leaving the manifest moves a test rather than passing unnoticed.
 of `STYLES_DEV_DEPENDENCIES`, is a seed as well: it carries the `^1.105.1` range the
 `@orkestrel/veneer` checkout declared on 2026-09-30, and that test names it in the seeded set.
 
-`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.29`, the version the committed
+`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.30`, the version the committed
 catalog lists, which exports the
 `buildCaptureWrapper` factory the seeded journey wrapper calls, only when the blueprint plans a
 journey: the `journey` axis with the base entry or an app-side browser face. The constants proof

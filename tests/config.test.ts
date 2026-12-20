@@ -2105,14 +2105,80 @@ describe('root configuration', () => {
 		const hasTree = registered.has('tree')
 		const hasDistribution = registered.has('distribution')
 		const hasStudies = registered.has('studies')
+		// `test` selects every hermetic Vitest project in one invocation, so the runner starts once. A
+		// project whose own script builds first, a Node script, and a live service run as `npm run`
+		// steps. The labels are read as whole `--project` operands, never as substrings of the script.
+		const vitest = 'vitest run --config vite.config.ts --no-cache'
+		const steps = typeof test === 'string' ? test.split(' && ') : []
+		const invocations = steps.filter((step) => step.startsWith(`${vitest} `))
+		expect(invocations).toHaveLength(1)
+		const invocation = invocations.at(0) ?? ''
+		const tokens = invocation.slice(vitest.length + 1).split(' ')
+		const selected = tokens.filter((_token, index) => index % 2 === 1)
+		expect(invocation).toBe([vitest, ...selected.map((label) => `--project ${label}`)].join(' '))
+		expect(selected).toStrictEqual([...new Set(selected)])
+		// A factory row registers under its function name (`srcCore` for `src:core`), so a label counts
+		// as registered under either spelling. Source and application labels are read off their own
+		// `test:<label>` scripts: one that selects its project directly belongs to the invocation, and
+		// a sheet face that builds first keeps its own step. Application projects join `test` only in a
+		// private workspace.
+		const faces = Object.keys(scripts)
+			.filter(
+				(name) =>
+					name.startsWith('test:src:') || (name.startsWith('test:app:') && !manifestPublishes),
+			)
+			.map((name) => name.slice('test:'.length))
+		const bare = faces.filter(
+			(label) =>
+				Object.getOwnPropertyDescriptor(scripts, `test:${label}`)?.value ===
+				`${vitest} --project ${label}`,
+		)
+		const required = [
+			'policy',
+			'config',
+			'setup',
+			'setup:browser',
+			'skills',
+			'conformance',
+			'tree',
+			'integration',
+			...bare,
+		].filter(
+			(label) =>
+				registered.has(label) ||
+				registered.has(label.replace(/:(\w)/gu, (_match, letter: string) => letter.toUpperCase())),
+		)
+		expect(selected.toSorted()).toStrictEqual(required.toSorted())
+		// Any other step naming a required label, under any spelling, runs that project a second time.
+		expect(
+			steps
+				.filter((step) => step !== invocation)
+				.filter((step) => {
+					const words = step.split(/\s+/u)
+					return required.some((label) =>
+						words.some(
+							(word, index) =>
+								word === `test:${label}` ||
+								word === `--project=${label}` ||
+								(word === '--project' && words[index + 1] === label),
+						),
+					)
+				}),
+		).toStrictEqual([])
+		expect(
+			faces
+				.filter((label) => !bare.includes(label))
+				.filter((label) => !steps.includes(`npm run test:${label}`)),
+		).toStrictEqual([])
 		expect(config).toBe('vitest run --config vite.config.ts --no-cache --project config')
-		expect(typeof test === 'string' && test.includes('npm run test:config')).toBe(true)
+		expect(selected.includes('config')).toBe(true)
 		expect(distribution).toBe(
 			hasDistribution
 				? 'vitest run --config vite.config.ts --no-cache --project distribution'
 				: undefined,
 		)
 		expect(typeof test === 'string' && test.includes('test:distribution')).toBe(false)
+		expect(selected.includes('distribution')).toBe(false)
 		expect(typeof publish === 'string' && publish.includes('npm run test:distribution')).toBe(
 			hasDistribution && manifestPublishes,
 		)
@@ -2125,9 +2191,7 @@ describe('root configuration', () => {
 		// The integration seed composes barrels and starts no process, so it runs in
 		// `test` like any other hermetic proof. `prepublishOnly` reaches it through
 		// `npm test` rather than through a second direct invocation.
-		expect(typeof test === 'string' && test.includes('npm run test:integration')).toBe(
-			hasIntegration,
-		)
+		expect(selected.includes('integration')).toBe(hasIntegration)
 		expect(typeof publish === 'string' && publish.includes('npm run test:integration')).toBe(false)
 		// A registered project no gate runs is a proof that never executes, and it
 		// never fails, so the suite reports green while carrying it. Conformance is
@@ -2139,13 +2203,11 @@ describe('root configuration', () => {
 				? 'vitest run --config vite.config.ts --no-cache --project conformance'
 				: undefined,
 		)
-		expect(typeof test === 'string' && test.includes('npm run test:conformance')).toBe(
-			hasConformance,
-		)
+		expect(selected.includes('conformance')).toBe(hasConformance)
 		expect(tree).toBe(
 			hasTree ? 'vitest run --config vite.config.ts --no-cache --project tree' : undefined,
 		)
-		expect(typeof test === 'string' && test.includes('npm run test:tree')).toBe(hasTree)
+		expect(selected.includes('tree')).toBe(hasTree)
 		expect(typeof publish === 'string' && publish.includes('npm run test:tree')).toBe(false)
 		// Each live service has its own script and gate step, and no aggregate runs them together.
 		const services = collectServices(POLICY_ROOT)

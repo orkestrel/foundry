@@ -108,7 +108,7 @@
 		"@orkestrel/pdf": "^0.0.15",
 		"@orkestrel/process": "^0.0.27",
 		"@orkestrel/sqlite": "^0.0.25",
-		"@orkestrel/train": "^0.0.13"
+		"@orkestrel/train": "^0.0.14"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.1",

@@ -9,7 +9,8 @@ import type {
 } from '../types.js'
 import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { FoundryError } from '@src/core'
+import { FOUNDRY_DIGEST_PATTERN, FoundryError } from '@src/core'
+import { FOUNDRY_SCRATCH_CACHE_KB } from '../constants.js'
 import {
 	readSQLiteNumber,
 	readSQLiteString,
@@ -33,13 +34,17 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 	readonly #db: SQLiteDatabaseInterface
 	readonly #stmtInsert: SQLiteStatementInterface
 	readonly #stmtLookup: SQLiteStatementInterface
-	readonly #stmtMark: SQLiteStatementInterface
-	readonly #stmtTally: SQLiteStatementInterface
-	readonly #stmtCompareUpdate: SQLiteStatementInterface
-	readonly #stmtReadStats: SQLiteStatementInterface
 	readonly #stmtInsertQuarantine: SQLiteStatementInterface
-	readonly #stmtCountQuarantine: SQLiteStatementInterface
 	readonly #stmtIterQuarantine: SQLiteStatementInterface
+	#scanned = 0
+	#tokens = 0
+	#retained = 0
+	#updated = 0
+	#promoted = 0
+	#tableChanges = 0
+	#piiChanges = 0
+	#revokedCount = 0
+	#closed = false
 
 	/** Opens or creates the scratch SQLite tables backing immutable release recleaning. */
 	constructor(scratchDBPath: string) {
@@ -58,18 +63,20 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 			PRAGMA journal_mode = WAL;
 			PRAGMA synchronous = OFF;
 			PRAGMA temp_store = MEMORY;
+			PRAGMA cache_size = ${String(FOUNDRY_SCRATCH_CACHE_KB)};
+			PRAGMA mmap_size = 0;
+			PRAGMA locking_mode = EXCLUSIVE;
 			CREATE TABLE IF NOT EXISTS prev_records (
-				id TEXT PRIMARY KEY,
-				source_id TEXT NOT NULL,
+				id BLOB PRIMARY KEY,
+				source_id BLOB NOT NULL,
 				proof TEXT NOT NULL,
 				subdomain TEXT NOT NULL,
-				content_sha256 TEXT NOT NULL,
+				content_sha256 BLOB NOT NULL,
 				table_count INTEGER NOT NULL,
-				revoked INTEGER NOT NULL,
-				seen_new INTEGER NOT NULL DEFAULT 0
+				revoked INTEGER NOT NULL
 			) WITHOUT ROWID, STRICT;
 			CREATE TABLE IF NOT EXISTS carried_revocations (
-				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				seq INTEGER PRIMARY KEY,
 				record_key TEXT NOT NULL,
 				source_name TEXT NOT NULL,
 				format TEXT,
@@ -78,17 +85,6 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 				detail TEXT,
 				occurred_at TEXT NOT NULL
 			) STRICT;
-			CREATE TABLE IF NOT EXISTS reclean_stats (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				scanned INTEGER NOT NULL,
-				tokens INTEGER NOT NULL,
-				retained INTEGER NOT NULL,
-				updated INTEGER NOT NULL,
-				promoted INTEGER NOT NULL,
-				table_changes INTEGER NOT NULL,
-				pii_changes INTEGER NOT NULL
-			) WITHOUT ROWID, STRICT;
-			INSERT OR IGNORE INTO reclean_stats (id, scanned, tokens, retained, updated, promoted, table_changes, pii_changes) VALUES (1, 0, 0, 0, 0, 0, 0, 0);
 		`)
 		this.#stmtInsert = this.#db.prepare(
 			'INSERT OR IGNORE INTO prev_records (id, source_id, proof, subdomain, content_sha256, table_count, revoked) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -96,38 +92,34 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 		this.#stmtLookup = this.#db.prepare(
 			'SELECT source_id, proof, subdomain, content_sha256, table_count, revoked FROM prev_records WHERE id = ?',
 		)
-		this.#stmtMark = this.#db.prepare('UPDATE prev_records SET seen_new = 1 WHERE id = ?')
-		this.#stmtTally = this.#db.prepare(
-			'UPDATE reclean_stats SET scanned = scanned + ?, tokens = tokens + ? WHERE id = 1',
-		)
-		this.#stmtCompareUpdate = this.#db.prepare(
-			'UPDATE reclean_stats SET retained = retained + ?, updated = updated + ?, promoted = promoted + ?, table_changes = table_changes + ?, pii_changes = pii_changes + ? WHERE id = 1',
-		)
-		this.#stmtReadStats = this.#db.prepare(
-			'SELECT scanned, tokens, retained, updated, promoted, table_changes, pii_changes FROM reclean_stats WHERE id = 1',
-		)
 		this.#stmtInsertQuarantine = this.#db.prepare(
 			'INSERT INTO carried_revocations (record_key, source_name, format, stage, reason, detail, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
 		)
-		this.#stmtCountQuarantine = this.#db.prepare('SELECT COUNT(*) AS cnt FROM carried_revocations')
 		this.#stmtIterQuarantine = this.#db.prepare(
 			'SELECT record_key, source_name, format, stage, reason, detail, occurred_at FROM carried_revocations ORDER BY seq ASC',
+		)
+		this.#revokedCount = readSQLiteNumber(
+			this.#db.prepare('SELECT COUNT(*) AS cnt FROM carried_revocations').get(),
+			'cnt',
 		)
 	}
 
 	/** Returns the number of carried revocation events accumulated in scratch storage. */
 	get revoked(): number {
-		return readSQLiteNumber(this.#stmtCountQuarantine.get(), 'cnt')
+		this.#assertOpen()
+		return this.#revokedCount
 	}
 
 	/** Returns the cumulative scanned document count across source shards. */
 	get scanned(): number {
-		return readSQLiteNumber(this.#stmtReadStats.get(), 'scanned')
+		this.#assertOpen()
+		return this.#scanned
 	}
 
 	/** Returns the cumulative scanned token count across source shards. */
 	get tokens(): number {
-		return readSQLiteNumber(this.#stmtReadStats.get(), 'tokens')
+		this.#assertOpen()
+		return this.#tokens
 	}
 
 	/** Inserts prior-release document metadata rows into scratch storage. */
@@ -142,14 +134,15 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 			readonly revoked: boolean
 		}>,
 	): void {
+		this.#assertOpen()
 		this.#db.transact(() => {
 			for (const row of rows) {
 				this.#stmtInsert.execute([
-					row.id,
-					row.source,
+					this.#encodeDigest(row.id),
+					this.#encodeDigest(row.source),
 					row.proof,
 					row.subdomain,
-					row.content,
+					this.#encodeDigest(row.content),
 					row.tables,
 					row.revoked ? 1 : 0,
 				])
@@ -168,70 +161,74 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 				readonly revoked: boolean
 		  }
 		| undefined {
-		const row = this.#stmtLookup.get([id])
+		this.#assertOpen()
+		const row = this.#stmtLookup.get([this.#encodeDigest(id)])
 		if (row === undefined) return undefined
 		return Object.freeze({
-			source: readSQLiteString(row, 'source_id'),
+			source: this.#decodeDigest(row['source_id']),
 			proof: requireCatalogField(
 				parseLakeLicenceProof(row['proof']),
 				'licence proof',
 				row['proof'],
 			),
 			subdomain: readSQLiteString(row, 'subdomain'),
-			content: readSQLiteString(row, 'content_sha256'),
+			content: this.#decodeDigest(row['content_sha256']),
 			tables: readSQLiteNumber(row, 'table_count'),
 			revoked: readSQLiteNumber(row, 'revoked') === 1,
 		})
 	}
 
-	/** Marks one prior document digest as visited during reclean comparison. */
-	mark(id: Digest): void {
-		this.#stmtMark.execute([id])
+	/** Accepts prior document visit notifications as a no-op because visited flags are unqueried. */
+	mark(_id: Digest): void {
+		this.#assertOpen()
 	}
 
 	/** Accumulates scanned row and token tallies in scratch storage. */
 	tally(scannedCount: number, tokensCount: number): void {
-		this.#stmtTally.execute([scannedCount, tokensCount])
+		this.#assertOpen()
+		this.#scanned += scannedCount
+		this.#tokens += tokensCount
 	}
 
 	/** Records one target-release comparison outcome in scratch storage. */
 	compare(record: RecleanDocumentInput): void {
-		this.#db.transact(() => {
-			const prev = this.#stmtLookup.get([record.id])
-			const piiAdd = record.pii > 0 ? record.pii : 0
-			if (prev === undefined || readSQLiteNumber(prev, 'revoked') === 1) {
-				this.#stmtCompareUpdate.execute([0, 0, 1, 0, piiAdd])
-				return
-			}
-			this.#stmtMark.execute([record.id])
-			const sameContent = readSQLiteString(prev, 'content_sha256') === record.content
-			const tablesChanged = readSQLiteNumber(prev, 'table_count') !== record.tables ? 1 : 0
-			this.#stmtCompareUpdate.execute([
-				sameContent ? 1 : 0,
-				sameContent ? 0 : 1,
-				0,
-				tablesChanged,
-				piiAdd,
-			])
-		})
+		this.#assertOpen()
+		const prev = this.#stmtLookup.get([this.#encodeDigest(record.id)])
+		const piiAdd = record.pii > 0 ? record.pii : 0
+		if (prev === undefined || readSQLiteNumber(prev, 'revoked') === 1) {
+			this.#promoted += 1
+			this.#piiChanges += piiAdd
+			return
+		}
+		const sameContent = this.#decodeDigest(prev['content_sha256']) === record.content
+		if (sameContent) {
+			this.#retained += 1
+		} else {
+			this.#updated += 1
+		}
+		if (readSQLiteNumber(prev, 'table_count') !== record.tables) {
+			this.#tableChanges += 1
+		}
+		this.#piiChanges += piiAdd
 	}
 
 	/** Summarizes comparison outcomes and carried PII replacements across the target release. */
 	summary(): RecleanScratchSummary {
-		const row = this.#stmtReadStats.get()
+		this.#assertOpen()
 		return Object.freeze({
-			retained: readSQLiteNumber(row, 'retained'),
-			updated: readSQLiteNumber(row, 'updated'),
-			promoted: readSQLiteNumber(row, 'promoted'),
+			retained: this.#retained,
+			updated: this.#updated,
+			promoted: this.#promoted,
 			changes: Object.freeze({
-				tables: readSQLiteNumber(row, 'table_changes'),
-				pii: readSQLiteNumber(row, 'pii_changes'),
+				tables: this.#tableChanges,
+				pii: this.#piiChanges,
 			}),
 		})
 	}
 
 	/** Stores carried revocation events out-of-core in scratch SQLite. */
 	quarantine(events: readonly CatalogQuarantine[]): void {
+		this.#assertOpen()
 		if (events.length === 0) return
 		this.#db.transact(() => {
 			for (const event of events) {
@@ -246,10 +243,12 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 				])
 			}
 		})
+		this.#revokedCount += events.length
 	}
 
 	/** Streams stored carried revocation events in bounded batches. */
 	*quarantines(batchSize: number): IterableIterator<readonly CatalogQuarantine[]> {
+		this.#assertOpen()
 		const size = Math.max(1, Math.floor(batchSize))
 		const iter = this.#stmtIterQuarantine.iterate()[Symbol.iterator]()
 		while (true) {
@@ -277,6 +276,27 @@ export class RecleanScratchIndex implements RecleanScratchIndexInterface {
 
 	/** Releases the temporary reclean scratch SQLite database. */
 	close(): void {
+		if (this.#closed) return
+		this.#closed = true
 		this.#db.close()
+	}
+
+	#assertOpen(): void {
+		if (this.#closed) {
+			throw new FoundryError('RecleanScratchIndex is closed.', { code: 'CATALOG' })
+		}
+	}
+
+	#encodeDigest(hex: string): Buffer {
+		return FOUNDRY_DIGEST_PATTERN.test(hex) ? Buffer.from(hex, 'hex') : Buffer.from(hex, 'utf8')
+	}
+
+	#decodeDigest(val: unknown): string {
+		if (val instanceof Uint8Array) {
+			return val.byteLength === 32
+				? Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('hex')
+				: Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('utf8')
+		}
+		return isString(val) ? val : ''
 	}
 }

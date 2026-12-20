@@ -1,5 +1,6 @@
 import type { Digest } from '@orkestrel/infer'
 import type {
+	CatalogRecordSummary,
 	ExportScratchIndexInterface,
 	LakeExporterInterface,
 	LakeExporterOptions,
@@ -13,6 +14,7 @@ import {
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
+import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { checkRowProvenance } from '@orkestrel/train'
 import { createHash, randomUUID } from 'node:crypto'
@@ -29,7 +31,11 @@ import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'no
 import { classifyFoundryLicence, FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
-import { DEFAULT_CATALOG_BATCH, DEFAULT_CATALOG_TIMEOUT } from '../constants.js'
+import {
+	DEFAULT_CATALOG_BATCH,
+	DEFAULT_CATALOG_TIMEOUT,
+	FOUNDRY_SCRATCH_CACHE_KB,
+} from '../constants.js'
 import { createExportScratchIndex } from '../factories.js'
 import {
 	assertLakeWorkspaceStable,
@@ -45,7 +51,7 @@ import {
 	resolveSymlinkChain,
 	resolveZonePaths,
 	scoreExportSample,
-	splitLakeFeedRow,
+	splitLakeFeedRowSync,
 	takeIteratorBatch,
 	verifyReleaseManifestChecksums,
 	verifyReleaseSumsLedger,
@@ -314,6 +320,9 @@ export class LakeExporter implements LakeExporterInterface {
 
 			const selection = scratch.select(input.budget)
 			const exportFd = openSync(tmpOut, 'w')
+			const outBuf = Buffer.allocUnsafe(256 * 1024)
+			const outState = { pos: 0 }
+			const cleanMetaSeal = new Set<string>()
 			try {
 				for (const shardId of scratch.shards()) {
 					const relPath = shardRelativePathById.get(shardId)
@@ -322,6 +331,12 @@ export class LakeExporter implements LakeExporterInterface {
 					}
 					const shardFile = resolveContainedReleasePath(paths.sovereign.directory, relPath)
 					input.seal.guard(shardFile)
+					const selectedSummaries = new Map<string, CatalogRecordSummary>()
+					for (const summary of catalog.scan(shardId)) {
+						if (scratch.get(summary.id) !== undefined) {
+							selectedSummaries.set(summary.id, summary)
+						}
+					}
 					for await (const row of this.#shards.read(shardFile)) {
 						const selected = scratch.get(row.record)
 						if (selected === undefined) continue
@@ -331,7 +346,7 @@ export class LakeExporter implements LakeExporterInterface {
 								{ code: 'SEAL' },
 							)
 						}
-						const catalogRecord = catalog.record(row.record)
+						const catalogRecord = selectedSummaries.get(row.record)
 						if (catalogRecord === undefined || catalogRecord.revoked || !catalogRecord.eligible) {
 							throw new FoundryError(
 								`Export record "${row.record}" missing or revoked in sovereign catalog.`,
@@ -339,11 +354,11 @@ export class LakeExporter implements LakeExporterInterface {
 							)
 						}
 						if (
-							row.tokens !== catalogRecord.tokens.count ||
+							row.tokens !== catalogRecord.tokens ||
 							(input.tokenizer === undefined && row.tokens !== selected.tokens)
 						) {
 							throw new FoundryError(
-								`Shard row "${row.record}" token count (${String(row.tokens)}) mismatches catalog (${String(catalogRecord.tokens.count)}).`,
+								`Shard row "${row.record}" token count (${String(row.tokens)}) mismatches catalog (${String(catalogRecord.tokens)}).`,
 								{ code: 'DIGEST' },
 							)
 						}
@@ -372,22 +387,8 @@ export class LakeExporter implements LakeExporterInterface {
 								{ code: 'DIGEST' },
 							)
 						}
-						for (const candidateText of [
-							row.text,
-							row.source,
-							row.key,
-							row.generator,
-							row.domain,
-							row.category,
-							row.language,
-							row.evidence,
-							catalogRecord.taxonomy.category,
-							...(catalogRecord.taxonomy.subdomain.length === 0
-								? []
-								: [catalogRecord.taxonomy.subdomain]),
-							...(row.attribution === undefined ? [] : [row.attribution]),
-						]) {
-							const check = input.seal.scan(candidateText)
+						for (const contentText of [row.text, row.key]) {
+							const check = input.seal.scan(contentText)
 							if (!check.clean) {
 								throw new FoundryError(
 									`Sealed exclusion detected while exporting record "${row.record}".`,
@@ -395,10 +396,35 @@ export class LakeExporter implements LakeExporterInterface {
 								)
 							}
 						}
+						for (const candidateText of [
+							row.source,
+							row.generator,
+							row.domain,
+							row.category,
+							row.language,
+							row.evidence,
+							catalogRecord.category,
+							...(catalogRecord.subdomain.length === 0 ? [] : [catalogRecord.subdomain]),
+							...(row.attribution === undefined ? [] : [row.attribution]),
+						]) {
+							const cacheable = candidateText.length <= 256
+							if (cacheable && cleanMetaSeal.has(candidateText)) continue
+							const check = input.seal.scan(candidateText)
+							if (!check.clean) {
+								throw new FoundryError(
+									`Sealed exclusion detected while exporting record "${row.record}".`,
+									{ code: 'SEAL', context: { match: check.match } },
+								)
+							}
+							if (cacheable) {
+								if (cleanMetaSeal.size >= 8_192) cleanMetaSeal.clear()
+								cleanMetaSeal.add(candidateText)
+							}
+						}
 						const feedRows =
 							input.context === undefined
 								? [buildLakeFeedRow(row)]
-								: await splitLakeFeedRow(row, input.context, input.tokenizer)
+								: splitLakeFeedRowSync(row, input.context, input.tokenizer)
 						if (input.tokenizer !== undefined) {
 							const exactTokens = feedRows.reduce(
 								(sum, piece) => sum + Math.max(1, measureExportTokens(piece.text, input.tokenizer)),
@@ -413,12 +439,31 @@ export class LakeExporter implements LakeExporterInterface {
 						}
 						for (const feedRow of feedRows) {
 							checkRowProvenance(feedRow.provenance)
-							const line = `${JSON.stringify(feedRow)}\n`
-							writeAllSync(exportFd, line)
-							hasher.update(line, 'utf8')
+							const lineBytes = UTF8_ENCODER.encode(`${JSON.stringify(feedRow)}\n`)
+							hasher.update(lineBytes)
+							if (lineBytes.byteLength >= outBuf.byteLength) {
+								if (outState.pos > 0) {
+									writeAllSync(exportFd, outBuf.subarray(0, outState.pos))
+									outState.pos = 0
+								}
+								writeAllSync(exportFd, lineBytes)
+							} else if (outState.pos + lineBytes.byteLength > outBuf.byteLength) {
+								writeAllSync(exportFd, outBuf.subarray(0, outState.pos))
+								outState.pos = 0
+								outBuf.set(lineBytes, 0)
+								outState.pos = lineBytes.byteLength
+							} else {
+								outBuf.set(lineBytes, outState.pos)
+								outState.pos += lineBytes.byteLength
+							}
 						}
 						scratch.tally(selected.tokens, feedRows.length)
 					}
+					selectedSummaries.clear()
+				}
+				if (outState.pos > 0) {
+					writeAllSync(exportFd, outBuf.subarray(0, outState.pos))
+					outState.pos = 0
 				}
 
 				if (scratch.matched !== selection.rows) {
@@ -480,6 +525,9 @@ export class LakeExporter implements LakeExporterInterface {
 				PRAGMA journal_mode = WAL;
 				PRAGMA synchronous = OFF;
 				PRAGMA temp_store = MEMORY;
+				PRAGMA locking_mode = EXCLUSIVE;
+				PRAGMA cache_size = ${String(FOUNDRY_SCRATCH_CACHE_KB)};
+				PRAGMA mmap_size = 0;
 				CREATE TABLE raw_candidates (
 					id TEXT PRIMARY KEY,
 					rank TEXT NOT NULL,
@@ -528,29 +576,34 @@ export class LakeExporter implements LakeExporterInterface {
 				const shardFile = resolveContainedReleasePath(params.releaseDir, relPath)
 				params.seal.guard(shardFile)
 				const shardIter = this.#shards.read(shardFile)
-				while (true) {
-					const shardRows = await this.#takeNextAsyncExportBatch(shardIter, this.#batch)
-					if (shardRows.length === 0) break
-					const updateItems: Array<{ readonly id: Digest; readonly tokens: number }> = []
-					for (const row of shardRows) {
-						if (stmtHas.get([row.record]) === undefined) continue
-						const feedRows =
-							params.context === undefined
-								? [buildLakeFeedRow(row)]
-								: await splitLakeFeedRow(row, params.context, params.tokenizer)
-						const exactTokens = feedRows.reduce(
-							(sum, piece) => sum + Math.max(1, measureExportTokens(piece.text, params.tokenizer)),
-							0,
-						)
-						updateItems.push({ id: row.record, tokens: exactTokens })
+				try {
+					while (true) {
+						const shardRows = await this.#takeNextAsyncExportBatch(shardIter, this.#batch)
+						if (shardRows.length === 0) break
+						const updateItems: Array<{ readonly id: Digest; readonly tokens: number }> = []
+						for (const row of shardRows) {
+							if (stmtHas.get([row.record]) === undefined) continue
+							const feedRows =
+								params.context === undefined
+									? [buildLakeFeedRow(row)]
+									: splitLakeFeedRowSync(row, params.context, params.tokenizer)
+							const exactTokens = feedRows.reduce(
+								(sum, piece) =>
+									sum + Math.max(1, measureExportTokens(piece.text, params.tokenizer)),
+								0,
+							)
+							updateItems.push({ id: row.record, tokens: exactTokens })
+						}
+						if (updateItems.length > 0) {
+							tokenDB.transact(() => {
+								for (const item of updateItems) {
+									stmtUpdate.execute([item.tokens, item.id])
+								}
+							})
+						}
 					}
-					if (updateItems.length > 0) {
-						tokenDB.transact(() => {
-							for (const item of updateItems) {
-								stmtUpdate.execute([item.tokens, item.id])
-							}
-						})
-					}
+				} finally {
+					await shardIter.return(undefined)
 				}
 			}
 

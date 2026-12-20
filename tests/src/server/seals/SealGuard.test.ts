@@ -1,10 +1,20 @@
+import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createScratch } from '@orkestrel/test/server'
-import { randomBytes } from 'node:crypto'
-import { chmodSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
+import {
+	chmodSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FoundryError } from '@src/core'
 import {
+	createSealGuard,
 	DEFAULT_SEAL_MAX_ENTITY_WORDS,
 	matchesSealBoilerplateLine,
 	SealGuard,
@@ -86,8 +96,15 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(() => guard.guard(looksPath)).toThrow(/Refused restricted path/i)
 		expect(() => guard.guard(sealedPath)).toThrow(/Refused restricted path/i)
 
+		writeFileSync(
+			looksPath,
+			JSON.stringify([{ suite: 'a'.repeat(64), date: '2026-12-16' }, { suite: 'b' }]),
+		)
+		expect(guard.ledgers([looksPath])[looksPath]).toHaveLength(64)
+		expect(() => guard.ledgers([looksPath], beforeLedgers)).toThrow(/mutated during run/i)
+
 		writeFileSync(looksPath, JSON.stringify([{ suite: 'a' }, { suite: 'b' }]))
-		expect(() => guard.ledgers([looksPath])).toThrow(/drifted from seal snapshot hash/i)
+		expect(() => guard.ledgers([looksPath])).toThrow(/truncated or rolled back/i)
 
 		writeFileSync(looksPath, JSON.stringify([{ suite: 'a' }, { suite: 'b' }, { suite: 'c' }]))
 		expect(() => guard.ledgers([looksPath], beforeLedgers)).toThrow(/exceeded limit/i)
@@ -1212,5 +1229,343 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		expect(matchesSealBoilerplateLine('{"abstain":true,"serial":7250043}')).toBe(false)
 		expect(matchesSealBoilerplateLine('{"abstain":true,"bonded":true}')).toBe(false)
 		expect(matchesSealBoilerplateLine(`{"abstain":true,"note":"${heldPassage}"}`)).toBe(false)
+	})
+
+	it('catches 2-word tickers, 3-word and 4-word short records, non-ASCII entities, and refreshes cross-connection vault builds at default recheck 0', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-w3c-' })
+		disposers.push(() => tmp.destroy())
+
+		const shortThreeFile = join(tmp.path, 'short-three.txt')
+		writeFileSync(shortThreeFile, 'alpha bravo charlie', 'utf8')
+		const sealedJson = join(tmp.path, 'four-and-long.json')
+		writeFileSync(
+			sealedJson,
+			JSON.stringify([
+				{ text: 'delta echo foxtrot golf' },
+				{
+					text: 'Consolidated treasury covenant footnote exceeding eight normalized words for validation.',
+				},
+			]),
+			'utf8',
+		)
+		const dbPath = join(tmp.path, 'vault.sqlite')
+		const writer = createSealGuard({ database: dbPath, windows: [4, 8] })
+		const reader = createSealGuard({ database: dbPath, windows: [4, 8] })
+		disposers.push(
+			() => writer.close(),
+			() => reader.close(),
+		)
+
+		writer.build({
+			sealed: [shortThreeFile, sealedJson],
+			ledgers: [],
+			tickers: ['Goldman Sachs', 'Société Générale', '東京電力'],
+		})
+		expect(reader.scan('Coverage of Goldman Sachs quarterly advisory fees.').clean).toBe(false)
+		expect(reader.scan('Short phrase alpha bravo charlie inside prose.').clean).toBe(false)
+		expect(reader.scan('Four word marker delta echo foxtrot golf inside prose.').clean).toBe(false)
+		expect(reader.scan('European desk notes on Société Générale liquidity.').clean).toBe(false)
+		expect(reader.scan('Energy report referencing 東京電力 grid output.').clean).toBe(false)
+		expect(reader.scan('Municipal water revenue remained steady in fiscal 2025.').clean).toBe(true)
+
+		const replacementPath = join(tmp.path, 'replacement.txt')
+		const replacementPhrase = 'Replacement vault sentinel phrase spanning nine words clearly.'
+		writeFileSync(replacementPath, replacementPhrase, 'utf8')
+		writer.build({ sealed: [replacementPath], ledgers: [] })
+
+		expect(reader.scan(replacementPhrase).clean).toBe(false)
+		expect(reader.scan('Short phrase alpha bravo charlie inside prose.').clean).toBe(true)
+	})
+
+	it('decouples v2 seal digest from look ledgers and enforces append-only anti-rollback and ledger integrity', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-v2-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		const looksPath = join(tmp.path, 'looks.json')
+		const dbA = join(tmp.path, 'seal-a.sqlite')
+		const dbB = join(tmp.path, 'seal-b.sqlite')
+		const keyPath = join(tmp.path, 'seal.key')
+		writeFileSync(
+			sealedPath,
+			'Consolidated covenant disclosure exceeding eight normalized words for seal digest invariance.',
+			'utf8',
+		)
+		writeFileSync(looksPath, '[]', 'utf8')
+
+		const guardA = new SealGuard({ database: dbA, key: keyPath })
+		disposers.push(() => guardA.close())
+		const snapZero = guardA.build({ sealed: [sealedPath], ledgers: [looksPath] })
+
+		const entryOne = { date: '2026-12-16', suite: 'rung1-look1' }
+		const entryTwo = { date: '2026-12-17', suite: 'rung1-look2' }
+		writeFileSync(looksPath, JSON.stringify([entryOne, entryTwo]), 'utf8')
+		const guardB = new SealGuard({ database: dbB, key: keyPath })
+		disposers.push(() => guardB.close())
+		const snapTwo = guardB.build({ sealed: [sealedPath], ledgers: [looksPath] })
+		expect(snapTwo.digest).toBe(snapZero.digest)
+
+		writeFileSync(looksPath, JSON.stringify([entryOne]), 'utf8')
+		const guardGrow = new SealGuard({ database: join(tmp.path, 'seal-grow.sqlite'), key: keyPath })
+		disposers.push(() => guardGrow.close())
+		const snapGrow = guardGrow.build({ sealed: [sealedPath], ledgers: [looksPath] })
+		expect(snapGrow.digest).toBe(snapZero.digest)
+
+		const beforeOne = guardGrow.ledgers([looksPath])
+		writeFileSync(
+			looksPath,
+			JSON.stringify([{ suite: 'rung1-look1', date: '2026-12-16' }, entryTwo], null, 2),
+			'utf8',
+		)
+		expect(guardGrow.ledgers([looksPath])[looksPath]).toHaveLength(64)
+		expect(guardGrow.digest).toBe(snapGrow.digest)
+		expect(() => guardGrow.ledgers([looksPath], beforeOne)).toThrow(/mutated during run/i)
+
+		const beforeTwo = guardGrow.ledgers([looksPath])
+		writeFileSync(looksPath, JSON.stringify([entryOne]), 'utf8')
+		expect(() => guardGrow.ledgers([looksPath])).not.toThrow()
+		expect(() => guardGrow.ledgers([looksPath], beforeTwo)).toThrow(/mutated during run/i)
+
+		writeFileSync(looksPath, JSON.stringify([{ suite: 'rewritten', date: '2026-12-16' }]), 'utf8')
+		expect(() => guardGrow.ledgers([looksPath])).toThrow(/truncated or rolled back/i)
+
+		writeFileSync(looksPath, '[]', 'utf8')
+		expect(() => guardGrow.ledgers([looksPath])).toThrow(/truncated or rolled back/i)
+
+		rmSync(looksPath)
+		expect(() => guardGrow.ledgers([looksPath])).toThrow(/disappeared after seal snapshot/i)
+		expect(() => guardGrow.ledgers([looksPath], beforeTwo)).toThrow(/disappeared during run/i)
+
+		writeFileSync(looksPath, JSON.stringify([entryOne, entryTwo]), 'utf8')
+		expect(() => guardB.ledgers([looksPath])).not.toThrow()
+		writeFileSync(looksPath, JSON.stringify([entryOne]), 'utf8')
+		expect(() => guardB.ledgers([looksPath])).toThrow(/truncated or rolled back/i)
+
+		const dirLedgerPath = join(tmp.path, 'looks-dir')
+		mkdirSync(dirLedgerPath, { recursive: true })
+		expect(() => guardB.ledgers([dirLedgerPath])).toThrow(/Refused symlinked or non-file/i)
+
+		const tamperHmacDb = join(tmp.path, 'seal-tamper-hmac.sqlite')
+		const tamperEntriesDb = join(tmp.path, 'seal-tamper-entries.sqlite')
+		const tamperLedgersDb = join(tmp.path, 'seal-tamper-ledgers.sqlite')
+		const downgradeDb = join(tmp.path, 'seal-downgrade.sqlite')
+		writeFileSync(looksPath, JSON.stringify([entryOne]), 'utf8')
+		for (const targetDb of [tamperHmacDb, tamperEntriesDb, tamperLedgersDb, downgradeDb]) {
+			const builder = new SealGuard({ database: targetDb, key: keyPath })
+			builder.build({ sealed: [sealedPath], ledgers: [looksPath] })
+			builder.close()
+		}
+
+		executeRawSQLite(
+			tamperHmacDb,
+			`UPDATE seal_snapshot SET ledgers_hmac = '${'0'.repeat(64)}' WHERE id = 1`,
+		)
+		const tamperHmacGuard = new SealGuard({ database: tamperHmacDb, key: keyPath })
+		disposers.push(() => tamperHmacGuard.close())
+		expect(() => tamperHmacGuard.snapshot()).toThrow(/look-ledger HMAC verification failed/i)
+
+		executeRawSQLite(
+			tamperEntriesDb,
+			`UPDATE seal_snapshot SET ledger_entries_json = '{}' WHERE id = 1`,
+		)
+		const tamperEntriesGuard = new SealGuard({ database: tamperEntriesDb, key: keyPath })
+		disposers.push(() => tamperEntriesGuard.close())
+		expect(() => tamperEntriesGuard.snapshot()).toThrow(/metadata keys do not match/i)
+
+		executeRawSQLite(tamperLedgersDb, `UPDATE seal_snapshot SET ledgers_json = '{}' WHERE id = 1`)
+		const tamperLedgersGuard = new SealGuard({ database: tamperLedgersDb, key: keyPath })
+		disposers.push(() => tamperLedgersGuard.close())
+		expect(() => tamperLedgersGuard.snapshot()).toThrow(/metadata keys do not match/i)
+
+		executeRawSQLite(downgradeDb, `UPDATE seal_snapshot SET ledgers_hmac = '' WHERE id = 1`)
+		const downgradeGuard = new SealGuard({ database: downgradeDb, key: keyPath })
+		disposers.push(() => downgradeGuard.close())
+		expect(() => downgradeGuard.snapshot()).toThrow(/inconsistent look-ledger integrity columns/i)
+	})
+
+	it('verifies legacy 14-column v1 seal vaults read-only with zero writes and safe post-seal growth', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-v1-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		const looksPath = join(tmp.path, 'looks.json')
+		const emptyLooksPath = join(tmp.path, 'empty-looks.json')
+		const keyPath = join(tmp.path, 'seal.key')
+		const srcDbPath = join(tmp.path, 'v2-src.sqlite')
+		const v1DbPath = join(tmp.path, 'v1-legacy.sqlite')
+		const v1EmptyDbPath = join(tmp.path, 'v1-empty.sqlite')
+
+		writeFileSync(
+			sealedPath,
+			'Legacy fourteen column snapshot paragraph exceeding eight normalized words cleanly.',
+			'utf8',
+		)
+		const initialRaw = JSON.stringify([{ suite: 'legacy-1', date: '2026-12-16' }])
+		writeFileSync(looksPath, initialRaw, 'utf8')
+		writeFileSync(emptyLooksPath, '[]', 'utf8')
+
+		const srcGuard = new SealGuard({ database: srcDbPath, key: keyPath })
+		srcGuard.build({ sealed: [sealedPath], ledgers: [looksPath] })
+		srcGuard.close()
+
+		const srcDb = createSQLiteDatabase({ path: srcDbPath, readonly: true })
+		srcDb.connect()
+		const srcSnap = srcDb.prepare('SELECT * FROM seal_snapshot WHERE id = 1').get()
+		if (srcSnap === undefined) throw new Error('Expected source snapshot row.')
+		const appId = Number(srcDb.prepare('PRAGMA application_id').get()?.['application_id'] ?? 0)
+		const srcFiles = srcDb
+			.prepare('SELECT sha256 FROM sealed_file_digests ORDER BY sha256')
+			.all()
+			.map((row) => String(row['sha256']))
+		const srcRecords = srcDb
+			.prepare('SELECT hmac FROM sealed_record_hmacs ORDER BY hmac')
+			.all()
+			.map((row) => String(row['hmac']))
+		const srcShingles = srcDb
+			.prepare('SELECT window_size, hmac FROM sealed_shingle_hmacs ORDER BY window_size, hmac')
+			.all()
+			.map((row) => [Number(row['window_size']), String(row['hmac'])] as const)
+		const srcEntities = srcDb
+			.prepare('SELECT hmac FROM sealed_entity_hmacs ORDER BY hmac')
+			.all()
+			.map((row) => String(row['hmac']))
+		srcDb.close()
+
+		const keyBytes = readFileSync(keyPath)
+		const looksHash = createHash('sha256').update(initialRaw, 'utf8').digest('hex')
+		const emptyLooksHash = createHash('sha256').update('[]', 'utf8').digest('hex')
+		const legacyLedgers: Readonly<Record<string, string>> = { [looksPath]: looksHash }
+		const legacyEmptyLedgers: Readonly<Record<string, string>> = {
+			[emptyLooksPath]: emptyLooksHash,
+		}
+		const v1Hasher = createHmac('sha256', keyBytes)
+		v1Hasher.update(`normalizer:${String(srcSnap['normalizer_version'])}\n`)
+		v1Hasher.update(`bloom_bytes:${String(srcSnap['bloom_bytes'])}\n`)
+		v1Hasher.update(`bloom_hmac:${String(srcSnap['bloom_hmac'])}\n`)
+		v1Hasher.update(`key_check:${String(srcSnap['key_check_hmac'])}\n`)
+		v1Hasher.update('windows:8,13\n')
+		v1Hasher.update(`files:${srcFiles.join(',')}\n`)
+		for (const rec of srcRecords) v1Hasher.update(`record:${rec}\n`)
+		for (const [w, sh] of srcShingles) v1Hasher.update(`shingle:${String(w)}:${sh}\n`)
+		for (const ent of srcEntities) v1Hasher.update(`entity:${ent}\n`)
+		v1Hasher.update(`ledger:${looksPath}=${looksHash}\n`)
+		const v1Digest = v1Hasher.digest('hex')
+
+		const v1EmptyHasher = createHmac('sha256', keyBytes)
+		v1EmptyHasher.update(`normalizer:${String(srcSnap['normalizer_version'])}\n`)
+		v1EmptyHasher.update(`bloom_bytes:${String(srcSnap['bloom_bytes'])}\n`)
+		v1EmptyHasher.update(`bloom_hmac:${String(srcSnap['bloom_hmac'])}\n`)
+		v1EmptyHasher.update(`key_check:${String(srcSnap['key_check_hmac'])}\n`)
+		v1EmptyHasher.update('windows:8,13\n')
+		v1EmptyHasher.update(`files:${srcFiles.join(',')}\n`)
+		for (const rec of srcRecords) v1EmptyHasher.update(`record:${rec}\n`)
+		for (const [w, sh] of srcShingles) v1EmptyHasher.update(`shingle:${String(w)}:${sh}\n`)
+		for (const ent of srcEntities) v1EmptyHasher.update(`entity:${ent}\n`)
+		v1EmptyHasher.update(`ledger:${emptyLooksPath}=${emptyLooksHash}\n`)
+		const v1EmptyDigest = v1EmptyHasher.digest('hex')
+
+		for (const target of [
+			{ path: v1DbPath, digest: v1Digest, ledgers: legacyLedgers },
+			{ path: v1EmptyDbPath, digest: v1EmptyDigest, ledgers: legacyEmptyLedgers },
+		]) {
+			const db = createSQLiteDatabase({ path: target.path })
+			db.connect()
+			db.execute(`PRAGMA application_id = ${String(appId)};`)
+			db.execute(`
+				CREATE TABLE seal_snapshot (
+					id INTEGER PRIMARY KEY CHECK (id = 1),
+					digest TEXT NOT NULL,
+					created TEXT NOT NULL,
+					files INTEGER NOT NULL,
+					records INTEGER NOT NULL,
+					shingles INTEGER NOT NULL,
+					entities INTEGER NOT NULL,
+					ledgers_json TEXT NOT NULL,
+					windows_json TEXT NOT NULL,
+					bloom_bytes INTEGER NOT NULL,
+					normalizer_version INTEGER NOT NULL,
+					key_check_hmac TEXT NOT NULL,
+					bloom_hmac TEXT NOT NULL,
+					bloom BLOB NOT NULL
+				) STRICT;
+				CREATE TABLE sealed_file_digests (sha256 TEXT PRIMARY KEY CHECK (length(sha256) = 64)) STRICT;
+				CREATE TABLE sealed_record_hmacs (hmac TEXT PRIMARY KEY CHECK (length(hmac) = 64)) STRICT;
+				CREATE TABLE sealed_shingle_hmacs (window_size INTEGER NOT NULL, hmac TEXT NOT NULL CHECK (length(hmac) = 64), PRIMARY KEY (window_size, hmac)) WITHOUT ROWID, STRICT;
+				CREATE TABLE sealed_entity_hmacs (hmac TEXT PRIMARY KEY CHECK (length(hmac) = 64)) STRICT;
+			`)
+			db.transact(() => {
+				const insFile = db.prepare('INSERT INTO sealed_file_digests (sha256) VALUES (?)')
+				for (const f of srcFiles) insFile.execute([f])
+				const insRec = db.prepare('INSERT INTO sealed_record_hmacs (hmac) VALUES (?)')
+				for (const r of srcRecords) insRec.execute([r])
+				const insSh = db.prepare(
+					'INSERT INTO sealed_shingle_hmacs (window_size, hmac) VALUES (?, ?)',
+				)
+				for (const [w, s] of srcShingles) insSh.execute([w, s])
+				const insEnt = db.prepare('INSERT INTO sealed_entity_hmacs (hmac) VALUES (?)')
+				for (const e of srcEntities) insEnt.execute([e])
+				db.prepare(
+					'INSERT INTO seal_snapshot (id, digest, created, files, records, shingles, entities, ledgers_json, windows_json, bloom_bytes, normalizer_version, key_check_hmac, bloom_hmac, bloom) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+				).execute([
+					target.digest,
+					String(srcSnap['created']),
+					srcFiles.length,
+					srcRecords.length,
+					srcShingles.length,
+					srcEntities.length,
+					JSON.stringify(target.ledgers),
+					String(srcSnap['windows_json']),
+					Number(srcSnap['bloom_bytes']),
+					Number(srcSnap['normalizer_version']),
+					String(srcSnap['key_check_hmac']),
+					String(srcSnap['bloom_hmac']),
+					srcSnap['bloom'] instanceof Uint8Array ? srcSnap['bloom'] : new Uint8Array(0),
+				])
+			})
+			db.close()
+		}
+
+		const bytesBefore = readFileSync(v1DbPath)
+		const mtimeBefore = statSync(v1DbPath).mtimeMs
+		const v1Guard = new SealGuard({ database: v1DbPath, key: keyPath })
+		disposers.push(() => v1Guard.close())
+		expect(v1Guard.snapshot().digest).toBe(v1Digest)
+		expect(v1Guard.ledgers([looksPath])[looksPath]).toBe(looksHash)
+		expect(statSync(v1DbPath).mtimeMs).toBe(mtimeBefore)
+		expect(readFileSync(v1DbPath).equals(bytesBefore)).toBe(true)
+
+		const v1EmptyGuard = new SealGuard({ database: v1EmptyDbPath, key: keyPath })
+		disposers.push(() => v1EmptyGuard.close())
+		expect(v1EmptyGuard.snapshot().digest).toBe(v1EmptyDigest)
+		expect(v1EmptyGuard.ledgers([emptyLooksPath])[emptyLooksPath]).toBe(emptyLooksHash)
+
+		writeFileSync(
+			looksPath,
+			JSON.stringify([
+				{ suite: 'legacy-1', date: '2026-12-16' },
+				{ suite: 'legacy-2', date: '2026-12-17' },
+			]),
+			'utf8',
+		)
+		expect(v1Guard.ledgers([looksPath])[looksPath]).toHaveLength(64)
+		expect(v1Guard.digest).toBe(v1Digest)
+
+		writeFileSync(looksPath, '[]', 'utf8')
+		expect(() => v1Guard.ledgers([looksPath])).toThrow(/truncated after seal snapshot/i)
+
+		writeFileSync(
+			looksPath,
+			JSON.stringify([{ suite: '1' }, { suite: '2' }, { suite: '3' }]),
+			'utf8',
+		)
+		expect(() => v1Guard.ledgers([looksPath])).toThrow(/exceeded limit/i)
+
+		rmSync(looksPath)
+		expect(() => v1Guard.ledgers([looksPath])).toThrow(/disappeared after seal snapshot/i)
+
+		executeRawSQLite(v1DbPath, `UPDATE seal_snapshot SET ledgers_json = '{}' WHERE id = 1`)
+		const tamperedV1Guard = new SealGuard({ database: v1DbPath, key: keyPath })
+		disposers.push(() => tamperedV1Guard.close())
+		expect(() => tamperedV1Guard.snapshot()).toThrow(/index digest verification failed/i)
 	})
 })

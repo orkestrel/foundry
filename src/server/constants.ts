@@ -221,3 +221,62 @@ export const EMPTY_LAYOUT_DOCUMENT: LayoutDocument = Object.freeze({
 
 /** Holds the default absolute numeric comparison tolerance for `checkFoundryGround`. */
 export const DEFAULT_GROUND_ABSOLUTE_TOLERANCE = 1e-4
+
+/** Holds the default SQLite page-cache budget (`128 MiB`, negative KiB syntax) for out-of-core scratch databases. */
+export const FOUNDRY_SCRATCH_CACHE_KB = -131_072
+
+/** Holds the default SQLite page-cache budget (`64 MiB`, negative KiB syntax) for zone catalog connections. */
+export const FOUNDRY_CATALOG_CACHE_KB = -65_536
+
+/** Holds a shared immutable zero-byte `Buffer` sentinel for empty reads and EOF flushes. */
+export const FOUNDRY_EMPTY_BUFFER: Buffer = Object.freeze(Buffer.alloc(0))
+
+/** Holds frozen plain-text normalization options reused across tabular cell extraction loops. */
+export const FOUNDRY_TEXT_FORMAT_OPTIONS: Readonly<{ readonly format: 'text' }> = Object.freeze({
+	format: 'text',
+})
+
+/** Matches case-folded control tags, protocol headers, abstain markers, or Unicode escapes requiring boilerplate stripping. */
+export const SEAL_BOILERPLATE_HINT_PATTERN =
+	/<\|(?:bos|eos|im_end)\|>|(?:json|record|verdict|fields|check|schema):|abstain|\\u/iu
+
+/** Maps closed-vocabulary protocol abstention reasons for `O(1)` lookup during boilerplate stripping. */
+export const SEAL_BOILERPLATE_ABSTAIN_REASON_MAP: Readonly<Record<string, true>> = Object.freeze({
+	conflict: true,
+	missing: true,
+	ambiguous: true,
+	ungrounded: true,
+	insufficient: true,
+	incomplete: true,
+	invalid: true,
+	refused: true,
+	out_of_scope: true,
+	none: true,
+})
+
+/** Maps the 23 canonical `LakeShardRow` property names for `O(1)` shard JSON key validation. */
+export const FOUNDRY_SHARD_ROW_KEY_MAP: Readonly<Record<string, true>> = Object.freeze({
+	record: true,
+	text: true,
+	source: true,
+	key: true,
+	domain: true,
+	category: true,
+	language: true,
+	modality: true,
+	structure: true,
+	format: true,
+	origin: true,
+	generator: true,
+	date: true,
+	licence: true,
+	evidence: true,
+	attribution: true,
+	digest: true,
+	content: true,
+	parent: true,
+	chunk: true,
+	seal: true,
+	characters: true,
+	tokens: true,
+})

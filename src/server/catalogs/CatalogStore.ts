@@ -1,4 +1,5 @@
 import type { Digest } from '@orkestrel/infer'
+import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { FoundryRevocation, FoundryZone, LakeDocument, LakeShard, LakeSource } from '@src/core'
 import type {
 	CatalogInsertBatch,
@@ -8,6 +9,7 @@ import type {
 	CatalogMetaUpdate,
 	CatalogQuarantine,
 	CatalogQuery,
+	CatalogRecordSummary,
 	CatalogStats,
 	CatalogStoreInterface,
 	CatalogStoreOptions,
@@ -39,6 +41,7 @@ import {
 	DEFAULT_CATALOG_BATCH_LIMIT,
 	DEFAULT_CATALOG_SCHEMA_VERSION,
 	DEFAULT_CATALOG_TIMEOUT,
+	FOUNDRY_CATALOG_CACHE_KB,
 } from '../constants.js'
 import {
 	assertNoSymlinkPath,
@@ -54,9 +57,12 @@ import {
 	verifyZoneCatalogSchema,
 } from '../helpers.js'
 import {
+	parseFoundryOriginValue,
 	parseFoundryRevocationValue,
 	parseFoundryZoneValue,
+	parseLakeModalityValue,
 	parseLakeSourceFormatValue,
+	parseLakeStructureValue,
 } from '../parsers.js'
 import { isCatalogTimeout } from '../validators.js'
 
@@ -73,11 +79,43 @@ import { isCatalogTimeout } from '../validators.js'
  * ```
  */
 export class CatalogStore implements CatalogStoreInterface {
+	static readonly #SCHEMA_CACHE = new Map<
+		FoundryZone,
+		ReadonlyArray<{
+			readonly type: string
+			readonly name: string
+			readonly tbl: string
+			readonly sql: string
+		}>
+	>()
+
 	readonly zone: FoundryZone
 	readonly path: string
 	readonly #readonly: boolean
 	readonly #timeout: number
 	#session: CatalogStoreSession | undefined = undefined
+	#extra:
+		| {
+				readonly hasId: SQLiteStatementInterface
+				readonly scanAll: SQLiteStatementInterface
+				readonly scanShard: SQLiteStatementInterface
+				readonly sourcesAll: SQLiteStatementInterface
+				readonly shardsAll: SQLiteStatementInterface
+				readonly shardCount: SQLiteStatementInterface
+				readonly statsGrouped: SQLiteStatementInterface
+				readonly quarantinesList: SQLiteStatementInterface
+				readonly writable?: {
+					readonly stampUpdate: SQLiteStatementInterface
+					readonly findSource: SQLiteStatementInterface
+					readonly insertSource: SQLiteStatementInterface
+					readonly upsertShard: SQLiteStatementInterface
+					readonly findRecord: SQLiteStatementInterface
+					readonly insertRecord: SQLiteStatementInterface
+					readonly insertTokenCount: SQLiteStatementInterface
+					readonly insertQuarantine: SQLiteStatementInterface
+				}
+		  }
+		| undefined = undefined
 
 	/** Creates a zone-isolated SQLite catalog connection enforcing schema and trust isolation. */
 	constructor(options: CatalogStoreOptions) {
@@ -135,6 +173,7 @@ export class CatalogStore implements CatalogStoreInterface {
 		})
 		db.connect()
 		try {
+			db.execute(`PRAGMA cache_size = ${String(FOUNDRY_CATALOG_CACHE_KB)};`)
 			const databases = db.prepare('PRAGMA database_list').all()
 			if (databases.length !== 1) {
 				throw new FoundryError(
@@ -152,7 +191,7 @@ export class CatalogStore implements CatalogStoreInterface {
 						{ code: 'CATALOG', context: { zone: this.zone, expectedAppId, currentAppId } },
 					)
 				}
-				verifyZoneCatalogSchema(db, this.zone)
+				verifyZoneCatalogSchema(db, this.zone, this.#expectedSchemaRows())
 				const metaRow = db
 					.prepare('SELECT schema_version, zone FROM catalog_meta WHERE id = 1')
 					.get()
@@ -188,7 +227,7 @@ export class CatalogStore implements CatalogStoreInterface {
 				db.pragma('journal_mode', 'WAL')
 				db.pragma('synchronous', 'NORMAL')
 				db.execute(buildZoneCatalogDDL(this.zone))
-				verifyZoneCatalogSchema(db, this.zone)
+				verifyZoneCatalogSchema(db, this.zone, this.#expectedSchemaRows())
 				const existingMeta = db
 					.prepare('SELECT schema_version, zone, seal_index_digest FROM catalog_meta WHERE id = 1')
 					.get()
@@ -214,21 +253,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					}
 				}
 			}
-			this.#session = Object.freeze({
-				database: db,
-				statements: Object.freeze({
-					metadata: db.prepare('SELECT * FROM catalog_meta WHERE id = 1'),
-					source: db.prepare('SELECT * FROM sources WHERE id = ?'),
-					shard: db.prepare('SELECT * FROM shards WHERE id = ?'),
-					record: db.prepare('SELECT * FROM records WHERE id = ?'),
-					has: db.prepare(
-						'SELECT 1 AS present FROM records WHERE id = ? OR content_sha256 = ? LIMIT 1',
-					),
-					tombstone: db.prepare(
-						'INSERT INTO tombstones (record, revocation, evidence, date) VALUES (?, ?, ?, ?)',
-					),
-				}),
-			})
+			this.#prepareStatements(db)
 		} catch (error) {
 			db.close()
 			throw error
@@ -240,15 +265,32 @@ export class CatalogStore implements CatalogStoreInterface {
 		if (this.#session === undefined) return
 		this.#session.database.close()
 		this.#session = undefined
+		this.#extra = undefined
 	}
 
-	/** Truncates WAL frames, refreshes query statistics, and vacuums the SQLite catalog into a clean snapshot. */
+	/** Truncates WAL frames, vacuums, refreshes query statistics, and re-prepares cached statements. */
 	compact(): void {
 		const session = this.#ensureWritable()
-		session.database.execute('PRAGMA wal_checkpoint(TRUNCATE);')
-		session.database.execute('PRAGMA journal_mode = DELETE;')
-		session.database.execute('ANALYZE;')
+		const checkpointRow = session.database.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+		if (readSQLiteNumber(checkpointRow, 'busy', 1) !== 0) {
+			throw new FoundryError(`Catalog "${this.path}" WAL checkpoint could not complete (busy).`, {
+				code: 'CATALOG',
+				context: { zone: this.zone, path: this.path },
+			})
+		}
+		const journalRow = session.database.prepare('PRAGMA journal_mode = DELETE').get()
+		if (
+			this.path !== ':memory:' &&
+			readSQLiteString(journalRow, 'journal_mode').toLowerCase() !== 'delete'
+		) {
+			throw new FoundryError(`Catalog "${this.path}" failed to switch journal_mode to DELETE.`, {
+				code: 'CATALOG',
+				context: { zone: this.zone, path: this.path },
+			})
+		}
 		session.database.execute('VACUUM;')
+		session.database.execute('ANALYZE;')
+		this.#prepareStatements(session.database)
 	}
 
 	/** Returns stored `catalog_meta` metadata validated against the schema version and zone. */
@@ -277,18 +319,14 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Updates the catalog seal snapshot digest and active cleaner versions in `catalog_meta`. */
 	stamp(update: CatalogMetaUpdate): void {
-		const session = this.#ensureWritable()
+		const { writable } = this.#ensureWritableStatements()
 		const current = this.meta()
-		session.database
-			.prepare(
-				'UPDATE catalog_meta SET seal_index_digest = ?, pii_version = ?, hygiene_version = ?, updated_at = ? WHERE id = 1',
-			)
-			.execute([
-				update.seal,
-				update.versions?.pii ?? current?.versions.pii ?? FOUNDRY_PII_VERSION,
-				update.versions?.hygiene ?? current?.versions.hygiene ?? FOUNDRY_HYGIENE_VERSION,
-				new Date().toISOString(),
-			])
+		writable.stampUpdate.execute([
+			update.seal,
+			update.versions?.pii ?? current?.versions.pii ?? FOUNDRY_PII_VERSION,
+			update.versions?.hygiene ?? current?.versions.hygiene ?? FOUNDRY_HYGIENE_VERSION,
+			new Date().toISOString(),
+		])
 	}
 
 	/** Retrieves one registered `LakeSource` by digest, if stored. */
@@ -300,8 +338,8 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Returns every registered `LakeSource` ordered deterministically by name and id. */
 	sources(): readonly LakeSource[] {
-		const session = this.#ensureOpen()
-		const rows = session.database.prepare('SELECT * FROM sources ORDER BY name ASC, id ASC').all()
+		const extra = this.#ensureExtra()
+		const rows = extra.sourcesAll.all()
 		return Object.freeze(rows.map(rowToLakeSource))
 	}
 
@@ -314,8 +352,8 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Returns every registered `LakeShard` sorted by relative shard path and id. */
 	shards(): readonly LakeShard[] {
-		const session = this.#ensureOpen()
-		const rows = session.database.prepare('SELECT * FROM shards ORDER BY path ASC, id ASC').all()
+		const extra = this.#ensureExtra()
+		const rows = extra.shardsAll.all()
 		return Object.freeze(rows.map(rowToLakeShard))
 	}
 
@@ -326,11 +364,78 @@ export class CatalogStore implements CatalogStoreInterface {
 		return row === undefined ? undefined : rowToLakeDocument(row)
 	}
 
-	/** Checks whether a record with matching digest or content digest already exists in the catalog. */
-	has(id: Digest, content: Digest): boolean {
+	/** Checks whether a record matches the given digest or, when supplied, content digest. */
+	has(id: Digest, content?: Digest): boolean {
 		const session = this.#ensureOpen()
-		const row = session.statements.has.get([id, content])
-		return row !== undefined
+		const extra = this.#ensureExtra()
+		if (content === undefined) {
+			return extra.hasId.get([id]) !== undefined
+		}
+		return session.statements.has.get([id, content]) !== undefined
+	}
+
+	/** Streams flat scalar record summaries across the catalog or a single shard ordered by `shard, line_number, byte_offset`. */
+	*scan(shard?: string): IterableIterator<CatalogRecordSummary> {
+		const extra = this.#ensureExtra()
+		const rows = shard === undefined ? extra.scanAll.iterate() : extra.scanShard.iterate([shard])
+		for (const row of rows) {
+			const attribution = readSQLiteOptionalString(row, 'attribution')
+			const tokenizer = readSQLiteOptionalString(row, 'tokenizer')
+			yield Object.freeze({
+				id: readSQLiteString(row, 'id'),
+				source: readSQLiteString(row, 'source'),
+				key: readSQLiteString(row, 'key'),
+				cluster: readSQLiteString(row, 'cluster'),
+				licence: readSQLiteString(row, 'licence'),
+				evidence: readSQLiteString(row, 'evidence'),
+				...(attribution === undefined ? {} : { attribution }),
+				zone: requireCatalogField(parseFoundryZoneValue(row['zone']), 'zone', row['zone']),
+				eligible: readSQLiteNumber(row, 'eligible') === 1,
+				revoked: readSQLiteNumber(row, 'revoked') === 1,
+				seal: readSQLiteString(row, 'seal_digest'),
+				category: readSQLiteString(row, 'category'),
+				domain: readSQLiteString(row, 'domain'),
+				subdomain: readSQLiteString(row, 'subdomain'),
+				language: readSQLiteString(row, 'language'),
+				modality: requireCatalogField(
+					parseLakeModalityValue(row['modality']),
+					'modality',
+					row['modality'],
+				),
+				structure: requireCatalogField(
+					parseLakeStructureValue(row['structure']),
+					'structure',
+					row['structure'],
+				),
+				format: requireCatalogField(
+					parseLakeSourceFormatValue(row['format']),
+					'source format',
+					row['format'],
+				),
+				origin: requireCatalogField(
+					parseFoundryOriginValue(row['origin']),
+					'origin',
+					row['origin'],
+				),
+				generator: readSQLiteString(row, 'generator'),
+				content: readSQLiteString(row, 'content_sha256'),
+				parent: readSQLiteString(row, 'parent_sha256'),
+				signature: readSQLiteString(row, 'table_signature'),
+				shard: readSQLiteString(row, 'shard'),
+				line: readSQLiteNumber(row, 'line_number'),
+				offset: readSQLiteNumber(row, 'byte_offset'),
+				length: readSQLiteNumber(row, 'byte_length'),
+				characters: readSQLiteNumber(row, 'char_count'),
+				chunk: Object.freeze({
+					index: readSQLiteNumber(row, 'chunk_index'),
+					count: readSQLiteNumber(row, 'chunk_count'),
+				}),
+				tokens: readSQLiteNumber(row, 'token_count'),
+				...(tokenizer === undefined ? {} : { tokenizer }),
+				tables: readSQLiteNumber(row, 'table_count'),
+				pii: readSQLiteNumber(row, 'pii_replacements'),
+			})
+		}
 	}
 
 	/** Queries cataloged documents matching typed axis filters within the open zone. */
@@ -358,29 +463,13 @@ export class CatalogStore implements CatalogStoreInterface {
 	 * writes strictly to records inserted in this transaction.
 	 */
 	insert(batch: CatalogInsertBatch): CatalogInsertResult {
-		const session = this.#ensureWritable()
+		const { session, writable } = this.#ensureWritableStatements()
 		const insertedIds = new Set<string>()
-		const findSource = session.database.prepare('SELECT 1 AS hit FROM sources WHERE id = ?')
-		const insertSource = session.database.prepare(
-			'INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-		)
-		const upsertShard = session.database.prepare(
-			'INSERT INTO shards (id, release, zone, path, compression, rows, bytes_raw, bytes_compressed, sha256_raw, sha256_compressed, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET release = excluded.release, zone = excluded.zone, path = excluded.path, compression = excluded.compression, rows = excluded.rows, bytes_raw = excluded.bytes_raw, bytes_compressed = excluded.bytes_compressed, sha256_raw = excluded.sha256_raw, sha256_compressed = excluded.sha256_compressed, created = excluded.created',
-		)
-		const findRecord = session.database.prepare(
-			'SELECT 1 AS hit FROM records WHERE id = ? OR content_sha256 = ?',
-		)
-		const insertRecord = session.database.prepare(
-			'INSERT INTO records (id, parent, source, key, cluster, licence, evidence, proof, attribution, zone, eligible, tier, revoked, seal_verified, seal_digest, seal_date, category, domain, subdomain, language, modality, structure, format, origin, generator, hygiene_status, hygiene_total, quality_score, pii_scrubbed, pii_replacements, decl_count, table_count, grouped_count, unreadable_count, foreign_count, interpret_coverage, signal_numeric, signal_threshold, signal_worked, density, content_sha256, parent_sha256, table_signature, shard, line_number, byte_offset, byte_length, char_count, chunk_index, chunk_count, token_count, token_mode, tokenizer, token_bucket, sample_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-		)
-		const insertTokenCount = session.database.prepare(
-			'INSERT OR REPLACE INTO record_token_counts (record, tokenizer, tokens, date) VALUES (?, ?, ?, ?)',
-		)
 
 		const summary = session.database.transact(() => {
 			for (const src of batch.sources) {
-				if (findSource.get([src.id]) !== undefined) continue
-				insertSource.execute([
+				if (writable.findSource.get([src.id]) !== undefined) continue
+				writable.insertSource.execute([
 					src.id,
 					src.name,
 					src.locator,
@@ -401,7 +490,7 @@ export class CatalogStore implements CatalogStoreInterface {
 						{ code: 'CATALOG', context: { zone: this.zone, shardZone: shard.zone } },
 					)
 				}
-				upsertShard.execute([
+				writable.upsertShard.execute([
 					shard.id,
 					shard.release,
 					shard.zone,
@@ -426,11 +515,11 @@ export class CatalogStore implements CatalogStoreInterface {
 						{ code: 'CATALOG', context: { zone: this.zone, documentZone: document.zone } },
 					)
 				}
-				if (findRecord.get([document.id, document.digests.content]) !== undefined) {
+				if (writable.findRecord.get([document.id, document.digests.content]) !== undefined) {
 					skipped += 1
 					continue
 				}
-				insertRecord.execute([
+				writable.insertRecord.execute([
 					document.id,
 					document.parent ?? null,
 					document.source,
@@ -492,7 +581,7 @@ export class CatalogStore implements CatalogStoreInterface {
 			}
 			for (const entry of batch.counts ?? []) {
 				if (!insertedIds.has(entry.record)) continue
-				insertTokenCount.execute([entry.record, entry.tokenizer, entry.tokens, entry.date])
+				writable.insertTokenCount.execute([entry.record, entry.tokenizer, entry.tokens, entry.date])
 			}
 			return Object.freeze({ inserted, skipped })
 		})
@@ -502,15 +591,13 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Reads recorded quarantine failure events from the catalog up to `limit`. */
 	quarantines(limit = 1000): readonly CatalogQuarantine[] {
-		const session = this.#ensureOpen()
+		const extra = this.#ensureExtra()
 		if (!isSafeInteger(limit) || limit < 1 || limit > DEFAULT_CATALOG_BATCH_LIMIT) {
 			throw new FoundryError('CatalogStore.quarantines() limit must be a positive safe integer.', {
 				code: 'CATALOG',
 			})
 		}
-		const rows = session.database
-			.prepare('SELECT * FROM quarantine_events ORDER BY event_id DESC LIMIT ?')
-			.all([limit])
+		const rows = extra.quarantinesList.all([limit])
 		return Object.freeze(
 			rows.map((row) => {
 				const formatRaw = readSQLiteOptionalString(row, 'format')
@@ -534,7 +621,7 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Appends quarantine failure diagnostics inside an atomic transaction restricted to the `stress` zone. */
 	quarantine(events: readonly CatalogQuarantine[]): number {
-		const session = this.#ensureWritable()
+		const { session, writable } = this.#ensureWritableStatements()
 		if (this.zone !== 'stress') {
 			throw new FoundryError(
 				`Refused writing quarantine events into non-stress "${this.zone}" catalog.`,
@@ -542,12 +629,9 @@ export class CatalogStore implements CatalogStoreInterface {
 			)
 		}
 		if (events.length === 0) return 0
-		const stmt = session.database.prepare(
-			'INSERT INTO quarantine_events (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
-		)
 		session.database.transact(() => {
 			for (const event of events) {
-				stmt.execute([
+				writable.insertQuarantine.execute([
 					event.key,
 					event.source,
 					event.format ?? null,
@@ -586,42 +670,195 @@ export class CatalogStore implements CatalogStoreInterface {
 
 	/** Summarizes active, revoked, token, table, shard, and licence statistics using stored zone metadata. */
 	stats(): CatalogStats {
-		const session = this.#ensureOpen()
+		const extra = this.#ensureExtra()
 		const currentMeta = this.meta()
 		if (currentMeta === undefined) {
 			throw new FoundryError(`Catalog "${this.path}" is missing catalog_meta metadata.`, {
 				code: 'CATALOG',
 			})
 		}
-		const summary = session.database
-			.prepare(
-				'SELECT COUNT(*) AS rows, COALESCE(SUM(CASE WHEN revoked = 1 THEN 1 ELSE 0 END), 0) AS revoked, COALESCE(SUM(CASE WHEN revoked = 0 THEN token_count ELSE 0 END), 0) AS tokens, COALESCE(SUM(CASE WHEN revoked = 0 THEN table_count ELSE 0 END), 0) AS tables FROM records',
-			)
-			.get()
-		const shardRow = session.database.prepare('SELECT COUNT(*) AS shards FROM shards').get()
-		const licenceRows = session.database
-			.prepare(
-				'SELECT licence, COUNT(*) AS rows, COALESCE(SUM(token_count), 0) AS tokens, COALESCE(SUM(table_count), 0) AS tables FROM records WHERE revoked = 0 GROUP BY licence ORDER BY tokens DESC',
-			)
-			.all()
-		const licences: CatalogLicenceStat[] = licenceRows.map((entry) =>
-			Object.freeze({
-				licence: readSQLiteString(entry, 'licence'),
-				rows: readSQLiteNumber(entry, 'rows'),
-				tokens: readSQLiteNumber(entry, 'tokens'),
-				tables: readSQLiteNumber(entry, 'tables'),
-			}),
-		)
+		const shardRow = extra.shardCount.get()
+		const groupedRows = extra.statsGrouped.all()
+		const totals = { rows: 0, revoked: 0, tokens: 0, tables: 0 }
+		const licences: CatalogLicenceStat[] = []
+		for (const entry of groupedRows) {
+			totals.rows += readSQLiteNumber(entry, 'total_rows')
+			totals.revoked += readSQLiteNumber(entry, 'revoked_rows')
+			const activeRows = readSQLiteNumber(entry, 'active_rows')
+			const activeTokens = readSQLiteNumber(entry, 'active_tokens')
+			const activeTables = readSQLiteNumber(entry, 'active_tables')
+			totals.tokens += activeTokens
+			totals.tables += activeTables
+			if (activeRows > 0) {
+				licences.push(
+					Object.freeze({
+						licence: readSQLiteString(entry, 'licence'),
+						rows: activeRows,
+						tokens: activeTokens,
+						tables: activeTables,
+					}),
+				)
+			}
+		}
 		return Object.freeze({
 			zone: currentMeta.zone,
 			seal: currentMeta.seal,
-			rows: readSQLiteNumber(summary, 'rows'),
-			revoked: readSQLiteNumber(summary, 'revoked'),
-			tokens: readSQLiteNumber(summary, 'tokens'),
-			tables: readSQLiteNumber(summary, 'tables'),
+			rows: totals.rows,
+			revoked: totals.revoked,
+			tokens: totals.tokens,
+			tables: totals.tables,
 			shards: readSQLiteNumber(shardRow, 'shards'),
 			licences: Object.freeze(licences),
 		})
+	}
+
+	#expectedSchemaRows(): ReadonlyArray<{
+		readonly type: string
+		readonly name: string
+		readonly tbl: string
+		readonly sql: string
+	}> {
+		const cached = CatalogStore.#SCHEMA_CACHE.get(this.zone)
+		if (cached !== undefined) return cached
+		const refDB = createSQLiteDatabase({ path: ':memory:' })
+		refDB.connect()
+		try {
+			refDB.execute(buildZoneCatalogDDL(this.zone))
+			const rows = Object.freeze(
+				refDB
+					.prepare(
+						"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
+					)
+					.all()
+					.map((row) =>
+						Object.freeze({
+							type: readSQLiteString(row, 'type'),
+							name: readSQLiteString(row, 'name'),
+							tbl: readSQLiteString(row, 'tbl_name'),
+							sql: readSQLiteString(row, 'sql'),
+						}),
+					),
+			)
+			CatalogStore.#SCHEMA_CACHE.set(this.zone, rows)
+			return rows
+		} finally {
+			refDB.close()
+		}
+	}
+
+	#prepareStatements(db: SQLiteDatabaseInterface): void {
+		const session: CatalogStoreSession = Object.freeze({
+			database: db,
+			statements: Object.freeze({
+				metadata: db.prepare('SELECT * FROM catalog_meta WHERE id = 1'),
+				source: db.prepare('SELECT * FROM sources WHERE id = ?'),
+				shard: db.prepare('SELECT * FROM shards WHERE id = ?'),
+				record: db.prepare('SELECT * FROM records WHERE id = ?'),
+				has: db.prepare(
+					'SELECT 1 AS present FROM records WHERE id = ? OR content_sha256 = ? LIMIT 1',
+				),
+				tombstone: db.prepare(
+					'INSERT INTO tombstones (record, revocation, evidence, date) VALUES (?, ?, ?, ?)',
+				),
+			}),
+		})
+		const scanColumns =
+			'id, source, key, cluster, licence, evidence, attribution, zone, eligible, revoked, seal_digest, category, domain, subdomain, language, modality, structure, format, origin, generator, content_sha256, parent_sha256, table_signature, shard, line_number, byte_offset, byte_length, char_count, chunk_index, chunk_count, token_count, tokenizer, table_count, pii_replacements'
+		const writable = this.#readonly
+			? undefined
+			: Object.freeze({
+					stampUpdate: db.prepare(
+						'UPDATE catalog_meta SET seal_index_digest = ?, pii_version = ?, hygiene_version = ?, updated_at = ? WHERE id = 1',
+					),
+					findSource: db.prepare('SELECT 1 AS hit FROM sources WHERE id = ?'),
+					insertSource: db.prepare(
+						'INSERT INTO sources (id, name, locator, digest, date, publisher, licence, evidence, attribution, compilation, verified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+					),
+					upsertShard: db.prepare(
+						'INSERT INTO shards (id, release, zone, path, compression, rows, bytes_raw, bytes_compressed, sha256_raw, sha256_compressed, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET release = excluded.release, zone = excluded.zone, path = excluded.path, compression = excluded.compression, rows = excluded.rows, bytes_raw = excluded.bytes_raw, bytes_compressed = excluded.bytes_compressed, sha256_raw = excluded.sha256_raw, sha256_compressed = excluded.sha256_compressed, created = excluded.created',
+					),
+					findRecord: db.prepare('SELECT 1 AS hit FROM records WHERE id = ? OR content_sha256 = ?'),
+					insertRecord: db.prepare(
+						'INSERT INTO records (id, parent, source, key, cluster, licence, evidence, proof, attribution, zone, eligible, tier, revoked, seal_verified, seal_digest, seal_date, category, domain, subdomain, language, modality, structure, format, origin, generator, hygiene_status, hygiene_total, quality_score, pii_scrubbed, pii_replacements, decl_count, table_count, grouped_count, unreadable_count, foreign_count, interpret_coverage, signal_numeric, signal_threshold, signal_worked, density, content_sha256, parent_sha256, table_signature, shard, line_number, byte_offset, byte_length, char_count, chunk_index, chunk_count, token_count, token_mode, tokenizer, token_bucket, sample_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+					),
+					insertTokenCount: db.prepare(
+						'INSERT OR REPLACE INTO record_token_counts (record, tokenizer, tokens, date) VALUES (?, ?, ?, ?)',
+					),
+					insertQuarantine: db.prepare(
+						'INSERT INTO quarantine_events (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
+					),
+				})
+		const extra = Object.freeze({
+			hasId: db.prepare('SELECT 1 AS present FROM records WHERE id = ? LIMIT 1'),
+			scanAll: db.prepare(
+				`SELECT ${scanColumns} FROM records ORDER BY shard ASC, line_number ASC, byte_offset ASC`,
+			),
+			scanShard: db.prepare(
+				`SELECT ${scanColumns} FROM records WHERE shard = ? ORDER BY line_number ASC, byte_offset ASC`,
+			),
+			sourcesAll: db.prepare('SELECT * FROM sources ORDER BY name ASC, id ASC'),
+			shardsAll: db.prepare('SELECT * FROM shards ORDER BY path ASC, id ASC'),
+			shardCount: db.prepare('SELECT COUNT(*) AS shards FROM shards'),
+			statsGrouped: db.prepare(
+				'SELECT licence, COUNT(*) AS total_rows, SUM(CASE WHEN revoked = 1 THEN 1 ELSE 0 END) AS revoked_rows, SUM(CASE WHEN revoked = 0 THEN 1 ELSE 0 END) AS active_rows, COALESCE(SUM(CASE WHEN revoked = 0 THEN token_count ELSE 0 END), 0) AS active_tokens, COALESCE(SUM(CASE WHEN revoked = 0 THEN table_count ELSE 0 END), 0) AS active_tables FROM records GROUP BY licence ORDER BY active_tokens DESC',
+			),
+			quarantinesList: db.prepare('SELECT * FROM quarantine_events ORDER BY event_id DESC LIMIT ?'),
+			...(writable === undefined ? {} : { writable }),
+		})
+		this.#session = session
+		this.#extra = extra
+	}
+
+	#ensureExtra(): {
+		readonly hasId: SQLiteStatementInterface
+		readonly scanAll: SQLiteStatementInterface
+		readonly scanShard: SQLiteStatementInterface
+		readonly sourcesAll: SQLiteStatementInterface
+		readonly shardsAll: SQLiteStatementInterface
+		readonly shardCount: SQLiteStatementInterface
+		readonly statsGrouped: SQLiteStatementInterface
+		readonly quarantinesList: SQLiteStatementInterface
+		readonly writable?: {
+			readonly stampUpdate: SQLiteStatementInterface
+			readonly findSource: SQLiteStatementInterface
+			readonly insertSource: SQLiteStatementInterface
+			readonly upsertShard: SQLiteStatementInterface
+			readonly findRecord: SQLiteStatementInterface
+			readonly insertRecord: SQLiteStatementInterface
+			readonly insertTokenCount: SQLiteStatementInterface
+			readonly insertQuarantine: SQLiteStatementInterface
+		}
+	} {
+		this.#ensureOpen()
+		if (this.#extra === undefined) {
+			throw new FoundryError(`Catalog "${this.path}" failed to initialize prepared statements.`, {
+				code: 'CATALOG',
+			})
+		}
+		return this.#extra
+	}
+
+	#ensureWritableStatements(): {
+		readonly session: CatalogStoreSession
+		readonly writable: {
+			readonly stampUpdate: SQLiteStatementInterface
+			readonly findSource: SQLiteStatementInterface
+			readonly insertSource: SQLiteStatementInterface
+			readonly upsertShard: SQLiteStatementInterface
+			readonly findRecord: SQLiteStatementInterface
+			readonly insertRecord: SQLiteStatementInterface
+			readonly insertTokenCount: SQLiteStatementInterface
+			readonly insertQuarantine: SQLiteStatementInterface
+		}
+	} {
+		const session = this.#ensureWritable()
+		const extra = this.#ensureExtra()
+		if (extra.writable === undefined) {
+			throw new FoundryError(`Catalog "${this.path}" failed to prepare writable statements.`, {
+				code: 'CATALOG',
+			})
+		}
+		return { session, writable: extra.writable }
 	}
 
 	#ensureOpen(): CatalogStoreSession {

@@ -124,6 +124,46 @@ export interface CatalogStats {
 	readonly licences: readonly CatalogLicenceStat[]
 }
 
+/** Carries a flat scalar projection of one cataloged record for fast shard reconciliation and export (`chunk` mirrors `records.chunk_index`/`records.chunk_count`; `tokenizer` mirrors `records.tokenizer`). */
+export interface CatalogRecordSummary {
+	readonly id: Digest
+	readonly source: Digest
+	readonly key: string
+	readonly cluster: string
+	readonly licence: string
+	readonly evidence: string
+	readonly attribution?: string
+	readonly zone: FoundryZone
+	readonly eligible: boolean
+	readonly revoked: boolean
+	readonly seal: Digest
+	readonly category: string
+	readonly domain: string
+	readonly subdomain: string
+	readonly language: string
+	readonly modality: LakeModality
+	readonly structure: LakeStructure
+	readonly format: LakeSourceFormat
+	readonly origin: 'human' | 'symbolic'
+	readonly generator: string
+	readonly content: Digest
+	readonly parent: Digest
+	readonly signature: string
+	readonly shard: string
+	readonly line: number
+	readonly offset: number
+	readonly length: number
+	readonly characters: number
+	readonly chunk: {
+		readonly index: number
+		readonly count: number
+	}
+	readonly tokens: number
+	readonly tokenizer?: string
+	readonly tables: number
+	readonly pii: number
+}
+
 /** Exposes strict typed access over one isolated SQLite zone catalog (`PRAGMA database_list` === 1). */
 export interface CatalogStoreInterface {
 	readonly zone: FoundryZone
@@ -148,8 +188,10 @@ export interface CatalogStoreInterface {
 	shards(): readonly LakeShard[]
 	/** Retrieves one stored document entry by digest, if present. */
 	record(id: Digest): LakeDocument | undefined
-	/** Checks whether a record with matching digest or content digest already exists in the catalog. */
-	has(id: Digest, content: Digest): boolean
+	/** Checks whether a record matches the given digest or, when supplied, content digest. */
+	has(id: Digest, content?: Digest): boolean
+	/** Streams flat scalar record summaries across the catalog or a single shard ordered by `shard, line_number, byte_offset`. */
+	scan(shard?: string): IterableIterator<CatalogRecordSummary>
 	/** Returns all documents matching the supplied axis filters. */
 	query(filter: CatalogQuery): readonly LakeDocument[]
 	/** Streams documents matching the supplied axis filters incrementally. */
@@ -220,7 +262,7 @@ export interface SealGuardInterface {
 	guard(targetPath: string): void
 	/** Screens candidate text against exact, windowed shingle, and entity HMAC sets. */
 	scan(candidate: string): SealCheckResult
-	/** Verifies sealed look ledgers against recorded hashes and optional look limits. */
+	/** Verifies sealed look ledgers against look limits, append-only baselines, and mid-run invariance. */
 	ledgers(
 		paths?: readonly string[],
 		before?: Readonly<Record<string, string | undefined>>,
@@ -363,8 +405,8 @@ export interface ShardWriterInterface {
 	write(row: LakeShardRow): Promise<void>
 	/** Finalizes the active shard handle and returns all written shard descriptors and locations. */
 	finish(): Promise<ShardWriteResult>
-	/** Closes and cleans up any unfinished temporary shard handle on failure or abort. */
-	abort(): void
+	/** Closes, cancels in-flight compression, and cleans up unfinished shard files on failure or abort. */
+	abort(): Promise<void>
 }
 
 /** Describes one raw record submitted to `LakePipeline.ingest`. */
@@ -710,6 +752,8 @@ export interface StreamingDedupIndexInterface {
 	}
 	/** Records a document digest if unseen and returns whether it was newly stored. */
 	claim(id: Digest): boolean
+	/** Runs a synchronous callback inside one SQLite write transaction. */
+	transact<T>(fn: () => T): T
 	/** Releases the temporary deduplication SQLite database. */
 	close(): void
 }
@@ -1059,9 +1103,11 @@ export interface FoundryFeedAuditResult {
 	}
 	readonly hygiene: {
 		readonly hits: number
+		readonly foreign: number
 		readonly codes: Readonly<Record<string, number>>
 		readonly raw: {
 			readonly hits: number
+			readonly foreign: number
 			readonly codes: Readonly<Record<string, number>>
 		}
 	}

@@ -173,6 +173,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 			case 'ingest': {
 				const seal = createSealGuard({
 					database: resolve(this.#cwd, command.database),
+					recheck: 5_000,
 					...pickDefined({
 						key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
 					}),
@@ -202,6 +203,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 			case 'reclean': {
 				const seal = createSealGuard({
 					database: resolve(this.#cwd, command.database),
+					recheck: 5_000,
 					...pickDefined({
 						key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
 					}),
@@ -232,6 +234,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 				if ('feed' in command) {
 					const seal = createSealGuard({
 						database: resolve(this.#cwd, command.database),
+						recheck: 5_000,
 						...pickDefined({
 							key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
 						}),
@@ -247,6 +250,11 @@ export class FoundryCLI implements FoundryCLIInterface {
 								limit: command.limit,
 							}),
 						})
+						if (seal.digest !== result.vault) {
+							throw new FoundryError('Seal vault digest changed during feed audit.', {
+								code: 'SEAL',
+							})
+						}
 						if (command.out !== undefined) {
 							const outPath = resolve(this.#cwd, command.out)
 							assertNoSymlinkPath(dirname(outPath))
@@ -279,6 +287,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 			case 'export': {
 				const seal = createSealGuard({
 					database: resolve(this.#cwd, command.database),
+					recheck: 5_000,
 					...pickDefined({
 						key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
 					}),
@@ -308,6 +317,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 			case 'publish': {
 				const seal = createSealGuard({
 					database: resolve(this.#cwd, command.database),
+					recheck: 5_000,
 					...pickDefined({
 						key: command.key === undefined ? undefined : resolve(this.#cwd, command.key),
 					}),
@@ -480,22 +490,15 @@ export class FoundryCLI implements FoundryCLIInterface {
 				const rawDB = createSQLiteDatabase({ path: catalogPath, readonly: true })
 				try {
 					rawDB.connect()
-					const quarantineCount = readSQLiteNumber(
-						rawDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
-						'cnt',
-					)
-					const tombstoneCount = readSQLiteNumber(
-						rawDB.prepare('SELECT COUNT(*) AS cnt FROM tombstones').get(),
-						'cnt',
-					)
-					const sourceCount = readSQLiteNumber(
-						rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources').get(),
-						'cnt',
-					)
-					const invalidSourceCount = readSQLiteNumber(
-						rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources WHERE verified != 1').get(),
-						'cnt',
-					)
+					const integrityRow = rawDB
+						.prepare(
+							'SELECT (SELECT COUNT(*) FROM quarantine_events) AS quarantine_cnt, (SELECT COUNT(*) FROM tombstones) AS tombstone_cnt, (SELECT COUNT(*) FROM sources) AS source_cnt, (SELECT COUNT(*) FROM sources WHERE verified != 1) AS invalid_source_cnt',
+						)
+						.get()
+					const quarantineCount = readSQLiteNumber(integrityRow, 'quarantine_cnt')
+					const tombstoneCount = readSQLiteNumber(integrityRow, 'tombstone_cnt')
+					const sourceCount = readSQLiteNumber(integrityRow, 'source_cnt')
+					const invalidSourceCount = readSQLiteNumber(integrityRow, 'invalid_source_cnt')
 					if (
 						quarantineCount !== 0 ||
 						tombstoneCount !== 0 ||

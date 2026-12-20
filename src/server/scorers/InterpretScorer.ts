@@ -85,7 +85,13 @@ export class InterpretScorer implements FoundryScorerInterface {
 			return failClosedInterpretScore()
 		}
 		const { numbers, declarations } = scanned.value
-		const declSpans = new Set(declarations.map((d) => `${d.reading.start}:${d.reading.end}`))
+		const declSpans = new Set<number>()
+		for (let idx = 0; idx < declarations.length; idx += 1) {
+			const declaration = declarations[idx]
+			if (declaration !== undefined) {
+				declSpans.add(declaration.reading.start * 67_108_864 + declaration.reading.end)
+			}
+		}
 		let foreign = 0
 		let expected = 0
 		let unexplained = 0
@@ -108,7 +114,7 @@ export class InterpretScorer implements FoundryScorerInterface {
 			}
 			if (isFiniteNumber(reading.value)) {
 				eligible += 1
-				if (declSpans.has(`${reading.start}:${reading.end}`)) {
+				if (declSpans.has(reading.start * 67_108_864 + reading.end)) {
 					bound += 1
 				}
 			}

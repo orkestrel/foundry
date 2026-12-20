@@ -1,6 +1,7 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type {
+	FoundryZone,
 	LakeReleaseManifest,
 	LakeShard,
 	LakeShardRow,
@@ -41,6 +42,8 @@ import {
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
 	FoundryError,
+	isFoundryDateString,
+	isFoundryDigestString,
 	isFoundryError,
 	parseFoundryValue,
 } from '@src/core'
@@ -52,6 +55,7 @@ import {
 	DEFAULT_PIPELINE_WORKER_BATCH,
 	DEFAULT_PIPELINE_WORKER_BYTES,
 	DEFAULT_PIPELINE_WORKERS,
+	FOUNDRY_SCRATCH_CACHE_KB,
 } from '../constants.js'
 import {
 	createAsyncRowChannel,
@@ -82,9 +86,11 @@ import {
 	writeReleaseArtifacts,
 } from '../helpers.js'
 import {
+	parseFoundryOriginValue,
 	parseFoundryZoneValue,
+	parseLakeModalityValue,
 	parseLakeSourceFormatValue,
-	parseShardRowObject,
+	parseLakeStructureValue,
 } from '../parsers.js'
 import {
 	isCatalogBatchSize,
@@ -110,14 +116,6 @@ export class LakePipeline implements LakePipelineInterface {
 	readonly #workers: number
 	readonly #shards: ShardStore
 	readonly #parquet: LakeParquetFunction | undefined
-	readonly #preparedMetrics = new WeakMap<
-		SQLiteDatabaseInterface,
-		{
-			readonly bump: SQLiteStatementInterface
-			readonly read: SQLiteStatementInterface
-			readonly quarantine: SQLiteStatementInterface
-		}
-	>()
 
 	/** Creates a streaming ingestion pipeline configured with batch size, worker count, shard, and Parquet options. */
 	constructor(options?: LakePipelineOptions) {
@@ -245,6 +243,7 @@ export class LakePipeline implements LakePipelineInterface {
 			const canonicalSpoolPath = resolve(tmpDir, 'canonical.ndjson')
 
 			const activeChannels = new Set<AsyncRowChannelInterface<LakeShardRow>>()
+			const allChannels: Array<AsyncRowChannelInterface<LakeShardRow>> = []
 			const shardPromises: Array<Promise<unknown>> = []
 			const closers: Array<() => void> = []
 
@@ -344,25 +343,38 @@ export class LakePipeline implements LakePipelineInterface {
 				sovShardPromise.then(undefined, () => undefined)
 				adpShardPromise.then(undefined, () => undefined)
 				strShardPromise.then(undefined, () => undefined)
+				allChannels.push(sovChannel, adpChannel, strChannel)
 				shardPromises.push(sovShardPromise, adpShardPromise, strShardPromise)
 
-				const sovDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-sovereign.sqlite'))
-				closers.push(() => sovDedup.close())
-				const adpDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-adapter.sqlite'))
-				closers.push(() => adpDedup.close())
-				const strDedup = createStreamingDedupIndex(resolve(tmpDir, 'dedup-stress.sqlite'))
-				closers.push(() => strDedup.close())
-				const sovSourceAcc = createSourceAccumulator(resolve(tmpDir, 'sov-sources.sqlite'))
-				closers.push(() => sovSourceAcc.close())
-				const adpSourceAcc = createSourceAccumulator(resolve(tmpDir, 'adp-sources.sqlite'))
-				closers.push(() => adpSourceAcc.close())
-				const strSourceAcc = createSourceAccumulator(resolve(tmpDir, 'str-sources.sqlite'))
-				closers.push(() => strSourceAcc.close())
+				const dedupPaths: Record<FoundryZone, string> = {
+					sovereign: resolve(tmpDir, 'dedup-sovereign.sqlite'),
+					adapter: resolve(tmpDir, 'dedup-adapter.sqlite'),
+					stress: resolve(tmpDir, 'dedup-stress.sqlite'),
+				}
+				const sourceAccPaths: Record<FoundryZone, string> = {
+					sovereign: resolve(tmpDir, 'sov-sources.sqlite'),
+					adapter: resolve(tmpDir, 'adp-sources.sqlite'),
+					stress: resolve(tmpDir, 'str-sources.sqlite'),
+				}
+				const dedupMap = new Map<FoundryZone, StreamingDedupIndexInterface>()
+				const sourceAccMap = new Map<FoundryZone, SourceAccumulatorInterface>()
+				const createdDedupPaths = new Set<string>()
+				const metrics = {
+					sovereign: 0,
+					sovereignTokens: 0,
+					adapter: 0,
+					stress: 0,
+					quarantined: 0,
+					quarantinesStaged: 0,
+					duplicate: 0,
+					seal: 0,
+					pii: 0,
+				}
 				const metricsDB = this.#openMetricsScratch(resolve(tmpDir, 'pipeline-metrics.sqlite'))
-				closers.push(() => {
-					this.#preparedMetrics.delete(metricsDB)
-					metricsDB.close()
-				})
+				closers.push(() => metricsDB.close())
+				const stmtStageQuarantine = metricsDB.prepare(
+					'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
+				)
 				const stmtInsertGroup = metricsDB.prepare(
 					'INSERT OR IGNORE INTO canonical_groups (group_key, source_id, first_seq) VALUES (?, ?, ?)',
 				)
@@ -370,6 +382,7 @@ export class LakePipeline implements LakePipelineInterface {
 					'INSERT OR IGNORE INTO claimed_final_ids (zone, record_id) VALUES (?, ?)',
 				)
 				const groupOrder = { next: 0 }
+				const seenSourceIds = new Set<string>()
 				const stmtInsertSource = metricsDB.prepare(
 					'INSERT OR IGNORE INTO canonical_sources (id, payload) VALUES (?, ?)',
 				)
@@ -392,16 +405,17 @@ export class LakePipeline implements LakePipelineInterface {
 				existingStrCatalog?.open()
 				const commitContext = {
 					metricsDB,
+					metrics,
 					nowIso,
 					tokenizer: input.tokenizer,
 					existingAdpCatalog,
 					existingStrCatalog,
-					sovDedup,
-					adpDedup,
-					strDedup,
-					sovSourceAcc,
-					adpSourceAcc,
-					strSourceAcc,
+					dedupMap,
+					dedupPaths,
+					createdDedupPaths,
+					sourceAccMap,
+					sourceAccPaths,
+					closers,
 					sovChannel,
 					adpChannel,
 					strChannel,
@@ -409,11 +423,13 @@ export class LakePipeline implements LakePipelineInterface {
 					adpSpoolFd,
 					strSpoolFd,
 					canonicalSpoolFd,
+					stmtStageQuarantine,
 					stmtInsertGroup,
 					stmtInsertClaimed,
 					stmtInsertSource,
 					stmtInsertChunk,
 					groupOrder,
+					seenSourceIds,
 				}
 				const useWorkerPool = this.#workers > 1 && input.tokenizer === undefined
 				if (!useWorkerPool) {
@@ -424,9 +440,18 @@ export class LakePipeline implements LakePipelineInterface {
 						intake,
 						...(input.tokenizer === undefined ? {} : { tokenizer: input.tokenizer }),
 					})
+					const singleBatch: LakeCleanResult[] = []
 					for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
-						const cleaned = await cleaner.clean(raw)
-						await this.#commitCleanedItem(cleaned, commitContext)
+						singleBatch.push(await cleaner.clean(raw))
+						if (singleBatch.length >= 64) {
+							await this.#commitCleanedBatch(
+								singleBatch.splice(0, singleBatch.length),
+								commitContext,
+							)
+						}
+					}
+					if (singleBatch.length > 0) {
+						await this.#commitCleanedBatch(singleBatch.splice(0, singleBatch.length), commitContext)
 					}
 				} else {
 					const pool: LakeWorkerPoolInterface = createLakeWorkerPool({
@@ -457,9 +482,7 @@ export class LakePipeline implements LakePipelineInterface {
 									const headPromise = inFlight.shift()
 									if (headPromise !== undefined) {
 										const headResults = await headPromise
-										for (const cleaned of headResults) {
-											await this.#commitCleanedItem(cleaned, commitContext)
-										}
+										await this.#commitCleanedBatch(headResults, commitContext)
 									}
 								}
 							}
@@ -471,9 +494,7 @@ export class LakePipeline implements LakePipelineInterface {
 							const nextPromise = inFlight.shift()
 							if (nextPromise !== undefined) {
 								const nextResults = await nextPromise
-								for (const cleaned of nextResults) {
-									await this.#commitCleanedItem(cleaned, commitContext)
-								}
+								await this.#commitCleanedBatch(nextResults, commitContext)
 							}
 						}
 					} finally {
@@ -482,19 +503,37 @@ export class LakePipeline implements LakePipelineInterface {
 					}
 				}
 
+				for (const dedup of dedupMap.values()) {
+					attempt(() => dedup.close())
+				}
+				dedupMap.clear()
+				for (const dbPath of createdDedupPaths) {
+					for (const suffix of ['', '-wal', '-shm']) {
+						attempt(() => {
+							rmSync(`${dbPath}${suffix}`, { force: true })
+						})
+					}
+				}
+				createdDedupPaths.clear()
+
 				if (openFds.delete(canonicalSpoolFd)) closeSync(canonicalSpoolFd)
 				const hasCanonicalSpooled =
 					metricsDB.prepare('SELECT 1 AS hit FROM canonical_chunks LIMIT 1').get() !== undefined
 				if (hasCanonicalSpooled) {
 					await this.#flushCanonicalSpool({
 						metricsDB,
+						metrics,
 						canonicalSpoolPath,
 						channels: { sovereign: sovChannel, adapter: adpChannel, stress: strChannel },
 						spoolFds: { sovereign: sovSpoolFd, adapter: adpSpoolFd, stress: strSpoolFd },
-						sources: { sovereign: sovSourceAcc, adapter: adpSourceAcc, stress: strSourceAcc },
+						getSourceAcc: (zone) =>
+							this.#ensureZoneSourceAcc(zone, sourceAccMap, sourceAccPaths, closers),
 						existingCatalogs: { adapter: existingAdpCatalog, stress: existingStrCatalog },
 					})
 				}
+				attempt(() => {
+					rmSync(canonicalSpoolPath, { force: true })
+				})
 
 				existingAdpCatalog?.close()
 				existingStrCatalog?.close()
@@ -512,20 +551,21 @@ export class LakePipeline implements LakePipelineInterface {
 					adpShardPromise,
 					strShardPromise,
 				])
+				shardPromises.length = 0
 
 				for (const fd of [sovLocFd, adpLocFd, strLocFd]) {
 					if (openFds.delete(fd)) closeSync(fd)
 				}
 
-				const sovCount = this.#readMetric(metricsDB, 'sovereign')
-				const sovTokens = this.#readMetric(metricsDB, 'sovereignTokens')
-				const adpCount = this.#readMetric(metricsDB, 'adapter')
-				const strCount = this.#readMetric(metricsDB, 'stress')
-				const quarantinedCount = this.#readMetric(metricsDB, 'quarantined')
-				const stagedQuarantineCount = this.#readMetric(metricsDB, 'quarantinesStaged')
-				const duplicateCount = this.#readMetric(metricsDB, 'duplicate')
-				const sealCount = this.#readMetric(metricsDB, 'seal')
-				const piiCount = this.#readMetric(metricsDB, 'pii')
+				const sovCount = metrics.sovereign
+				const sovTokens = metrics.sovereignTokens
+				const adpCount = metrics.adapter
+				const strCount = metrics.stress
+				const quarantinedCount = metrics.quarantined
+				const stagedQuarantineCount = metrics.quarantinesStaged
+				const duplicateCount = metrics.duplicate
+				const sealCount = metrics.seal
+				const piiCount = metrics.pii
 
 				const versionUpdate = {
 					seal: sealDigest,
@@ -539,7 +579,8 @@ export class LakePipeline implements LakePipelineInterface {
 								sovereignStageCatalogPath,
 								sovSpoolPath,
 								sovLocPath,
-								sovSourceAcc,
+								sourceAccMap.get('sovereign') ??
+									this.#ensureZoneSourceAcc('sovereign', sourceAccMap, sourceAccPaths, closers),
 								sovShardsRes.shards,
 								releaseVersion,
 								input.release,
@@ -562,7 +603,8 @@ export class LakePipeline implements LakePipelineInterface {
 							adpCatalog,
 							adpSpoolPath,
 							adpLocPath,
-							adpSourceAcc,
+							sourceAccMap.get('adapter') ??
+								this.#ensureZoneSourceAcc('adapter', sourceAccMap, sourceAccPaths, closers),
 							adpShardsRes.shards,
 						)
 						adpCatalog.stamp(versionUpdate)
@@ -582,7 +624,8 @@ export class LakePipeline implements LakePipelineInterface {
 								stressCatalog,
 								strSpoolPath,
 								strLocPath,
-								strSourceAcc,
+								sourceAccMap.get('stress') ??
+									this.#ensureZoneSourceAcc('stress', sourceAccMap, sourceAccPaths, closers),
 								strShardsRes.shards,
 							)
 						}
@@ -664,20 +707,25 @@ export class LakePipeline implements LakePipelineInterface {
 					}),
 				})
 			} catch (error) {
-				if (activeChannels.size > 0) {
-					for (const channel of activeChannels) {
-						channel.fail(error)
-					}
-					activeChannels.clear()
+				for (const channel of allChannels) {
+					channel.fail(error)
+				}
+				activeChannels.clear()
+				if (shardPromises.length > 0) {
 					await Promise.allSettled(shardPromises)
+					shardPromises.length = 0
 				}
 				for (const closeFn of [...closers].reverse()) {
 					attempt(closeFn)
 				}
 				const preserveTmp = isFoundryError(error) && error.context?.['preserveTmpDir'] === true
 				if (!preserveTmp) {
-					rmSync(sovereignStageDir, { recursive: true, force: true })
-					rmSync(tmpDir, { recursive: true, force: true })
+					attempt(() => {
+						rmSync(sovereignStageDir, { recursive: true, force: true })
+					})
+					attempt(() => {
+						rmSync(tmpDir, { recursive: true, force: true })
+					})
 				}
 				throw error
 			} finally {
@@ -707,24 +755,14 @@ export class LakePipeline implements LakePipelineInterface {
 		db.connect()
 		db.execute(`
 			PRAGMA journal_mode = WAL;
+			PRAGMA journal_size_limit = 67108864;
 			PRAGMA synchronous = OFF;
 			PRAGMA temp_store = MEMORY;
-			CREATE TABLE IF NOT EXISTS metrics (
-				name TEXT PRIMARY KEY,
-				value INTEGER NOT NULL
-			) WITHOUT ROWID, STRICT;
-			INSERT OR IGNORE INTO metrics (name, value) VALUES
-				('sovereign', 0),
-				('sovereignTokens', 0),
-				('adapter', 0),
-				('stress', 0),
-				('quarantined', 0),
-				('quarantinesStaged', 0),
-				('duplicate', 0),
-				('seal', 0),
-				('pii', 0);
+			PRAGMA locking_mode = EXCLUSIVE;
+			PRAGMA cache_size = ${String(FOUNDRY_SCRATCH_CACHE_KB)};
+			PRAGMA mmap_size = 0;
 			CREATE TABLE IF NOT EXISTS staged_quarantines (
-				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				seq INTEGER PRIMARY KEY,
 				item_key TEXT NOT NULL,
 				source TEXT NOT NULL,
 				format TEXT,
@@ -740,7 +778,7 @@ export class LakePipeline implements LakePipelineInterface {
 			) WITHOUT ROWID, STRICT;
 			CREATE INDEX IF NOT EXISTS idx_canonical_groups_order ON canonical_groups (first_seq ASC, group_key ASC);
 			CREATE TABLE IF NOT EXISTS canonical_chunks (
-				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				seq INTEGER PRIMARY KEY,
 				group_key TEXT NOT NULL,
 				zone TEXT NOT NULL,
 				origin_chunk_index INTEGER NOT NULL,
@@ -773,16 +811,6 @@ export class LakePipeline implements LakePipelineInterface {
 				seq INTEGER PRIMARY KEY
 			) WITHOUT ROWID, STRICT;
 		`)
-		this.#preparedMetrics.set(
-			db,
-			Object.freeze({
-				bump: db.prepare('UPDATE metrics SET value = value + ? WHERE name = ?'),
-				read: db.prepare('SELECT value FROM metrics WHERE name = ?'),
-				quarantine: db.prepare(
-					'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
-				),
-			}),
-		)
 		return db
 	}
 
@@ -796,7 +824,7 @@ export class LakePipeline implements LakePipelineInterface {
 		const srcRow = stmtSource.get([sourceId])
 		const rawSrcPayload = readSQLiteString(srcRow, 'payload')
 		const parsed = this.#parseCanonicalSourceJSON(rawSrcPayload)
-		if (sourceCache.size >= 256) sourceCache.clear()
+		if (sourceCache.size >= 4_096) sourceCache.clear()
 		sourceCache.set(sourceId, parsed)
 		return parsed
 	}
@@ -846,9 +874,6 @@ export class LakePipeline implements LakePipelineInterface {
 		const stmtInsertResolved = metricsDB.prepare(
 			'INSERT OR REPLACE INTO resolved_chunks (seq, group_key, zone, record_id, chunk_index, chunk_count, parent_digest) VALUES (?, ?, ?, ?, ?, ?, ?)',
 		)
-		const stmtUpdateGroupResolved = metricsDB.prepare(
-			'UPDATE resolved_chunks SET chunk_count = ?, parent_digest = ? WHERE group_key = ? AND zone = ?',
-		)
 		const stmtInsertClaimed = metricsDB.prepare(
 			'INSERT OR IGNORE INTO claimed_final_ids (zone, record_id) VALUES (?, ?)',
 		)
@@ -859,131 +884,139 @@ export class LakePipeline implements LakePipelineInterface {
 			'INSERT OR IGNORE INTO skipped_canonical_chunks (seq) VALUES (?)',
 		)
 		const stmtChunks = metricsDB.prepare(
-			'SELECT seq, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? AND zone = ? ORDER BY origin_chunk_index ASC, sub_chunk_index ASC, seq ASC',
+			'SELECT zone, seq, doc_key, content_digest FROM canonical_chunks WHERE group_key = ? ORDER BY zone ASC, origin_chunk_index ASC, sub_chunk_index ASC, seq ASC',
 		)
-		const stmtZones = metricsDB.prepare(
-			'SELECT DISTINCT zone FROM canonical_chunks WHERE group_key = ?',
+		const stmtGroupPage = metricsDB.prepare(
+			'SELECT first_seq, group_key, source_id FROM canonical_groups WHERE (first_seq, group_key) > (?, ?) ORDER BY first_seq ASC, group_key ASC LIMIT 512',
 		)
-		const groupsIter = metricsDB
-			.prepare(
-				'SELECT group_key, source_id FROM canonical_groups ORDER BY first_seq ASC, group_key ASC',
-			)
-			.iterate()
 		const pendingResolved: Array<{
 			readonly seq: number
+			readonly groupKey: string
+			readonly zoneName: string
 			readonly recordId: string
 			readonly chunkIdx: number
+			readonly chunkCount: number
+			readonly parentDigest: string
 		}> = []
 		const pendingSkipped: number[] = []
-		const pendingClaimed = new Set<string>()
+		const pageClaimed = new Set<string>()
+		const pageCursor = { firstSeq: 0, groupKey: '' }
+		const pageState = { count: 0 }
 		while (true) {
-			const groupBatch = takeIteratorBatch(groupsIter, Math.min(this.#batch, 256))
-			if (groupBatch.length === 0) break
-			for (const groupRow of groupBatch) {
+			const groupRows = stmtGroupPage.all([pageCursor.firstSeq, pageCursor.groupKey])
+			if (groupRows.length === 0) break
+			const lastGroup = groupRows[groupRows.length - 1]
+			if (lastGroup !== undefined) {
+				pageCursor.firstSeq = readSQLiteNumber(lastGroup, 'first_seq')
+				pageCursor.groupKey = readSQLiteString(lastGroup, 'group_key')
+			}
+			for (const groupRow of groupRows) {
 				const groupKey = readSQLiteString(groupRow, 'group_key')
 				const sourceId = readSQLiteString(groupRow, 'source_id')
-				for (const zoneRow of stmtZones.all([groupKey])) {
-					const zoneName = readSQLiteString(zoneRow, 'zone')
-					const state = { count: 0, flushed: false }
+				const chunkRows = stmtChunks.all([groupKey])
+				const zoneSlices: Array<{
+					readonly zoneName: string
+					readonly rows: Array<{
+						readonly seq: number
+						readonly chunkKey: string
+						readonly contentDigest: string
+					}>
+				}> = []
+				for (const chunkRow of chunkRows) {
+					const zoneName = readSQLiteString(chunkRow, 'zone')
+					const seq = readSQLiteNumber(chunkRow, 'seq')
+					const chunkKey = readSQLiteString(chunkRow, 'doc_key')
+					const contentDigest = readSQLiteString(chunkRow, 'content_digest')
+					const tail = zoneSlices[zoneSlices.length - 1]
+					if (tail !== undefined && tail.zoneName === zoneName) {
+						tail.rows.push({ seq, chunkKey, contentDigest })
+					} else {
+						zoneSlices.push({ zoneName, rows: [{ seq, chunkKey, contentDigest }] })
+					}
+				}
+				for (const slice of zoneSlices) {
+					const { zoneName, rows } = slice
+					const finalCount = rows.length
 					const hasher = createHash('sha256')
 					hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
-					pendingResolved.length = 0
-					pendingSkipped.length = 0
-					pendingClaimed.clear()
-					const chunkIter = stmtChunks.iterate([groupKey, zoneName])
-					while (true) {
-						const batchRows = takeIteratorBatch(chunkIter, Math.min(this.#batch, 256))
-						if (batchRows.length === 0) break
-						for (const chunkRow of batchRows) {
-							const seq = readSQLiteNumber(chunkRow, 'seq')
-							const chunkKey = readSQLiteString(chunkRow, 'doc_key')
-							const contentDigest = readSQLiteString(chunkRow, 'content_digest')
-							const chunkIdx = state.count
-							const finalRecordId = computeCanonicalDigestSync({
-								source: sourceId,
-								key: chunkKey,
-								chunkIndex: chunkIdx,
-							})
-							const alreadyClaimed =
-								pendingClaimed.has(finalRecordId) ||
-								stmtHasClaimed.get([zoneName, finalRecordId]) !== undefined ||
-								(zoneName === 'adapter' &&
-									existingCatalogs.adapter?.record(finalRecordId) !== undefined) ||
-								(zoneName === 'stress' &&
-									existingCatalogs.stress?.record(finalRecordId) !== undefined)
-							if (alreadyClaimed) {
-								pendingSkipped.push(seq)
-								state.count += 1
-								continue
-							}
-							pendingClaimed.add(finalRecordId)
-							hasher.update(`${String(chunkIdx)}:${chunkKey}:${contentDigest}\n`, 'utf8')
-							pendingResolved.push({ seq, recordId: finalRecordId, chunkIdx })
-							state.count += 1
+					const sliceResolved: Array<{
+						readonly seq: number
+						readonly recordId: string
+						readonly chunkIdx: number
+					}> = []
+					for (let chunkIdx = 0; chunkIdx < finalCount; chunkIdx += 1) {
+						const entry = rows[chunkIdx]
+						if (entry === undefined) continue
+						const finalRecordId = computeCanonicalDigestSync({
+							source: sourceId,
+							key: entry.chunkKey,
+							chunkIndex: chunkIdx,
+						})
+						const claimedKey = `${zoneName}\0${finalRecordId}`
+						const alreadyClaimed =
+							pageClaimed.has(claimedKey) ||
+							stmtHasClaimed.get([zoneName, finalRecordId]) !== undefined ||
+							(zoneName === 'adapter' && existingCatalogs.adapter?.has(finalRecordId) === true) ||
+							(zoneName === 'stress' && existingCatalogs.stress?.has(finalRecordId) === true)
+						if (alreadyClaimed) {
+							pendingSkipped.push(entry.seq)
+							continue
 						}
-						if (pendingResolved.length >= 256 || pendingSkipped.length >= 256) {
-							const hasNewResolved = pendingResolved.length > 0
-							metricsDB.transact(() => {
-								for (const resolved of pendingResolved) {
-									stmtInsertClaimed.execute([zoneName, resolved.recordId])
-									stmtInsertResolved.execute([
-										resolved.seq,
-										groupKey,
-										zoneName,
-										resolved.recordId,
-										resolved.chunkIdx,
-										0,
-										'',
-									])
-								}
-								for (const skippedSeq of pendingSkipped) {
-									stmtInsertSkipped.execute([skippedSeq])
-								}
-							})
-							if (hasNewResolved) state.flushed = true
-							pendingResolved.length = 0
-							pendingSkipped.length = 0
-							pendingClaimed.clear()
-						}
+						pageClaimed.add(claimedKey)
+						hasher.update(`${String(chunkIdx)}:${entry.chunkKey}:${entry.contentDigest}\n`, 'utf8')
+						sliceResolved.push({ seq: entry.seq, recordId: finalRecordId, chunkIdx })
 					}
-					const finalCount = state.count
 					const parentDigest = hasher.digest('hex')
-					if (
-						pendingResolved.length > 0 ||
-						pendingSkipped.length > 0 ||
-						(state.flushed && finalCount > 0)
-					) {
-						metricsDB.transact(() => {
-							for (const resolved of pendingResolved) {
-								stmtInsertClaimed.execute([zoneName, resolved.recordId])
-								stmtInsertResolved.execute([
-									resolved.seq,
-									groupKey,
-									zoneName,
-									resolved.recordId,
-									resolved.chunkIdx,
-									finalCount,
-									parentDigest,
-								])
-							}
-							for (const skippedSeq of pendingSkipped) {
-								stmtInsertSkipped.execute([skippedSeq])
-							}
-							if (state.flushed && finalCount > 0) {
-								stmtUpdateGroupResolved.execute([finalCount, parentDigest, groupKey, zoneName])
-							}
+					for (const resolved of sliceResolved) {
+						pendingResolved.push({
+							seq: resolved.seq,
+							groupKey,
+							zoneName,
+							recordId: resolved.recordId,
+							chunkIdx: resolved.chunkIdx,
+							chunkCount: finalCount,
+							parentDigest,
 						})
 					}
-					pendingResolved.length = 0
-					pendingSkipped.length = 0
-					pendingClaimed.clear()
+					if (pendingResolved.length + pendingSkipped.length >= 4_096) {
+						this.#flushPendingResolved(
+							metricsDB,
+							pendingResolved,
+							pendingSkipped,
+							pageClaimed,
+							stmtInsertClaimed,
+							stmtInsertResolved,
+							stmtInsertSkipped,
+						)
+					}
 				}
 			}
+			this.#flushPendingResolved(
+				metricsDB,
+				pendingResolved,
+				pendingSkipped,
+				pageClaimed,
+				stmtInsertClaimed,
+				stmtInsertResolved,
+				stmtInsertSkipped,
+			)
+			pageState.count += 1
+			if (pageState.count % 16 === 0) {
+				attempt(() => metricsDB.prepare('PRAGMA wal_checkpoint(PASSIVE)').get())
+			}
+			if (groupRows.length < 512) break
 		}
 	}
 
 	async #flushCanonicalSpool(params: {
 		readonly metricsDB: SQLiteDatabaseInterface
+		readonly metrics: {
+			sovereign: number
+			sovereignTokens: number
+			adapter: number
+			stress: number
+			duplicate: number
+		}
 		readonly canonicalSpoolPath: string
 		readonly channels: {
 			readonly sovereign: AsyncRowChannelInterface<LakeShardRow>
@@ -995,63 +1028,143 @@ export class LakePipeline implements LakePipelineInterface {
 			readonly adapter: number
 			readonly stress: number
 		}
-		readonly sources: {
-			readonly sovereign: SourceAccumulatorInterface
-			readonly adapter: SourceAccumulatorInterface
-			readonly stress: SourceAccumulatorInterface
-		}
+		readonly getSourceAcc: (zone: FoundryZone) => SourceAccumulatorInterface
 		readonly existingCatalogs: {
 			readonly adapter: CatalogStore | undefined
 			readonly stress: CatalogStore | undefined
 		}
 	}): Promise<void> {
 		await this.#resolveCanonicalParents(params.metricsDB, params.existingCatalogs)
-		const stmtResolved = params.metricsDB.prepare(
-			'SELECT record_id, chunk_index, chunk_count, parent_digest FROM resolved_chunks WHERE seq = ?',
+		const stmtResolvedRange = params.metricsDB.prepare(
+			'SELECT seq, record_id, chunk_index, chunk_count, parent_digest FROM resolved_chunks WHERE seq BETWEEN ? AND ?',
 		)
-		const stmtSkipped = params.metricsDB.prepare(
-			'SELECT 1 AS hit FROM skipped_canonical_chunks WHERE seq = ?',
+		const stmtSkippedRange = params.metricsDB.prepare(
+			'SELECT seq FROM skipped_canonical_chunks WHERE seq BETWEEN ? AND ?',
 		)
 		const stmtSource = params.metricsDB.prepare(
 			'SELECT payload FROM canonical_sources WHERE id = ?',
 		)
 		const sourceCache = new Map<string, LakeSource>()
 		for await (const rawBatch of iterateSpoolBatches(params.canonicalSpoolPath, this.#batch)) {
+			if (rawBatch.length === 0) continue
+			const seqBounds = { min: Number.POSITIVE_INFINITY, max: Number.NEGATIVE_INFINITY }
+			for (const entry of rawBatch) {
+				const entrySeq = entry['seq']
+				if (!isSafeInteger(entrySeq)) {
+					throw new FoundryError('Invalid entry in canonical reclean spool.', { code: 'ARCHIVE' })
+				}
+				if (entrySeq < seqBounds.min) seqBounds.min = entrySeq
+				if (entrySeq > seqBounds.max) seqBounds.max = entrySeq
+			}
+			const resolvedMap = new Map<
+				number,
+				{
+					readonly recordId: string
+					readonly chunkIndex: number
+					readonly chunkCount: number
+					readonly parentDigest: string
+				}
+			>()
+			for (const row of stmtResolvedRange.all([seqBounds.min, seqBounds.max])) {
+				resolvedMap.set(readSQLiteNumber(row, 'seq'), {
+					recordId: readSQLiteString(row, 'record_id'),
+					chunkIndex: readSQLiteNumber(row, 'chunk_index', -1),
+					chunkCount: readSQLiteNumber(row, 'chunk_count', 0),
+					parentDigest: readSQLiteString(row, 'parent_digest'),
+				})
+			}
+			const skippedSet = new Set<number>()
+			for (const row of stmtSkippedRange.all([seqBounds.min, seqBounds.max])) {
+				skippedSet.add(readSQLiteNumber(row, 'seq'))
+			}
 			for (const entry of rawBatch) {
 				const seq = entry['seq']
 				const zone = parseFoundryZoneValue(entry['zone'])
 				const groupKey = entry['groupKey']
 				const sourceId = entry['sourceId']
-				const parsedShardRow = parseShardRowObject(entry['shardRow'])
-				const spoolRaw = entry['spoolPayload']
-				const docRaw = isRecord(spoolRaw) ? spoolRaw['document'] : undefined
+				const text = entry['text']
+				const date = entry['date']
+				const sourceName = entry['sourceName']
+				const sourceDigest = entry['sourceDigest']
+				const docRaw = entry['document']
+				const characters = entry['characters']
+				const sealRaw = isRecord(docRaw) ? docRaw['seal'] : undefined
+				const taxRaw = isRecord(docRaw) ? docRaw['taxonomy'] : undefined
 				const digestsRaw = isRecord(docRaw) ? docRaw['digests'] : undefined
+				const tokensRaw = isRecord(docRaw) ? docRaw['tokens'] : undefined
+				const modality = isRecord(taxRaw) ? parseLakeModalityValue(taxRaw['modality']) : undefined
+				const structure = isRecord(taxRaw)
+					? parseLakeStructureValue(taxRaw['structure'])
+					: undefined
+				const format = isRecord(taxRaw) ? parseLakeSourceFormatValue(taxRaw['format']) : undefined
+				const origin = isRecord(taxRaw) ? parseFoundryOriginValue(taxRaw['origin']) : undefined
+				const key = isRecord(docRaw) ? docRaw['key'] : undefined
+				const domain = isRecord(taxRaw) ? taxRaw['domain'] : undefined
+				const category = isRecord(taxRaw) ? taxRaw['category'] : undefined
+				const language = isRecord(taxRaw) ? taxRaw['language'] : undefined
+				const generator = isRecord(taxRaw) ? taxRaw['generator'] : undefined
+				const licence = isRecord(docRaw) ? docRaw['licence'] : undefined
+				const evidence = isRecord(docRaw) ? docRaw['evidence'] : undefined
+				const attribution = isRecord(docRaw) ? docRaw['attribution'] : undefined
+				const contentDigest = isRecord(digestsRaw) ? digestsRaw['content'] : undefined
+				const sealDigest = isRecord(sealRaw) ? sealRaw['digest'] : undefined
+				const tokenCount = isRecord(tokensRaw) ? tokensRaw['count'] : undefined
 				if (
 					!isSafeInteger(seq) ||
 					zone === undefined ||
 					!isString(groupKey) ||
 					!isString(sourceId) ||
-					parsedShardRow === undefined ||
-					!isRecord(spoolRaw) ||
+					!isString(text) ||
+					text.length === 0 ||
+					!isFoundryDateString(date) ||
+					!isString(sourceName) ||
+					sourceName.length === 0 ||
+					!isFoundryDigestString(sourceDigest) ||
 					!isRecord(docRaw) ||
-					!isRecord(digestsRaw)
+					!isRecord(sealRaw) ||
+					!isRecord(taxRaw) ||
+					!isRecord(digestsRaw) ||
+					!isRecord(tokensRaw) ||
+					!isString(key) ||
+					key.length === 0 ||
+					!isString(domain) ||
+					domain.length === 0 ||
+					!isString(category) ||
+					category.length === 0 ||
+					!isString(language) ||
+					language.length === 0 ||
+					modality === undefined ||
+					structure === undefined ||
+					format === undefined ||
+					origin === undefined ||
+					!isString(generator) ||
+					generator.length === 0 ||
+					!isString(licence) ||
+					licence.length === 0 ||
+					!isString(evidence) ||
+					evidence.length === 0 ||
+					(attribution !== undefined && !isString(attribution)) ||
+					!isFoundryDigestString(contentDigest) ||
+					!isFoundryDigestString(sealDigest) ||
+					!isSafeInteger(characters) ||
+					characters <= 0 ||
+					!isSafeInteger(tokenCount) ||
+					tokenCount <= 0
 				) {
 					throw new FoundryError('Invalid entry in canonical reclean spool.', { code: 'ARCHIVE' })
 				}
-				if (stmtSkipped.get([seq]) !== undefined) {
-					this.#bumpMetric(params.metricsDB, 'duplicate', 1)
+				if (skippedSet.has(seq)) {
+					params.metrics.duplicate += 1
 					continue
 				}
-				const resolvedRow = stmtResolved.get([seq])
-				const finalRecordId = readSQLiteString(resolvedRow, 'record_id')
-				const resolvedIndex = readSQLiteNumber(resolvedRow, 'chunk_index', -1)
-				const resolvedCount = readSQLiteNumber(resolvedRow, 'chunk_count', 0)
-				const resolvedParent = readSQLiteString(resolvedRow, 'parent_digest')
+				const resolved = resolvedMap.get(seq)
 				if (
-					finalRecordId.length !== 64 ||
-					resolvedIndex < 0 ||
-					resolvedCount < 1 ||
-					resolvedParent.length !== 64
+					resolved === undefined ||
+					!isFoundryDigestString(resolved.recordId) ||
+					resolved.chunkIndex < 0 ||
+					resolved.chunkCount < 1 ||
+					resolved.chunkIndex >= resolved.chunkCount ||
+					!isFoundryDigestString(resolved.parentDigest)
 				) {
 					throw new FoundryError(`Missing resolved canonical chunk state for "${groupKey}".`, {
 						code: 'ARCHIVE',
@@ -1059,83 +1172,77 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 				const sourceTemplate = this.#loadCanonicalSource(sourceId, stmtSource, sourceCache)
 				const updatedShardRow: LakeShardRow = Object.freeze({
-					...parsedShardRow,
-					record: finalRecordId,
-					parent: resolvedParent,
-					chunk: Object.freeze({ index: resolvedIndex, count: resolvedCount }),
+					record: resolved.recordId,
+					text,
+					source: sourceName,
+					key,
+					domain,
+					category,
+					language,
+					modality,
+					structure,
+					format,
+					origin,
+					generator,
+					date,
+					licence,
+					evidence,
+					...(attribution === undefined ? {} : { attribution }),
+					digest: sourceDigest,
+					content: contentDigest,
+					parent: resolved.parentDigest,
+					chunk: Object.freeze({ index: resolved.chunkIndex, count: resolved.chunkCount }),
+					seal: sealDigest,
+					characters,
+					tokens: tokenCount,
 				})
-				const tokenCountRaw = spoolRaw['tokenCount']
+				const tokenCountRaw = entry['tokenCount']
 				const updatedTokenCount = isRecord(tokenCountRaw)
-					? { ...tokenCountRaw, record: finalRecordId }
+					? { ...tokenCountRaw, record: resolved.recordId }
 					: undefined
 				const updatedSpoolPayload = {
-					...spoolRaw,
 					document: {
 						...docRaw,
-						id: finalRecordId,
-						cluster: finalRecordId.slice(0, 16),
-						sample: computeSampleKey(parsedShardRow.domain, parsedShardRow.category, finalRecordId),
-						chunk: Object.freeze({ index: resolvedIndex, count: resolvedCount }),
+						id: resolved.recordId,
+						cluster: resolved.recordId.slice(0, 16),
+						sample: computeSampleKey(domain, category, resolved.recordId),
+						chunk: Object.freeze({ index: resolved.chunkIndex, count: resolved.chunkCount }),
 						digests: {
 							...digestsRaw,
-							parent: resolvedParent,
+							parent: resolved.parentDigest,
 						},
 					},
+					characters,
 					...(updatedTokenCount === undefined ? {} : { tokenCount: updatedTokenCount }),
 				}
+				params
+					.getSourceAcc(zone)
+					.record(sourceTemplate, updatedShardRow.key, updatedShardRow.content)
 				if (zone === 'sovereign') {
-					params.sources.sovereign.record(
-						sourceTemplate,
-						updatedShardRow.key,
-						updatedShardRow.content,
-					)
 					await params.channels.sovereign.push(updatedShardRow)
 					writeJSONLineSync(params.spoolFds.sovereign, updatedSpoolPayload)
-					this.#bumpMetric(params.metricsDB, 'sovereign', 1)
-					this.#bumpMetric(params.metricsDB, 'sovereignTokens', updatedShardRow.tokens)
+					params.metrics.sovereign += 1
+					params.metrics.sovereignTokens += updatedShardRow.tokens
 				} else if (zone === 'adapter') {
-					params.sources.adapter.record(
-						sourceTemplate,
-						updatedShardRow.key,
-						updatedShardRow.content,
-					)
 					await params.channels.adapter.push(updatedShardRow)
 					writeJSONLineSync(params.spoolFds.adapter, updatedSpoolPayload)
-					this.#bumpMetric(params.metricsDB, 'adapter', 1)
+					params.metrics.adapter += 1
 				} else {
-					params.sources.stress.record(sourceTemplate, updatedShardRow.key, updatedShardRow.content)
 					await params.channels.stress.push(updatedShardRow)
 					writeJSONLineSync(params.spoolFds.stress, updatedSpoolPayload)
-					this.#bumpMetric(params.metricsDB, 'stress', 1)
+					params.metrics.stress += 1
 				}
 			}
 		}
 	}
 
-	#bumpMetric(db: SQLiteDatabaseInterface, name: string, delta: number): void {
-		const cached = this.#preparedMetrics.get(db)
-		const stmt = cached?.bump ?? db.prepare('UPDATE metrics SET value = value + ? WHERE name = ?')
-		stmt.execute([delta, name])
-	}
-
-	#readMetric(db: SQLiteDatabaseInterface, name: string): number {
-		const cached = this.#preparedMetrics.get(db)
-		const stmt = cached?.read ?? db.prepare('SELECT value FROM metrics WHERE name = ?')
-		return readSQLiteNumber(stmt.get([name]), 'value')
-	}
-
 	#stageQuarantine(
-		db: SQLiteDatabaseInterface,
+		stmtStageQuarantine: SQLiteStatementInterface,
 		entry: CatalogQuarantine,
 		countAsQuarantined: boolean,
+		metrics: { quarantined: number; quarantinesStaged: number },
 	): void {
-		const cached = this.#preparedMetrics.get(db)
-		const stmt =
-			cached?.quarantine ??
-			db.prepare(
-				'INSERT INTO staged_quarantines (item_key, source, format, stage, reason, detail, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
-			)
-		stmt.execute([
+		stmtStageQuarantine.execute([
 			entry.key,
 			entry.source,
 			entry.format ?? null,
@@ -1144,9 +1251,9 @@ export class LakePipeline implements LakePipelineInterface {
 			entry.detail ?? null,
 			entry.date,
 		])
-		this.#bumpMetric(db, 'quarantinesStaged', 1)
+		metrics.quarantinesStaged += 1
 		if (countAsQuarantined) {
-			this.#bumpMetric(db, 'quarantined', 1)
+			metrics.quarantined += 1
 		}
 	}
 
@@ -1185,20 +1292,31 @@ export class LakePipeline implements LakePipelineInterface {
 		}
 	}
 
-	async #commitCleanedItem(
-		cleaned: LakeCleanResult,
+	async #commitCleanedBatch(
+		items: readonly LakeCleanResult[],
 		ctx: {
 			readonly metricsDB: SQLiteDatabaseInterface
+			readonly metrics: {
+				sovereign: number
+				sovereignTokens: number
+				adapter: number
+				stress: number
+				quarantined: number
+				quarantinesStaged: number
+				duplicate: number
+				seal: number
+				pii: number
+			}
 			readonly nowIso: string
 			readonly tokenizer: LakeIngestInput['tokenizer']
 			readonly existingAdpCatalog: CatalogStore | undefined
 			readonly existingStrCatalog: CatalogStore | undefined
-			readonly sovDedup: StreamingDedupIndexInterface
-			readonly adpDedup: StreamingDedupIndexInterface
-			readonly strDedup: StreamingDedupIndexInterface
-			readonly sovSourceAcc: SourceAccumulatorInterface
-			readonly adpSourceAcc: SourceAccumulatorInterface
-			readonly strSourceAcc: SourceAccumulatorInterface
+			readonly dedupMap: Map<FoundryZone, StreamingDedupIndexInterface>
+			readonly dedupPaths: Readonly<Record<FoundryZone, string>>
+			readonly createdDedupPaths: Set<string>
+			readonly sourceAccMap: Map<FoundryZone, SourceAccumulatorInterface>
+			readonly sourceAccPaths: Readonly<Record<FoundryZone, string>>
+			readonly closers: Array<() => void>
 			readonly sovChannel: AsyncRowChannelInterface<LakeShardRow>
 			readonly adpChannel: AsyncRowChannelInterface<LakeShardRow>
 			readonly strChannel: AsyncRowChannelInterface<LakeShardRow>
@@ -1206,113 +1324,73 @@ export class LakePipeline implements LakePipelineInterface {
 			readonly adpSpoolFd: number
 			readonly strSpoolFd: number
 			readonly canonicalSpoolFd: number
+			readonly stmtStageQuarantine: SQLiteStatementInterface
 			readonly stmtInsertGroup: SQLiteStatementInterface
 			readonly stmtInsertClaimed: SQLiteStatementInterface
 			readonly stmtInsertSource: SQLiteStatementInterface
 			readonly stmtInsertChunk: SQLiteStatementInterface
 			readonly groupOrder: { next: number }
+			readonly seenSourceIds: Set<string>
 		},
 	): Promise<void> {
-		if (cleaned.pii > 0) {
-			this.#bumpMetric(ctx.metricsDB, 'pii', cleaned.pii)
-		}
-		if (cleaned.seal > 0) {
-			this.#bumpMetric(ctx.metricsDB, 'seal', cleaned.seal)
-		}
-		for (const q of cleaned.quarantines) {
-			this.#stageQuarantine(ctx.metricsDB, q, q.stage !== 'seal')
-		}
-		const registeredGroups = new Set<string>()
-		for (const chunk of cleaned.chunks) {
-			if (
-				(chunk.zone === 'adapter' &&
-					ctx.existingAdpCatalog?.has(chunk.document.id, chunk.document.digests.content) ===
-						true) ||
-				(chunk.zone === 'stress' &&
-					ctx.existingStrCatalog?.has(chunk.document.id, chunk.document.digests.content) === true)
-			) {
-				this.#bumpMetric(ctx.metricsDB, 'duplicate', 1)
-				continue
-			}
-
-			const zoneDedup =
-				chunk.zone === 'sovereign'
-					? ctx.sovDedup
-					: chunk.zone === 'adapter'
-						? ctx.adpDedup
-						: ctx.strDedup
-			if (!zoneDedup.claim(chunk.document.id)) {
-				this.#bumpMetric(ctx.metricsDB, 'duplicate', 1)
-				continue
-			}
-			const dedupDecision = zoneDedup.classify(chunk.digest, chunk.row.text, chunk.signature)
-			if (dedupDecision.duplicate) {
-				this.#bumpMetric(ctx.metricsDB, 'duplicate', 1)
-				continue
-			}
-
-			const tokenEntry: LakeTokenCount | undefined =
-				ctx.tokenizer === undefined
-					? undefined
-					: Object.freeze({
-							record: chunk.document.id,
-							tokenizer: ctx.tokenizer.digest,
-							tokens: chunk.tokens,
-							date: ctx.nowIso,
-						})
-			const spoolPayload = {
-				document: chunk.document,
-				characters: chunk.characters,
-				...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
-			}
-
-			if (chunk.canonical && chunk.deferred && chunk.group !== undefined) {
-				if (!registeredGroups.has(chunk.group)) {
-					registeredGroups.add(chunk.group)
-					ctx.stmtInsertGroup.execute([chunk.group, chunk.source.id, (ctx.groupOrder.next += 1)])
+		if (items.length === 0) return
+		const channelWrites: Array<{
+			readonly zone: FoundryZone
+			readonly source: LakeSource
+			readonly key: string
+			readonly digest: Digest
+			readonly tokens: number
+			readonly row: LakeShardRow
+			readonly spoolPayload: Readonly<Record<string, unknown>>
+		}> = []
+		const presentDedup: StreamingDedupIndexInterface[] = []
+		const seenZones = new Set<FoundryZone>()
+		for (const cleaned of items) {
+			for (const chunk of cleaned.chunks) {
+				if (!seenZones.has(chunk.zone)) {
+					const alreadyInCatalog =
+						(chunk.zone === 'adapter' &&
+							ctx.existingAdpCatalog?.has(chunk.document.id, chunk.document.digests.content) ===
+								true) ||
+						(chunk.zone === 'stress' &&
+							ctx.existingStrCatalog?.has(chunk.document.id, chunk.document.digests.content) ===
+								true)
+					if (!alreadyInCatalog) {
+						seenZones.add(chunk.zone)
+						presentDedup.push(
+							this.#ensureZoneDedup(
+								chunk.zone,
+								ctx.dedupMap,
+								ctx.dedupPaths,
+								ctx.createdDedupPaths,
+								ctx.closers,
+							),
+						)
+					}
 				}
-				ctx.stmtInsertSource.execute([chunk.source.id, JSON.stringify(chunk.source)])
-				const insertChunkRes = ctx.stmtInsertChunk.execute([
-					chunk.group,
-					chunk.zone,
-					chunk.origin,
-					chunk.subchunk,
-					chunk.key,
-					chunk.digest,
-				])
-				const seq = Number(insertChunkRes.rowid)
-				writeJSONLineSync(ctx.canonicalSpoolFd, {
-					seq,
-					zone: chunk.zone,
-					groupKey: chunk.group,
-					sourceId: chunk.source.id,
-					shardRow: chunk.row,
-					spoolPayload,
-				})
+			}
+		}
+		ctx.metricsDB.transact(() => this.#runWithDedupTxns(presentDedup, 0, items, ctx, channelWrites))
+		for (const item of channelWrites) {
+			this.#ensureZoneSourceAcc(
+				item.zone,
+				ctx.sourceAccMap,
+				ctx.sourceAccPaths,
+				ctx.closers,
+			).record(item.source, item.key, item.digest)
+			if (item.zone === 'sovereign') {
+				await ctx.sovChannel.push(item.row)
+				writeJSONLineSync(ctx.sovSpoolFd, item.spoolPayload)
+				ctx.metrics.sovereign += 1
+				ctx.metrics.sovereignTokens += item.tokens
+			} else if (item.zone === 'adapter') {
+				await ctx.adpChannel.push(item.row)
+				writeJSONLineSync(ctx.adpSpoolFd, item.spoolPayload)
+				ctx.metrics.adapter += 1
 			} else {
-				ctx.stmtInsertClaimed.execute([chunk.zone, chunk.document.id])
-				const sourceAcc =
-					chunk.zone === 'sovereign'
-						? ctx.sovSourceAcc
-						: chunk.zone === 'adapter'
-							? ctx.adpSourceAcc
-							: ctx.strSourceAcc
-				sourceAcc.record(chunk.source, chunk.key, chunk.digest)
-
-				if (chunk.zone === 'sovereign') {
-					await ctx.sovChannel.push(chunk.row)
-					writeJSONLineSync(ctx.sovSpoolFd, spoolPayload)
-					this.#bumpMetric(ctx.metricsDB, 'sovereign', 1)
-					this.#bumpMetric(ctx.metricsDB, 'sovereignTokens', chunk.tokens)
-				} else if (chunk.zone === 'adapter') {
-					await ctx.adpChannel.push(chunk.row)
-					writeJSONLineSync(ctx.adpSpoolFd, spoolPayload)
-					this.#bumpMetric(ctx.metricsDB, 'adapter', 1)
-				} else {
-					await ctx.strChannel.push(chunk.row)
-					writeJSONLineSync(ctx.strSpoolFd, spoolPayload)
-					this.#bumpMetric(ctx.metricsDB, 'stress', 1)
-				}
+				await ctx.strChannel.push(item.row)
+				writeJSONLineSync(ctx.strSpoolFd, item.spoolPayload)
+				ctx.metrics.stress += 1
 			}
 		}
 	}
@@ -1341,45 +1419,55 @@ export class LakePipeline implements LakePipelineInterface {
 		}
 
 		const locIter = iterateLocationBatches(locPath, this.#batch)
-		for await (const rawBatch of iterateSpoolBatches(spoolPath, this.#batch)) {
-			const locStep = await locIter.next()
-			const locBatch = locStep.done ? undefined : locStep.value
-			if (locBatch === undefined || locBatch.length !== rawBatch.length) {
-				throw new FoundryError(
-					`Spool batch size (${String(rawBatch.length)}) mismatches shard location batch.`,
-					{ code: 'ARCHIVE' },
-				)
-			}
-			const hydratedEntries = rawBatch.map((entry, idx) => {
-				const loc = locBatch[idx]
-				if (loc === undefined) {
-					throw new FoundryError('Missing aligned shard location entry.', { code: 'ARCHIVE' })
+		try {
+			for await (const rawBatch of iterateSpoolBatches(spoolPath, this.#batch)) {
+				const locStep = await locIter.next()
+				const locBatch = locStep.done ? undefined : locStep.value
+				if (locBatch === undefined || locBatch.length !== rawBatch.length) {
+					throw new FoundryError(
+						`Spool batch size (${String(rawBatch.length)}) mismatches shard location batch.`,
+						{ code: 'ARCHIVE' },
+					)
 				}
-				return attachSpoolEntryLocation(entry, loc)
-			})
-			const documents = hydratedEntries.map((hydrated) => hydrated.document)
-			const counts = hydratedEntries.flatMap((hydrated) =>
-				hydrated.count === undefined ? [] : [hydrated.count],
-			)
-			const insertResult = catalog.insert({
-				sources: [],
-				shards: [],
-				documents,
-				...(counts.length === 0 ? {} : { counts }),
-			})
-			if (catalog.zone === 'sovereign' && insertResult.skipped > 0) {
-				throw new FoundryError(
-					`Sovereign catalog unexpectedly skipped ${String(insertResult.skipped)} records during atomic flush.`,
-					{ code: 'CATALOG' },
+				const hydratedEntries = rawBatch.map((entry, idx) => {
+					const loc = locBatch[idx]
+					if (loc === undefined) {
+						throw new FoundryError('Missing aligned shard location entry.', { code: 'ARCHIVE' })
+					}
+					return attachSpoolEntryLocation(entry, loc)
+				})
+				const documents = hydratedEntries.map((hydrated) => hydrated.document)
+				const counts = hydratedEntries.flatMap((hydrated) =>
+					hydrated.count === undefined ? [] : [hydrated.count],
 				)
+				const insertResult = catalog.insert({
+					sources: [],
+					shards: [],
+					documents,
+					...(counts.length === 0 ? {} : { counts }),
+				})
+				if (catalog.zone === 'sovereign' && insertResult.skipped > 0) {
+					throw new FoundryError(
+						`Sovereign catalog unexpectedly skipped ${String(insertResult.skipped)} records during atomic flush.`,
+						{ code: 'CATALOG' },
+					)
+				}
 			}
+			const trailingLoc = await locIter.next()
+			if (!trailingLoc.done && trailingLoc.value.length > 0) {
+				throw new FoundryError('Location spool contains extra trailing shard entries.', {
+					code: 'ARCHIVE',
+				})
+			}
+		} finally {
+			await locIter.return(undefined)
 		}
-		const trailingLoc = await locIter.next()
-		if (!trailingLoc.done && trailingLoc.value.length > 0) {
-			throw new FoundryError('Location spool contains extra trailing shard entries.', {
-				code: 'ARCHIVE',
-			})
-		}
+		attempt(() => {
+			rmSync(spoolPath, { force: true })
+		})
+		attempt(() => {
+			rmSync(locPath, { force: true })
+		})
 	}
 
 	async #stageSovereignRelease(
@@ -1443,5 +1531,275 @@ export class LakePipeline implements LakePipelineInterface {
 		})
 		writeReleaseArtifacts(sovereignStageDir, manifest, sovSourceAcc.iterate())
 		return manifest
+	}
+
+	#ensureZoneDedup(
+		zone: FoundryZone,
+		dedupMap: Map<FoundryZone, StreamingDedupIndexInterface>,
+		dedupPaths: Readonly<Record<FoundryZone, string>>,
+		createdDedupPaths: Set<string>,
+		closers: Array<() => void>,
+	): StreamingDedupIndexInterface {
+		const existing = dedupMap.get(zone)
+		if (existing !== undefined) return existing
+		const dbPath = dedupPaths[zone]
+		const created = createStreamingDedupIndex(dbPath)
+		dedupMap.set(zone, created)
+		createdDedupPaths.add(dbPath)
+		closers.push(() => created.close())
+		return created
+	}
+
+	#ensureZoneSourceAcc(
+		zone: FoundryZone,
+		sourceAccMap: Map<FoundryZone, SourceAccumulatorInterface>,
+		sourceAccPaths: Readonly<Record<FoundryZone, string>>,
+		closers: Array<() => void>,
+	): SourceAccumulatorInterface {
+		const existing = sourceAccMap.get(zone)
+		if (existing !== undefined) return existing
+		const dbPath = sourceAccPaths[zone]
+		const created = createSourceAccumulator(dbPath)
+		sourceAccMap.set(zone, created)
+		closers.push(() => created.close())
+		return created
+	}
+
+	#flushPendingResolved(
+		metricsDB: SQLiteDatabaseInterface,
+		pendingResolved: Array<{
+			readonly seq: number
+			readonly groupKey: string
+			readonly zoneName: string
+			readonly recordId: string
+			readonly chunkIdx: number
+			readonly chunkCount: number
+			readonly parentDigest: string
+		}>,
+		pendingSkipped: number[],
+		pageClaimed: Set<string>,
+		stmtInsertClaimed: SQLiteStatementInterface,
+		stmtInsertResolved: SQLiteStatementInterface,
+		stmtInsertSkipped: SQLiteStatementInterface,
+	): void {
+		if (pendingResolved.length === 0 && pendingSkipped.length === 0) return
+		metricsDB.transact(() => {
+			for (const resolved of pendingResolved) {
+				stmtInsertClaimed.execute([resolved.zoneName, resolved.recordId])
+				stmtInsertResolved.execute([
+					resolved.seq,
+					resolved.groupKey,
+					resolved.zoneName,
+					resolved.recordId,
+					resolved.chunkIdx,
+					resolved.chunkCount,
+					resolved.parentDigest,
+				])
+			}
+			for (const skippedSeq of pendingSkipped) {
+				stmtInsertSkipped.execute([skippedSeq])
+			}
+		})
+		pendingResolved.length = 0
+		pendingSkipped.length = 0
+		pageClaimed.clear()
+	}
+
+	#runWithDedupTxns(
+		presentDedup: readonly StreamingDedupIndexInterface[],
+		index: number,
+		items: readonly LakeCleanResult[],
+		ctx: {
+			readonly metricsDB: SQLiteDatabaseInterface
+			readonly metrics: {
+				sovereign: number
+				sovereignTokens: number
+				adapter: number
+				stress: number
+				quarantined: number
+				quarantinesStaged: number
+				duplicate: number
+				seal: number
+				pii: number
+			}
+			readonly nowIso: string
+			readonly tokenizer: LakeIngestInput['tokenizer']
+			readonly existingAdpCatalog: CatalogStore | undefined
+			readonly existingStrCatalog: CatalogStore | undefined
+			readonly dedupMap: Map<FoundryZone, StreamingDedupIndexInterface>
+			readonly dedupPaths: Readonly<Record<FoundryZone, string>>
+			readonly createdDedupPaths: Set<string>
+			readonly closers: Array<() => void>
+			readonly canonicalSpoolFd: number
+			readonly stmtStageQuarantine: SQLiteStatementInterface
+			readonly stmtInsertGroup: SQLiteStatementInterface
+			readonly stmtInsertClaimed: SQLiteStatementInterface
+			readonly stmtInsertSource: SQLiteStatementInterface
+			readonly stmtInsertChunk: SQLiteStatementInterface
+			readonly groupOrder: { next: number }
+			readonly seenSourceIds: Set<string>
+		},
+		channelWrites: Array<{
+			readonly zone: FoundryZone
+			readonly source: LakeSource
+			readonly key: string
+			readonly digest: Digest
+			readonly tokens: number
+			readonly row: LakeShardRow
+			readonly spoolPayload: Record<string, unknown>
+		}>,
+	): void {
+		const dedup = presentDedup[index]
+		if (dedup !== undefined) {
+			dedup.transact(() =>
+				this.#runWithDedupTxns(presentDedup, index + 1, items, ctx, channelWrites),
+			)
+			return
+		}
+		this.#commitPhase1(items, ctx, channelWrites)
+	}
+
+	#commitPhase1(
+		items: readonly LakeCleanResult[],
+		ctx: {
+			readonly metrics: {
+				sovereign: number
+				sovereignTokens: number
+				adapter: number
+				stress: number
+				quarantined: number
+				quarantinesStaged: number
+				duplicate: number
+				seal: number
+				pii: number
+			}
+			readonly nowIso: string
+			readonly tokenizer: LakeIngestInput['tokenizer']
+			readonly existingAdpCatalog: CatalogStore | undefined
+			readonly existingStrCatalog: CatalogStore | undefined
+			readonly dedupMap: Map<FoundryZone, StreamingDedupIndexInterface>
+			readonly dedupPaths: Readonly<Record<FoundryZone, string>>
+			readonly createdDedupPaths: Set<string>
+			readonly closers: Array<() => void>
+			readonly canonicalSpoolFd: number
+			readonly stmtStageQuarantine: SQLiteStatementInterface
+			readonly stmtInsertGroup: SQLiteStatementInterface
+			readonly stmtInsertClaimed: SQLiteStatementInterface
+			readonly stmtInsertSource: SQLiteStatementInterface
+			readonly stmtInsertChunk: SQLiteStatementInterface
+			readonly groupOrder: { next: number }
+			readonly seenSourceIds: Set<string>
+		},
+		channelWrites: Array<{
+			readonly zone: FoundryZone
+			readonly source: LakeSource
+			readonly key: string
+			readonly digest: Digest
+			readonly tokens: number
+			readonly row: LakeShardRow
+			readonly spoolPayload: Record<string, unknown>
+		}>,
+	): void {
+		const groupState: { set: Set<string> | undefined } = { set: undefined }
+		for (const cleaned of items) {
+			if (cleaned.pii > 0) {
+				ctx.metrics.pii += cleaned.pii
+			}
+			if (cleaned.seal > 0) {
+				ctx.metrics.seal += cleaned.seal
+			}
+			for (const q of cleaned.quarantines) {
+				this.#stageQuarantine(ctx.stmtStageQuarantine, q, q.stage !== 'seal', ctx.metrics)
+			}
+			for (const chunk of cleaned.chunks) {
+				if (
+					(chunk.zone === 'adapter' &&
+						ctx.existingAdpCatalog?.has(chunk.document.id, chunk.document.digests.content) ===
+							true) ||
+					(chunk.zone === 'stress' &&
+						ctx.existingStrCatalog?.has(chunk.document.id, chunk.document.digests.content) === true)
+				) {
+					ctx.metrics.duplicate += 1
+					continue
+				}
+				const zoneDedup = this.#ensureZoneDedup(
+					chunk.zone,
+					ctx.dedupMap,
+					ctx.dedupPaths,
+					ctx.createdDedupPaths,
+					ctx.closers,
+				)
+				if (!zoneDedup.claim(chunk.document.id)) {
+					ctx.metrics.duplicate += 1
+					continue
+				}
+				const dedupDecision = zoneDedup.classify(chunk.digest, chunk.row.text, chunk.signature)
+				if (dedupDecision.duplicate) {
+					ctx.metrics.duplicate += 1
+					continue
+				}
+				const tokenEntry: LakeTokenCount | undefined =
+					ctx.tokenizer === undefined
+						? undefined
+						: Object.freeze({
+								record: chunk.document.id,
+								tokenizer: ctx.tokenizer.digest,
+								tokens: chunk.tokens,
+								date: ctx.nowIso,
+							})
+				if (chunk.canonical && chunk.deferred && chunk.group !== undefined) {
+					if (groupState.set === undefined) {
+						groupState.set = new Set<string>()
+					}
+					if (!groupState.set.has(chunk.group)) {
+						groupState.set.add(chunk.group)
+						ctx.stmtInsertGroup.execute([chunk.group, chunk.source.id, (ctx.groupOrder.next += 1)])
+					}
+					if (!ctx.seenSourceIds.has(chunk.source.id)) {
+						if (ctx.seenSourceIds.size >= 4_096) ctx.seenSourceIds.clear()
+						ctx.stmtInsertSource.execute([chunk.source.id, JSON.stringify(chunk.source)])
+						ctx.seenSourceIds.add(chunk.source.id)
+					}
+					const insertChunkRes = ctx.stmtInsertChunk.execute([
+						chunk.group,
+						chunk.zone,
+						chunk.origin,
+						chunk.subchunk,
+						chunk.key,
+						chunk.digest,
+					])
+					const seq = Number(insertChunkRes.rowid)
+					writeJSONLineSync(ctx.canonicalSpoolFd, {
+						seq,
+						zone: chunk.zone,
+						groupKey: chunk.group,
+						sourceId: chunk.source.id,
+						text: chunk.row.text,
+						date: chunk.row.date,
+						sourceName: chunk.row.source,
+						sourceDigest: chunk.row.digest,
+						document: chunk.document,
+						characters: chunk.characters,
+						...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
+					})
+				} else {
+					ctx.stmtInsertClaimed.execute([chunk.zone, chunk.document.id])
+					const spoolPayload = {
+						document: chunk.document,
+						characters: chunk.characters,
+						...(tokenEntry === undefined ? {} : { tokenCount: tokenEntry }),
+					}
+					channelWrites.push({
+						zone: chunk.zone,
+						source: chunk.source,
+						key: chunk.key,
+						digest: chunk.digest,
+						tokens: chunk.tokens,
+						row: chunk.row,
+						spoolPayload,
+					})
+				}
+			}
+		}
 	}
 }

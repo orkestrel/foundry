@@ -1021,4 +1021,77 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			expect(isFoundryError(rootErr) && rootErr.code).toBe('ARGUMENT')
 		}
 	})
+
+	it('refuses tampered catalog line_number orderings (swapped, duplicate, and shifted)', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pub-lines-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Strictly sealed benchmark passage for line number reconciliation checks.',
+			'utf8',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'line-1',
+					payload:
+						'First distinct sovereign document covering compiler register allocation invariants cleanly.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'line-2',
+					payload:
+						'Second distinct sovereign document covering distributed consensus quorum safety cleanly.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
+		const catalogDbPath = join(releaseDir, 'catalog', 'sovereign-lake.sqlite')
+		const shardFilePath = join(releaseDir, 'shards', 'sovereign-v1-00000.jsonl')
+		const origCatalogBytes = readFileSync(catalogDbPath)
+		const lines = readFileSync(shardFilePath, 'utf8').trim().split('\n')
+		expect(lines).toHaveLength(2)
+		const firstRow = parseJSON(lines[0] ?? '')
+		const secondRow = parseJSON(lines[1] ?? '')
+		if (!isRecord(firstRow) || !isRecord(secondRow)) {
+			throw new FoundryError('Expected two valid shard rows.', { code: 'PUBLISH' })
+		}
+		const firstId = String(firstRow['record'])
+		const secondId = String(secondRow['record'])
+		expect(firstId).not.toBe(secondId)
+
+		const baseline = await new DrivePublisher({ client: createStubDriveClient() }).publish({
+			root: lakeRoot,
+			release: 'v1',
+			seal,
+			dry: true,
+		})
+		expect(baseline.dry).toBe(true)
+
+		for (const tamperSQL of [
+			`UPDATE records SET line_number = CASE WHEN id = '${firstId}' THEN 2 ELSE 1 END;`,
+			'UPDATE records SET line_number = 1;',
+			'UPDATE records SET line_number = line_number + 1;',
+		]) {
+			writeFileSync(catalogDbPath, origCatalogBytes)
+			executeRawSQLite(catalogDbPath, tamperSQL)
+			resignReleaseFixtures(releaseDir)
+			const lineErr = await new DrivePublisher({ client: createStubDriveClient() })
+				.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
+				.catch((err: unknown) => err)
+			expect(isFoundryError(lineErr) && lineErr.code).toBe('PUBLISH')
+			expect(isFoundryError(lineErr) && lineErr.context?.['gate']).toBe('digest')
+		}
+	})
 })

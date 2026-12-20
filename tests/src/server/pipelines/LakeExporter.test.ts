@@ -111,7 +111,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		expect(readFileSync(zeroBudgetOut, 'utf8')).toBe('')
 	})
 
-	it('refuses look ledger drift before atomic export rename leaves any output file', async () => {
+	it('allows bounded post-seal look growth and refuses overflow or disappearance before atomic export rename', async () => {
 		const tmp = createScratch({ prefix: 'foundry-exp-ledger-' })
 		disposers.push(() => tmp.destroy())
 
@@ -124,7 +124,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		writeFileSync(ledgerPath, '[]', 'utf8')
 		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
 		disposers.push(() => seal.close())
-		seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
+		const initialSnap = seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
 
 		const lakeRoot = join(tmp.path, 'lake')
 		const pipeline = new LakePipeline({ shards: { compress: false } })
@@ -136,20 +136,58 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			compress: false,
 		})
 
-		const outPath = join(tmp.path, 'out', 'atomic-refused.jsonl')
-		writeFileSync(ledgerPath, JSON.stringify([{ suite: 'tamper' }]), 'utf8')
 		const exporter = new LakeExporter()
+		const okOutPath = join(tmp.path, 'out', 'post-seal-ok.jsonl')
+		writeFileSync(ledgerPath, JSON.stringify([{ suite: 'rung1-look1' }]), 'utf8')
+		const okResult = await exporter.export({
+			root: lakeRoot,
+			release: 'v1',
+			out: okOutPath,
+			seal,
+			budget: 1000,
+			ledgers: [ledgerPath],
+		})
+		expect(okResult.rows).toBe(1)
+		expect(seal.digest).toBe(initialSnap.digest)
+		expect(existsSync(okOutPath)).toBe(true)
+
+		const overflowOutPath = join(tmp.path, 'out', 'overflow-refused.jsonl')
+		writeFileSync(
+			ledgerPath,
+			JSON.stringify([{ suite: 'look-1' }, { suite: 'look-2' }, { suite: 'look-3' }]),
+			'utf8',
+		)
 		await expect(
 			exporter.export({
 				root: lakeRoot,
 				release: 'v1',
-				out: outPath,
+				out: overflowOutPath,
 				seal,
 				budget: 1000,
 				ledgers: [ledgerPath],
 			}),
-		).rejects.toThrow(/drifted from seal snapshot hash/i)
-		expect(existsSync(outPath)).toBe(false)
+		).rejects.toThrow(/exceeded limit/i)
+		expect(existsSync(overflowOutPath)).toBe(false)
+		expect(readdirSync(join(tmp.path, 'out')).filter((name) => name.includes('.tmp'))).toHaveLength(
+			0,
+		)
+
+		const missingOutPath = join(tmp.path, 'out', 'missing-refused.jsonl')
+		rmSync(ledgerPath)
+		await expect(
+			exporter.export({
+				root: lakeRoot,
+				release: 'v1',
+				out: missingOutPath,
+				seal,
+				budget: 1000,
+				ledgers: [ledgerPath],
+			}),
+		).rejects.toThrow(/disappeared after seal snapshot/i)
+		expect(existsSync(missingOutPath)).toBe(false)
+		expect(readdirSync(join(tmp.path, 'out')).filter((name) => name.includes('.tmp'))).toHaveLength(
+			0,
+		)
 	})
 
 	it('refuses tampered shards, removes temp output files cleanly, and guards forbidden paths', async () => {

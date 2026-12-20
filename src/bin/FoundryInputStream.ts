@@ -8,14 +8,14 @@ import {
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { createNDJSONParser } from '@orkestrel/ndjson'
-import { createReadStream, existsSync, statSync } from 'node:fs'
+import { createReadStream, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
 import {
 	assertNoSymlinkPath,
 	createArchiveReader,
 	drainByteQueueLines,
+	FOUNDRY_EMPTY_BUFFER,
 	TarByteQueue,
 } from '@src/server'
 import { requireLakeRawInputRecord } from './helpers.js'
@@ -87,27 +87,27 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 				{ code: 'ARCHIVE', cause: symlinkOutcome.error, context: { path: this.#rawPath } },
 			)
 		}
-		if (!existsSync(this.#fullPath)) {
-			throw new FoundryError(`Missing input file "${this.#rawPath}".`, {
-				code: 'ARCHIVE',
-				context: { path: this.#rawPath },
-			})
-		}
-		const checkOutcome = attempt(() => {
-			if (!statSync(this.#fullPath).isFile()) {
-				throw new FoundryError(`Input file "${this.#rawPath}" is not a regular file.`, {
+		const statOutcome = attempt(() => statSync(this.#fullPath))
+		if (!statOutcome.success) {
+			const error = statOutcome.error
+			if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+				throw new FoundryError(`Missing input file "${this.#rawPath}".`, {
 					code: 'ARCHIVE',
+					cause: error,
 					context: { path: this.#rawPath },
 				})
 			}
-		})
-		if (!checkOutcome.success) {
-			throw new FoundryError(
-				checkOutcome.error instanceof Error
-					? checkOutcome.error.message
-					: String(checkOutcome.error),
-				{ code: 'ARCHIVE', cause: checkOutcome.error, context: { path: this.#rawPath } },
-			)
+			throw new FoundryError(error instanceof Error ? error.message : String(error), {
+				code: 'ARCHIVE',
+				cause: error,
+				context: { path: this.#rawPath },
+			})
+		}
+		if (!statOutcome.value.isFile()) {
+			throw new FoundryError(`Input file "${this.#rawPath}" is not a regular file.`, {
+				code: 'ARCHIVE',
+				context: { path: this.#rawPath },
+			})
 		}
 
 		const lower = this.#fullPath.toLowerCase()
@@ -118,7 +118,6 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 				{
 					readonly label: string
 					readonly decoder: TextDecoder
-					readonly parser: ReturnType<typeof createNDJSONParser>
 					readonly pendingBytes: TarByteQueue
 				}
 			>()
@@ -129,14 +128,15 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 					Object.freeze({
 						label: `${this.#rawPath}:${item.path}`,
 						decoder: new TextDecoder('utf-8', { fatal: true }),
-						parser: createNDJSONParser({ strict: true }),
 						pendingBytes: new TarByteQueue(),
 					})
 				if (existingState === undefined) {
 					activeEntries.set(item.path, state)
 				}
 				if (item.bytes.byteLength > 0) {
-					const chunkBuf = Buffer.isBuffer(item.bytes) ? item.bytes : Buffer.from(item.bytes)
+					const chunkBuf = Buffer.isBuffer(item.bytes)
+						? item.bytes
+						: Buffer.from(item.bytes.buffer, item.bytes.byteOffset, item.bytes.byteLength)
 					for (const lineBuf of drainByteQueueLines(state.pendingBytes, chunkBuf)) {
 						const decodedLine = attempt(() => state.decoder.decode(lineBuf))
 						if (!decodedLine.success) {
@@ -145,33 +145,26 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 								{ code: 'ARCHIVE', cause: decodedLine.error },
 							)
 						}
-						const parsedLine = attempt(() => state.parser.parse(`${decodedLine.value}\n`))
-						if (!parsedLine.success) {
-							throw new FoundryError(
-								`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
-								{ code: 'ARCHIVE', cause: parsedLine.error },
-							)
+						const trimmed = decodedLine.value.trim()
+						if (trimmed.length === 0) {
+							continue
 						}
-						if (
-							decodedLine.value.trim().length > 0 &&
-							parseFoundryValue(decodedLine.value.trim(), isRecord) === undefined
-						) {
+						const parsed = parseFoundryValue(trimmed, isRecord)
+						if (parsed === undefined) {
 							throw new FoundryError(
 								`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
 								{ code: 'ARCHIVE' },
 							)
 						}
-						for (const record of parsedLine.value) {
-							this.#line += 1
-							yield requireLakeRawInputRecord(record, state.label, this.#line)
-						}
+						this.#line += 1
+						yield requireLakeRawInputRecord(parsed, state.label, this.#line)
 					}
 				}
 				if (item.done) {
 					const trailingBytes =
 						state.pendingBytes.length > 0
-							? (state.pendingBytes.take(state.pendingBytes.length) ?? Buffer.alloc(0))
-							: Buffer.alloc(0)
+							? (state.pendingBytes.take(state.pendingBytes.length) ?? FOUNDRY_EMPTY_BUFFER)
+							: FOUNDRY_EMPTY_BUFFER
 					const tailDecode = attempt(() => state.decoder.decode(trailingBytes))
 					if (!tailDecode.success) {
 						throw new FoundryError(
@@ -179,28 +172,17 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 							{ code: 'ARCHIVE', cause: tailDecode.error },
 						)
 					}
-					const tailParsed = attempt(() => [
-						...state.parser.parse(tailDecode.value),
-						...state.parser.flush(),
-					])
-					if (!tailParsed.success) {
-						throw new FoundryError(
-							`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
-							{ code: 'ARCHIVE', cause: tailParsed.error },
-						)
-					}
-					if (
-						tailDecode.value.trim().length > 0 &&
-						parseFoundryValue(tailDecode.value.trim(), isRecord) === undefined
-					) {
-						throw new FoundryError(
-							`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
-							{ code: 'ARCHIVE' },
-						)
-					}
-					for (const record of tailParsed.value) {
+					const trimmed = tailDecode.value.trim()
+					if (trimmed.length > 0) {
+						const parsed = parseFoundryValue(trimmed, isRecord)
+						if (parsed === undefined) {
+							throw new FoundryError(
+								`Archive entry "${item.path}" in "${this.#rawPath}" contains malformed NDJSON.`,
+								{ code: 'ARCHIVE' },
+							)
+						}
 						this.#line += 1
-						yield requireLakeRawInputRecord(record, state.label, this.#line)
+						yield requireLakeRawInputRecord(parsed, state.label, this.#line)
 					}
 					activeEntries.delete(item.path)
 				}
@@ -217,13 +199,14 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 
 		const stream = createReadStream(this.#fullPath, { highWaterMark: this.#chunk })
 		const decoder = new TextDecoder('utf-8', { fatal: true })
-		const parser = createNDJSONParser({ strict: true })
 		const pendingBytes = new TarByteQueue()
 		try {
 			for await (const rawChunk of stream) {
 				const buf = Buffer.isBuffer(rawChunk)
 					? rawChunk
-					: Buffer.from(rawChunk instanceof Uint8Array ? rawChunk : String(rawChunk))
+					: rawChunk instanceof Uint8Array
+						? Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength)
+						: Buffer.from(String(rawChunk))
 				for (const lineBuf of drainByteQueueLines(pendingBytes, buf)) {
 					const decodedOutcome = attempt(() => decoder.decode(lineBuf))
 					if (!decodedOutcome.success) {
@@ -232,31 +215,24 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 							cause: decodedOutcome.error,
 						})
 					}
-					const parsedOutcome = attempt(() => parser.parse(`${decodedOutcome.value}\n`))
-					if (!parsedOutcome.success) {
-						throw new FoundryError(`Input file "${this.#rawPath}" contains malformed NDJSON.`, {
-							code: 'ARCHIVE',
-							cause: parsedOutcome.error,
-						})
+					const trimmed = decodedOutcome.value.trim()
+					if (trimmed.length === 0) {
+						continue
 					}
-					if (
-						decodedOutcome.value.trim().length > 0 &&
-						parseFoundryValue(decodedOutcome.value.trim(), isRecord) === undefined
-					) {
+					const parsed = parseFoundryValue(trimmed, isRecord)
+					if (parsed === undefined) {
 						throw new FoundryError(`Input file "${this.#rawPath}" contains malformed NDJSON.`, {
 							code: 'ARCHIVE',
 						})
 					}
-					for (const entry of parsedOutcome.value) {
-						this.#line += 1
-						yield requireLakeRawInputRecord(entry, this.#rawPath, this.#line)
-					}
+					this.#line += 1
+					yield requireLakeRawInputRecord(parsed, this.#rawPath, this.#line)
 				}
 			}
 			const trailingBytes =
 				pendingBytes.length > 0
-					? (pendingBytes.take(pendingBytes.length) ?? Buffer.alloc(0))
-					: Buffer.alloc(0)
+					? (pendingBytes.take(pendingBytes.length) ?? FOUNDRY_EMPTY_BUFFER)
+					: FOUNDRY_EMPTY_BUFFER
 			const tailDecode = attempt(() => decoder.decode(trailingBytes))
 			if (!tailDecode.success) {
 				throw new FoundryError(
@@ -264,28 +240,17 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 					{ code: 'ARCHIVE', cause: tailDecode.error },
 				)
 			}
-			const tailParsed = attempt(() => [...parser.parse(tailDecode.value), ...parser.flush()])
-			if (!tailParsed.success) {
-				throw new FoundryError(
-					`Input file "${this.#rawPath}" contains malformed trailing NDJSON.`,
-					{
-						code: 'ARCHIVE',
-						cause: tailParsed.error,
-					},
-				)
-			}
-			if (
-				tailDecode.value.trim().length > 0 &&
-				parseFoundryValue(tailDecode.value.trim(), isRecord) === undefined
-			) {
-				throw new FoundryError(
-					`Input file "${this.#rawPath}" contains malformed trailing NDJSON.`,
-					{ code: 'ARCHIVE' },
-				)
-			}
-			for (const entry of tailParsed.value) {
+			const trimmed = tailDecode.value.trim()
+			if (trimmed.length > 0) {
+				const parsed = parseFoundryValue(trimmed, isRecord)
+				if (parsed === undefined) {
+					throw new FoundryError(
+						`Input file "${this.#rawPath}" contains malformed trailing NDJSON.`,
+						{ code: 'ARCHIVE' },
+					)
+				}
 				this.#line += 1
-				yield requireLakeRawInputRecord(entry, this.#rawPath, this.#line)
+				yield requireLakeRawInputRecord(parsed, this.#rawPath, this.#line)
 			}
 		} catch (error) {
 			if (isFoundryError(error)) throw error

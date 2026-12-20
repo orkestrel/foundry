@@ -32,6 +32,8 @@ export class ShardSegment implements ShardSegmentInterface {
 	readonly #staging: string
 	readonly #fd: number
 	readonly #hash = createHash('sha256')
+	readonly #writeBuf = Buffer.allocUnsafe(256 * 1024)
+	#writePos = 0
 	#rows = 0
 	#bytes = 0
 	#closed = false
@@ -114,10 +116,26 @@ export class ShardSegment implements ShardSegmentInterface {
 		}
 		const offset = this.#bytes
 		const line = this.#rows + 1
-		writeAllSync(this.#fd, bytes)
+		if (bytes.byteLength >= this.#writeBuf.byteLength) {
+			if (this.#writePos > 0) {
+				const pending = this.#writePos
+				this.#writePos = 0
+				writeAllSync(this.#fd, this.#writeBuf.subarray(0, pending))
+			}
+			writeAllSync(this.#fd, bytes)
+		} else if (this.#writePos + bytes.byteLength > this.#writeBuf.byteLength) {
+			const pending = this.#writePos
+			this.#writePos = 0
+			writeAllSync(this.#fd, this.#writeBuf.subarray(0, pending))
+			this.#writeBuf.set(bytes, 0)
+			this.#writePos = bytes.byteLength
+		} else {
+			this.#writeBuf.set(bytes, this.#writePos)
+			this.#writePos += bytes.byteLength
+		}
 		this.#hash.update(bytes)
 		this.#rows += 1
-		this.#bytes += bytes.length
+		this.#bytes += bytes.byteLength
 		return Object.freeze({ line, offset })
 	}
 
@@ -125,7 +143,15 @@ export class ShardSegment implements ShardSegmentInterface {
 	close(): void {
 		if (this.#closed) return
 		this.#closed = true
-		closeSync(this.#fd)
+		try {
+			if (this.#writePos > 0) {
+				const pending = this.#writePos
+				this.#writePos = 0
+				writeAllSync(this.#fd, this.#writeBuf.subarray(0, pending))
+			}
+		} finally {
+			closeSync(this.#fd)
+		}
 	}
 
 	/** Finalizes and returns the lowercase SHA-256 hex digest of written raw bytes. */

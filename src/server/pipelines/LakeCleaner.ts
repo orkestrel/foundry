@@ -19,7 +19,7 @@ import {
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { parseLayoutProvenance } from '@orkestrel/markdown'
+import { parseLayout } from '@orkestrel/markdown'
 import { checkRowProvenance, computeMinHashSignature } from '@orkestrel/train'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -484,7 +484,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 			const tokenCount = exactTokens ?? Math.max(1, Math.ceil(chunk.text.length / 4))
 			const tokenMode = exactTokens !== undefined ? 'exact' : 'estimated'
 
-			const [chunkLayout] = parseLayoutProvenance(
+			const chunkLayout = parseLayout(
 				extracted.format === 'code' ? chunk.text.slice(0, 8192) : chunk.text,
 			)
 			const signals = evaluateChunkSignals(scrubbedRaw, extracted.format, chunk.text, chunkLayout)

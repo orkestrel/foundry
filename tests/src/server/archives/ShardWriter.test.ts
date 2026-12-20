@@ -1,6 +1,6 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createShardWriter, ShardStore, ShardWriter } from '@src/server'
@@ -104,7 +104,10 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 		await abortedWriter.write(
 			buildLakeShardRowFixture('5'.repeat(64), 'Aborted write rolls back cleanly.'),
 		)
-		abortedWriter.abort()
+		await abortedWriter.abort()
+		await expect(
+			abortedWriter.write(buildLakeShardRowFixture('6'.repeat(64), 'Write after abort refused.')),
+		).rejects.toThrow(/aborted/i)
 		const afterAbort = await abortedWriter.finish()
 		expect(afterAbort.shards).toHaveLength(0)
 		expect(afterAbort.locations).toHaveLength(0)
@@ -189,5 +192,76 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 		expect(afterZstFail.shards).toHaveLength(1)
 		expect(afterZstFail.locations).toHaveLength(1)
 		expect(afterZstFail.locations[0]?.shard).toBe(afterZstFail.shards[0]?.id)
+	})
+
+	it('rotates five or more compressed shards concurrently in strict index order without leftover temp files', async () => {
+		const tmp = createScratch({ prefix: 'foundry-sw-concurrent-' })
+		disposers.push(() => tmp.destroy())
+
+		const zstDir = join(tmp.path, 'zst-concurrent')
+		const writer = createShardWriter({
+			directory: zstDir,
+			release: 'v7',
+			zone: 'sovereign',
+			prefix: 'sov',
+			limit: 600,
+			compress: true,
+			level: 3,
+		})
+		const rows = Array.from({ length: 6 }, (_unused, idx) =>
+			buildLakeShardRowFixture(
+				String(idx + 1).repeat(64),
+				`Concurrent row ${String(idx)} ${'segment-payload-'.repeat(30)}`,
+			),
+		)
+		for (const row of rows) {
+			await writer.write(row)
+		}
+		const zstRes = await writer.finish()
+		expect(zstRes.shards.length).toBeGreaterThanOrEqual(5)
+		expect(zstRes.shards.map((shard) => shard.path)).toStrictEqual(
+			zstRes.shards.map((_shard, idx) => `shards/sov-${String(idx).padStart(5, '0')}.jsonl.zst`),
+		)
+
+		const store = new ShardStore({ compress: true })
+		const readBack = []
+		for (const shard of zstRes.shards) {
+			const relName = shard.path.replace(/^shards\//u, '')
+			readBack.push(...(await collect(store.read(join(zstDir, relName)))))
+		}
+		expect(readBack.map((row) => row.record)).toStrictEqual(rows.map((row) => row.record))
+		expect(readBack.map((row) => row.text)).toStrictEqual(rows.map((row) => row.text))
+		expect(readdirSync(zstDir).filter((name) => name.endsWith('.tmp'))).toStrictEqual([])
+	})
+
+	it('cancels in-flight compressed shard jobs and removes all files on abort without EBUSY', async () => {
+		const tmp = createScratch({ prefix: 'foundry-sw-abort-zst-' })
+		disposers.push(() => tmp.destroy())
+
+		const abortZstDir = join(tmp.path, 'zst-abort')
+		const writer = createShardWriter({
+			directory: abortZstDir,
+			release: 'v8',
+			zone: 'sovereign',
+			prefix: 'sov',
+			limit: 900,
+			compress: true,
+			level: 3,
+		})
+		for (let idx = 0; idx < 4; idx += 1) {
+			await writer.write(
+				buildLakeShardRowFixture(
+					String(idx + 1).repeat(64),
+					`Abort zstd payload ${String(idx)} ${'compressible-shard-block-'.repeat(40)}`,
+				),
+			)
+		}
+		await writer.abort()
+		expect(existsSync(abortZstDir) ? readdirSync(abortZstDir) : []).toStrictEqual([])
+		rmSync(abortZstDir, { recursive: true, force: true })
+		expect(existsSync(abortZstDir)).toBe(false)
+		const afterAbort = await writer.finish()
+		expect(afterAbort.shards).toHaveLength(0)
+		expect(afterAbort.locations).toHaveLength(0)
 	})
 })

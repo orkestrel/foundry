@@ -3,7 +3,8 @@ import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestr
 import type { ExportScratchIndexInterface } from '../types.js'
 import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { FoundryError } from '@src/core'
+import { FOUNDRY_DIGEST_PATTERN, FoundryError } from '@src/core'
+import { FOUNDRY_SCRATCH_CACHE_KB } from '../constants.js'
 import { readSQLiteNumber, readSQLiteString } from '../helpers.js'
 
 /**
@@ -23,14 +24,12 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 	readonly #stmtIterOrdered: SQLiteStatementInterface
 	readonly #stmtInsertSelected: SQLiteStatementInterface
 	readonly #stmtClearSelected: SQLiteStatementInterface
-	readonly #stmtResetBudget: SQLiteStatementInterface
-	readonly #stmtUpdateBudget: SQLiteStatementInterface
-	readonly #stmtReadBudget: SQLiteStatementInterface
 	readonly #stmtListShards: SQLiteStatementInterface
 	readonly #stmtLookupSelected: SQLiteStatementInterface
 	#writtenRows = 0
 	#writtenTokens = 0
 	#matched = 0
+	#closed = false
 
 	/** Opens or creates the scratch SQLite tables backing ranked export selection. */
 	constructor(scratchDBPath: string) {
@@ -49,31 +48,29 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 			PRAGMA journal_mode = WAL;
 			PRAGMA synchronous = OFF;
 			PRAGMA temp_store = MEMORY;
+			PRAGMA cache_size = ${String(FOUNDRY_SCRATCH_CACHE_KB)};
+			PRAGMA mmap_size = 0;
+			PRAGMA locking_mode = EXCLUSIVE;
 			CREATE TABLE IF NOT EXISTS candidates (
 				rank TEXT NOT NULL,
-				id TEXT NOT NULL,
+				id BLOB NOT NULL,
 				shard TEXT NOT NULL,
 				tokens INTEGER NOT NULL,
-				content_sha256 TEXT NOT NULL,
-				licence TEXT NOT NULL
-			) STRICT;
-			CREATE INDEX IF NOT EXISTS idx_candidates_rank ON candidates (rank, id);
+				content_sha256 BLOB NOT NULL,
+				licence TEXT NOT NULL,
+				PRIMARY KEY (rank, id)
+			) WITHOUT ROWID, STRICT;
 			CREATE TABLE IF NOT EXISTS selected_docs (
-				id TEXT PRIMARY KEY,
+				id BLOB PRIMARY KEY,
 				shard TEXT NOT NULL,
 				tokens INTEGER NOT NULL,
-				content_sha256 TEXT NOT NULL,
+				content_sha256 BLOB NOT NULL,
 				licence TEXT NOT NULL
 			) WITHOUT ROWID, STRICT;
 			CREATE INDEX IF NOT EXISTS idx_selected_docs_shard ON selected_docs (shard);
-			CREATE TABLE IF NOT EXISTS budget_state (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				rows INTEGER NOT NULL,
-				tokens INTEGER NOT NULL
-			) WITHOUT ROWID, STRICT;
 		`)
 		this.#stmtInsertCandidate = this.#db.prepare(
-			'INSERT INTO candidates (rank, id, shard, tokens, content_sha256, licence) VALUES (?, ?, ?, ?, ?, ?)',
+			'INSERT OR IGNORE INTO candidates (rank, id, shard, tokens, content_sha256, licence) VALUES (?, ?, ?, ?, ?, ?)',
 		)
 		this.#stmtIterOrdered = this.#db.prepare(
 			'SELECT id, shard, tokens, content_sha256, licence FROM candidates ORDER BY rank ASC, id ASC',
@@ -82,13 +79,6 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 			'INSERT OR IGNORE INTO selected_docs (id, shard, tokens, content_sha256, licence) VALUES (?, ?, ?, ?, ?)',
 		)
 		this.#stmtClearSelected = this.#db.prepare('DELETE FROM selected_docs')
-		this.#stmtResetBudget = this.#db.prepare(
-			'INSERT OR REPLACE INTO budget_state (id, rows, tokens) VALUES (1, 0, 0)',
-		)
-		this.#stmtUpdateBudget = this.#db.prepare(
-			'UPDATE budget_state SET rows = ?, tokens = ? WHERE id = 1',
-		)
-		this.#stmtReadBudget = this.#db.prepare('SELECT rows, tokens FROM budget_state WHERE id = 1')
 		this.#stmtListShards = this.#db.prepare(
 			'SELECT DISTINCT shard FROM selected_docs ORDER BY shard ASC',
 		)
@@ -99,6 +89,7 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 
 	/** Returns cumulative row and token tallies written to the export output stream. */
 	get written(): { readonly rows: number; readonly tokens: number } {
+		this.#assertOpen()
 		return Object.freeze({
 			rows: this.#writtenRows,
 			tokens: this.#writtenTokens,
@@ -107,6 +98,7 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 
 	/** Returns the count of distinct catalog-selected rows matched during export streaming. */
 	get matched(): number {
+		this.#assertOpen()
 		return this.#matched
 	}
 
@@ -121,14 +113,15 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 			readonly licence: string
 		}>,
 	): void {
+		this.#assertOpen()
 		this.#db.transact(() => {
 			for (const row of rows) {
 				this.#stmtInsertCandidate.execute([
 					row.rank,
-					row.id,
+					this.#encodeDigest(row.id),
 					row.shard,
 					row.tokens,
-					row.content,
+					this.#encodeDigest(row.content),
 					row.licence,
 				])
 			}
@@ -137,36 +130,35 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 
 	/** Marks top ranked rows whose token sum fits within the budget. */
 	select(budget: number): { readonly rows: number; readonly tokens: number } {
+		this.#assertOpen()
+		const state = { rows: 0, tokens: 0 }
 		this.#db.transact(() => {
 			this.#stmtClearSelected.execute()
-			this.#stmtResetBudget.execute()
 			for (const row of this.#stmtIterOrdered.iterate()) {
-				const stateRow = this.#stmtReadBudget.get()
-				const curRows = readSQLiteNumber(stateRow, 'rows')
-				const curTokens = readSQLiteNumber(stateRow, 'tokens')
-				const id = readSQLiteString(row, 'id')
+				const id = row['id']
 				const shard = readSQLiteString(row, 'shard')
 				const tokens = readSQLiteNumber(row, 'tokens')
-				const content = readSQLiteString(row, 'content_sha256')
+				const content = row['content_sha256']
 				const licence = readSQLiteString(row, 'licence')
-				if (curTokens + tokens > budget) continue
+				if (id === undefined || content === undefined) continue
+				if (state.tokens + tokens > budget) continue
 				const inserted = this.#stmtInsertSelected.execute([id, shard, tokens, content, licence])
-				const nextTokens = Number(inserted.changes) > 0 ? curTokens + tokens : curTokens
 				if (Number(inserted.changes) > 0) {
-					this.#stmtUpdateBudget.execute([curRows + 1, nextTokens])
+					state.rows += 1
+					state.tokens += tokens
 				}
-				if (nextTokens >= budget) break
+				if (state.tokens >= budget) break
 			}
 		})
-		const finalRow = this.#stmtReadBudget.get()
 		return Object.freeze({
-			rows: readSQLiteNumber(finalRow, 'rows'),
-			tokens: readSQLiteNumber(finalRow, 'tokens'),
+			rows: state.rows,
+			tokens: state.tokens,
 		})
 	}
 
 	/** Lists distinct shard paths touched by the selected export rows. */
 	shards(): readonly string[] {
+		this.#assertOpen()
 		return Object.freeze(this.#stmtListShards.all().map((row) => readSQLiteString(row, 'shard')))
 	}
 
@@ -174,10 +166,11 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 	get(
 		id: Digest,
 	): { readonly content: Digest; readonly tokens: number; readonly licence: string } | undefined {
-		const row = this.#stmtLookupSelected.get([id])
+		this.#assertOpen()
+		const row = this.#stmtLookupSelected.get([this.#encodeDigest(id)])
 		if (row === undefined) return undefined
 		return Object.freeze({
-			content: readSQLiteString(row, 'content_sha256'),
+			content: this.#decodeDigest(row['content_sha256']),
 			tokens: readSQLiteNumber(row, 'tokens'),
 			licence: readSQLiteString(row, 'licence'),
 		})
@@ -185,6 +178,7 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 
 	/** Accumulates exported row and token counters across streamed shard writes. */
 	tally(tokens: number, rows = 1): void {
+		this.#assertOpen()
 		this.#writtenRows += rows
 		this.#writtenTokens += tokens
 		this.#matched += 1
@@ -192,6 +186,27 @@ export class ExportScratchIndex implements ExportScratchIndexInterface {
 
 	/** Releases the temporary export scratch SQLite database. */
 	close(): void {
+		if (this.#closed) return
+		this.#closed = true
 		this.#db.close()
+	}
+
+	#assertOpen(): void {
+		if (this.#closed) {
+			throw new FoundryError('ExportScratchIndex is closed.', { code: 'CATALOG' })
+		}
+	}
+
+	#encodeDigest(hex: string): Buffer {
+		return FOUNDRY_DIGEST_PATTERN.test(hex) ? Buffer.from(hex, 'hex') : Buffer.from(hex, 'utf8')
+	}
+
+	#decodeDigest(val: unknown): string {
+		if (val instanceof Uint8Array) {
+			return val.byteLength === 32
+				? Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('hex')
+				: Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('utf8')
+		}
+		return isString(val) ? val : ''
 	}
 }

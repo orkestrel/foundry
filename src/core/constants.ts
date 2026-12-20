@@ -1,4 +1,4 @@
-import type { FoundryHygieneRule, FoundryScope } from './types.js'
+import type { FoundryFinding, FoundryHygieneRule, FoundryScope } from './types.js'
 
 /** Lists supported Foundry curation tracks (`symbolic` vs `language`). */
 export const FOUNDRY_TRACKS = Object.freeze(['symbolic', 'language'] as const)
@@ -313,3 +313,19 @@ export const FOUNDRY_HYGIENE_RULES: readonly FoundryHygieneRule[] = Object.freez
 	}),
 	Object.freeze({ code: 'leak', pattern: /\b(?:sealed-l\d+(?:-l\d+)?|looks\.json)\b/giu }),
 ])
+
+/** Holds an immutable empty finding list reused by clean hygiene scans. */
+export const FOUNDRY_EMPTY_FINDINGS: readonly FoundryFinding[] = Object.freeze([])
+
+/** Matches Markdown table delimiter lines containing only pipes, whitespace, colons, and hyphens. */
+export const FOUNDRY_DELIM_LINE_PATTERN = /^[|\s:-]+$/u
+
+/** Matches single-line Markdown table header separator rows without adjacent ambiguous whitespace. */
+export const FOUNDRY_MD_HEADER_DELIM_PATTERN =
+	/^[^\S\r\n]*(?:\|[^\S\r\n]*)?:?-+:?(?:[^\S\r\n]*\|[^\S\r\n]*:?-+:?)+[^\S\r\n]*(?:\|[^\S\r\n]*)?$/u
+
+/** Matches any Unicode letter or numeric character inside normalized table header cells. */
+export const FOUNDRY_LETTER_OR_NUM_PATTERN = /[\p{L}\p{N}]/u
+
+/** Matches any non-whitespace character without allocating a trimmed copy. */
+export const FOUNDRY_NON_WHITESPACE_PATTERN = /\S/u

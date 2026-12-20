@@ -1,3 +1,4 @@
+import type { Digest } from '@orkestrel/infer'
 import type { Worker } from 'node:worker_threads'
 import type {
 	LakeCleanResult,
@@ -41,7 +42,15 @@ import {
  */
 export class LakeWorkerPool implements LakeWorkerPoolInterface {
 	readonly #workers: readonly Worker[]
+	readonly #expectedDigest: Digest
 	readonly #idle: Worker[] = []
+	readonly #shutdownResolvers = new Map<
+		Worker,
+		{
+			readonly resolve: (ack: { readonly digest?: string; readonly error?: string }) => void
+			timer: ReturnType<typeof setTimeout> | undefined
+		}
+	>()
 	readonly #queue: Array<{
 		readonly id: number
 		readonly batch: readonly LakeRawInput[]
@@ -90,6 +99,7 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 			},
 		)
 
+		this.#expectedDigest = resolved.digest
 		const moduleHref = resolveWorkerServerModuleURL(import.meta.url)
 		const readyPromises: Array<Promise<void>> = []
 		const spawned: Worker[] = []
@@ -122,6 +132,13 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 								this.#dispatchNext()
 								resolveReady()
 							}
+							return
+						}
+						if (message['shutdownAck'] === true) {
+							this.#settleShutdownAck(worker, {
+								...(isString(message['digest']) ? { digest: message['digest'] } : {}),
+								...(isString(message['error']) ? { error: message['error'] } : {}),
+							})
 							return
 						}
 						const active = this.#active.get(worker)
@@ -214,6 +231,8 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 	async close(): Promise<void> {
 		if (this.#closed) return
 		this.#closed = true
+		const hadFatal = this.#fatal !== undefined
+		const busyWorkers = new Set<Worker>(this.#active.keys())
 		const closeErr = new FoundryError('LakeWorkerPool closed before batch completion.', {
 			code: 'ARCHIVE',
 		})
@@ -227,17 +246,41 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 		this.#active.clear()
 		this.#rejectQueued(closeErr)
 		this.#idle.length = 0
+		const driftErrors: string[] = []
 		await Promise.all(
 			this.#workers.map(async (worker) => {
-				try {
-					worker.postMessage({ shutdown: true })
-				} catch {
-					// Ignore closed worker channel errors during teardown.
+				if (
+					!hadFatal &&
+					this.#readySet.has(worker) &&
+					this.#live.has(worker) &&
+					!busyWorkers.has(worker)
+				) {
+					const ack = await this.#awaitShutdownAck(worker)
+					if (ack.error !== undefined) {
+						driftErrors.push(ack.error)
+					} else if (ack.digest !== this.#expectedDigest) {
+						driftErrors.push(
+							`expected ${this.#expectedDigest}, got ${ack.digest ?? 'missing shutdown ack'}`,
+						)
+					}
+					await worker.terminate()
+				} else {
+					try {
+						worker.postMessage({ shutdown: true })
+					} catch {
+						// Ignore closed worker channel errors during teardown.
+					}
+					await worker.terminate()
 				}
-				await worker.terminate()
 			}),
 		)
 		this.#live.clear()
+		if (driftErrors.length > 0) {
+			throw new FoundryError(
+				`Worker seal snapshot digest drifted before pool shutdown: ${driftErrors.join('; ')}`,
+				{ code: 'SEAL' },
+			)
+		}
 	}
 
 	#retireWorker(worker: Worker, error: unknown): void {
@@ -280,5 +323,41 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 			const pending = this.#queue.shift()
 			pending?.reject(error)
 		}
+	}
+
+	#awaitShutdownAck(
+		worker: Worker,
+	): Promise<{ readonly digest?: string; readonly error?: string }> {
+		return new Promise((resolveAck) => {
+			const entry: {
+				readonly resolve: (ack: { readonly digest?: string; readonly error?: string }) => void
+				timer: ReturnType<typeof setTimeout> | undefined
+			} = {
+				resolve: resolveAck,
+				timer: undefined,
+			}
+			entry.timer = setTimeout(() => this.#settleShutdownAck(worker, {}), 10_000)
+			this.#shutdownResolvers.set(worker, entry)
+			worker.once('exit', () => this.#settleShutdownAck(worker, {}))
+			try {
+				worker.postMessage({ shutdown: true })
+			} catch {
+				this.#settleShutdownAck(worker, {})
+			}
+		})
+	}
+
+	#settleShutdownAck(
+		worker: Worker,
+		result: { readonly digest?: string; readonly error?: string },
+	): void {
+		const entry = this.#shutdownResolvers.get(worker)
+		if (entry === undefined) return
+		this.#shutdownResolvers.delete(worker)
+		if (entry.timer !== undefined) {
+			clearTimeout(entry.timer)
+			entry.timer = undefined
+		}
+		entry.resolve(result)
 	}
 }

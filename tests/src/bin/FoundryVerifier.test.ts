@@ -287,4 +287,59 @@ describe('FoundryVerifier', () => {
 			scratch.destroy()
 		}
 	}, 30_000)
+
+	it('fails closed when catalog line_number values are swapped, duplicated, or shifted', async () => {
+		const scratch = createScratch({ prefix: 'foundry-verify-line-num-' })
+		try {
+			const verifier = new FoundryVerifier({ verbose: false })
+			const sealFile = join(scratch.path, 'sealed.txt')
+			writeFileSync(
+				sealFile,
+				'Confidential benchmark question exceeding eight words verified here.',
+				'utf8',
+			)
+			const seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+			seal.build({ sealed: [sealFile], ledgers: [] })
+			const pipeline = createLakePipeline({ shards: { compress: false } })
+			try {
+				const inputs = [
+					buildRawLakeInputFixture({
+						key: 'ver-line-1',
+						locator: 'https://example.org/ver-line-1',
+						payload: 'First sovereign filing row asserting line number one cleanly.',
+					}),
+					buildRawLakeInputFixture({
+						key: 'ver-line-2',
+						locator: 'https://example.org/ver-line-2',
+						payload: 'Second sovereign filing row asserting line number two cleanly.',
+					}),
+				]
+				const cleanRoot = join(scratch.path, 'line-clean')
+				await pipeline.ingest({ release: 'v1', root: cleanRoot, seal, inputs })
+				const cleanRes = await verifier.execute({ root: cleanRoot })
+				expect(cleanRes.passed).toBe(true)
+				expect(cleanRes.checks.root).toBe(true)
+
+				const cases = [
+					{ name: 'swapped', sql: 'UPDATE records SET line_number = 3 - line_number;' },
+					{ name: 'duplicate', sql: 'UPDATE records SET line_number = 1;' },
+					{ name: 'shifted', sql: 'UPDATE records SET line_number = line_number + 1;' },
+				]
+				for (const item of cases) {
+					const tamperRoot = join(scratch.path, `line-${item.name}`)
+					await pipeline.ingest({ release: 'v1', root: tamperRoot, seal, inputs })
+					const relDir = join(tamperRoot, 'sovereign-lake', 'v1')
+					executeRawSQLite(join(relDir, 'catalog', 'sovereign-lake.sqlite'), item.sql)
+					resignReleaseFixtures(relDir)
+					const tamperRes = await verifier.execute({ root: tamperRoot })
+					expect(tamperRes.passed).toBe(false)
+					expect(tamperRes.checks.root).toBe(false)
+				}
+			} finally {
+				seal.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	}, 30_000)
 })

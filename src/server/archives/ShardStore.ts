@@ -15,14 +15,13 @@ import {
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
-import { createNDJSONParser } from '@orkestrel/ndjson'
 import { createReadStream, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createZstdDecompress } from 'node:zlib'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
-import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
+import { DEFAULT_ZSTD_LEVEL, FOUNDRY_EMPTY_BUFFER } from '../constants.js'
 import { assertNoSymlinkPath, drainByteQueueLines, requireShardRow } from '../helpers.js'
 import { isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardWriter } from './ShardWriter.js'
@@ -88,7 +87,7 @@ export class ShardStore implements ShardStoreInterface {
 			}
 			return await writer.finish()
 		} catch (error) {
-			writer.abort()
+			await writer.abort()
 			throw error
 		}
 	}
@@ -125,41 +124,34 @@ export class ShardStore implements ShardStoreInterface {
 
 		const source = pass ?? rawStream
 		const decoder = new TextDecoder('utf-8', { fatal: true })
-		const parser = createNDJSONParser({ strict: true })
 		const pendingBytes = new TarByteQueue()
 
 		try {
 			for await (const chunk of source) {
 				const bytes = Buffer.isBuffer(chunk)
 					? chunk
-					: Buffer.from(chunk instanceof Uint8Array ? chunk : String(chunk))
+					: chunk instanceof Uint8Array
+						? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+						: Buffer.from(String(chunk))
 				for (const lineBuf of drainByteQueueLines(pendingBytes, bytes)) {
-					const lineText = decoder.decode(lineBuf)
-					for (const entry of parser.parse(`${lineText}\n`)) {
-						if (!isRecord(entry) || parseFoundryValue(lineText.trim(), isRecord) === undefined) {
-							throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
-						}
-						yield requireShardRow(entry, full)
+					const trimmed = decoder.decode(lineBuf).trim()
+					if (trimmed.length === 0) {
+						continue
 					}
-				}
-			}
-			if (pendingBytes.length > 0) {
-				const trailingText = decoder.decode(pendingBytes.take(pendingBytes.length))
-				for (const entry of [...parser.parse(trailingText), ...parser.flush()]) {
-					if (
-						!isRecord(entry) ||
-						(trailingText.trim().length > 0 &&
-							parseFoundryValue(trailingText.trim(), isRecord) === undefined)
-					) {
-						throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
-							code: 'ARCHIVE',
-						})
+					const entry = parseFoundryValue(trimmed, isRecord)
+					if (entry === undefined) {
+						throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
 					}
 					yield requireShardRow(entry, full)
 				}
-			} else {
-				for (const entry of parser.flush()) {
-					if (!isRecord(entry)) {
+			}
+			if (pendingBytes.length > 0) {
+				const trimmed = decoder
+					.decode(pendingBytes.take(pendingBytes.length) ?? FOUNDRY_EMPTY_BUFFER)
+					.trim()
+				if (trimmed.length > 0) {
+					const entry = parseFoundryValue(trimmed, isRecord)
+					if (entry === undefined) {
 						throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
 							code: 'ARCHIVE',
 						})

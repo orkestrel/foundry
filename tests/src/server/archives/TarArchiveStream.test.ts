@@ -178,4 +178,45 @@ describe('TarArchiveStream incremental streaming TAR decoder', () => {
 			)
 		}
 	})
+
+	it('isolates yielded TAR entry buffers so mutating a large entry never exposes or corrupts a following PAX entry', async () => {
+		const tmp = createScratch({ prefix: 'foundry-tar-isolate-' })
+		disposers.push(() => tmp.destroy())
+
+		const entry1Text = 't'.repeat(12_000)
+		const secretMarker = 'SECRET-PAX-SLAB-LEAK-MARKER-9F3C'
+		const secretText = `${secretMarker}-payload-`.repeat(12)
+		const secretBytes = Buffer.from(secretMarker, 'utf8')
+		const tarPath = join(tmp.path, 'isolated-pax.tar.gz')
+		writeSyntheticTarGz(
+			tarPath,
+			[
+				['first.bin', entry1Text],
+				['nested/pax-secret.txt', secretText],
+			],
+			{ mode: 'pax' },
+		)
+
+		const entry1Buffers: ArrayBufferLike[] = []
+		const entry2Chunks: Buffer[] = []
+		const stats = { entry1Bytes: 0 }
+		for await (const item of createTarArchiveStream(tarPath).iterate()) {
+			const bytes = item.bytes ?? new Uint8Array(0)
+			const isFirst = item.entry.path === 'first.bin'
+			const isSecond = item.entry.path === 'nested/pax-secret.txt'
+			stats.entry1Bytes += isFirst ? bytes.byteLength : 0
+			entry1Buffers.push(...(isFirst ? [bytes.buffer] : []))
+			entry2Chunks.push(...(isSecond ? [Buffer.from(bytes)] : []))
+			for (let idx = 0; item.entry.path === 'first.bin' && idx < bytes.byteLength; idx += 1) {
+				bytes[idx] = 0xff
+			}
+		}
+
+		expect(stats.entry1Bytes).toBe(12_000)
+		expect(entry1Buffers).toHaveLength(1)
+		expect(Buffer.concat(entry2Chunks).toString('utf8')).toBe(secretText)
+		for (const backing of entry1Buffers) {
+			expect(Buffer.from(backing).includes(secretBytes)).toBe(false)
+		}
+	})
 })

@@ -222,7 +222,11 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		cat.close()
 
-		writeFileSync(ledgerPath, JSON.stringify([{ suite: 'drift' }]), 'utf8')
+		writeFileSync(
+			ledgerPath,
+			JSON.stringify([{ suite: 'look-1' }, { suite: 'look-2' }, { suite: 'look-3' }]),
+			'utf8',
+		)
 		const recleaner = new LakeRecleaner({ shards: { compress: false } })
 		await expect(
 			recleaner.reclean({
@@ -232,7 +236,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 				seal,
 				ledgers: [ledgerPath],
 			}),
-		).rejects.toThrow(/drifted/i)
+		).rejects.toThrow(/exceeded limit/i)
 
 		const stressDbPath = join(lakeRoot, 'stress-lake', 'stress-lake.sqlite')
 		expect(existsSync(stressDbPath)).toBe(false)

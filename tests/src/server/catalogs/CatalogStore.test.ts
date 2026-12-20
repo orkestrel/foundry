@@ -2,7 +2,9 @@ import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { attempt } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
+import { isFoundryError } from '@src/core'
 import { buildExportProjectionSQL, CatalogStore } from '@src/server'
 import {
 	buildLakeDocumentFixture,
@@ -462,6 +464,159 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			expect(() => new CatalogStore({ zone: 'sovereign', path: invalidPath })).toThrow(
 				/resolveOptions: path must be a valid option|non-empty|control characters/i,
 			)
+		}
+	})
+
+	it('supports 1-param and 2-param has(), ordered scan() parity with iterate(), and fail-closed compact() under read snapshot lock', async () => {
+		const tmp = createScratch({ prefix: 'foundry-cat-w3c-' })
+		disposers.push(() => tmp.destroy())
+
+		const dbPath = join(tmp.path, 'sovereign-w3c.sqlite')
+		const cat = new CatalogStore({ zone: 'sovereign', path: dbPath, timeout: 50 })
+		disposers.push(() => cat.close())
+		cat.open()
+
+		const source = await buildLakeSourceFixture('MIT')
+		const shardA = buildLakeShardFixture('sovereign')
+		const shardB = Object.freeze({
+			...shardA,
+			id: 'sovereign-00001',
+			path: 'shards/sovereign-00001.jsonl.zst',
+		})
+		const baseDoc1 = await buildLakeDocumentFixture(source.id, shardB.id, {
+			key: 'scan-b1',
+			content: '1'.repeat(64),
+		})
+		const baseDoc2 = await buildLakeDocumentFixture(source.id, shardA.id, {
+			key: 'scan-a2',
+			content: '2'.repeat(64),
+		})
+		const baseDoc3 = await buildLakeDocumentFixture(source.id, shardA.id, {
+			key: 'scan-a1',
+			content: '3'.repeat(64),
+		})
+		const doc1 = Object.freeze({
+			...baseDoc1,
+			location: Object.freeze({
+				...baseDoc1.location,
+				shard: shardB.id,
+				line: 1,
+				offset: 0,
+				length: 90,
+			}),
+		})
+		const doc2 = Object.freeze({
+			...baseDoc2,
+			location: Object.freeze({
+				...baseDoc2.location,
+				shard: shardA.id,
+				line: 2,
+				offset: 120,
+				length: 100,
+			}),
+		})
+		const doc3 = Object.freeze({
+			...baseDoc3,
+			location: Object.freeze({
+				...baseDoc3.location,
+				shard: shardA.id,
+				line: 1,
+				offset: 0,
+				length: 120,
+			}),
+		})
+		cat.insert({
+			sources: [source],
+			shards: [shardA, shardB],
+			documents: [doc1, doc2, doc3],
+		})
+
+		expect(cat.has(doc1.id)).toBe(true)
+		expect(cat.has('9'.repeat(64))).toBe(false)
+		expect(cat.has(doc1.id, doc1.digests.content)).toBe(true)
+		expect(cat.has(doc1.id, '0'.repeat(64))).toBe(true)
+		expect(cat.has('9'.repeat(64), doc1.digests.content)).toBe(true)
+		expect(cat.has('9'.repeat(64), '0'.repeat(64))).toBe(false)
+
+		const iterated = Array.from(cat.iterate({}))
+			.slice()
+			.sort(
+				(left, right) =>
+					left.location.shard.localeCompare(right.location.shard) ||
+					left.location.line - right.location.line ||
+					left.location.offset - right.location.offset,
+			)
+		const expectedAll = iterated.map((doc) => ({
+			id: doc.id,
+			source: doc.source,
+			key: doc.key,
+			cluster: doc.cluster,
+			licence: doc.licence,
+			evidence: doc.evidence,
+			...(doc.attribution === undefined ? {} : { attribution: doc.attribution }),
+			zone: doc.zone,
+			eligible: doc.eligible,
+			revoked: doc.revoked,
+			seal: doc.seal.digest,
+			category: doc.taxonomy.category,
+			domain: doc.taxonomy.domain,
+			subdomain: doc.taxonomy.subdomain,
+			language: doc.taxonomy.language,
+			modality: doc.taxonomy.modality,
+			structure: doc.taxonomy.structure,
+			format: doc.taxonomy.format,
+			origin: doc.taxonomy.origin,
+			generator: doc.taxonomy.generator,
+			content: doc.digests.content,
+			parent: doc.digests.parent,
+			signature: doc.digests.signature,
+			shard: doc.location.shard,
+			line: doc.location.line,
+			offset: doc.location.offset,
+			length: doc.location.length,
+			characters: doc.location.characters,
+			chunk: { index: doc.chunk.index, count: doc.chunk.count },
+			tokens: doc.tokens.count,
+			...(doc.tokens.tokenizer === undefined ? {} : { tokenizer: doc.tokens.tokenizer }),
+			tables: doc.metrics.tables,
+			pii: doc.pii.replacements,
+		}))
+		expect(Array.from(cat.scan())).toStrictEqual(expectedAll)
+		expect(Array.from(cat.scan(shardA.id))).toStrictEqual(
+			expectedAll.filter((summary) => summary.shard === shardA.id),
+		)
+		expect(Array.from(cat.scan('sovereign-99999'))).toStrictEqual([])
+
+		const reader = createSQLiteDatabase({ path: dbPath, readonly: true })
+		reader.connect()
+		try {
+			reader.execute('BEGIN;')
+			expect(reader.prepare('SELECT COUNT(*) AS count FROM records').get()?.['count']).toBe(3)
+			const compactOutcome = attempt(() => cat.compact())
+			expect(compactOutcome.success).toBe(false)
+			const compactError = compactOutcome.success ? undefined : compactOutcome.error
+			if (!isFoundryError(compactError)) {
+				throw new Error('Expected FoundryError when WAL checkpoint is busy.')
+			}
+			expect(compactError.code).toBe('CATALOG')
+			expect(compactError.message).toMatch(/busy/i)
+		} finally {
+			reader.close()
+		}
+
+		cat.compact()
+		expect(cat.record(doc1.id)?.id).toBe(doc1.id)
+		expect(cat.query({})).toHaveLength(3)
+		cat.close()
+
+		const inspect = createSQLiteDatabase({ path: dbPath, readonly: true })
+		inspect.connect()
+		try {
+			expect(
+				String(inspect.prepare('PRAGMA journal_mode').get()?.['journal_mode'] ?? '').toLowerCase(),
+			).toBe('delete')
+		} finally {
+			inspect.close()
 		}
 	})
 })

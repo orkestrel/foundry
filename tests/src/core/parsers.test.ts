@@ -101,4 +101,103 @@ describe('foundry core parsers', () => {
 			),
 		).toBeUndefined()
 	})
+
+	it('rejects duplicate JSON keys across escapes, nested arrays, and malformed framing', () => {
+		expect(
+			parseFoundryValue(
+				'{"a\\u0062":1,"ab":2}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+		expect(
+			parseFoundryValue(
+				'{"ab":1,"a\\u0062":2}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+
+		expect(
+			parseFoundryValue(
+				'{"a":"\\\\\\"","b":1}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toStrictEqual({ a: '\\"', b: 1 })
+		expect(
+			parseFoundryValue(
+				'{"a":"\\\\\\"","a":2}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+
+		expect(
+			parseFoundryValue(
+				'{"a":"x\\\\","b":1}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toStrictEqual({ a: 'x\\', b: 1 })
+		expect(
+			parseFoundryValue(
+				'{"a":"x\\\\","a":2}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+
+		expect(
+			parseFoundryValue(
+				'{"items":[{"k":1,"k":2}]}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+		expect(
+			parseFoundryValue(
+				'{"items":[{"k":1},{"k":2}]}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toStrictEqual({ items: [{ k: 1 }, { k: 2 }] })
+
+		expect(
+			parseFoundryValue(
+				'{}{}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+		expect(
+			parseFoundryValue(
+				'{"a":1}{"b":2}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+		expect(
+			parseFoundryValue(
+				'\uFEFF{"a":1}',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+		// RFC 8259 permits trailing CR whitespace; duplicate-key scanning still rejects collisions
+		expect(
+			parseFoundryValue(
+				'{"a":1}\r',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toStrictEqual({ a: 1 })
+		expect(
+			parseFoundryValue(
+				'{"a":1,"a":2}\r',
+				(candidate): candidate is Record<string, unknown> =>
+					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
+			),
+		).toBeUndefined()
+	})
 })

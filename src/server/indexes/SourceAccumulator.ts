@@ -5,8 +5,9 @@ import type { SourceAccumulatorInterface } from '../types.js'
 import { isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createHash } from 'node:crypto'
-import { FoundryError } from '@src/core'
-import { readSQLiteNumber, readSQLiteString, rowToLakeSource } from '../helpers.js'
+import { FOUNDRY_DIGEST_PATTERN, FoundryError } from '@src/core'
+import { FOUNDRY_SCRATCH_CACHE_KB } from '../constants.js'
+import { readSQLiteNumber, readSQLiteOptionalString, readSQLiteString } from '../helpers.js'
 
 /**
  * Tracks per-source rolling SHA-256 digests and provenance metadata out-of-core in scratch SQLite.
@@ -22,10 +23,15 @@ import { readSQLiteNumber, readSQLiteString, rowToLakeSource } from '../helpers.
 export class SourceAccumulator implements SourceAccumulatorInterface {
 	readonly #db: SQLiteDatabaseInterface
 	readonly #stmtGet: SQLiteStatementInterface
-	readonly #stmtInsert: SQLiteStatementInterface
-	readonly #stmtUpdate: SQLiteStatementInterface
+	readonly #stmtUpsert: SQLiteStatementInterface
 	readonly #stmtIter: SQLiteStatementInterface
 	readonly #stmtCount: SQLiteStatementInterface
+	readonly #cacheLimit = 4_096
+	readonly #cache = new Map<
+		string,
+		{ readonly source: LakeSource; digest: string; dirty: boolean }
+	>()
+	#closed = false
 
 	/** Opens or creates the scratch SQLite table tracking accumulated source digests. */
 	constructor(scratchDBPath: string) {
@@ -44,8 +50,11 @@ export class SourceAccumulator implements SourceAccumulatorInterface {
 			PRAGMA journal_mode = WAL;
 			PRAGMA synchronous = OFF;
 			PRAGMA temp_store = MEMORY;
+			PRAGMA cache_size = ${String(FOUNDRY_SCRATCH_CACHE_KB)};
+			PRAGMA mmap_size = 0;
+			PRAGMA locking_mode = EXCLUSIVE;
 			CREATE TABLE IF NOT EXISTS source_acc (
-				id TEXT PRIMARY KEY,
+				id BLOB PRIMARY KEY,
 				name TEXT NOT NULL,
 				locator TEXT NOT NULL,
 				publisher TEXT NOT NULL,
@@ -55,14 +64,13 @@ export class SourceAccumulator implements SourceAccumulatorInterface {
 				attribution TEXT,
 				compilation TEXT,
 				verified INTEGER NOT NULL,
-				digest TEXT NOT NULL
+				digest BLOB NOT NULL
 			) WITHOUT ROWID, STRICT;
 		`)
 		this.#stmtGet = this.#db.prepare('SELECT digest FROM source_acc WHERE id = ?')
-		this.#stmtInsert = this.#db.prepare(
-			'INSERT INTO source_acc (id, name, locator, publisher, date, licence, evidence, attribution, compilation, verified, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+		this.#stmtUpsert = this.#db.prepare(
+			'INSERT INTO source_acc (id, name, locator, publisher, date, licence, evidence, attribution, compilation, verified, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET digest = excluded.digest',
 		)
-		this.#stmtUpdate = this.#db.prepare('UPDATE source_acc SET digest = ? WHERE id = ?')
 		this.#stmtIter = this.#db.prepare(
 			'SELECT id, name, locator, publisher, date, licence, evidence, attribution, compilation, verified, digest FROM source_acc ORDER BY name ASC, id ASC',
 		)
@@ -71,44 +79,111 @@ export class SourceAccumulator implements SourceAccumulatorInterface {
 
 	/** Returns the number of distinct sources accumulated in the scratch table. */
 	get count(): number {
+		this.#assertOpen()
+		this.#flushCache()
 		return readSQLiteNumber(this.#stmtCount.get(), 'cnt')
 	}
 
 	/** Accumulates one document digest into its parent source rolling hash. */
 	record(source: LakeSource, key: string, chunkDigest: Digest): void {
-		const existing = this.#stmtGet.get([source.id])
-		const prevDigest = existing === undefined ? '' : readSQLiteString(existing, 'digest')
+		this.#assertOpen()
+		const cached = this.#cache.get(source.id)
+		if (cached !== undefined) {
+			cached.digest = createHash('sha256')
+				.update(`${cached.digest}\0${key}\0${chunkDigest}\n`, 'utf8')
+				.digest('hex')
+			cached.dirty = true
+			return
+		}
+		if (this.#cache.size >= this.#cacheLimit) {
+			this.#flushCache()
+		}
+		const existing = this.#stmtGet.get([this.#encodeDigest(source.id)])
+		const prevDigest = existing === undefined ? '' : this.#decodeDigest(existing['digest'])
 		const nextDigest = createHash('sha256')
 			.update(`${prevDigest}\0${key}\0${chunkDigest}\n`, 'utf8')
 			.digest('hex')
-		if (existing === undefined) {
-			this.#stmtInsert.execute([
-				source.id,
-				source.name,
-				source.locator,
-				source.publisher,
-				source.date,
-				source.licence,
-				source.evidence,
-				source.attribution ?? null,
-				source.compilation ?? null,
-				source.verified ? 1 : 0,
-				nextDigest,
-			])
-		} else {
-			this.#stmtUpdate.execute([nextDigest, source.id])
-		}
+		this.#cache.set(source.id, {
+			source,
+			digest: nextDigest,
+			dirty: true,
+		})
 	}
 
 	/** Streams finalized unique source rows with aggregated digests. */
 	*iterate(): IterableIterator<LakeSource> {
+		this.#assertOpen()
+		this.#flushCache()
 		for (const row of this.#stmtIter.iterate()) {
-			yield rowToLakeSource(row)
+			const attribution = readSQLiteOptionalString(row, 'attribution')
+			const compilation = readSQLiteOptionalString(row, 'compilation')
+			yield Object.freeze({
+				id: this.#decodeDigest(row['id']),
+				name: readSQLiteString(row, 'name'),
+				locator: readSQLiteString(row, 'locator'),
+				digest: this.#decodeDigest(row['digest']),
+				date: readSQLiteString(row, 'date'),
+				publisher: readSQLiteString(row, 'publisher'),
+				licence: readSQLiteString(row, 'licence'),
+				evidence: readSQLiteString(row, 'evidence'),
+				...(attribution === undefined ? {} : { attribution }),
+				...(compilation === undefined ? {} : { compilation }),
+				verified: readSQLiteNumber(row, 'verified') === 1,
+			})
 		}
 	}
 
 	/** Releases the temporary source accumulator SQLite database. */
 	close(): void {
-		this.#db.close()
+		if (this.#closed) return
+		try {
+			this.#flushCache()
+		} finally {
+			this.#closed = true
+			this.#db.close()
+		}
+	}
+
+	#assertOpen(): void {
+		if (this.#closed) {
+			throw new FoundryError('SourceAccumulator is closed.', { code: 'CATALOG' })
+		}
+	}
+
+	#encodeDigest(hex: string): Buffer {
+		return FOUNDRY_DIGEST_PATTERN.test(hex) ? Buffer.from(hex, 'hex') : Buffer.from(hex, 'utf8')
+	}
+
+	#decodeDigest(val: unknown): string {
+		if (val instanceof Uint8Array) {
+			return val.byteLength === 32
+				? Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('hex')
+				: Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('utf8')
+		}
+		return isString(val) ? val : ''
+	}
+
+	#flushCache(): void {
+		if (this.#cache.size === 0) return
+		this.#db.transact(() => {
+			for (const entry of this.#cache.values()) {
+				if (!entry.dirty) continue
+				const { source } = entry
+				this.#stmtUpsert.execute([
+					this.#encodeDigest(source.id),
+					source.name,
+					source.locator,
+					source.publisher,
+					source.date,
+					source.licence,
+					source.evidence,
+					source.attribution ?? null,
+					source.compilation ?? null,
+					source.verified ? 1 : 0,
+					this.#encodeDigest(entry.digest),
+				])
+			}
+		})
+		this.#cache.clear()
 	}
 }

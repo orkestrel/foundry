@@ -50,7 +50,6 @@ import {
 	createSealGuard,
 	readReleaseManifestFile,
 	readSQLiteNumber,
-	readSQLiteString,
 	resolveContainedReleasePath,
 	ShardStore,
 	verifyReleaseManifestChecksums,
@@ -683,39 +682,28 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 						{ code: 'PUBLISH', context: { release: entry.name } },
 					)
 				}
-				const metaRow = rawDB
-					.prepare(
-						'SELECT zone, seal_index_digest, pii_version, hygiene_version FROM catalog_meta WHERE id = 1',
-					)
-					.get()
+				const meta = catalog.meta()
 				if (
-					metaRow === undefined ||
-					readSQLiteString(metaRow, 'zone') !== 'sovereign' ||
-					readSQLiteString(metaRow, 'seal_index_digest') !== manifest.seal ||
-					readSQLiteString(metaRow, 'pii_version') !== manifest.versions.pii ||
-					readSQLiteString(metaRow, 'hygiene_version') !== manifest.versions.hygiene
+					meta === undefined ||
+					meta.zone !== 'sovereign' ||
+					meta.seal !== manifest.seal ||
+					meta.versions.pii !== manifest.versions.pii ||
+					meta.versions.hygiene !== manifest.versions.hygiene
 				) {
 					throw new FoundryError(
 						`Release "${entry.name}" catalog metadata mismatches sovereign manifest seal or cleaner versions.`,
 						{ code: 'SEAL', context: { release: entry.name } },
 					)
 				}
-				const quarantineCount = readSQLiteNumber(
-					rawDB.prepare('SELECT COUNT(*) AS cnt FROM quarantine_events').get(),
-					'cnt',
-				)
-				const tombstoneCount = readSQLiteNumber(
-					rawDB.prepare('SELECT COUNT(*) AS cnt FROM tombstones').get(),
-					'cnt',
-				)
-				const sourceCount = readSQLiteNumber(
-					rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources').get(),
-					'cnt',
-				)
-				const invalidSourceCount = readSQLiteNumber(
-					rawDB.prepare('SELECT COUNT(*) AS cnt FROM sources WHERE verified != 1').get(),
-					'cnt',
-				)
+				const integrityRow = rawDB
+					.prepare(
+						'SELECT (SELECT COUNT(*) FROM quarantine_events) AS quarantine_cnt, (SELECT COUNT(*) FROM tombstones) AS tombstone_cnt, (SELECT COUNT(*) FROM sources) AS source_cnt, (SELECT COUNT(*) FROM sources WHERE verified != 1) AS invalid_source_cnt',
+					)
+					.get()
+				const quarantineCount = readSQLiteNumber(integrityRow, 'quarantine_cnt')
+				const tombstoneCount = readSQLiteNumber(integrityRow, 'tombstone_cnt')
+				const sourceCount = readSQLiteNumber(integrityRow, 'source_cnt')
+				const invalidSourceCount = readSQLiteNumber(integrityRow, 'invalid_source_cnt')
 				if (
 					quarantineCount !== 0 ||
 					tombstoneCount !== 0 ||
@@ -743,39 +731,54 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 					const shardPath = resolveContainedReleasePath(relDir, shard.path)
 					assertNoSymlinkPath(shardPath, relDir)
 					rowCounters.shard = 0
-					for await (const row of shardReader.read(shardPath)) {
-						const contentDigest = createHash('sha256').update(row.text, 'utf8').digest('hex')
-						const licenceClass = classifyFoundryLicence({
-							identifier: row.licence,
-							evidence: row.evidence,
-							...(row.attribution === undefined ? {} : { attribution: row.attribution }),
-							verified: true,
-						})
-						const catalogRecord = catalog.record(row.record)
-						if (
-							row.seal !== manifest.seal ||
-							!sovereignSet.has(row.licence) ||
-							licenceClass.zone !== 'sovereign' ||
-							contentDigest !== row.content ||
-							catalogRecord === undefined ||
-							catalogRecord.digests.content !== row.content ||
-							catalogRecord.digests.parent !== row.parent ||
-							catalogRecord.licence !== row.licence
-						) {
+					const summaryIter = catalog.scan(shard.id)
+					try {
+						for await (const row of shardReader.read(shardPath)) {
+							const contentDigest = createHash('sha256').update(row.text, 'utf8').digest('hex')
+							const licenceClass = classifyFoundryLicence({
+								identifier: row.licence,
+								evidence: row.evidence,
+								...(row.attribution === undefined ? {} : { attribution: row.attribution }),
+								verified: true,
+							})
+							const nextStep = summaryIter.next()
+							const catalogMatched =
+								!nextStep.done &&
+								nextStep.value.line === rowCounters.shard + 1 &&
+								nextStep.value.id === row.record &&
+								nextStep.value.content === row.content &&
+								nextStep.value.parent === row.parent &&
+								nextStep.value.licence === row.licence
+							if (
+								row.seal !== manifest.seal ||
+								!sovereignSet.has(row.licence) ||
+								licenceClass.zone !== 'sovereign' ||
+								contentDigest !== row.content ||
+								!catalogMatched
+							) {
+								throw new FoundryError(
+									`Release "${entry.name}" shard row "${row.record}" failed sovereign or catalog parity.`,
+									{ code: 'SEAL', context: { release: entry.name, record: row.record } },
+								)
+							}
+							rowCounters.shard += 1
+						}
+						if (!summaryIter.next().done) {
 							throw new FoundryError(
-								`Release "${entry.name}" shard row "${row.record}" failed sovereign or catalog parity.`,
-								{ code: 'SEAL', context: { release: entry.name, record: row.record } },
+								`Release "${entry.name}" shard "${shard.id}" catalog reconciliation found extra unreferenced catalog rows.`,
+								{ code: 'PUBLISH', context: { release: entry.name, shard: shard.id } },
 							)
 						}
-						rowCounters.shard += 1
+						if (rowCounters.shard !== shard.rows) {
+							throw new FoundryError(
+								`Release "${entry.name}" shard "${shard.id}" row count mismatches manifest declaration.`,
+								{ code: 'PUBLISH', context: { release: entry.name, shard: shard.id } },
+							)
+						}
+						rowCounters.total += rowCounters.shard
+					} finally {
+						summaryIter.return?.()
 					}
-					if (rowCounters.shard !== shard.rows) {
-						throw new FoundryError(
-							`Release "${entry.name}" shard "${shard.id}" row count mismatches manifest declaration.`,
-							{ code: 'PUBLISH', context: { release: entry.name, shard: shard.id } },
-						)
-					}
-					rowCounters.total += rowCounters.shard
 				}
 				if (rowCounters.total !== manifest.totals.rows) {
 					throw new FoundryError(

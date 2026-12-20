@@ -17,9 +17,9 @@ import {
 	resolveOptions,
 	settle,
 } from '@orkestrel/contract'
-import { closeSync, createReadStream, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32, createInflateRaw, inflateRawSync } from 'node:zlib'
 import { FoundryError, isFoundryError } from '@src/core'
@@ -142,7 +142,9 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 				}
 				const rawBytes =
 					entry.method === 0
-						? new Uint8Array(compressed)
+						? compressed.byteOffset === 0 && compressed.byteLength === compressed.buffer.byteLength
+							? new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength)
+							: new Uint8Array(compressed)
 						: entry.method === 8
 							? this.#inflateZipEntry(compressed, entry)
 							: undefined
@@ -189,7 +191,10 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 				{ code: 'ARCHIVE', cause: inflated.error },
 			)
 		}
-		return new Uint8Array(inflated.value)
+		const value = inflated.value
+		return value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+			? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+			: new Uint8Array(value)
 	}
 
 	/** Streams regular-file payloads in bounded chunks (`O(1)` memory). */
@@ -206,9 +211,17 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 			})
 		}
 		this.#started = true
-		const validated = this.#readZipStreamPlans()
-		for (const item of validated) {
-			yield* this.#streamZipEntry(item.entry, item.payloadOffset, chunkSize)
+		const { fd, size } = this.#openArchive()
+		try {
+			const validated = this.#readValidatedZipEntries(fd, size).map((entry) => ({
+				entry,
+				payloadOffset: this.#readZipPayloadOffset(fd, size, entry),
+			}))
+			for (const item of validated) {
+				yield* this.#streamZipEntry(fd, item.entry, item.payloadOffset, chunkSize)
+			}
+		} finally {
+			closeSync(fd)
 		}
 	}
 
@@ -237,22 +250,6 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 			})
 		}
 		return Object.freeze({ fd, size: statOutcome.value.size })
-	}
-
-	#readZipStreamPlans(): ReadonlyArray<{
-		readonly entry: ZipCentralEntry
-		readonly payloadOffset: number
-	}> {
-		const { fd, size } = this.#openArchive()
-		try {
-			const entries = this.#readValidatedZipEntries(fd, size)
-			return entries.map((entry) => ({
-				entry,
-				payloadOffset: this.#readZipPayloadOffset(fd, size, entry),
-			}))
-		} finally {
-			closeSync(fd)
-		}
 	}
 
 	#readValidatedZipEntries(fd: number, fileSize: number): readonly ZipCentralEntry[] {
@@ -322,6 +319,7 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 	}
 
 	async *#streamZipEntry(
+		fd: number,
 		entry: ZipCentralEntry,
 		payloadOffset: number,
 		chunkSize: number,
@@ -343,10 +341,41 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 		}
 
 		const ioChunk = Math.max(1024, chunkSize)
-		const readStream = createReadStream(this.#path, {
-			start: payloadOffset,
-			end: payloadOffset + entry.compressed - 1,
+		const readState = { pos: payloadOffset, remaining: entry.compressed }
+		const readStream = new Readable({
 			highWaterMark: ioChunk,
+			read() {
+				if (readState.remaining <= 0) {
+					this.push(null)
+					return
+				}
+				const toRead = Math.min(readState.remaining, ioChunk)
+				const chunk = Buffer.allocUnsafe(toRead)
+				const readOutcome = attempt(() => readSync(fd, chunk, 0, toRead, readState.pos))
+				if (!readOutcome.success) {
+					this.destroy(
+						new FoundryError(
+							`Failed reading ZIP payload for "${entry.path}": ${readOutcome.error instanceof Error ? readOutcome.error.message : String(readOutcome.error)}`,
+							{ code: 'ARCHIVE', cause: readOutcome.error },
+						),
+					)
+					return
+				}
+				if (readOutcome.value <= 0) {
+					this.destroy(
+						new FoundryError(`Truncated ZIP payload for "${entry.path}".`, {
+							code: 'ARCHIVE',
+						}),
+					)
+					return
+				}
+				readState.pos += readOutcome.value
+				readState.remaining -= readOutcome.value
+				this.push(readOutcome.value === toRead ? chunk : chunk.subarray(0, readOutcome.value))
+				if (readState.remaining <= 0) {
+					this.push(null)
+				}
+			},
 		})
 		const inflater = entry.method === 8 ? createInflateRaw({ chunkSize: ioChunk }) : undefined
 		const pass = new PassThrough()
@@ -362,11 +391,7 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 		try {
 			for await (const rawChunk of pass) {
 				const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
-				const offsets = Array.from(
-					{ length: Math.ceil(buf.length / chunkSize) },
-					(_, idx) => idx * chunkSize,
-				)
-				for (const offset of offsets) {
+				for (let offset = 0; offset < buf.length; offset += chunkSize) {
 					const end = Math.min(buf.length, offset + chunkSize)
 					const slice = buf.subarray(offset, end)
 					this.#entryBytes += slice.length
@@ -388,9 +413,13 @@ export class ZipArchiveStream implements ZipArchiveStreamInterface {
 							code: 'ARCHIVE',
 						})
 					}
+					const bytes =
+						slice.byteOffset === 0 && slice.byteLength === slice.buffer.byteLength
+							? new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
+							: new Uint8Array(slice)
 					yield Object.freeze({
 						path: entry.path,
-						bytes: new Uint8Array(slice),
+						bytes,
 						done: false,
 					})
 				}

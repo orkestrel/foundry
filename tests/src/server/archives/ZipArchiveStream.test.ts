@@ -78,4 +78,46 @@ describe('ZipArchiveStream bounded streaming ZIP decoder', () => {
 			/Refused unsafe/i,
 		)
 	})
+
+	it('isolates yielded entry chunks so mutating entry 1 bytes in place never corrupts entry 2', async () => {
+		const tmp = createScratch({ prefix: 'foundry-zip-isolate-' })
+		disposers.push(() => tmp.destroy())
+
+		const entry1Text = 'first-entry-block-'.repeat(700)
+		const secretMarker = 'second-entry-sentinel-payload-'
+		const entry2Text = secretMarker.repeat(40)
+		const secretBytes = Buffer.from(secretMarker, 'utf8')
+		const expectedEntry2 = Buffer.from(entry2Text, 'utf8')
+		const zipPath = join(tmp.path, 'two-entries.zip')
+		writeSyntheticZip(zipPath, [
+			['first.bin', entry1Text],
+			['second.bin', entry2Text],
+		])
+
+		const stats = { entry1Bytes: 0 }
+		const entry1Buffers: ArrayBufferLike[] = []
+		const entry2Chunks: Buffer[] = []
+		for await (const chunk of createZipArchiveStream(zipPath).stream()) {
+			stats.entry1Bytes += chunk.path === 'first.bin' ? chunk.bytes.byteLength : 0
+			entry1Buffers.push(
+				...(chunk.path === 'first.bin' && chunk.bytes.byteLength > 0 ? [chunk.bytes.buffer] : []),
+			)
+			entry2Chunks.push(
+				...(chunk.path === 'second.bin' && chunk.bytes.byteLength > 0
+					? [Buffer.from(chunk.bytes)]
+					: []),
+			)
+			for (let idx = 0; chunk.path === 'first.bin' && idx < chunk.bytes.byteLength; idx += 1) {
+				chunk.bytes[idx] = 0xff
+			}
+		}
+
+		expect(stats.entry1Bytes).toBeGreaterThanOrEqual(12_000)
+		expect(stats.entry1Bytes).toBe(Buffer.byteLength(entry1Text, 'utf8'))
+		expect(entry1Buffers.length).toBeGreaterThan(0)
+		expect(Buffer.concat(entry2Chunks).equals(expectedEntry2)).toBe(true)
+		for (const backing of entry1Buffers) {
+			expect(Buffer.from(backing).includes(secretBytes)).toBe(false)
+		}
+	})
 })

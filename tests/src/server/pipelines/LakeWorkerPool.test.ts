@@ -155,4 +155,54 @@ describe('LakeWorkerPool worker-threads batch cleaner', () => {
 			'HANG_TIMEOUT',
 		)
 	})
+
+	it('rejects close() when the seal vault digest drifts while a worker is idle under high recheck', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pool-drift-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedA = join(tmp.path, 'sealed-a.txt')
+		const sealedB = join(tmp.path, 'sealed-b.txt')
+		writeFileSync(
+			sealedA,
+			'Confidential alpha evaluation sentence spanning more than eight tokens.',
+			'utf8',
+		)
+		writeFileSync(
+			sealedB,
+			'Confidential beta replacement sentence spanning more than eight tokens.',
+			'utf8',
+		)
+
+		const dbPath = join(tmp.path, 'seal.sqlite')
+		const keyPath = join(tmp.path, 'seal.key')
+		const sealA = createSealGuard({ database: dbPath, key: keyPath, windows: [8] })
+		const sealB = createSealGuard({ database: dbPath, key: keyPath, windows: [8] })
+		disposers.push(
+			() => sealA.close(),
+			() => sealB.close(),
+		)
+		const snapA = sealA.build({ sealed: [sealedA], ledgers: [] })
+
+		const pool = createLakeWorkerPool({
+			workers: 1,
+			database: dbPath,
+			key: keyPath,
+			digest: snapA.digest,
+			now: '2026-12-17T00:00:00.000Z',
+			recheck: 60_000,
+		})
+		disposers.push(() => pool.close())
+
+		const cleaned = await pool.clean([
+			buildRawLakeInputFixture({
+				key: 'drift-1',
+				payload: 'Municipal bond reserve coverage remained steady throughout fiscal year 2025.',
+			}),
+		])
+		expect(cleaned).toHaveLength(1)
+
+		const snapB = sealB.build({ sealed: [sealedB], ledgers: [] })
+		expect(snapB.digest).not.toBe(snapA.digest)
+		await expect(pool.close()).rejects.toThrow(/drifted/i)
+	})
 })

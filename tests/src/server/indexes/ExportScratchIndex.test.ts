@@ -52,6 +52,19 @@ describe('ExportScratchIndex out-of-core export selection', () => {
 			},
 		])
 
+		expect(() =>
+			index.add([
+				{
+					rank: '001',
+					id: idA,
+					shard: 'shards/sovereign-00000.jsonl.zst',
+					tokens: 50,
+					content: '1'.repeat(64),
+					licence: 'MIT',
+				},
+			]),
+		).not.toThrow()
+
 		const selected = index.select(120)
 		expect(selected).toStrictEqual({ rows: 2, tokens: 110 })
 		expect(index.shards()).toStrictEqual([
@@ -71,16 +84,16 @@ describe('ExportScratchIndex out-of-core export selection', () => {
 		expect(index.written).toStrictEqual({ rows: 3, tokens: 110 })
 		expect(index.matched).toBe(2)
 
+		index.close()
+		index.close()
+		expect(() => index.shards()).toThrow(/not connected|closed/i)
+
 		const shardPlan = explainSQLiteQueryPlan(
 			dbPath,
 			'SELECT DISTINCT shard FROM selected_docs ORDER BY shard ASC',
 		)
 		expect(shardPlan.join(' ')).toMatch(/idx_selected_docs_shard/i)
 		expect(shardPlan.join(' ')).not.toMatch(/USE TEMP B-TREE/i)
-
-		index.close()
-		index.close()
-		expect(() => index.shards()).toThrow(/not connected|closed/i)
 
 		for (const badCtrl of ['', '   ', `bad\0idx`, 'bad\nidx', 'bad\u0085idx']) {
 			expect(() => createExportScratchIndex(badCtrl)).toThrow(

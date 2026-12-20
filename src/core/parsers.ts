@@ -36,57 +36,60 @@ export function parseFoundryValue<T>(
 	}
 	if (value.includes('{') && (isRecord(decoded) || isArray(decoded))) {
 		const stack: Array<Set<string> | undefined> = []
-		let escaped = false
-		let stringStart = -1
-		let expectKey = false
-		for (let index = 0; index < value.length; index += 1) {
-			const ch = value.charAt(index)
-			if (stringStart >= 0) {
-				if (escaped) {
-					escaped = false
-					continue
-				}
-				if (ch === '\\') {
-					escaped = true
-					continue
-				}
-				if (ch === '"') {
-					const rawLiteral = value.slice(stringStart, index + 1)
-					stringStart = -1
-					if (expectKey) {
-						expectKey = false
-						const topKeys = stack[stack.length - 1]
-						const keyText = parseJSON(rawLiteral)
-						if (topKeys === undefined || !isString(keyText) || topKeys.has(keyText)) {
-							return undefined
-						}
-						topKeys.add(keyText)
+		const cursor = { index: 0, expectKey: false, backslash: value.indexOf('\\') }
+		for (let step = 0; step < value.length && cursor.index < value.length; step += 1) {
+			const code = value.charCodeAt(cursor.index)
+			if (code === 0x22) {
+				const stringStart = cursor.index
+				const scan = { pos: stringStart + 1, hasEscape: false, quote: -1, closed: false }
+				for (let jump = 0; jump < value.length && scan.pos <= value.length; jump += 1) {
+					if (scan.quote < scan.pos) {
+						scan.quote = value.indexOf('"', scan.pos)
 					}
+					if (scan.quote === -1) {
+						return undefined
+					}
+					if (cursor.backslash !== -1 && cursor.backslash < scan.pos) {
+						cursor.backslash = value.indexOf('\\', scan.pos)
+					}
+					if (cursor.backslash !== -1 && cursor.backslash < scan.quote) {
+						scan.hasEscape = true
+						scan.pos = cursor.backslash + 2
+						continue
+					}
+					scan.closed = true
+					break
 				}
+				if (!scan.closed) {
+					return undefined
+				}
+				if (cursor.expectKey) {
+					cursor.expectKey = false
+					const topKeys = stack[stack.length - 1]
+					const keyText = scan.hasEscape
+						? parseJSON(value.slice(stringStart, scan.quote + 1))
+						: value.slice(stringStart + 1, scan.quote)
+					if (topKeys === undefined || !isString(keyText) || topKeys.has(keyText)) {
+						return undefined
+					}
+					topKeys.add(keyText)
+				}
+				cursor.index = scan.quote + 1
 				continue
 			}
-			if (ch === '"') {
-				stringStart = index
-				continue
-			}
-			if (ch === '{') {
+			if (code === 0x7b) {
 				stack.push(new Set())
-				expectKey = true
-				continue
-			}
-			if (ch === '[') {
+				cursor.expectKey = true
+			} else if (code === 0x5b) {
 				stack.push(undefined)
-				expectKey = false
-				continue
-			}
-			if (ch === '}' || ch === ']') {
+				cursor.expectKey = false
+			} else if (code === 0x7d || code === 0x5d) {
 				stack.pop()
-				expectKey = false
-				continue
+				cursor.expectKey = false
+			} else if (code === 0x2c) {
+				cursor.expectKey = stack[stack.length - 1] !== undefined
 			}
-			if (ch === ',') {
-				expectKey = stack[stack.length - 1] !== undefined
-			}
+			cursor.index += 1
 		}
 	}
 	return guard(decoded) ? decoded : undefined

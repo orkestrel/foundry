@@ -1,3 +1,4 @@
+import type { Digest } from '@orkestrel/infer'
 import type { LakeReleaseManifest } from '@src/core'
 import type {
 	LakeIngestResult,
@@ -28,7 +29,6 @@ import {
 	assertNoSymlinkPath,
 	buildLakeRecleanDiff,
 	commitLakeZoneSwap,
-	computeFileDigestSync,
 	iterateReleaseInputs,
 	matchesZoneReleaseShardName,
 	readReleaseManifestFile,
@@ -140,9 +140,13 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			}
 
 			const sourceManifest = readReleaseManifestFile(sourcePaths.sovereign.directory)
-			verifyReleaseManifestChecksums(sourcePaths.sovereign.directory, sourceManifest, {
-				allowRevokedCatalog: true,
-			})
+			const sourceCatalogDigest = verifyReleaseManifestChecksums(
+				sourcePaths.sovereign.directory,
+				sourceManifest,
+				{
+					allowRevokedCatalog: true,
+				},
+			)
 			const sourceCatalogPath = resolveContainedReleasePath(
 				sourcePaths.sovereign.directory,
 				sourceManifest.catalog.path,
@@ -179,7 +183,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			try {
 				const ingestResult = await this.#ingestRecleanedRows(
 					sourceCatalog,
-					sourceCatalogPath,
+					sourceCatalogDigest,
 					sourceManifest,
 					sourcePaths.sovereign.directory,
 					stageRoot,
@@ -224,12 +228,12 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				})
 				try {
 					targetCatalog.open()
-					for (const record of targetCatalog.iterate({})) {
+					for (const record of targetCatalog.scan()) {
 						scratch.compare({
 							id: record.id,
-							content: record.digests.content,
-							tables: record.metrics.tables,
-							pii: record.pii.replacements,
+							content: record.content,
+							tables: record.tables,
+							pii: record.pii,
 						})
 					}
 				} finally {
@@ -238,6 +242,12 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 
 				const versionedManifest = ingestResult.sovereign
 				input.seal.ledgers(input.ledgers, beforeLedgers)
+				if (input.seal.digest !== versionedManifest.seal) {
+					throw new FoundryError(
+						`Seal vault snapshot changed before reclean zone swap: expected ${versionedManifest.seal}, found ${input.seal.digest}.`,
+						{ code: 'SEAL' },
+					)
+				}
 				const comparison = scratch.summary()
 
 				const stageStressShardNames = existsSync(stagePaths.stress.shards)
@@ -322,7 +332,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 
 	async #ingestRecleanedRows(
 		sourceCatalog: CatalogStore,
-		sourceCatalogPath: string,
+		sourceCatalogDigest: Digest,
 		sourceManifest: LakeReleaseManifest,
 		sourceSovereignDir: string,
 		stageRoot: string,
@@ -333,7 +343,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		sourceCatalog.open()
 		try {
 			const stats = sourceCatalog.stats()
-			if (computeFileDigestSync(sourceCatalogPath) !== sourceManifest.catalog.digest) {
+			if (sourceCatalogDigest !== sourceManifest.catalog.digest) {
 				if (stats.revoked === 0) {
 					throw new FoundryError(
 						`Source catalog SHA-256 mismatch for "${input.source}" with zero revocations.`,
@@ -364,6 +374,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					)
 				}
 			}
+			const revokedSourceCache = new Map<string, string>()
 			const revokedIter = sourceCatalog.iterate({ revoked: true })
 			while (true) {
 				const records = takeIteratorBatch(revokedIter, this.#batch)
@@ -383,7 +394,13 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				if (revokedRecords.length > 0) {
 					scratch.quarantine(
 						revokedRecords.map((record) => {
-							const srcName = sourceCatalog.source(record.source)?.name ?? record.source
+							const cachedSource = revokedSourceCache.get(record.source)
+							const srcName =
+								cachedSource ?? sourceCatalog.source(record.source)?.name ?? record.source
+							if (cachedSource === undefined) {
+								if (revokedSourceCache.size >= 4_096) revokedSourceCache.clear()
+								revokedSourceCache.set(record.source, srcName)
+							}
 							return Object.freeze({
 								key: record.key,
 								source: srcName,

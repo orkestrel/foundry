@@ -88,6 +88,7 @@ export class AsyncRowChannel<T> implements AsyncRowChannelInterface<T> {
 		if (this.#error !== undefined) return
 		this.#error = error
 		this.#done = true
+		this.#queue.length = 0
 		while (this.#consumerWaiters.length > 0) {
 			this.#consumerWaiters.shift()?.reject(error)
 		}

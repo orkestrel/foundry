@@ -27,6 +27,7 @@ import {
 	filterAdmitted,
 	formatFoundryRecordText,
 	FOUNDRY_CODE_SPACING_PATTERN,
+	FOUNDRY_EMPTY_FINDINGS,
 	FOUNDRY_HYGIENE,
 	FOUNDRY_HYGIENE_CONFIG,
 	FOUNDRY_HYGIENE_PROFILES,
@@ -1033,5 +1034,108 @@ describe('foundry core helpers', () => {
 		)
 		expect(noteOverlap.clean).toBe(false)
 		expect(FoundryError).toBeTypeOf('function')
+	})
+
+	it('decodes nested entities per pass and preserves form-feed, vertical-tab, and u2028', () => {
+		const ampOnce = normalizeFoundryText('&amp;amp;')
+		expect(ampOnce).toBe('&amp;')
+		expect(normalizeFoundryText(ampOnce)).toBe('&')
+
+		const nbspOnce = normalizeFoundryText('a&amp;nbsp;b')
+		expect(nbspOnce).toBe('a&nbsp;b')
+		expect(normalizeFoundryText(nbspOnce)).toBe('a b')
+
+		expect(normalizeFoundryText('\fhello\f')).toBe('\fhello\f')
+		expect(normalizeFoundryText('\vhello\v')).toBe('\vhello\v')
+		expect(normalizeFoundryText('\u2028hello\u2028')).toBe('\u2028hello\u2028')
+	})
+
+	it('scans long whitespace inputs fast and computes exact hygiene metrics', async () => {
+		const spacesStart = performance.now()
+		const longSpacesFindings = scanHygiene(`${' '.repeat(20_000)}x`)
+		expect(performance.now() - spacesStart).toBeLessThan(100)
+		expect(longSpacesFindings.map((finding) => finding.code)).not.toContain('table')
+
+		const delimStart = performance.now()
+		const longDelimFindings = scanHygiene(`${' '.repeat(10_000)}|${' '.repeat(10_000)}:---x`)
+		expect(performance.now() - delimStart).toBeLessThan(100)
+		expect(longDelimFindings.map((finding) => finding.code)).not.toContain('table')
+
+		const cleanFindings = scanHygiene('Clean plain sentence.')
+		expect(cleanFindings).toBe(FOUNDRY_EMPTY_FINDINGS)
+		expect(cleanFindings).toStrictEqual([])
+		expect(Object.isFrozen(FOUNDRY_EMPTY_FINDINGS)).toBe(true)
+
+		const baseRec = await buildFoundryRecordFixture('Bad\x07 text   here', {
+			prompt: 'Read note',
+		})
+		const metricsRec = freezeFoundryRecord({
+			...baseRec,
+			notes: ['First \u200B note', '', '<b>Second</b>'],
+		})
+		const metrics = computeHygieneMetrics(metricsRec)
+		expect(Object.keys(metrics)).toHaveLength(15)
+		expect(metrics).toStrictEqual({
+			'hygiene.empty': 0,
+			'hygiene.mojibake': 0,
+			'hygiene.control': 2,
+			'hygiene.markup': 2,
+			'hygiene.boilerplate': 0,
+			'hygiene.repetition': 0,
+			'hygiene.truncation': 0,
+			'hygiene.spacing': 1,
+			'hygiene.foreign': 0,
+			'hygiene.marker': 0,
+			'hygiene.leak': 0,
+			'hygiene.table': 0,
+			'hygiene.total': 5,
+			'length.chars': 53,
+			'length.completion': 16,
+		})
+	})
+
+	it('scrubs secrets, emails, ssns, phones, and ips in one pass while normalizing crlf', () => {
+		const cleanCrlf = scrubFoundryPII('Line one\r\nLine two\r\nLine three')
+		expect(cleanCrlf).toStrictEqual({
+			text: 'Line one\nLine two\nLine three',
+			replacements: 0,
+			emails: 0,
+			ssns: 0,
+			phones: 0,
+			ips: 0,
+			secrets: 0,
+		})
+
+		const piiParity = [
+			'Email bob@example.org with SSN 987-65-4321 and key sk_test_1234567890abcdef.',
+			'Call: 415-555-0100 or dial 415-555-0123 from 10.0.0.7 running v1.2.3.4.',
+			'| node | addr | phone |',
+			'| app1 | 10.0.0.9 | 415-555-0199 |',
+		].join('\r\n')
+		const parityOut = scrubFoundryPII(piiParity)
+		const expectedText = [
+			'Email [EMAIL] with SSN [SSN] and key [SECRET].',
+			'[PHONE] or dial [PHONE] from [IP] running v1.2.3.4.',
+			'| node | addr | phone |',
+			'| app1 | 10.0.0.9 | 415-555-0199 |',
+		].join('\n')
+		expect(parityOut).toStrictEqual({
+			text: expectedText,
+			replacements: 6,
+			emails: 1,
+			ssns: 1,
+			phones: 2,
+			ips: 1,
+			secrets: 1,
+		})
+		expect(scrubFoundryPII(parityOut.text)).toStrictEqual({
+			text: expectedText,
+			replacements: 0,
+			emails: 0,
+			ssns: 0,
+			phones: 0,
+			ips: 0,
+			secrets: 0,
+		})
 	})
 })

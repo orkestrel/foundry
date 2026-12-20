@@ -67,12 +67,7 @@ import { parseDocument } from '@orkestrel/html'
 import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createIntake } from '@orkestrel/intake'
 import { scanDeclarations, scanNumbers } from '@orkestrel/interpret'
-import {
-	htmlToMarkdown,
-	parseCSVLayout,
-	parseLayoutProvenance,
-	renderMarkdown,
-} from '@orkestrel/markdown'
+import { htmlToMarkdown, parseCSVLayout, parseLayout, renderMarkdown } from '@orkestrel/markdown'
 import { createMSG, messageToHTML, parseEML } from '@orkestrel/msg'
 import { createNDJSONParser } from '@orkestrel/ndjson'
 import {
@@ -117,7 +112,6 @@ import {
 	resolve,
 	sep as pathSep,
 } from 'node:path'
-import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
 	classifyTokenBucket,
@@ -153,8 +147,11 @@ import {
 	DEFAULT_SEAL_BLOOM_SEED_LABEL,
 	DEFAULT_SEAL_MAX_ENTITY_WORDS,
 	EMPTY_LAYOUT_DOCUMENT,
+	FOUNDRY_EMPTY_BUFFER,
+	FOUNDRY_TEXT_FORMAT_OPTIONS,
 	PDF_MAGIC_PREFIX,
-	SEAL_BOILERPLATE_ABSTAIN_REASONS,
+	SEAL_BOILERPLATE_ABSTAIN_REASON_MAP,
+	SEAL_BOILERPLATE_HINT_PATTERN,
 	SEAL_IGNORED_METADATA_KEYS,
 	SEAL_PRIMARY_TEXT_KEYS,
 	TAR_BLOCK_BYTES,
@@ -183,6 +180,7 @@ import {
 	parseTarHeaderBlock,
 	parseTokenModeValue,
 } from './parsers.js'
+import { TarByteQueue } from './archives/TarByteQueue.js'
 import { isSafeArchiveMember, isSafeReleaseName, isSealGuardInterface } from './validators.js'
 
 /** Formats string literals into an SQLite `IN (...)` clause list. */
@@ -758,7 +756,7 @@ export function computeKeyedBufferHMAC(key: Uint8Array, data: Uint8Array): strin
 }
 
 /** Streams a local file in fixed 1 MiB chunks to compute its SHA-256 digest without 2 GiB caps. */
-export function computeFileDigestSync(filePath: string): string {
+export function computeFileDigestSync(filePath: string, scratch?: Buffer): string {
 	if (!isString(filePath) || filePath.trim().length === 0 || /\p{Cc}/u.test(filePath)) {
 		throw new FoundryError(
 			'Foundry file digest requires a non-empty file path without control characters.',
@@ -768,9 +766,11 @@ export function computeFileDigestSync(filePath: string): string {
 	const hash = createHash('sha256')
 	const fd = openSync(filePath, 'r')
 	try {
-		const fileSize = fstatSync(fd).size
-		const chunkSize = fileSize > 0 ? Math.min(DEFAULT_DIGEST_CHUNK_BYTES, fileSize) : 4096
-		const chunk = Buffer.allocUnsafe(chunkSize)
+		const useScratch = scratch !== undefined && scratch.byteLength > 0
+		const fileSize = useScratch ? 0 : fstatSync(fd).size
+		const chunk = useScratch
+			? scratch
+			: Buffer.allocUnsafe(fileSize > 0 ? Math.min(DEFAULT_DIGEST_CHUNK_BYTES, fileSize) : 4096)
 		while (true) {
 			const bytesRead = readSync(fd, chunk, 0, chunk.length, null)
 			if (bytesRead === 0) break
@@ -954,19 +954,24 @@ export function matchesSealEntityText(
 	const singleCb = options.single
 	const seenSingles = checkSingles ? new Set<string>() : undefined
 
-	const tokenWords: string[] = []
-	const tokenDiffIdx: number[] = []
-	const baseTokenWords: string[] = []
-	const baseDiffIdx: number[] = []
-	const punctSplitBaseWords: string[] = []
-	const splitDiffIdx: number[] = []
+	const tokenWords: string[] | undefined = collectMultiTokens ? [] : undefined
+	const tokenDiffIdx: number[] | undefined = collectMultiTokens ? [] : undefined
+	const baseTokenWords: string[] | undefined = collectMultiTokens && hasApostrophe ? [] : undefined
+	const baseDiffIdx: number[] | undefined = collectMultiTokens && hasApostrophe ? [] : undefined
+	const punctSplitBaseWords: string[] | undefined =
+		collectMultiTokens && hasSplitPunct ? [] : undefined
+	const splitDiffIdx: number[] | undefined = collectMultiTokens && hasSplitPunct ? [] : undefined
 
 	if (isAscii && (checkSingles || collectMultiTokens)) {
 		const len = lowerText.length
 		const scan = { i: 0 }
+		const tokState = { token: '', hasApos: false, hasSplit: false, hasAmp: false }
 		while (scan.i < len) {
 			const c0 = lowerText.charCodeAt(scan.i)
-			const tokState = { token: '', hasApos: false, hasSplit: false, hasAmp: false }
+			tokState.token = ''
+			tokState.hasApos = false
+			tokState.hasSplit = false
+			tokState.hasAmp = false
 			if (c0 === 38) {
 				tokState.token = '&'
 				tokState.hasAmp = true
@@ -1023,16 +1028,16 @@ export function matchesSealEntityText(
 						? token.slice(0, -1)
 						: token
 
-			if (collectMultiTokens) {
+			if (collectMultiTokens && tokenWords !== undefined && tokenDiffIdx !== undefined) {
 				const tokIdx = tokenWords.length
 				tokenWords.push(token)
 				if (hasAnyPunct) tokenDiffIdx.push(tokIdx)
-				if (hasApostrophe) {
+				if (hasApostrophe && baseTokenWords !== undefined && baseDiffIdx !== undefined) {
 					const baseIdx = baseTokenWords.length
 					baseTokenWords.push(baseToken)
 					if (baseToken !== token) baseDiffIdx.push(baseIdx)
 				}
-				if (hasSplitPunct) {
+				if (hasSplitPunct && punctSplitBaseWords !== undefined && splitDiffIdx !== undefined) {
 					if (!hasSplit) {
 						if (!hasApos) {
 							const splitIdx = punctSplitBaseWords.length
@@ -1122,7 +1127,13 @@ export function matchesSealEntityText(
 									}
 									if (!hasAmp) {
 										const firstCode = seg.charCodeAt(0)
-										if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(seg)) {
+										if (
+											seg.length >= 4 &&
+											seg.length <= 10 &&
+											firstCode >= 48 &&
+											firstCode <= 57 &&
+											/^\d{4,10}$/u.test(seg)
+										) {
 											const digits = seg.replace(/^0+/u, '')
 											const cik = `cik:${digits.length === 0 ? '0' : digits}`
 											if (!seenSingles.has(cik)) {
@@ -1151,7 +1162,13 @@ export function matchesSealEntityText(
 										if (singleCb(basePart)) return true
 									}
 									const firstCode = part.charCodeAt(0)
-									if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)) {
+									if (
+										part.length >= 4 &&
+										part.length <= 10 &&
+										firstCode >= 48 &&
+										firstCode <= 57 &&
+										/^\d{4,10}$/u.test(part)
+									) {
 										const digits = part.replace(/^0+/u, '')
 										const cik = `cik:${digits.length === 0 ? '0' : digits}`
 										if (!seenSingles.has(cik)) {
@@ -1163,7 +1180,13 @@ export function matchesSealEntityText(
 							}
 						} else {
 							const firstCode = variant.charCodeAt(0)
-							if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
+							if (
+								variant.length >= 4 &&
+								variant.length <= 10 &&
+								firstCode >= 48 &&
+								firstCode <= 57 &&
+								/^\d{4,10}$/u.test(variant)
+							) {
 								const digits = variant.replace(/^0+/u, '')
 								const cik = `cik:${digits.length === 0 ? '0' : digits}`
 								if (!seenSingles.has(cik)) {
@@ -1191,16 +1214,16 @@ export function matchesSealEntityText(
 						? token.slice(0, -1)
 						: token
 			const hasAnyPunct = hasApos || /[&/._-]/u.test(token)
-			if (collectMultiTokens) {
+			if (collectMultiTokens && tokenWords !== undefined && tokenDiffIdx !== undefined) {
 				const tokIdx = tokenWords.length
 				tokenWords.push(token)
 				if (hasAnyPunct) tokenDiffIdx.push(tokIdx)
-				if (hasApostrophe) {
+				if (hasApostrophe && baseTokenWords !== undefined && baseDiffIdx !== undefined) {
 					const baseIdx = baseTokenWords.length
 					baseTokenWords.push(baseToken)
 					if (baseToken !== token) baseDiffIdx.push(baseIdx)
 				}
-				if (hasSplitPunct) {
+				if (hasSplitPunct && punctSplitBaseWords !== undefined && splitDiffIdx !== undefined) {
 					for (const seg of baseToken.split(/[/._-]+/u)) {
 						if (seg.length === 0) continue
 						const baseSeg =
@@ -1248,7 +1271,13 @@ export function matchesSealEntityText(
 							}
 							if (!hasAmp) {
 								const firstCode = seg.charCodeAt(0)
-								if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(seg)) {
+								if (
+									seg.length >= 4 &&
+									seg.length <= 10 &&
+									firstCode >= 48 &&
+									firstCode <= 57 &&
+									/^\d{4,10}$/u.test(seg)
+								) {
 									const digits = seg.replace(/^0+/u, '')
 									const cik = `cik:${digits.length === 0 ? '0' : digits}`
 									if (!seenSingles.has(cik)) {
@@ -1277,7 +1306,13 @@ export function matchesSealEntityText(
 								if (singleCb(basePart)) return true
 							}
 							const firstCode = part.charCodeAt(0)
-							if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(part)) {
+							if (
+								part.length >= 4 &&
+								part.length <= 10 &&
+								firstCode >= 48 &&
+								firstCode <= 57 &&
+								/^\d{4,10}$/u.test(part)
+							) {
 								const digits = part.replace(/^0+/u, '')
 								const cik = `cik:${digits.length === 0 ? '0' : digits}`
 								if (!seenSingles.has(cik)) {
@@ -1289,7 +1324,13 @@ export function matchesSealEntityText(
 					}
 				} else {
 					const firstCode = variant.charCodeAt(0)
-					if (firstCode >= 48 && firstCode <= 57 && /^\d{4,10}$/u.test(variant)) {
+					if (
+						variant.length >= 4 &&
+						variant.length <= 10 &&
+						firstCode >= 48 &&
+						firstCode <= 57 &&
+						/^\d{4,10}$/u.test(variant)
+					) {
 						const digits = variant.replace(/^0+/u, '')
 						const cik = `cik:${digits.length === 0 ? '0' : digits}`
 						if (!seenSingles.has(cik)) {
@@ -1306,6 +1347,7 @@ export function matchesSealEntityText(
 		checkSingles &&
 		singleCb !== undefined &&
 		seenSingles !== undefined &&
+		lowerText.length >= 4 &&
 		lowerText.includes('cik')
 	) {
 		const cikPattern = /\bcik[-_:\s]*0*(\d{1,10})\b/gu
@@ -1335,7 +1377,7 @@ export function matchesSealEntityText(
 			}
 		}
 
-		if (collectMultiTokens) {
+		if (collectMultiTokens && tokenWords !== undefined && tokenDiffIdx !== undefined) {
 			if (!isAscii && !checkSingles) {
 				const activeTokenPattern = /\$?[\p{L}\p{N}]+(?:[&'/._-][\p{L}\p{N}]+)*'?|&/gu
 				for (const match of lowerText.matchAll(activeTokenPattern)) {
@@ -1354,14 +1396,14 @@ export function matchesSealEntityText(
 							: token.endsWith("'") && token.length > 1
 								? token.slice(0, -1)
 								: token
-					if (hasApostrophe) {
+					if (hasApostrophe && baseTokenWords !== undefined && baseDiffIdx !== undefined) {
 						const baseIdx = baseTokenWords.length
 						baseTokenWords.push(baseToken)
 						if (baseToken !== token) {
 							baseDiffIdx.push(baseIdx)
 						}
 					}
-					if (hasSplitPunct) {
+					if (hasSplitPunct && punctSplitBaseWords !== undefined && splitDiffIdx !== undefined) {
 						for (const seg of baseToken.split(/[/._-]+/u)) {
 							if (seg.length === 0) continue
 							const baseSeg =
@@ -1380,11 +1422,15 @@ export function matchesSealEntityText(
 				}
 			}
 
-			const diffSequences: ReadonlyArray<readonly [readonly string[], readonly number[]]> = [
+			const diffSequences: Array<readonly [readonly string[], readonly number[]]> = [
 				[tokenWords, tokenDiffIdx],
-				...(hasApostrophe ? [[baseTokenWords, baseDiffIdx] as const] : []),
-				...(hasSplitPunct ? [[punctSplitBaseWords, splitDiffIdx] as const] : []),
 			]
+			if (hasApostrophe && baseTokenWords !== undefined && baseDiffIdx !== undefined) {
+				diffSequences.push([baseTokenWords, baseDiffIdx])
+			}
+			if (hasSplitPunct && punctSplitBaseWords !== undefined && splitDiffIdx !== undefined) {
+				diffSequences.push([punctSplitBaseWords, splitDiffIdx])
+			}
 			for (const [sequence, diffIdx] of diffSequences) {
 				if (diffIdx.length === 0) continue
 				for (let p = 0; p < diffIdx.length; p += 1) {
@@ -1744,6 +1790,8 @@ export function initializeSealVaultSchema(db: SQLiteDatabaseInterface): void {
 			shingles INTEGER NOT NULL,
 			entities INTEGER NOT NULL,
 			ledgers_json TEXT NOT NULL,
+			ledger_entries_json TEXT NOT NULL DEFAULT '{}',
+			ledgers_hmac TEXT NOT NULL DEFAULT '',
 			windows_json TEXT NOT NULL,
 			bloom_bytes INTEGER NOT NULL,
 			normalizer_version INTEGER NOT NULL,
@@ -1766,6 +1814,20 @@ export function initializeSealVaultSchema(db: SQLiteDatabaseInterface): void {
 			hmac TEXT PRIMARY KEY CHECK (length(hmac) = 64)
 		) STRICT;
 	`)
+	const snapshotCols = new Set(
+		db
+			.prepare('PRAGMA table_info(seal_snapshot)')
+			.all()
+			.map((row) => readSQLiteString(row, 'name')),
+	)
+	if (!snapshotCols.has('ledger_entries_json')) {
+		db.execute(
+			"ALTER TABLE seal_snapshot ADD COLUMN ledger_entries_json TEXT NOT NULL DEFAULT '{}';",
+		)
+	}
+	if (!snapshotCols.has('ledgers_hmac')) {
+		db.execute("ALTER TABLE seal_snapshot ADD COLUMN ledgers_hmac TEXT NOT NULL DEFAULT '';")
+	}
 }
 
 /** Verifies isolated read-only vault identity and tables without issuing DDL or PRAGMA writes. */
@@ -2218,6 +2280,7 @@ export function buildFoundryIntake(): IntakeInterface {
 /** Extracts text and structural layout from a digital PDF buffer or returns a quarantine reason. */
 export async function extractPDFPayload(
 	bytes: Uint8Array,
+	options?: { readonly layout?: boolean },
 ): Promise<
 	| { readonly ok: true; readonly text: string; readonly layout: LayoutDocument }
 	| { readonly ok: false; readonly reason: string; readonly detail?: string }
@@ -2252,7 +2315,7 @@ export async function extractPDFPayload(
 		if (canonical.length === 0) {
 			return { ok: false, reason: 'extract_empty' }
 		}
-		const [layout] = parseLayoutProvenance(canonical)
+		const layout = options?.layout === false ? EMPTY_LAYOUT_DOCUMENT : parseLayout(canonical)
 		return { ok: true, text: canonical, layout }
 	} catch (error) {
 		return {
@@ -2283,7 +2346,7 @@ export async function extractRawInputContent(
 			readonly format?: LakeSourceFormat
 	  }
 > {
-	const parseLayout = options?.layout !== false
+	const withLayout = options?.layout !== false
 	const fmt = raw.format
 	if (raw.canonical === true) {
 		const rawText = typeof raw.payload === 'string' ? raw.payload : decodeStrictUTF8(raw.payload)
@@ -2303,20 +2366,25 @@ export async function extractRawInputContent(
 		if (cleaned.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 		}
-		const [layout] = parseLayout
-			? parseLayoutProvenance(targetFmt === 'code' ? cleaned.slice(0, 8192) : cleaned)
-			: [EMPTY_LAYOUT_DOCUMENT]
+		const layout = withLayout
+			? parseLayout(targetFmt === 'code' ? cleaned.slice(0, 8192) : cleaned)
+			: EMPTY_LAYOUT_DOCUMENT
 		return { ok: true, format: targetFmt, text: cleaned, layout }
 	}
 
 	const binaryFmt = fmt === 'pdf' || fmt === 'msg' || fmt === 'eml'
+	const detectedBinary: 'pdf' | 'msg' | 'eml' | undefined =
+		fmt === undefined && raw.payload instanceof Uint8Array
+			? matchesBinaryPrefix(raw.payload, PDF_MAGIC_PREFIX)
+				? 'pdf'
+				: matchesBinaryPrefix(raw.payload, CFB_MAGIC_PREFIX)
+					? 'msg'
+					: matchesEMLBytes(raw.payload)
+						? 'eml'
+						: undefined
+			: undefined
 	const decodedPayload: string | Uint8Array | undefined =
-		typeof raw.payload === 'string' ||
-		binaryFmt ||
-		(fmt === undefined &&
-			(matchesBinaryPrefix(raw.payload, PDF_MAGIC_PREFIX) ||
-				matchesBinaryPrefix(raw.payload, CFB_MAGIC_PREFIX) ||
-				matchesEMLBytes(raw.payload)))
+		typeof raw.payload === 'string' || binaryFmt || detectedBinary !== undefined
 			? raw.payload
 			: raw.encoding === 'windows-1252'
 				? decodeWindows1252Text(raw.payload)
@@ -2332,7 +2400,9 @@ export async function extractRawInputContent(
 
 	const admitOpts =
 		fmt === undefined
-			? undefined
+			? detectedBinary === undefined
+				? undefined
+				: { binary: detectedBinary }
 			: fmt === 'pdf' || fmt === 'msg' || fmt === 'eml'
 				? { binary: fmt }
 				: { format: fmt }
@@ -2364,7 +2434,7 @@ export async function extractRawInputContent(
 		if (!(decodedPayload instanceof Uint8Array)) {
 			return { ok: false, stage: 'extract', reason: 'pdf_requires_binary', format: 'pdf' }
 		}
-		const pdfOut = await extractPDFPayload(decodedPayload)
+		const pdfOut = await extractPDFPayload(decodedPayload, { layout: withLayout })
 		if (!pdfOut.ok) {
 			return {
 				ok: false,
@@ -2394,7 +2464,7 @@ export async function extractRawInputContent(
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'msg' }
 		}
-		const [layout] = parseLayout ? parseLayoutProvenance(mdText) : [EMPTY_LAYOUT_DOCUMENT]
+		const layout = withLayout ? parseLayout(mdText) : EMPTY_LAYOUT_DOCUMENT
 		return { ok: true, format: 'msg', text: mdText, layout }
 	}
 
@@ -2412,7 +2482,7 @@ export async function extractRawInputContent(
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'eml' }
 		}
-		const [layout] = parseLayout ? parseLayoutProvenance(mdText) : [EMPTY_LAYOUT_DOCUMENT]
+		const layout = withLayout ? parseLayout(mdText) : EMPTY_LAYOUT_DOCUMENT
 		return { ok: true, format: 'eml', text: mdText, layout }
 	}
 
@@ -2431,7 +2501,7 @@ export async function extractRawInputContent(
 		if (mdText.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'html' }
 		}
-		const [layout] = parseLayout ? parseLayoutProvenance(mdText) : [EMPTY_LAYOUT_DOCUMENT]
+		const layout = withLayout ? parseLayout(mdText) : EMPTY_LAYOUT_DOCUMENT
 		return { ok: true, format: 'html', text: mdText, layout }
 	}
 
@@ -2451,7 +2521,7 @@ export async function extractRawInputContent(
 			}
 		}
 		const cleanedHeaders = parsed.table.header.map((cell) =>
-			normalizeFoundryText(cell.text, { format: 'text' })
+			normalizeFoundryText(cell.text, FOUNDRY_TEXT_FORMAT_OPTIONS)
 				.replace(/\r?\n|\r/gu, ' ')
 				.replaceAll('|', '\\|')
 				.trim(),
@@ -2473,7 +2543,7 @@ export async function extractRawInputContent(
 			(row) =>
 				`| ${row
 					.map((cell) =>
-						normalizeFoundryText(cell.text, { format: 'text' })
+						normalizeFoundryText(cell.text, FOUNDRY_TEXT_FORMAT_OPTIONS)
 							.replace(/\r?\n|\r/gu, ' ')
 							.replaceAll('|', '\\|')
 							.trim(),
@@ -2486,7 +2556,7 @@ export async function extractRawInputContent(
 		if (rendered.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 		}
-		const [layout] = parseLayout ? parseLayoutProvenance(rendered) : [EMPTY_LAYOUT_DOCUMENT]
+		const layout = withLayout ? parseLayout(rendered) : EMPTY_LAYOUT_DOCUMENT
 		return { ok: true, format: targetFmt, text: rendered, layout }
 	}
 
@@ -2495,9 +2565,7 @@ export async function extractRawInputContent(
 		if (cleaned.length === 0) {
 			return { ok: false, stage: 'extract', reason: 'extract_empty', format: 'code' }
 		}
-		const [layout] = parseLayout
-			? parseLayoutProvenance(cleaned.slice(0, 8192))
-			: [EMPTY_LAYOUT_DOCUMENT]
+		const layout = withLayout ? parseLayout(cleaned.slice(0, 8192)) : EMPTY_LAYOUT_DOCUMENT
 		return { ok: true, format: 'code', text: cleaned, layout }
 	}
 
@@ -2505,7 +2573,7 @@ export async function extractRawInputContent(
 	if (cleaned.length === 0) {
 		return { ok: false, stage: 'extract', reason: 'extract_empty', format: targetFmt }
 	}
-	const [layout] = parseLayout ? parseLayoutProvenance(cleaned) : [EMPTY_LAYOUT_DOCUMENT]
+	const layout = withLayout ? parseLayout(cleaned) : EMPTY_LAYOUT_DOCUMENT
 	return { ok: true, format: targetFmt, text: cleaned, layout }
 }
 
@@ -2582,7 +2650,13 @@ export function evaluateChunkSignals(
 		!isCode && numbers.length > 0 && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
 			? scanDeclarations(layout, { signed: true, interrupted: true })
 			: []
-	const declSpans = new Set(declarations.map((d) => `${d.reading.start}:${d.reading.end}`))
+	const declSpans = new Set<number>()
+	for (let i = 0; i < declarations.length; i += 1) {
+		const declaration = declarations[i]
+		if (declaration !== undefined) {
+			declSpans.add(declaration.reading.start * 67_108_864 + declaration.reading.end)
+		}
+	}
 	let eligible = 0
 	let bound = 0
 	let unreadable = 0
@@ -2599,7 +2673,7 @@ export function evaluateChunkSignals(
 			continue
 		}
 		eligible += 1
-		if (declSpans.has(`${num.start}:${num.end}`)) {
+		if (declSpans.has(num.start * 67_108_864 + num.end)) {
 			bound += 1
 		}
 	}
@@ -2748,7 +2822,11 @@ export function resolveSymlinkChain(
 }
 
 /** Resolves a safe relative path strictly within `baseDir` and verifies physical containment against symlinks. */
-export function resolveContainedReleasePath(baseDir: string, relativePath: string): string {
+export function resolveContainedReleasePath(
+	baseDir: string,
+	relativePath: string,
+	checked?: Set<string>,
+): string {
 	if (!isString(baseDir) || baseDir.trim().length === 0 || /\p{Cc}/u.test(baseDir)) {
 		throw new FoundryError(
 			'Foundry contained path resolution requires a non-empty base directory without control characters.',
@@ -2762,7 +2840,8 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 		})
 	}
 	const resolvedBase = resolve(baseDir)
-	assertNoSymlinkPath(resolvedBase)
+	const localChecked = checked ?? new Set<string>()
+	assertNoSymlinkPath(resolvedBase, undefined, localChecked)
 	const candidate = resolve(resolvedBase, relativePath)
 	const lexRel = relative(resolvedBase, candidate)
 	if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
@@ -2774,12 +2853,17 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 		.replaceAll('\\', '/')
 		.split('/')
 		.filter((seg) => seg.length > 0)
-	const baseExists = existsSync(resolvedBase)
-	const realBase = baseExists ? realpathSync(resolvedBase) : undefined
+	const realBaseOutcome = attempt(() => realpathSync(resolvedBase))
+	const realBase = realBaseOutcome.success ? realBaseOutcome.value : undefined
 	for (let idx = 0; idx < segments.length; idx += 1) {
 		const prefixPath = resolve(resolvedBase, ...segments.slice(0, idx + 1))
+		if (localChecked.has(prefixPath)) continue
 		const linkStat = attempt(() => lstatSync(prefixPath))
-		if (!isSuccess(linkStat) || !linkStat.value.isSymbolicLink()) continue
+		if (!isSuccess(linkStat)) continue
+		if (!linkStat.value.isSymbolicLink()) {
+			localChecked.add(prefixPath)
+			continue
+		}
 		const chainOutcome = attempt(() => resolveSymlinkChain(prefixPath))
 		if (!chainOutcome.success) {
 			const failureMessage =
@@ -2803,9 +2887,9 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 		}
 		if (realBase !== undefined) {
 			for (const hop of chainOutcome.value.visited) {
-				if (!existsSync(hop)) continue
-				const realHop = realpathSync(hop)
-				const hopRel = relative(realBase, realHop)
+				const realHopOutcome = attempt(() => realpathSync(hop))
+				if (!realHopOutcome.success) continue
+				const hopRel = relative(realBase, realHopOutcome.value)
 				if (hopRel.startsWith('..') || isAbsolute(hopRel)) {
 					throw new FoundryError(`Symlink "${relativePath}" escaped release root "${baseDir}".`, {
 						code: 'PUBLISH',
@@ -2815,20 +2899,20 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 		}
 	}
 	if (realBase !== undefined) {
-		if (existsSync(candidate)) {
-			const realCandidate = realpathSync(candidate)
-			const realRel = relative(realBase, realCandidate)
+		const realCandidateOutcome = attempt(() => realpathSync(candidate))
+		if (realCandidateOutcome.success) {
+			const realRel = relative(realBase, realCandidateOutcome.value)
 			if (realRel.startsWith('..') || isAbsolute(realRel)) {
 				throw new FoundryError(`Symlink "${relativePath}" escaped release root "${baseDir}".`, {
 					code: 'PUBLISH',
 				})
 			}
-			return realCandidate
+			return realCandidateOutcome.value
 		}
 		const ancestor = findNearestExistingAncestor(candidate, resolvedBase)
-		if (existsSync(ancestor)) {
-			const realAncestor = realpathSync(ancestor)
-			const ancestorRel = relative(realBase, realAncestor)
+		const realAncestorOutcome = attempt(() => realpathSync(ancestor))
+		if (realAncestorOutcome.success) {
+			const ancestorRel = relative(realBase, realAncestorOutcome.value)
 			if (ancestorRel.startsWith('..') || isAbsolute(ancestorRel)) {
 				throw new FoundryError(
 					`Parent symlink for "${relativePath}" escaped release root "${baseDir}".`,
@@ -2843,16 +2927,17 @@ export function resolveContainedReleasePath(baseDir: string, relativePath: strin
 /** Writes every remaining byte of `data` synchronously into `fd`, failing closed on short zero-progress writes. */
 export function writeAllSync(fd: number, data: Uint8Array | string, offset = 0): void {
 	const bytes = typeof data === 'string' ? UTF8_ENCODER.encode(data) : data
-	if (offset >= bytes.byteLength) return
-	const written = writeSync(fd, bytes, offset, bytes.byteLength - offset)
-	if (written <= 0) {
-		throw new FoundryError(
-			`Short file write after ${String(offset)} of ${String(bytes.byteLength)} bytes.`,
-			{ code: 'ARCHIVE' },
-		)
-	}
-	if (offset + written < bytes.byteLength) {
-		writeAllSync(fd, bytes, offset + written)
+	const state = { offset }
+	const maxSteps = Math.max(0, bytes.byteLength - offset)
+	for (let step = 0; step < maxSteps && state.offset < bytes.byteLength; step += 1) {
+		const written = writeSync(fd, bytes, state.offset, bytes.byteLength - state.offset)
+		if (written <= 0) {
+			throw new FoundryError(
+				`Short file write after ${String(state.offset)} of ${String(bytes.byteLength)} bytes.`,
+				{ code: 'ARCHIVE' },
+			)
+		}
+		state.offset += written
 	}
 }
 
@@ -2876,31 +2961,57 @@ export function writeReleaseArtifacts(
 			'compilation',
 		],
 	})
+	const attrHash = createHash('sha256')
+	const state = { bytesWritten: 0 }
+	const rowBatch: Array<{
+		readonly source: string
+		readonly locator: string
+		readonly publisher: string
+		readonly licence: string
+		readonly evidence: string
+		readonly attribution: string
+		readonly compilation: string
+	}> = []
 	try {
 		for (const src of sources) {
-			const chunk = writer.write([
-				{
-					source: src.name,
-					locator: src.locator,
-					publisher: src.publisher,
-					licence: src.licence,
-					evidence: src.evidence,
-					attribution: src.attribution ?? '',
-					compilation: src.compilation ?? '',
-				},
-			])
-			if (chunk.length > 0) {
-				writeAllSync(attrFd, chunk)
+			rowBatch.push({
+				source: src.name,
+				locator: src.locator,
+				publisher: src.publisher,
+				licence: src.licence,
+				evidence: src.evidence,
+				attribution: src.attribution ?? '',
+				compilation: src.compilation ?? '',
+			})
+			if (rowBatch.length >= 256) {
+				const chunk = writer.write(rowBatch.splice(0, rowBatch.length))
+				if (chunk.length > 0) {
+					const chunkBytes = UTF8_ENCODER.encode(chunk)
+					attrHash.update(chunkBytes)
+					writeAllSync(attrFd, chunkBytes)
+					state.bytesWritten += chunkBytes.byteLength
+				}
 			}
 		}
-		if (fstatSync(attrFd).size === 0) {
-			writeAllSync(attrFd, headerLine)
+		if (rowBatch.length > 0) {
+			const chunk = writer.write(rowBatch.splice(0, rowBatch.length))
+			if (chunk.length > 0) {
+				const chunkBytes = UTF8_ENCODER.encode(chunk)
+				attrHash.update(chunkBytes)
+				writeAllSync(attrFd, chunkBytes)
+				state.bytesWritten += chunkBytes.byteLength
+			}
+		}
+		if (state.bytesWritten === 0) {
+			const headerBytes = UTF8_ENCODER.encode(headerLine)
+			attrHash.update(headerBytes)
+			writeAllSync(attrFd, headerBytes)
 		}
 	} finally {
 		closeSync(attrFd)
 	}
 
-	const attrDigest = computeFileDigestSync(attrPath)
+	const attrDigest = attrHash.digest('hex')
 	const sumLines = [
 		...manifest.shards.map((shard) => {
 			resolveContainedReleasePath(releaseDir, shard.path)
@@ -2962,23 +3073,20 @@ export function streamSealScanFile(filePath: string, seal: SealGuardInterface): 
 	try {
 		const totalBytes = fstatSync(fd).size
 		if (totalBytes === 0) return
-		const frameCount = Math.ceil(totalBytes / (2048 * stride))
-		for (const frameIdx of Array.from({ length: frameCount }).keys()) {
-			const basePos = frameIdx * 2048 * stride
-			const batchCount = Math.min(2048, Math.ceil((totalBytes - basePos) / stride))
-			for (const slot of Array.from({ length: batchCount }).keys()) {
-				const pos = basePos + slot * stride
-				const bytesRead = readSync(fd, buf, 0, Math.min(windowBytes, totalBytes - pos), pos)
-				if (bytesRead === 0) return
-				const aligned = trimValidUTF8Window(buf, bytesRead, pos > 0, pos + bytesRead < totalBytes)
-				if (aligned.length === 0) continue
-				const scan = seal.scan(aligned.toString('utf8'))
-				if (!scan.clean) {
-					throw new FoundryError(`Sealed exclusion matched inside file "${filePath}".`, {
-						code: 'SEAL',
-						context: { gate: 'provenance', match: scan.match },
-					})
-				}
+		const windowCount = Math.ceil(totalBytes / stride)
+		for (let windowIdx = 0; windowIdx < windowCount; windowIdx += 1) {
+			const pos = windowIdx * stride
+			if (pos >= totalBytes) break
+			const bytesRead = readSync(fd, buf, 0, Math.min(windowBytes, totalBytes - pos), pos)
+			if (bytesRead === 0) return
+			const aligned = trimValidUTF8Window(buf, bytesRead, pos > 0, pos + bytesRead < totalBytes)
+			if (aligned.length === 0) continue
+			const scan = seal.scan(aligned.toString('utf8'))
+			if (!scan.clean) {
+				throw new FoundryError(`Sealed exclusion matched inside file "${filePath}".`, {
+					code: 'SEAL',
+					context: { gate: 'provenance', match: scan.match },
+				})
 			}
 		}
 	} finally {
@@ -3135,17 +3243,18 @@ export async function assembleChunkRecords(params: {
 	return { document, shardRow }
 }
 
-/** Verifies every declared sovereign artifact matches containment and on-disk SHA-256 digests. */
+/** Verifies every declared sovereign artifact matches containment and on-disk SHA-256 digests, returning the catalog digest. */
 export function verifyReleaseManifestChecksums(
 	releaseDir: string,
 	manifest: LakeReleaseManifest,
 	options?: { readonly allowRevokedCatalog?: boolean },
-): void {
+): Digest {
+	const digestScratch = Buffer.allocUnsafe(DEFAULT_DIGEST_CHUNK_BYTES)
 	const catalogPath = resolveContainedReleasePath(releaseDir, manifest.catalog.path)
 	if (!existsSync(catalogPath)) {
 		throw new FoundryError(`Missing release catalog at "${catalogPath}".`, { code: 'PUBLISH' })
 	}
-	const actualCatalogSha = computeFileDigestSync(catalogPath)
+	const actualCatalogSha = computeFileDigestSync(catalogPath, digestScratch)
 	if (actualCatalogSha !== manifest.catalog.digest && options?.allowRevokedCatalog !== true) {
 		throw new FoundryError(
 			`Catalog SHA-256 mismatch: expected ${manifest.catalog.digest}, got ${actualCatalogSha}.`,
@@ -3164,7 +3273,7 @@ export function verifyReleaseManifestChecksums(
 			throw new FoundryError(`Missing shard file "${shardPath}".`, { code: 'PUBLISH' })
 		}
 		const expectedDigest = shard.digest.compressed ?? shard.digest.raw
-		const actualDigest = computeFileDigestSync(shardPath)
+		const actualDigest = computeFileDigestSync(shardPath, digestScratch)
 		if (actualDigest !== expectedDigest) {
 			throw new FoundryError(
 				`Shard "${shard.path}" SHA-256 mismatch: expected ${expectedDigest}, got ${actualDigest}.`,
@@ -3172,6 +3281,7 @@ export function verifyReleaseManifestChecksums(
 			)
 		}
 	}
+	return actualCatalogSha
 }
 
 /** Constructs an immutable quarantine event descriptor timestamped with `date`. */
@@ -3468,15 +3578,15 @@ export function splitTextWithinTokenLimit(
 }
 
 /**
- * Splits a `LakeShardRow` into one or more `LakeFeedRow`s fitting within `context` tokens.
+ * Splits a `LakeShardRow` synchronously into one or more `LakeFeedRow`s fitting within `context` tokens.
  *
  * @remarks Enforces exact token bounds when `tokenizer` is supplied, or worst-case UTF-8 bytes otherwise.
  */
-export async function splitLakeFeedRow(
+export function splitLakeFeedRowSync(
 	row: LakeShardRow,
 	context: number,
 	tokenizer?: LakeTokenizerFunction,
-): Promise<readonly LakeFeedRow[]> {
+): readonly LakeFeedRow[] {
 	if (!isSafeInteger(context) || context < 64) {
 		throw new FoundryError('Export context token limit must be a safe integer >= 64.', {
 			code: 'PUBLISH',
@@ -3510,6 +3620,19 @@ export async function splitLakeFeedRow(
 			}),
 		),
 	)
+}
+
+/**
+ * Splits a `LakeShardRow` into one or more `LakeFeedRow`s fitting within `context` tokens.
+ *
+ * @remarks Enforces exact token bounds when `tokenizer` is supplied, or worst-case UTF-8 bytes otherwise.
+ */
+export async function splitLakeFeedRow(
+	row: LakeShardRow,
+	context: number,
+	tokenizer?: LakeTokenizerFunction,
+): Promise<readonly LakeFeedRow[]> {
+	return splitLakeFeedRowSync(row, context, tokenizer)
 }
 
 /** Scores a catalog sample key and record digest deterministically against `seed`. */
@@ -3582,7 +3705,10 @@ export async function* iterateSpoolBatches(
 
 /** Reads, parses, and validates containment for `manifest.json` inside `releaseDir`. */
 export function readReleaseManifestFile(releaseDir: string): LakeReleaseManifest {
-	const manifestPath = resolveContainedReleasePath(releaseDir, 'manifest.json')
+	const checked = new Set<string>()
+	const checkedRelPaths = new Set<string>()
+	const manifestPath = resolveContainedReleasePath(releaseDir, 'manifest.json', checked)
+	checkedRelPaths.add('manifest.json')
 	if (!existsSync(manifestPath)) {
 		throw new FoundryError(`Missing manifest.json in "${releaseDir}".`, {
 			code: 'PUBLISH',
@@ -3591,17 +3717,27 @@ export function readReleaseManifestFile(releaseDir: string): LakeReleaseManifest
 	}
 	const parsed = parseFoundryValue(readFileSync(manifestPath, 'utf8'), isRecord)
 	if (isRecord(parsed)) {
-		if (isString(parsed['sums'])) resolveContainedReleasePath(releaseDir, parsed['sums'])
-		if (isString(parsed['attribution'])) {
-			resolveContainedReleasePath(releaseDir, parsed['attribution'])
+		if (isString(parsed['sums']) && !checkedRelPaths.has(parsed['sums'])) {
+			resolveContainedReleasePath(releaseDir, parsed['sums'], checked)
+			checkedRelPaths.add(parsed['sums'])
 		}
-		if (isRecord(parsed['catalog']) && isString(parsed['catalog']['path'])) {
-			resolveContainedReleasePath(releaseDir, parsed['catalog']['path'])
+		if (isString(parsed['attribution']) && !checkedRelPaths.has(parsed['attribution'])) {
+			resolveContainedReleasePath(releaseDir, parsed['attribution'], checked)
+			checkedRelPaths.add(parsed['attribution'])
+		}
+		if (
+			isRecord(parsed['catalog']) &&
+			isString(parsed['catalog']['path']) &&
+			!checkedRelPaths.has(parsed['catalog']['path'])
+		) {
+			resolveContainedReleasePath(releaseDir, parsed['catalog']['path'], checked)
+			checkedRelPaths.add(parsed['catalog']['path'])
 		}
 		if (isArray(parsed['shards'])) {
 			for (const entry of parsed['shards']) {
-				if (isRecord(entry) && isString(entry['path'])) {
-					resolveContainedReleasePath(releaseDir, entry['path'])
+				if (isRecord(entry) && isString(entry['path']) && !checkedRelPaths.has(entry['path'])) {
+					resolveContainedReleasePath(releaseDir, entry['path'], checked)
+					checkedRelPaths.add(entry['path'])
 				}
 			}
 		}
@@ -3612,9 +3748,18 @@ export function readReleaseManifestFile(releaseDir: string): LakeReleaseManifest
 			context: { reason: 'malformed' },
 		})
 	}
-	resolveContainedReleasePath(releaseDir, parsed.catalog.path)
-	resolveContainedReleasePath(releaseDir, parsed.sums)
-	resolveContainedReleasePath(releaseDir, parsed.attribution)
+	if (!checkedRelPaths.has(parsed.catalog.path)) {
+		resolveContainedReleasePath(releaseDir, parsed.catalog.path, checked)
+		checkedRelPaths.add(parsed.catalog.path)
+	}
+	if (!checkedRelPaths.has(parsed.sums)) {
+		resolveContainedReleasePath(releaseDir, parsed.sums, checked)
+		checkedRelPaths.add(parsed.sums)
+	}
+	if (!checkedRelPaths.has(parsed.attribution)) {
+		resolveContainedReleasePath(releaseDir, parsed.attribution, checked)
+		checkedRelPaths.add(parsed.attribution)
+	}
 	for (const shard of parsed.shards) {
 		if (shard.zone !== 'sovereign') {
 			throw new FoundryError(
@@ -3622,7 +3767,10 @@ export function readReleaseManifestFile(releaseDir: string): LakeReleaseManifest
 				{ code: 'PUBLISH', context: { reason: 'zone', zone: shard.zone } },
 			)
 		}
-		resolveContainedReleasePath(releaseDir, shard.path)
+		if (!checkedRelPaths.has(shard.path)) {
+			resolveContainedReleasePath(releaseDir, shard.path, checked)
+			checkedRelPaths.add(shard.path)
+		}
 	}
 	return parsed
 }
@@ -3955,6 +4103,7 @@ export async function* iterateReleaseInputs(params: {
 	readonly catalog: CatalogStoreInterface
 	readonly scratch: RecleanScratchIndexInterface
 }): AsyncGenerator<LakeRawInput> {
+	const sourceCache = new Map<string, LakeSource | undefined>()
 	for (const shard of params.shards) {
 		const shardFile = resolveContainedReleasePath(params.sourceDir, shard.path)
 		for await (const row of params.shardReader.read(shardFile)) {
@@ -3968,7 +4117,16 @@ export async function* iterateReleaseInputs(params: {
 			if (prev.revoked) {
 				continue
 			}
-			const sourceMeta = params.catalog.source(prev.source)
+			const hasSource = sourceCache.has(prev.source)
+			const sourceMeta = hasSource
+				? sourceCache.get(prev.source)
+				: params.catalog.source(prev.source)
+			if (!hasSource) {
+				if (sourceCache.size >= 4_096) {
+					sourceCache.clear()
+				}
+				sourceCache.set(prev.source, sourceMeta)
+			}
 			const rawInput: LakeRawInput = Object.freeze({
 				key: row.key,
 				source: Object.freeze({
@@ -4705,7 +4863,11 @@ export function commitLakeZoneSwap(plan: LakeZoneSwapPlan): void {
 }
 
 /** Verifies that `targetPath` and its ancestor segments (up to `rootBoundary` or OS temp root) contain no symlinks or junctions. */
-export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): void {
+export function assertNoSymlinkPath(
+	targetPath: string,
+	rootBoundary?: string,
+	checked?: Set<string>,
+): void {
 	if (!isString(targetPath) || targetPath.trim().length === 0 || /\p{Cc}/u.test(targetPath)) {
 		throw new FoundryError(`Invalid filesystem path "${String(targetPath)}".`, {
 			code: 'ARGUMENT',
@@ -4721,15 +4883,8 @@ export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): 
 	}
 	const resolvedTarget = resolve(targetPath)
 	if (rootBoundary !== undefined) {
-		assertNoSymlinkPath(rootBoundary)
+		assertNoSymlinkPath(rootBoundary, undefined, checked)
 		const resolvedBase = resolve(rootBoundary)
-		const baseStat = attempt(() => lstatSync(resolvedBase))
-		if (baseStat.success && baseStat.value.isSymbolicLink()) {
-			throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
-				code: 'PUBLISH',
-				context: { path: targetPath },
-			})
-		}
 		const relPath = relative(resolvedBase, resolvedTarget)
 		if (relPath.startsWith('..') || isAbsolute(relPath)) {
 			throw new FoundryError(`Path "${targetPath}" escapes boundary "${rootBoundary}".`, {
@@ -4743,16 +4898,21 @@ export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): 
 			.filter((seg) => seg.length > 0 && seg !== '.')
 		for (let idx = 0; idx < segments.length; idx += 1) {
 			const prefixPath = resolve(resolvedBase, ...segments.slice(0, idx + 1))
+			if (checked?.has(prefixPath)) continue
 			const segStat = attempt(() => lstatSync(prefixPath))
-			if (segStat.success && segStat.value.isSymbolicLink()) {
-				throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
-					code: 'PUBLISH',
-					context: { path: targetPath },
-				})
+			if (segStat.success) {
+				if (segStat.value.isSymbolicLink()) {
+					throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
+						code: 'PUBLISH',
+						context: { path: targetPath },
+					})
+				}
+				checked?.add(prefixPath)
 			}
 		}
 		return
 	}
+	if (checked?.has(resolvedTarget)) return
 	const tmpResolved = resolve(tmpdir())
 	const tmpRealOutcome = attempt(() => realpathSync(tmpResolved))
 	const tmpRoots = [tmpResolved, ...(tmpRealOutcome.success ? [tmpRealOutcome.value] : [])]
@@ -4762,11 +4922,14 @@ export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): 
 		) ?? parsePath(resolvedTarget).root
 	if (stopRoot === resolvedTarget) {
 		const leafStat = attempt(() => lstatSync(resolvedTarget))
-		if (leafStat.success && leafStat.value.isSymbolicLink()) {
-			throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
-				code: 'PUBLISH',
-				context: { path: targetPath },
-			})
+		if (leafStat.success) {
+			if (leafStat.value.isSymbolicLink()) {
+				throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
+					code: 'PUBLISH',
+					context: { path: targetPath },
+				})
+			}
+			checked?.add(resolvedTarget)
 		}
 		return
 	}
@@ -4776,12 +4939,16 @@ export function assertNoSymlinkPath(targetPath: string, rootBoundary?: string): 
 		.filter((seg) => seg.length > 0 && seg !== '.')
 	for (let idx = 0; idx < segments.length; idx += 1) {
 		const prefixPath = resolve(stopRoot, ...segments.slice(0, idx + 1))
+		if (checked?.has(prefixPath)) continue
 		const segStat = attempt(() => lstatSync(prefixPath))
-		if (segStat.success && segStat.value.isSymbolicLink()) {
-			throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
-				code: 'PUBLISH',
-				context: { path: targetPath },
-			})
+		if (segStat.success) {
+			if (segStat.value.isSymbolicLink()) {
+				throw new FoundryError(`Refused symlinked path "${targetPath}".`, {
+					code: 'PUBLISH',
+					context: { path: targetPath },
+				})
+			}
+			checked?.add(prefixPath)
 		}
 	}
 }
@@ -4854,34 +5021,54 @@ export function drainByteQueueLines(
 ): readonly Buffer[] {
 	const lines: Buffer[] = []
 	queue.push(chunk)
-	for (let index = 0; index < chunk.length; index += 1) {
-		if (chunk[index] !== 0x0a) continue
-		const takeLength = queue.length - (chunk.length - index)
-		lines.push(queue.take(takeLength) ?? Buffer.alloc(0))
+	const state = { from: 0 }
+	for (let step = 0; step < chunk.length; step += 1) {
+		const newlineIdx = chunk.indexOf(0x0a, state.from)
+		if (newlineIdx < 0) break
+		const takeLength = queue.length - (chunk.length - newlineIdx)
+		lines.push(queue.take(takeLength) ?? FOUNDRY_EMPTY_BUFFER)
 		queue.skip(1)
+		state.from = newlineIdx + 1
+		if (state.from >= chunk.length) break
 	}
 	return lines
 }
 
 /** Verifies every table, view, trigger, index, and `CHECK`/DDL string in `db` matches canonical `buildZoneCatalogDDL(zone)`. */
-export function verifyZoneCatalogSchema(db: SQLiteDatabaseInterface, zone: FoundryZone): void {
-	const refDB = createSQLiteDatabase({ path: ':memory:' })
-	refDB.connect()
+export function verifyZoneCatalogSchema(
+	db: SQLiteDatabaseInterface,
+	zone: FoundryZone,
+	expectedRows?: ReadonlyArray<{
+		readonly type: string
+		readonly name: string
+		readonly tbl: string
+		readonly sql: string
+	}>,
+): void {
+	const refDB = expectedRows === undefined ? createSQLiteDatabase({ path: ':memory:' }) : undefined
+	if (refDB !== undefined) {
+		refDB.connect()
+	}
 	try {
-		refDB.execute(buildZoneCatalogDDL(zone))
-		const expectedRows = refDB
-			.prepare(
-				"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
-			)
-			.all()
-			.map((row) =>
-				Object.freeze({
-					type: readSQLiteString(row, 'type'),
-					name: readSQLiteString(row, 'name'),
-					tbl: readSQLiteString(row, 'tbl_name'),
-					sql: readSQLiteString(row, 'sql'),
-				}),
-			)
+		if (refDB !== undefined) {
+			refDB.execute(buildZoneCatalogDDL(zone))
+		}
+		const referenceRows =
+			refDB !== undefined
+				? refDB
+						.prepare(
+							"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
+						)
+						.all()
+						.map((row) =>
+							Object.freeze({
+								type: readSQLiteString(row, 'type'),
+								name: readSQLiteString(row, 'name'),
+								tbl: readSQLiteString(row, 'tbl_name'),
+								sql: readSQLiteString(row, 'sql'),
+							}),
+						)
+				: (expectedRows ?? [])
 		const actualRows = db
 			.prepare(
 				"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type ASC, name ASC",
@@ -4895,14 +5082,14 @@ export function verifyZoneCatalogSchema(db: SQLiteDatabaseInterface, zone: Found
 					sql: readSQLiteString(row, 'sql'),
 				}),
 			)
-		if (actualRows.length !== expectedRows.length) {
+		if (actualRows.length !== referenceRows.length) {
 			throw new FoundryError(
-				`Catalog schema object count mismatch for zone "${zone}": expected ${String(expectedRows.length)}, found ${String(actualRows.length)}.`,
+				`Catalog schema object count mismatch for zone "${zone}": expected ${String(referenceRows.length)}, found ${String(actualRows.length)}.`,
 				{ code: 'CATALOG', context: { zone, gate: 'provenance', reason: 'schema' } },
 			)
 		}
-		for (let idx = 0; idx < expectedRows.length; idx += 1) {
-			const expected = expectedRows[idx]
+		for (let idx = 0; idx < referenceRows.length; idx += 1) {
+			const expected = referenceRows[idx]
 			const actual = actualRows[idx]
 			if (
 				expected === undefined ||
@@ -4927,7 +5114,7 @@ export function verifyZoneCatalogSchema(db: SQLiteDatabaseInterface, zone: Found
 			}
 		}
 	} finally {
-		refDB.close()
+		refDB?.close()
 	}
 }
 
@@ -5647,7 +5834,10 @@ export function resolveWorkerServerModuleURL(callerMetaURL: string): string {
 
 /** Strips leading `<|bos|>` and trailing `<|eos|>` / `<|im_end|>` control wrappers when auditing raw SFT rows. */
 export function stripAuditControlTags(text: string): string {
-	return text.replace(/^<\|bos\|>/u, '').replace(/<\|(?:eos|im_end)\|>$/u, '')
+	const withoutBos = text.startsWith('<|bos|>') ? text.slice(7) : text
+	if (withoutBos.endsWith('<|eos|>')) return withoutBos.slice(0, -7)
+	if (withoutBos.endsWith('<|im_end|>')) return withoutBos.slice(0, -10)
+	return withoutBos
 }
 
 /** Matches bounded closed-domain protocol boilerplate lines that carry zero proprietary corpus text. */
@@ -5711,7 +5901,7 @@ export function matchesSealBoilerplateLine(line: string): boolean {
 					return (
 						key === 'reason' &&
 						isString(value) &&
-						SEAL_BOILERPLATE_ABSTAIN_REASONS.includes(value.toLowerCase())
+						Object.hasOwn(SEAL_BOILERPLATE_ABSTAIN_REASON_MAP, value.toLowerCase())
 					)
 				})
 			) {
@@ -5724,29 +5914,54 @@ export function matchesSealBoilerplateLine(line: string): boolean {
 
 /** Strips control tags, bounded closed-domain protocol boilerplate lines, and constant abstain properties before seal scanning. */
 export function stripSealBoilerplate(text: string): string {
+	if (
+		!SEAL_BOILERPLATE_HINT_PATTERN.test(text) &&
+		!text.includes('\r') &&
+		!/(?:^|\n)[^\S\r\n]*(?:\n|$)/u.test(text)
+	) {
+		return text
+	}
 	const kept: string[] = []
 	for (const rawLine of text.split(/\r?\n/u)) {
 		const line = stripAuditControlTags(rawLine)
-		if (matchesSealBoilerplateLine(line)) continue
 		const trimmed = line.trim()
 		if (trimmed.length === 0) continue
 		if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
 			const parsed = parseFoundryValue(trimmed, isRecord)
-			if (
-				parsed !== undefined &&
-				parsed['abstain'] === true &&
-				isString(parsed['reason']) &&
-				SEAL_BOILERPLATE_ABSTAIN_REASONS.includes(parsed['reason'].toLowerCase())
-			) {
-				const remaining = Object.entries(parsed).filter(
-					([key]) => key !== 'abstain' && key !== 'reason',
-				)
-				if (remaining.length > 0) {
-					kept.push(JSON.stringify(Object.fromEntries(remaining)))
+			if (parsed !== undefined && parsed['abstain'] === true) {
+				const entries = Object.entries(parsed)
+				if (
+					trimmed.length <= 512 &&
+					entries.length >= 1 &&
+					entries.length <= 24 &&
+					entries.every(([key, value]) => {
+						if (key === 'abstain') return true
+						if (!/^[a-z][a-z0-9_-]{0,31}$/u.test(key)) return false
+						if (value === null) return true
+						return (
+							key === 'reason' &&
+							isString(value) &&
+							Object.hasOwn(SEAL_BOILERPLATE_ABSTAIN_REASON_MAP, value.toLowerCase())
+						)
+					})
+				) {
+					continue
 				}
-				continue
+				if (
+					isString(parsed['reason']) &&
+					Object.hasOwn(SEAL_BOILERPLATE_ABSTAIN_REASON_MAP, parsed['reason'].toLowerCase())
+				) {
+					const remaining = entries.filter(([key]) => key !== 'abstain' && key !== 'reason')
+					if (remaining.length > 0) {
+						kept.push(JSON.stringify(Object.fromEntries(remaining)))
+					}
+					continue
+				}
 			}
+			kept.push(line)
+			continue
 		}
+		if (matchesSealBoilerplateLine(trimmed)) continue
 		kept.push(line)
 	}
 	return kept.join('\n')
@@ -5815,211 +6030,281 @@ export async function auditFoundryFeed(
 		completion: 0,
 		combined: 0,
 	}
-	const hygieneStats = { hits: 0, rawHits: 0 }
+	const hygieneStats = { hits: 0, foreign: 0, rawHits: 0, rawForeign: 0 }
 	const piiStats = { rows: 0, replacements: 0 }
 	const cursor = { lineNumber: 0 }
 	const piiOptions: PIIScrubOptions =
 		profile === 'tabular' ? { tables: true, modality: 'tabular' } : { tables: true }
 
-	const stream = createReadStream(feedPath, { encoding: 'utf8' })
-	const reader = createInterface({ input: stream, crlfDelay: Infinity })
+	const stream = createReadStream(feedPath)
+	const iterator = stream[Symbol.asyncIterator]()
+	const decoder = new TextDecoder('utf-8', { fatal: true })
+	const pendingBytes = new TarByteQueue()
+	const streamState = { stop: false, eof: false }
 	try {
-		for await (const rawLine of reader) {
-			cursor.lineNumber += 1
-			if (rawLine.trim().length === 0) continue
-			if (input.limit !== undefined && rows.total >= input.limit) {
-				break
+		while (!streamState.eof && !streamState.stop) {
+			const step = await iterator.next()
+			const lineBuffers: readonly Buffer[] = step.done
+				? pendingBytes.length > 0
+					? [pendingBytes.take(pendingBytes.length) ?? FOUNDRY_EMPTY_BUFFER]
+					: []
+				: drainByteQueueLines(
+						pendingBytes,
+						Buffer.isBuffer(step.value)
+							? step.value
+							: Buffer.from(step.value instanceof Uint8Array ? step.value : String(step.value)),
+					)
+			if (step.done) {
+				streamState.eof = true
 			}
-			rows.total += 1
-			const parsedOutcome = attempt(() => parseJSON(rawLine))
-			if (!parsedOutcome.success || !isRecord(parsedOutcome.value)) {
-				rows.malformed += 1
-				if (samples.length < 20) {
-					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'malformed_json' }))
+			for (const lineBuf of lineBuffers) {
+				cursor.lineNumber += 1
+				const decodedOutcome = attempt(() => decoder.decode(lineBuf))
+				if (!decodedOutcome.success) {
+					if (input.limit !== undefined && rows.total >= input.limit) {
+						streamState.stop = true
+						break
+					}
+					rows.total += 1
+					rows.malformed += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'malformed_json' }))
+					}
+					continue
 				}
-				continue
-			}
-			const parsed = parsedOutcome.value
-			const rawText = isString(parsed['text']) ? parsed['text'] : undefined
-			const rawPrompt = isString(parsed['prompt']) ? parsed['prompt'] : undefined
-			const rawCompletion = isString(parsed['completion']) ? parsed['completion'] : undefined
-			const rawNotes = isArray(parsed['notes']) ? parsed['notes'].filter(isString) : []
+				const rawLine = decodedOutcome.value.endsWith('\r')
+					? decodedOutcome.value.slice(0, -1)
+					: decodedOutcome.value
+				const trimmed = rawLine.trim()
+				if (trimmed.length === 0) continue
+				if (input.limit !== undefined && rows.total >= input.limit) {
+					streamState.stop = true
+					break
+				}
+				rows.total += 1
+				const parsed = parseFoundryValue(trimmed, isRecord)
+				if (parsed === undefined) {
+					rows.malformed += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'malformed_json' }))
+					}
+					continue
+				}
+				const rawText = isString(parsed['text']) ? parsed['text'] : undefined
+				const rawPrompt = isString(parsed['prompt']) ? parsed['prompt'] : undefined
+				const rawCompletion = isString(parsed['completion']) ? parsed['completion'] : undefined
+				const rawNotes = isArray(parsed['notes']) ? parsed['notes'].filter(isString) : []
 
-			if (rawText === undefined && rawPrompt === undefined && rawCompletion === undefined) {
-				rows.missing += 1
-				if (samples.length < 20) {
-					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'missing_body' }))
+				if (rawText === undefined && rawPrompt === undefined && rawCompletion === undefined) {
+					rows.missing += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'missing_body' }))
+					}
+					continue
 				}
-				continue
-			}
 
-			const hasDistinctRawText =
-				rawText !== undefined && rawText !== rawPrompt && rawText !== rawCompletion
-			const combinedParts: string[] = []
-			if (hasDistinctRawText) combinedParts.push(rawText)
-			if (rawPrompt !== undefined) combinedParts.push(rawPrompt)
-			for (const note of rawNotes) combinedParts.push(note)
-			if (rawCompletion !== undefined) combinedParts.push(rawCompletion)
-			const combinedText = combinedParts.length > 0 ? combinedParts.join('\n') : (rawText ?? '')
+				const hasDistinctRawText =
+					rawText !== undefined && rawText !== rawPrompt && rawText !== rawCompletion
+				const combinedParts: string[] = []
+				if (hasDistinctRawText) combinedParts.push(rawText)
+				if (rawPrompt !== undefined) combinedParts.push(rawPrompt)
+				for (const note of rawNotes) combinedParts.push(note)
+				if (rawCompletion !== undefined) combinedParts.push(rawCompletion)
+				const combinedText = combinedParts.length > 0 ? combinedParts.join('\n') : (rawText ?? '')
 
-			const rawProv = parsed['provenance']
-			if (rawProv === undefined) {
-				provenance.missing += 1
-				if (samples.length < 20) {
-					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_missing' }))
-				}
-			} else if (!isRowProvenance(rawProv) || !attempt(() => checkRowProvenance(rawProv)).success) {
-				provenance.invalid += 1
-				if (samples.length < 20) {
-					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_invalid' }))
-				}
-			} else {
-				provenance.valid += 1
-				const digestCandidates: string[] = []
-				if (hasDistinctRawText && (rawPrompt !== undefined || rawCompletion !== undefined)) {
-					digestCandidates.push(createHash('sha256').update(combinedText, 'utf8').digest('hex'))
-				} else if (rawPrompt !== undefined || rawCompletion !== undefined) {
-					if (rawPrompt !== undefined) {
-						const joinedNotes = [
-							...rawNotes,
-							...(rawCompletion === undefined ? [] : [rawCompletion]),
-						]
-						digestCandidates.push(
-							createHash('sha256')
+				const rawProv = parsed['provenance']
+				if (rawProv === undefined) {
+					provenance.missing += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_missing' }))
+					}
+				} else if (
+					!isRowProvenance(rawProv) ||
+					!attempt(() => checkRowProvenance(rawProv)).success
+				) {
+					provenance.invalid += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_invalid' }))
+					}
+				} else {
+					provenance.valid += 1
+					const provState = { bound: false }
+					if (hasDistinctRawText && (rawPrompt !== undefined || rawCompletion !== undefined)) {
+						provState.bound =
+							createHash('sha256').update(combinedText, 'utf8').digest('hex') === rawProv.digest
+					} else if (rawPrompt !== undefined || rawCompletion !== undefined) {
+						if (rawPrompt !== undefined) {
+							const joinedNotes = [
+								...rawNotes,
+								...(rawCompletion === undefined ? [] : [rawCompletion]),
+							]
+							const primaryDigest = createHash('sha256')
 								.update([rawPrompt, ...joinedNotes].join('\n'), 'utf8')
-								.digest('hex'),
-						)
-						if (rawCompletion !== undefined && rawNotes.length > 0) {
-							digestCandidates.push(
-								createHash('sha256').update(`${rawPrompt}\n${rawCompletion}`, 'utf8').digest('hex'),
+								.digest('hex')
+							if (primaryDigest === rawProv.digest) {
+								provState.bound = true
+							} else if (rawCompletion !== undefined && rawNotes.length > 0) {
+								provState.bound =
+									createHash('sha256')
+										.update(`${rawPrompt}\n${rawCompletion}`, 'utf8')
+										.digest('hex') === rawProv.digest
+							}
+						} else if (rawCompletion !== undefined) {
+							provState.bound =
+								createHash('sha256').update(rawCompletion, 'utf8').digest('hex') === rawProv.digest
+						}
+					} else if (rawText !== undefined) {
+						provState.bound =
+							createHash('sha256').update(rawText, 'utf8').digest('hex') === rawProv.digest
+					}
+					if (!provState.bound) {
+						provenance.unbound += 1
+						if (samples.length < 20) {
+							samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_unbound' }))
+						}
+					}
+				}
+
+				const rawSeal = parsed['seal']
+				if (!isString(rawSeal) || rawSeal.length === 0) {
+					sealStats.missing += 1
+					if (samples.length < 20) {
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'row_seal_missing' }))
+					}
+				} else {
+					sealStats.present += 1
+					if (rawSeal === FOUNDRY_ZERO_DIGEST || rawSeal !== snap.digest) {
+						sealStats.mismatch += 1
+						if (samples.length < 20) {
+							samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'row_seal_mismatch' }))
+						}
+					}
+				}
+
+				const fieldTargets: Array<{
+					readonly field: 'text' | 'prompt' | 'completion' | 'combined'
+					readonly value: string
+				}> = []
+				if (rawPrompt !== undefined) fieldTargets.push({ field: 'prompt', value: rawPrompt })
+				if (rawCompletion !== undefined) {
+					fieldTargets.push({ field: 'completion', value: rawCompletion })
+				}
+				if (hasDistinctRawText) {
+					fieldTargets.push({ field: 'text', value: rawText })
+				}
+				if (
+					hasDistinctRawText ||
+					(rawPrompt !== undefined && (rawCompletion !== undefined || rawNotes.length > 0))
+				) {
+					if (!(fieldTargets.length === 1 && fieldTargets[0]?.value === combinedText)) {
+						fieldTargets.push({ field: 'combined', value: combinedText })
+					}
+				}
+
+				const hitTracker = { anyRowHit: false }
+				for (const target of fieldTargets) {
+					if (target.field === 'combined' && hitTracker.anyRowHit) continue
+					const matchedScan = target.value.length > 0 ? input.seal.scan(target.value) : undefined
+					if (matchedScan !== undefined && !matchedScan.clean) {
+						hitTracker.anyRowHit = true
+						if (target.field === 'prompt') sealStats.prompt += 1
+						if (target.field === 'completion') sealStats.completion += 1
+						if (target.field === 'combined') sealStats.combined += 1
+						const matchReason = matchedScan.match ?? 'unknown'
+						sealReasons[matchReason] = (sealReasons[matchReason] ?? 0) + 1
+						if (samples.length < 20) {
+							samples.push(
+								Object.freeze({
+									line: cursor.lineNumber,
+									reason: `seal:${matchReason}`,
+									field: target.field,
+								}),
 							)
 						}
-					} else if (rawCompletion !== undefined) {
-						digestCandidates.push(createHash('sha256').update(rawCompletion, 'utf8').digest('hex'))
 					}
-				} else if (rawText !== undefined) {
-					digestCandidates.push(createHash('sha256').update(rawText, 'utf8').digest('hex'))
 				}
-				if (!digestCandidates.includes(rawProv.digest)) {
-					provenance.unbound += 1
+				if (hitTracker.anyRowHit) {
+					sealStats.hits += 1
+				}
+
+				const effectiveCombined = stripped
+					? combinedParts.length > 0
+						? [
+								...(hasDistinctRawText ? [stripAuditControlTags(rawText)] : []),
+								...(rawPrompt === undefined ? [] : [stripAuditControlTags(rawPrompt)]),
+								...rawNotes.map(stripAuditControlTags),
+								...(rawCompletion === undefined ? [] : [stripAuditControlTags(rawCompletion)]),
+							].join('\n')
+						: stripAuditControlTags(combinedText)
+					: combinedText
+
+				const rawFindings = scanHygiene(combinedText, { profile })
+				if (rawFindings.length > 0) {
+					const rawFlags = { hasHit: false, hasForeign: false }
+					for (const finding of rawFindings) {
+						rawHygieneCodes[finding.code] = (rawHygieneCodes[finding.code] ?? 0) + 1
+						if (finding.code === 'foreign') {
+							rawFlags.hasForeign = true
+						} else {
+							rawFlags.hasHit = true
+						}
+					}
+					if (rawFlags.hasForeign) hygieneStats.rawForeign += 1
+					if (rawFlags.hasHit) hygieneStats.rawHits += 1
+				}
+				const effFindings =
+					stripped && effectiveCombined !== combinedText
+						? scanHygiene(effectiveCombined, { profile })
+						: rawFindings
+				if (effFindings.length > 0) {
+					const effFlags = { hasHit: false, hasForeign: false, firstCode: '' }
+					for (const finding of effFindings) {
+						hygieneCodes[finding.code] = (hygieneCodes[finding.code] ?? 0) + 1
+						if (finding.code === 'foreign') {
+							effFlags.hasForeign = true
+						} else {
+							if (!effFlags.hasHit) {
+								effFlags.firstCode = finding.code
+							}
+							effFlags.hasHit = true
+						}
+					}
+					if (effFlags.hasForeign) hygieneStats.foreign += 1
+					if (effFlags.hasHit) {
+						hygieneStats.hits += 1
+						if (samples.length < 20) {
+							samples.push(
+								Object.freeze({
+									line: cursor.lineNumber,
+									reason: `hygiene:${effFlags.firstCode}`,
+								}),
+							)
+						}
+					}
+				}
+
+				const piiRes = scrubFoundryPII(effectiveCombined, piiOptions)
+				if (piiRes.replacements > 0) {
+					piiStats.rows += 1
+					piiStats.replacements += piiRes.replacements
 					if (samples.length < 20) {
-						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'provenance_unbound' }))
+						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'pii_replacements' }))
 					}
-				}
-			}
-
-			const rawSeal = parsed['seal']
-			if (!isString(rawSeal) || rawSeal.length === 0) {
-				sealStats.missing += 1
-				if (samples.length < 20) {
-					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'row_seal_missing' }))
-				}
-			} else {
-				sealStats.present += 1
-				if (rawSeal === FOUNDRY_ZERO_DIGEST || rawSeal !== snap.digest) {
-					sealStats.mismatch += 1
-					if (samples.length < 20) {
-						samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'row_seal_mismatch' }))
-					}
-				}
-			}
-
-			const fieldTargets: Array<{
-				readonly field: 'text' | 'prompt' | 'completion' | 'combined'
-				readonly value: string
-			}> = []
-			if (rawPrompt !== undefined) fieldTargets.push({ field: 'prompt', value: rawPrompt })
-			if (rawCompletion !== undefined) {
-				fieldTargets.push({ field: 'completion', value: rawCompletion })
-			}
-			if (hasDistinctRawText) {
-				fieldTargets.push({ field: 'text', value: rawText })
-			}
-			if (
-				hasDistinctRawText ||
-				(rawPrompt !== undefined && (rawCompletion !== undefined || rawNotes.length > 0))
-			) {
-				if (!(fieldTargets.length === 1 && fieldTargets[0]?.value === combinedText)) {
-					fieldTargets.push({ field: 'combined', value: combinedText })
-				}
-			}
-
-			const hitTracker = { anyRowHit: false }
-			for (const target of fieldTargets) {
-				if (target.field === 'combined' && hitTracker.anyRowHit) continue
-				const scanTarget = stripped ? stripSealBoilerplate(target.value) : target.value
-				const matchedScan = scanTarget.length > 0 ? input.seal.scan(scanTarget) : undefined
-				if (matchedScan !== undefined && !matchedScan.clean) {
-					hitTracker.anyRowHit = true
-					if (target.field === 'prompt') sealStats.prompt += 1
-					if (target.field === 'completion') sealStats.completion += 1
-					if (target.field === 'combined') sealStats.combined += 1
-					const matchReason = matchedScan.match ?? 'unknown'
-					sealReasons[matchReason] = (sealReasons[matchReason] ?? 0) + 1
-					if (samples.length < 20) {
-						samples.push(
-							Object.freeze({
-								line: cursor.lineNumber,
-								reason: `seal:${matchReason}`,
-								field: target.field,
-							}),
-						)
-					}
-				}
-			}
-			if (hitTracker.anyRowHit) {
-				sealStats.hits += 1
-			}
-
-			const effectiveCombined = stripped
-				? combinedParts.length > 0
-					? [
-							...(hasDistinctRawText ? [stripAuditControlTags(rawText)] : []),
-							...(rawPrompt === undefined ? [] : [stripAuditControlTags(rawPrompt)]),
-							...rawNotes.map(stripAuditControlTags),
-							...(rawCompletion === undefined ? [] : [stripAuditControlTags(rawCompletion)]),
-						].join('\n')
-					: stripAuditControlTags(combinedText)
-				: combinedText
-
-			const rawFindings = scanHygiene(combinedText, { profile })
-			if (rawFindings.length > 0) {
-				hygieneStats.rawHits += 1
-				for (const finding of rawFindings) {
-					rawHygieneCodes[finding.code] = (rawHygieneCodes[finding.code] ?? 0) + 1
-				}
-			}
-			const effFindings = stripped ? scanHygiene(effectiveCombined, { profile }) : rawFindings
-			if (effFindings.length > 0) {
-				hygieneStats.hits += 1
-				for (const finding of effFindings) {
-					hygieneCodes[finding.code] = (hygieneCodes[finding.code] ?? 0) + 1
-				}
-				if (samples.length < 20) {
-					samples.push(
-						Object.freeze({
-							line: cursor.lineNumber,
-							reason: `hygiene:${effFindings[0]?.code ?? 'unknown'}`,
-						}),
-					)
-				}
-			}
-
-			const piiRes = scrubFoundryPII(effectiveCombined, piiOptions)
-			if (piiRes.replacements > 0) {
-				piiStats.rows += 1
-				piiStats.replacements += piiRes.replacements
-				if (samples.length < 20) {
-					samples.push(Object.freeze({ line: cursor.lineNumber, reason: 'pii_replacements' }))
 				}
 			}
 		}
 	} finally {
-		reader.close()
 		stream.destroy()
 	}
 
 	const afterLedgers = input.seal.ledgers(input.ledgers, beforeLedgers)
+	const afterDigest = input.seal.digest
+	if (afterDigest !== snap.digest) {
+		throw new FoundryError(
+			`Seal vault snapshot changed during feed audit: expected ${snap.digest}, found ${afterDigest}.`,
+			{ code: 'SEAL' },
+		)
+	}
 	const unchanged = canonicalStringify(beforeLedgers) === canonicalStringify(afterLedgers)
 	const failures: string[] = []
 	if (partial) failures.push('partialSample')
@@ -6061,9 +6346,11 @@ export async function auditFoundryFeed(
 		}),
 		hygiene: Object.freeze({
 			hits: hygieneStats.hits,
+			foreign: hygieneStats.foreign,
 			codes: Object.freeze({ ...hygieneCodes }),
 			raw: Object.freeze({
 				hits: hygieneStats.rawHits,
+				foreign: hygieneStats.rawForeign,
 				codes: Object.freeze({ ...rawHygieneCodes }),
 			}),
 		}),

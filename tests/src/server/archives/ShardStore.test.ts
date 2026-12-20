@@ -61,7 +61,7 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 		const badPath = join(tmp.path, 'corrupt.jsonl')
 		writeFileSync(badPath, '{not valid json\n', 'utf8')
 		const store = new ShardStore({ compress: false })
-		await expect(collect(store.read(badPath))).rejects.toThrow(/Failed streaming shard/i)
+		await expect(collect(store.read(badPath))).rejects.toThrow(/Malformed shard row/i)
 
 		const badZstPath = join(tmp.path, 'corrupt.jsonl.zst')
 		writeFileSync(badZstPath, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xff, 0xff]))
@@ -108,5 +108,27 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 			const readErr = await collect(store.read(invalidPath)).catch((err: unknown) => err)
 			expect(isFoundryError(readErr) && readErr.code).toBe('ARCHIVE')
 		}
+	})
+
+	it('rejects duplicate record keys inside JSONL shards with FoundryError ARCHIVE', async () => {
+		const tmp = createScratch({ prefix: 'foundry-shard-dup-record-' })
+		disposers.push(() => tmp.destroy())
+
+		const recordId = '9'.repeat(64)
+		const serialized = JSON.stringify(
+			buildLakeShardRowFixture(recordId, 'Duplicate record key validation payload.'),
+		)
+		const needle = `"record":"${recordId}"`
+		const injected = serialized.replace(needle, `${needle},${needle}`)
+		expect(injected).not.toBe(serialized)
+
+		const dupPath = join(tmp.path, 'dup-record.jsonl')
+		writeFileSync(dupPath, `${injected}\n`, 'utf8')
+		const store = new ShardStore({ compress: false })
+		const err = await collect(store.read(dupPath)).catch((cause: unknown) => cause)
+		if (!isFoundryError(err)) {
+			throw new Error('Expected FoundryError for duplicate record key in JSONL shard.')
+		}
+		expect(err.code).toBe('ARCHIVE')
 	})
 })

@@ -1,9 +1,10 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { PublishSeenIndexInterface } from '../types.js'
-import { isString } from '@orkestrel/contract'
+import { attempt, isString, isSuccess } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { FoundryError } from '@src/core'
+import { FOUNDRY_DIGEST_PATTERN, FoundryError } from '@src/core'
+import { FOUNDRY_SCRATCH_CACHE_KB } from '../constants.js'
 import { readSQLiteNumber } from '../helpers.js'
 
 /**
@@ -20,8 +21,12 @@ import { readSQLiteNumber } from '../helpers.js'
 export class PublishSeenIndex implements PublishSeenIndexInterface {
 	readonly #db: SQLiteDatabaseInterface
 	readonly #stmtClaim: SQLiteStatementInterface
-	readonly #stmtBumpTotals: SQLiteStatementInterface
-	readonly #stmtReadTotals: SQLiteStatementInterface
+	#rows = 0
+	#tokens = 0
+	#pendingRows = 0
+	#pendingTokens = 0
+	#batchOps = 0
+	#closed = false
 
 	/** Opens or creates the scratch SQLite tables tracking unique scanned release rows. */
 	constructor(scratchDBPath: string) {
@@ -40,47 +45,93 @@ export class PublishSeenIndex implements PublishSeenIndexInterface {
 			PRAGMA journal_mode = WAL;
 			PRAGMA synchronous = OFF;
 			PRAGMA temp_store = MEMORY;
+			PRAGMA cache_size = ${String(FOUNDRY_SCRATCH_CACHE_KB)};
+			PRAGMA mmap_size = 0;
+			PRAGMA locking_mode = EXCLUSIVE;
 			CREATE TABLE IF NOT EXISTS seen_records (
-				id TEXT PRIMARY KEY
+				id BLOB PRIMARY KEY
 			) WITHOUT ROWID, STRICT;
-			CREATE TABLE IF NOT EXISTS seen_totals (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				rows INTEGER NOT NULL,
-				tokens INTEGER NOT NULL
-			) WITHOUT ROWID, STRICT;
-			INSERT OR IGNORE INTO seen_totals (id, rows, tokens) VALUES (1, 0, 0);
 		`)
-		this.#stmtClaim = this.#db.prepare('INSERT OR IGNORE INTO seen_records (id) VALUES (?)')
-		this.#stmtBumpTotals = this.#db.prepare(
-			'UPDATE seen_totals SET rows = rows + 1, tokens = tokens + ? WHERE id = 1',
+		this.#rows = readSQLiteNumber(
+			this.#db.prepare('SELECT COUNT(*) AS cnt FROM seen_records').get(),
+			'cnt',
 		)
-		this.#stmtReadTotals = this.#db.prepare('SELECT rows, tokens FROM seen_totals WHERE id = 1')
+		this.#stmtClaim = this.#db.prepare('INSERT OR IGNORE INTO seen_records (id) VALUES (?)')
 	}
 
 	/** Returns the count of distinct shard record digests scanned so far. */
 	get rows(): number {
-		return readSQLiteNumber(this.#stmtReadTotals.get(), 'rows')
+		this.#assertOpen()
+		return this.#rows + this.#pendingRows
 	}
 
 	/** Returns the sum of tokens across distinct shard records scanned so far. */
 	get tokens(): number {
-		return readSQLiteNumber(this.#stmtReadTotals.get(), 'tokens')
+		this.#assertOpen()
+		return this.#tokens + this.#pendingTokens
 	}
 
 	/** Records a scanned shard record digest and token count, returning whether it is unique. */
 	claim(id: Digest, tokens = 0): boolean {
-		return this.#db.transact(() => {
-			const res = this.#stmtClaim.execute([id])
-			if (Number(res.changes) > 0) {
-				this.#stmtBumpTotals.execute([tokens])
-				return true
+		this.#assertOpen()
+		const idBlob = this.#encodeDigest(id)
+		const outcome = attempt(() => {
+			if (!this.#db.transacting) {
+				this.#db.begin()
 			}
-			return false
+			const res = this.#stmtClaim.execute([idBlob])
+			this.#batchOps += 1
+			const inserted = Number(res.changes) > 0
+			if (inserted) {
+				this.#pendingRows += 1
+				this.#pendingTokens += tokens
+			}
+			if (this.#batchOps >= 2_048) {
+				this.#db.commit()
+				this.#rows += this.#pendingRows
+				this.#tokens += this.#pendingTokens
+				this.#pendingRows = 0
+				this.#pendingTokens = 0
+				this.#batchOps = 0
+			}
+			return inserted
 		})
+		if (!isSuccess(outcome)) {
+			if (this.#db.transacting) {
+				attempt(() => this.#db.rollback())
+			}
+			this.#pendingRows = 0
+			this.#pendingTokens = 0
+			this.#batchOps = 0
+			throw outcome.error
+		}
+		return outcome.value
 	}
 
 	/** Releases the temporary publish seen SQLite database. */
 	close(): void {
+		if (this.#closed) return
+		if (this.#db.transacting) {
+			const outcome = attempt(() => this.#db.commit())
+			if (isSuccess(outcome)) {
+				this.#rows += this.#pendingRows
+				this.#tokens += this.#pendingTokens
+			}
+		}
+		this.#pendingRows = 0
+		this.#pendingTokens = 0
+		this.#batchOps = 0
+		this.#closed = true
 		this.#db.close()
+	}
+
+	#assertOpen(): void {
+		if (this.#closed) {
+			throw new FoundryError('PublishSeenIndex is closed.', { code: 'CATALOG' })
+		}
+	}
+
+	#encodeDigest(hex: string): Buffer {
+		return FOUNDRY_DIGEST_PATTERN.test(hex) ? Buffer.from(hex, 'hex') : Buffer.from(hex, 'utf8')
 	}
 }

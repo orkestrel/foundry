@@ -14,14 +14,17 @@ import {
 	writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
 import type { LakeReleaseManifest } from '@src/core'
 import { FoundryError, recordToRow } from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
-import { parseLayoutProvenance } from '@orkestrel/markdown'
+import { parseLayout, parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
+import { extractNormalizedWords } from '@orkestrel/train'
+import type { SealBuildInput } from '@src/server'
 import {
 	ArchiveReader,
 	acquireLakeWriteLock,
@@ -76,6 +79,7 @@ import {
 	resolveWorkerServerModuleURL,
 	resolveZonePaths,
 	SEAL_BOILERPLATE_ABSTAIN_REASONS,
+	SEAL_BOILERPLATE_HINT_PATTERN,
 	SealGuard,
 	setSealBloomBit,
 	splitLakeFeedRow,
@@ -1977,5 +1981,342 @@ describe('server helper utilities', () => {
 		expect(leakyReport.seal.hits).toBe(1)
 		expect(leakyReport.seal.prompt).toBe(1)
 		expect(leakyReport.unchanged).toBe(true)
+	})
+
+	it('matches parseLayout against parseLayoutProvenance, audits line separators/duplicate keys/foreign rows, and handles stripSealBoilerplate edge cases', async () => {
+		const layoutSamples = [
+			'| Metric | 2024 | 2025 |\n| --- | ---: | ---: |\n| Revenue | 100 | 120 |\n| Margin | 18 | 21 |',
+			'Metric | 2024 | 2025\nRevenue | 100 | 120\nExpense | 80 | 90',
+			'year,revenue,expense\n2024,100,80\n2025,120,90\n\nyear\tassets\tdebt\n2024\t500\t120\n2025\t540\t110',
+			'# Operating Summary\n\n- Cash flow rose 14 percent in Q3.\n- Debt maturity remained at 12 years.\n\n## Footnotes\n\n1. Audited reserves exceed minimum threshold of 25 million.',
+			'Revenue was 42 million dollars. '.repeat(1200),
+		]
+		for (const sample of layoutSamples) {
+			const direct = parseLayout(sample)
+			const [fromProvenance] = parseLayoutProvenance(sample)
+			expect(direct).toStrictEqual(fromProvenance)
+			expect(collectLayoutTables(direct.children).length).toBe(
+				collectLayoutTables(fromProvenance.children).length,
+			)
+			const raw = buildRawLakeInputFixture({ payload: sample })
+			expect(evaluateChunkSignals(raw, 'text', sample, direct)).toStrictEqual(
+				evaluateChunkSignals(raw, 'text', sample, fromProvenance),
+			)
+		}
+
+		const layoutMismatches = Array.from({ length: 10_000 }, (_unused, idx) => {
+			if (idx % 2_000 === 0) {
+				return 'Revenue was 42 million dollars. '.repeat(1_100)
+			}
+			switch (idx % 10) {
+				case 0:
+					return `| Metric | 2024 | 2025 |\n| --- | ---: | ---: |\n| Rev${String(idx)} | ${String(100 + idx)} | ${String(120 + idx)} |\n| Margin | ${String(18 + (idx % 10))} | ${String(21 + (idx % 10))} |`
+				case 1:
+					return `Metric | 2024 | 2025\nRev${String(idx)} | ${String(50 + idx)} | ${String(70 + idx)}\nCost${String(idx)} | ${String(20 + idx)} | ${String(30 + idx)}`
+				case 2:
+					return `year,revenue,expense\n2024,${String(100 + idx)},${String(80 + idx)}\n2025,${String(120 + idx)},${String(90 + idx)}`
+				case 3:
+					return `year\tassets\tdebt\n2024\t${String(500 + idx)}\t${String(120 + idx)}\n2025\t${String(540 + idx)}\t${String(110 + idx)}`
+				case 4:
+					return `Metric      2024    2025\nRevenue     ${String(100 + (idx % 900))}     ${String(120 + (idx % 900))}\nMargin       ${String(18 + (idx % 50))}      ${String(21 + (idx % 50))}`
+				case 5:
+					return `Alpha\nBeta\n\n${String(10 + idx)}\n${String(20 + idx)}`
+				case 6:
+					return `Status\nActive ${String(idx)}`
+				case 7:
+					return `Metric ${String(idx)}: ${String(42 + (idx % 99))} USD`
+				case 8:
+					return `- Item ${String(idx)} rose ${String(idx % 30)} percent.\n  1. Subnote ${String(idx)} stayed above ${String(10 + (idx % 20))}.\n- Item ${String(idx + 1)} held steady.`
+				default:
+					return `# Section ${String(idx)}\n\nParagraph ${String(idx)} recorded ${String(100 + idx)} dollars in reserves.\n\n## Detail ${String(idx)}\n\nMargin was ${String(10 + (idx % 40))} percent.`
+			}
+		})
+			.map((sample, idx) => ({ sample, idx }))
+			.filter(({ sample }) => {
+				const direct = parseLayout(sample)
+				const [fromProvenance] = parseLayoutProvenance(sample)
+				const tablesMatch =
+					collectLayoutTables(direct.children).length ===
+					collectLayoutTables(fromProvenance.children).length
+				const raw = buildRawLakeInputFixture({ payload: sample })
+				const signalsMatch = isDeepStrictEqual(
+					evaluateChunkSignals(raw, 'text', sample, direct),
+					evaluateChunkSignals(raw, 'text', sample, fromProvenance),
+				)
+				return !tablesMatch || !signalsMatch
+			})
+			.map(({ idx }) => idx)
+		expect(layoutMismatches).toStrictEqual([])
+
+		expect(stripSealBoilerplate('Alpha line\r\n\r\nBeta line\r\n')).toBe('Alpha line\nBeta line')
+		expect(stripSealBoilerplate('ab\u017ftain')).toBe('ab\u017ftain')
+		expect(stripSealBoilerplate('Chec\u212a: none')).toBe('Chec\u212a: none')
+		expect(stripSealBoilerplate('{"\\u0061bstain":true,"reason":"missing"}')).toBe('')
+
+		const targetSingles = new Set(['aapl', 'brk.b', 'cik:320193'])
+		const targetPhrases = new Set(['acme corp', 'alpha beta'])
+		const hintMismatches = Array.from({ length: 500 }, (_unused, idx) => {
+			const seedA = (Math.imul(idx + 1, 1_103_515_245) + 12_345) >>> 0
+			const seedB = (Math.imul(seedA ^ 0x9e3779b9, 0x85ebca6b) + 1) >>> 0
+			const seedC = (Math.imul(seedB ^ 0xc2b2ae35, 0x27d4eb2f) + 1) >>> 0
+			const pool = [
+				'<|bos|>',
+				'<|eos|>',
+				'<|im_end|>',
+				'JSON:',
+				'Output JSON:',
+				'Record:',
+				'Verdict: abstain',
+				'Verdict: met',
+				'Fields: a, b',
+				'Check: none',
+				'Schema: {"a":string}',
+				'{"abstain":true,"reason":"missing"}',
+				'{"abstain":true,"reason":"conflict","note":"AAPL alpha beta"}',
+				'{"\\u0061bstain":true,"reason":"none"}',
+				'ab\u017ftain',
+				'\u017fchema: {"a":string}',
+				'Chec\u212a: none',
+				'Quarterly AAPL revenue grew cleanly.',
+				'BRK.B and Acme Corp reported steady reserves.',
+				'CIK 0000320193 disclosed alpha beta liquidity.',
+				'Municipal bond coverage remained steady.',
+			]
+			const joiners = ['\n', '\r\n', '\n\n', '\n  \n', '\r\n\r\n', '\r']
+			const count = 1 + (seedA % 4)
+			const parts = Array.from({ length: count }, (_partUnused, partIdx) => {
+				const hash = Math.imul(seedB + partIdx * 2_654_435_761, 0x45d9f3b) >>> 0
+				return pool[hash % pool.length] ?? ''
+			})
+			const joiner = joiners[seedC % joiners.length] ?? '\n'
+			return `${parts.join(joiner)}${(seedA & 8) === 0 ? '\r\n' : ''}`
+		})
+			.map((sample, idx) => ({ sample, idx }))
+			.filter(({ sample }) => {
+				const withHint = foldSealTypography(
+					SEAL_BOILERPLATE_HINT_PATTERN.test(sample) ? stripSealBoilerplate(sample) : sample,
+				)
+				const withoutHint = foldSealTypography(stripSealBoilerplate(sample))
+				const withWords = extractNormalizedWords(withHint)
+				const withoutWords = extractNormalizedWords(withoutHint)
+				const wordsMatch = isDeepStrictEqual(withWords, withoutWords)
+				const entityMatch =
+					matchesSealEntityText(
+						withHint,
+						Object.freeze({
+							singles: true,
+							phrases: true,
+							words: withWords,
+							single(candidate: string) {
+								return targetSingles.has(candidate)
+							},
+							phrase(phrase: string) {
+								return targetPhrases.has(phrase)
+							},
+						}),
+					) ===
+					matchesSealEntityText(
+						withoutHint,
+						Object.freeze({
+							singles: true,
+							phrases: true,
+							words: withoutWords,
+							single(candidate: string) {
+								return targetSingles.has(candidate)
+							},
+							phrase(phrase: string) {
+								return targetPhrases.has(phrase)
+							},
+						}),
+					)
+				return !wordsMatch || !entityMatch
+			})
+			.map(({ idx }) => idx)
+		expect(hintMismatches).toStrictEqual([])
+
+		const tmp = createScratch({ prefix: 'foundry-audit-w3c-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedFile = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedFile,
+			'Alpha beta gamma delta epsilon zeta eta theta secret holdout window',
+			'utf8',
+		)
+		const ledgerFile = join(tmp.path, 'looks.json')
+		writeFileSync(ledgerFile, '[]', 'utf8')
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		const snap = seal.build({ sealed: [sealedFile], ledgers: [ledgerFile] })
+		const provMeta = { source: 'src', licence: 'MIT', generator: 'foundry', date: '2026-12-18' }
+
+		const sepText = 'Alpha revenue\u2028beta margin\u2029gamma cash flow.'
+		const sepLine = JSON.stringify({
+			text: sepText,
+			seal: snap.digest,
+			provenance: {
+				...provMeta,
+				digest: createHash('sha256').update(sepText, 'utf8').digest('hex'),
+			},
+		})
+		expect(sepLine.includes('\u2028')).toBe(true)
+		expect(sepLine.includes('\u2029')).toBe(true)
+		const sepFeed = join(tmp.path, 'line-sep.jsonl')
+		writeFileSync(sepFeed, `${sepLine}\n`, 'utf8')
+		const sepReport = await auditFoundryFeed({ feed: sepFeed, seal, ledgers: [ledgerFile] })
+		expect(sepReport.rows.total).toBe(1)
+		expect(sepReport.rows.malformed).toBe(0)
+		expect(sepReport.passed).toBe(true)
+
+		const crTextA = 'First sovereign row before lone carriage return.'
+		const crTextB = 'Second sovereign row after lone carriage return.'
+		const crRowA = JSON.stringify({
+			text: crTextA,
+			seal: snap.digest,
+			provenance: {
+				...provMeta,
+				digest: createHash('sha256').update(crTextA, 'utf8').digest('hex'),
+			},
+		})
+		const crRowB = JSON.stringify({
+			text: crTextB,
+			seal: snap.digest,
+			provenance: {
+				...provMeta,
+				digest: createHash('sha256').update(crTextB, 'utf8').digest('hex'),
+			},
+		})
+		const loneCrFeed = join(tmp.path, 'lone-cr.jsonl')
+		writeFileSync(loneCrFeed, `${crRowA}\r${crRowB}\n`, 'utf8')
+		const loneCrReport = await auditFoundryFeed({ feed: loneCrFeed, seal, ledgers: [ledgerFile] })
+		expect(loneCrReport.rows.malformed).toBeGreaterThan(0)
+		expect(loneCrReport.passed).toBe(false)
+
+		const dupFeed = join(tmp.path, 'dup-key.jsonl')
+		writeFileSync(
+			dupFeed,
+			`{"text":"a","text":"b","seal":"${snap.digest}","provenance":${JSON.stringify({
+				...provMeta,
+				digest: createHash('sha256').update('b', 'utf8').digest('hex'),
+			})}}\n`,
+			'utf8',
+		)
+		const dupReport = await auditFoundryFeed({ feed: dupFeed, seal, ledgers: [ledgerFile] })
+		expect(dupReport.rows.malformed).toBeGreaterThan(0)
+		expect(dupReport.passed).toBe(false)
+
+		const foreignText = 'Consolidated report summary \u6771\u4eac\u96fb\u529b revenue disclosure.'
+		const foreignFeed = join(tmp.path, 'foreign.jsonl')
+		writeFileSync(
+			foreignFeed,
+			`${JSON.stringify({
+				text: foreignText,
+				seal: snap.digest,
+				provenance: {
+					...provMeta,
+					digest: createHash('sha256').update(foreignText, 'utf8').digest('hex'),
+				},
+			})}\n`,
+			'utf8',
+		)
+		const foreignReport = await auditFoundryFeed({ feed: foreignFeed, seal, ledgers: [ledgerFile] })
+		expect(foreignReport.hygiene.foreign).toBe(1)
+		expect(foreignReport.hygiene.raw.foreign).toBe(1)
+		expect(foreignReport.hygiene.codes['foreign']).toBe(1)
+		expect(foreignReport.hygiene.hits).toBe(0)
+		expect(foreignReport.hygiene.raw.hits).toBe(0)
+		expect(foreignReport.passed).toBe(true)
+	}, 30_000)
+
+	it('throws FoundryError with SEAL code when the seal vault is rebuilt mid-audit under high recheck', async () => {
+		const tmp = createScratch({ prefix: 'foundry-audit-p14-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedA = join(tmp.path, 'sealed-a.txt')
+		const sealedB = join(tmp.path, 'sealed-b.txt')
+		writeFileSync(
+			sealedA,
+			'Confidential alpha audit sentence spanning more than eight tokens.',
+			'utf8',
+		)
+		writeFileSync(
+			sealedB,
+			'Confidential beta replacement audit sentence spanning more than eight tokens.',
+			'utf8',
+		)
+		const ledgerFile = join(tmp.path, 'looks.json')
+		writeFileSync(ledgerFile, '[]', 'utf8')
+
+		const dbPath = join(tmp.path, 'seal.sqlite')
+		const keyPath = join(tmp.path, 'seal.key')
+		const sealA = createSealGuard({ database: dbPath, key: keyPath, windows: [8], recheck: 60_000 })
+		const sealB = createSealGuard({ database: dbPath, key: keyPath, windows: [8] })
+		disposers.push(
+			() => sealA.close(),
+			() => sealB.close(),
+		)
+		const snapA = sealA.build({ sealed: [sealedA], ledgers: [ledgerFile] })
+		const rowText = 'Quarterly sovereign liquidity disclosure remained clean and verifiable.'
+		const rowLine = JSON.stringify({
+			text: rowText,
+			seal: snapA.digest,
+			provenance: {
+				source: 'src',
+				licence: 'MIT',
+				generator: 'foundry',
+				date: '2026-12-18',
+				digest: createHash('sha256').update(rowText, 'utf8').digest('hex'),
+			},
+		})
+		const feedPath = join(tmp.path, 'drift.jsonl')
+		writeFileSync(feedPath, `${rowLine}\n${rowLine}\n`, 'utf8')
+
+		const driftState = { rebuilt: false }
+		const auditError: unknown = await auditFoundryFeed({
+			feed: feedPath,
+			ledgers: [ledgerFile],
+			seal: Object.freeze({
+				get digest() {
+					return sealA.digest
+				},
+				get database() {
+					return sealA.database
+				},
+				get key() {
+					return sealA.key
+				},
+				build(buildInput: SealBuildInput) {
+					return sealA.build(buildInput)
+				},
+				snapshot() {
+					return sealA.snapshot()
+				},
+				guard(targetPath: string) {
+					sealA.guard(targetPath)
+				},
+				scan(candidate: string) {
+					if (!driftState.rebuilt) {
+						driftState.rebuilt = true
+						sealB.build({ sealed: [sealedB], ledgers: [ledgerFile] })
+					}
+					return sealA.scan(candidate)
+				},
+				ledgers(
+					paths?: readonly string[],
+					baseline?: Readonly<Record<string, string | undefined>>,
+				) {
+					return sealA.ledgers(paths, baseline)
+				},
+				close() {
+					sealA.close()
+				},
+			}),
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		)
+		expect(driftState.rebuilt).toBe(true)
+		expect(auditError).toBeInstanceOf(FoundryError)
+		expect(auditError).toMatchObject({ code: 'SEAL' })
 	})
 })

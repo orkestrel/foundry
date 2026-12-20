@@ -75,14 +75,18 @@ import {
 	FOUNDRY_CHUNK_CHAR_LIMIT,
 	FOUNDRY_CODE_REPETITION_PATTERN,
 	FOUNDRY_CODE_SPACING_PATTERN,
+	FOUNDRY_DELIM_LINE_PATTERN,
 	FOUNDRY_DIGEST_PATTERN,
 	FOUNDRY_EMAIL_PII_PATTERN,
+	FOUNDRY_EMPTY_FINDINGS,
 	FOUNDRY_EVALUATION_LICENCES,
-	FOUNDRY_HYGIENE,
 	FOUNDRY_HYGIENE_RULES,
 	FOUNDRY_ID_WIDTH,
 	FOUNDRY_LABELED_PHONE_PII_PATTERN,
+	FOUNDRY_LETTER_OR_NUM_PATTERN,
 	FOUNDRY_LOOK_LIMIT,
+	FOUNDRY_MD_HEADER_DELIM_PATTERN,
+	FOUNDRY_NON_WHITESPACE_PATTERN,
 	FOUNDRY_PROSE_IP_PII_PATTERN,
 	FOUNDRY_PROSE_PHONE_PII_PATTERN,
 	FOUNDRY_SCOPE_RANKS,
@@ -243,8 +247,15 @@ export function freezeFoundryObservation(observation: FoundryObservation): Found
 
 /** Checks whether a candidate phone string carries a valid international or North American digit count. */
 export function hasValidPhoneDigitCount(text: string, labeled: boolean): boolean {
-	const digits = text.replace(/\D/gu, '').length
-	return labeled ? digits >= 7 && digits <= 15 : digits >= 8 && digits <= 15
+	let digits = 0
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index)
+		if (code >= 48 && code <= 57) {
+			digits += 1
+			if (digits > 15) return false
+		}
+	}
+	return labeled ? digits >= 7 : digits >= 8
 }
 
 /** Resolves and validates optional version and SHA-256 config digest metadata for Foundry scorers. */
@@ -874,127 +885,246 @@ export function scanHygiene(
 				: 'default')
 	const isCode = profile === 'code'
 	const isTabular = profile === 'tabular'
-	if (text.trim().length === 0) {
-		return Object.freeze([
-			Object.freeze({ code: 'empty', span: Object.freeze([0, text.length] as const) }),
-		])
+	if (!FOUNDRY_NON_WHITESPACE_PATTERN.test(text)) {
+		const emptySpan: readonly [number, number] = Object.freeze([0, text.length])
+		const emptyFinding: FoundryFinding = Object.freeze({ code: 'empty', span: emptySpan })
+		return Object.freeze([emptyFinding])
 	}
-	const controlFindings: FoundryFinding[] = []
+	const findings: FoundryFinding[] = []
+	const triggers = {
+		hasLt: false,
+		hasAmp: false,
+		hasSemi: false,
+		hasCr: false,
+		hasNonAscii: false,
+		hasMojibakeLead: false,
+		hasNewline: false,
+		hasBracket: false,
+		hasDotOrEllipsis: false,
+		hasDot: false,
+		hasHyphen: false,
+		hasPipe: false,
+		hasDigit0: false,
+		hasDigit2: false,
+		mayTruncate: false,
+		hasTripleSpaceOrTab: false,
+		hasTripleNewline: false,
+		hasDoubleNbsp: false,
+		spaceTabRun: 0,
+		newlineRun: 0,
+		nbspRun: 0,
+	}
 	for (let index = 0; index < text.length; index += 1) {
 		const code = text.charCodeAt(index)
-		if (
-			code === 0x7f ||
-			(code >= 0x00 && code <= 0x08) ||
-			code === 0x0b ||
-			code === 0x0c ||
-			(code >= 0x0e && code <= 0x1f) ||
-			(code >= 0x80 && code <= 0x9f) ||
-			code === 0x00ad ||
-			(code >= 0x200b && code <= 0x200d) ||
-			(code >= 0x202a && code <= 0x202e) ||
-			code === 0x2060 ||
-			(code >= 0x2066 && code <= 0x2069) ||
-			code === 0xfeff
-		) {
-			controlFindings.push(
-				Object.freeze({
-					code: 'control' as const,
-					span: Object.freeze([index, index + 1] as const),
-				}),
-			)
-		}
-	}
-	const lineRepeatAndHeaderFindings: FoundryFinding[] = []
-	if (!isCode) {
-		const parts = text.split(/(\r\n|\n|\r)/gu)
-		const lines: string[] = []
-		const lineOffsets: number[] = []
-		const cursorState = { offset: 0 }
-		for (let partIdx = 0; partIdx < parts.length; partIdx += 2) {
-			const line = parts[partIdx] ?? ''
-			const sep = parts[partIdx + 1] ?? ''
-			lines.push(line)
-			lineOffsets.push(cursorState.offset)
-			cursorState.offset += line.length + sep.length
-		}
-		let runStart = 0
-		let runCount = 0
-		let runLine = ''
-		for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
-			const rawLine = lines[lineIdx] ?? ''
-			const trimmedLine = rawLine.trim()
-			const isDelimLine = /^[|\s:-]+$/u.test(trimmedLine)
-			if (trimmedLine.length >= 8 && !isDelimLine && trimmedLine === runLine) {
-				runCount += 1
-				if (runCount === 4) {
-					const startOffset = lineOffsets[runStart] ?? 0
-					const endOffset = (lineOffsets[lineIdx] ?? 0) + rawLine.length
-					lineRepeatAndHeaderFindings.push(
-						Object.freeze({
-							code: 'repetition',
-							span: Object.freeze([startOffset, Math.max(startOffset + 1, endOffset)] as const),
-						}),
-					)
+		if (code === 0x20 || code === 0x09) {
+			triggers.spaceTabRun += 1
+			if (triggers.spaceTabRun === 3) triggers.hasTripleSpaceOrTab = true
+			triggers.newlineRun = 0
+			triggers.nbspRun = 0
+		} else if (code === 0x0a) {
+			triggers.hasNewline = true
+			triggers.newlineRun += 1
+			if (triggers.newlineRun === 3) triggers.hasTripleNewline = true
+			triggers.spaceTabRun = 0
+			triggers.nbspRun = 0
+		} else if (code === 0x00a0) {
+			triggers.hasNonAscii = true
+			triggers.nbspRun += 1
+			if (triggers.nbspRun === 2) triggers.hasDoubleNbsp = true
+			triggers.spaceTabRun = 0
+			triggers.newlineRun = 0
+		} else {
+			triggers.spaceTabRun = 0
+			triggers.newlineRun = 0
+			triggers.nbspRun = 0
+			if (code >= 0x80) {
+				triggers.hasNonAscii = true
+				if (
+					code === 0xfffd ||
+					code === 0x00c3 ||
+					code === 0x00e2 ||
+					code === 0x00c2 ||
+					code === 0x00ef
+				) {
+					triggers.hasMojibakeLead = true
+				} else if (code === 0x2026) {
+					triggers.hasDotOrEllipsis = true
+				}
+				if (
+					code <= 0x9f ||
+					code === 0x00ad ||
+					(code >= 0x200b && code <= 0x200d) ||
+					(code >= 0x202a && code <= 0x202e) ||
+					code === 0x2060 ||
+					(code >= 0x2066 && code <= 0x2069) ||
+					code === 0xfeff
+				) {
+					const span: readonly [number, number] = Object.freeze([index, index + 1])
+					findings.push(Object.freeze({ code: 'control', span }))
+				}
+			} else if (code <= 0x1f || code === 0x7f) {
+				if (code === 0x0d) {
+					triggers.hasCr = true
+				} else {
+					const span: readonly [number, number] = Object.freeze([index, index + 1])
+					findings.push(Object.freeze({ code: 'control', span }))
 				}
 			} else {
-				runStart = lineIdx
-				runCount = trimmedLine.length >= 8 && !isDelimLine ? 1 : 0
-				runLine = trimmedLine
-			}
-
-			const nextLine = lines[lineIdx + 1] ?? ''
-			const prevLine = lines[lineIdx - 1] ?? ''
-			const isMarkdownHeaderDelim =
-				rawLine.includes('|') && /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/u.test(nextLine)
-			const isCompactHeader =
-				!isMarkdownHeaderDelim &&
-				!trimmedLine.startsWith('|') &&
-				rawLine.includes(' | ') &&
-				!prevLine.includes('|') &&
-				nextLine.includes(' | ') &&
-				!/^[|\s:-]+$/u.test(trimmedLine)
-			if (isMarkdownHeaderDelim || isCompactHeader) {
-				const stripped = rawLine
-					.trim()
-					.replace(/^\|/u, '')
-					.replace(/(?<!\\)\|$/u, '')
-				const cols = stripped
-					.split(/(?<!\\)\|/u)
-					.map((col) => col.replaceAll('\\|', '|').replace(/\s+/gu, ' ').trim().toLowerCase())
-					.filter((col) => /[\p{L}\p{N}]/u.test(col))
-				const seenCols = new Map<string, number>()
-				for (const col of cols) {
-					seenCols.set(col, (seenCols.get(col) ?? 0) + 1)
-				}
-				const repeatedCols = [...seenCols.entries()]
-					.filter(([, count]) => count >= 2)
-					.map(([col]) => col)
-				if (
-					repeatedCols.length > 0 &&
-					(isMarkdownHeaderDelim || repeatedCols.some((col) => /[\p{L}\p{N}]/u.test(col)))
-				) {
-					const startOffset = lineOffsets[lineIdx] ?? 0
-					lineRepeatAndHeaderFindings.push(
-						Object.freeze({
-							code: 'table',
-							span: Object.freeze([
-								startOffset,
-								Math.max(startOffset + 1, startOffset + rawLine.length),
-							] as const),
-						}),
-					)
+				switch (code) {
+					case 0x26:
+						triggers.hasAmp = true
+						break
+					case 0x2d:
+						triggers.hasHyphen = true
+						break
+					case 0x2e:
+						triggers.hasDot = true
+						triggers.hasDotOrEllipsis = true
+						break
+					case 0x30:
+						triggers.hasDigit0 = true
+						break
+					case 0x32:
+						triggers.hasDigit2 = true
+						break
+					case 0x3b:
+						triggers.hasSemi = true
+						break
+					case 0x3c:
+						triggers.hasLt = true
+						break
+					case 0x5b:
+						triggers.hasBracket = true
+						break
+					case 0x7c:
+						triggers.hasPipe = true
+						break
 				}
 			}
 		}
 	}
-	const ruleSlot = Symbol.for('@orkestrel/foundry:hygieneRegexCache')
-	const cachedRuleMap: unknown = Reflect.get(scanHygiene, ruleSlot)
-	const ruleCache = cachedRuleMap instanceof WeakMap ? cachedRuleMap : new WeakMap<RegExp, RegExp>()
-	if (!(cachedRuleMap instanceof WeakMap)) {
-		Reflect.set(scanHygiene, ruleSlot, ruleCache)
+	if (triggers.hasDotOrEllipsis) {
+		for (let idx = text.length - 1; idx >= 0; idx -= 1) {
+			const code = text.charCodeAt(idx)
+			if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) continue
+			if (code === 0x2e || code === 0x5d || code === 0x2026 || code >= 0x80) {
+				triggers.mayTruncate = true
+			}
+			break
+		}
 	}
-	const ruleFindings = FOUNDRY_HYGIENE_RULES.flatMap((rule): readonly FoundryFinding[] => {
-		if (isCode && rule.code === 'markup') return []
+	if (!isCode && (triggers.hasNewline || triggers.hasCr)) {
+		const firstState = { end: text.length, sepLen: 0 }
+		for (let pos = 0; pos < text.length; pos += 1) {
+			const ch = text.charCodeAt(pos)
+			if (ch === 0x0a) {
+				firstState.end = pos
+				firstState.sepLen = 1
+				break
+			}
+			if (ch === 0x0d) {
+				firstState.end = pos
+				firstState.sepLen = text.charCodeAt(pos + 1) === 0x0a ? 2 : 1
+				break
+			}
+		}
+		const win = {
+			scanCursor: firstState.end + firstState.sepLen,
+			prevLine: '',
+			currLine: text.slice(0, firstState.end),
+			currOffset: 0,
+			hasNext: firstState.sepLen > 0,
+			runStartOffset: 0,
+			runCount: 0,
+			runLine: '',
+		}
+		for (let lineIdx = 0; lineIdx <= text.length; lineIdx += 1) {
+			const nextStart = win.scanCursor
+			const nextState = { end: text.length, sepLen: 0 }
+			if (win.hasNext) {
+				for (let nextPos = nextStart; nextPos < text.length; nextPos += 1) {
+					const ch = text.charCodeAt(nextPos)
+					if (ch === 0x0a) {
+						nextState.end = nextPos
+						nextState.sepLen = 1
+						break
+					}
+					if (ch === 0x0d) {
+						nextState.end = nextPos
+						nextState.sepLen = text.charCodeAt(nextPos + 1) === 0x0a ? 2 : 1
+						break
+					}
+				}
+				win.scanCursor = nextState.end + nextState.sepLen
+			}
+			const rawLine = win.currLine
+			const nextLine = win.hasNext ? text.slice(nextStart, nextState.end) : ''
+			const trimmedLine = rawLine.trim()
+			const isDelimLine =
+				(trimmedLine.length >= 8 || (triggers.hasPipe && rawLine.includes(' | '))) &&
+				FOUNDRY_DELIM_LINE_PATTERN.test(trimmedLine)
+			if (trimmedLine.length >= 8 && !isDelimLine && trimmedLine === win.runLine) {
+				win.runCount += 1
+				if (win.runCount === 4) {
+					const startOffset = win.runStartOffset
+					const endOffset = win.currOffset + rawLine.length
+					const span: readonly [number, number] = Object.freeze([
+						startOffset,
+						Math.max(startOffset + 1, endOffset),
+					])
+					findings.push(Object.freeze({ code: 'repetition', span }))
+				}
+			} else {
+				win.runStartOffset = win.currOffset
+				win.runCount = trimmedLine.length >= 8 && !isDelimLine ? 1 : 0
+				win.runLine = trimmedLine
+			}
+			if (triggers.hasPipe) {
+				const isMarkdownHeaderDelim =
+					rawLine.includes('|') && FOUNDRY_MD_HEADER_DELIM_PATTERN.test(nextLine)
+				const isCompactHeader =
+					!isMarkdownHeaderDelim &&
+					!trimmedLine.startsWith('|') &&
+					rawLine.includes(' | ') &&
+					!win.prevLine.includes('|') &&
+					nextLine.includes(' | ') &&
+					!isDelimLine
+				if (isMarkdownHeaderDelim || isCompactHeader) {
+					const stripped = trimmedLine.replace(/^\|/u, '').replace(/(?<!\\)\|$/u, '')
+					const rawCols = stripped.split(/(?<!\\)\|/u)
+					const seenCols = new Set<string>()
+					const dupState = { found: false }
+					for (let colIdx = 0; colIdx < rawCols.length; colIdx += 1) {
+						const rawCol = rawCols[colIdx] ?? ''
+						const col = rawCol.replaceAll('\\|', '|').replace(/\s+/gu, ' ').trim().toLowerCase()
+						if (!FOUNDRY_LETTER_OR_NUM_PATTERN.test(col)) continue
+						if (seenCols.has(col)) {
+							dupState.found = true
+							break
+						}
+						seenCols.add(col)
+					}
+					if (dupState.found) {
+						const startOffset = win.currOffset
+						const span: readonly [number, number] = Object.freeze([
+							startOffset,
+							Math.max(startOffset + 1, startOffset + rawLine.length),
+						])
+						findings.push(Object.freeze({ code: 'table', span }))
+					}
+				}
+			}
+			if (!win.hasNext) break
+			win.prevLine = rawLine
+			win.currLine = nextLine
+			win.currOffset = nextStart
+			win.hasNext = nextState.sepLen > 0
+		}
+	}
+	for (let ruleIdx = 0; ruleIdx < FOUNDRY_HYGIENE_RULES.length; ruleIdx += 1) {
+		const rule = FOUNDRY_HYGIENE_RULES[ruleIdx]
+		if (rule === undefined) continue
+		if (isCode && rule.code === 'markup') continue
 		const sourcePattern =
 			isCode && rule.code === 'spacing'
 				? FOUNDRY_CODE_SPACING_PATTERN
@@ -1003,55 +1133,109 @@ export function scanHygiene(
 					: isTabular && rule.code === 'spacing'
 						? FOUNDRY_TABULAR_SPACING_PATTERN
 						: rule.pattern
-		const cachedPattern: unknown = ruleCache.get(sourcePattern)
-		const cloned =
-			cachedPattern instanceof RegExp
-				? cachedPattern
-				: new RegExp(sourcePattern.source, sourcePattern.flags)
-		if (!(cachedPattern instanceof RegExp)) {
-			ruleCache.set(sourcePattern, cloned)
-		}
-		cloned.lastIndex = 0
-		return [...text.matchAll(cloned)].flatMap((match) => {
-			const start = match.index
-			const matched = match[0] ?? ''
-			if (isCode && rule.code === 'boilerplate' && /^all rights reserved$/iu.test(matched)) {
-				return []
+		const ruleSource = sourcePattern.source
+		if (rule.code === 'markup') {
+			if (ruleSource.startsWith('<!--')) {
+				if (!triggers.hasLt) continue
+			} else if (ruleSource.startsWith('&')) {
+				if (!triggers.hasAmp || !triggers.hasSemi) continue
 			}
-			const end = start + Math.max(1, matched.length)
-			return [Object.freeze({ code: rule.code, span: Object.freeze([start, end] as const) })]
-		})
-	})
-	return Object.freeze(
-		[...controlFindings, ...lineRepeatAndHeaderFindings, ...ruleFindings].sort(
-			(left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1],
-		),
-	)
+		} else if (rule.code === 'foreign') {
+			if (!triggers.hasNonAscii) continue
+		} else if (rule.code === 'mojibake') {
+			if (ruleIdx === 0 || ruleIdx === 1) {
+				if (!triggers.hasNonAscii || !triggers.hasMojibakeLead) continue
+			} else if (ruleSource.includes('201[cd]')) {
+				if (!triggers.hasDigit2 || !text.includes('201')) continue
+			} else if (ruleSource.startsWith('(?<![\\w.])20ac')) {
+				if (!triggers.hasDigit2 || !text.includes('20')) continue
+			} else if (ruleSource.startsWith('(?<![a-z])a0')) {
+				if (!triggers.hasDigit0) continue
+			}
+		} else if (rule.code === 'marker') {
+			if (!triggers.hasLt && !triggers.hasBracket) continue
+		} else if (rule.code === 'truncation') {
+			if (!triggers.mayTruncate) continue
+		} else if (rule.code === 'spacing') {
+			const mayHaveSpacing = isCode
+				? triggers.hasCr || triggers.hasTripleNewline
+				: isTabular
+					? triggers.hasCr || triggers.hasTripleNewline || triggers.hasDoubleNbsp
+					: triggers.hasCr ||
+						triggers.hasTripleSpaceOrTab ||
+						triggers.hasTripleNewline ||
+						triggers.hasDoubleNbsp
+			if (!mayHaveSpacing) continue
+		} else if (rule.code === 'leak') {
+			if (!triggers.hasHyphen && !triggers.hasDot) continue
+		}
+		const regex = new RegExp(sourcePattern.source, sourcePattern.flags)
+		const matchState = { match: regex.exec(text) }
+		for (let iter = 0; iter <= text.length && matchState.match !== null; iter += 1) {
+			const match = matchState.match
+			const matched = match[0] ?? ''
+			const start = match.index
+			if (!(isCode && rule.code === 'boilerplate' && /^all rights reserved$/iu.test(matched))) {
+				const end = start + Math.max(1, matched.length)
+				const span: readonly [number, number] = Object.freeze([start, end])
+				findings.push(Object.freeze({ code: rule.code, span }))
+			}
+			if (matched.length === 0) {
+				regex.lastIndex += 1
+			}
+			matchState.match = regex.exec(text)
+		}
+	}
+	if (findings.length === 0) return FOUNDRY_EMPTY_FINDINGS
+	if (findings.length > 1) {
+		findings.sort((left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1])
+	}
+	return Object.freeze(findings)
 }
 
 /** Scans a `FoundryRecord` (including `prompt`, `notes`, and `completion`) so empty completions never hide. */
 export function scanFoundryRecordHygiene(record: FoundryRecord): readonly FoundryFinding[] {
-	const nonEmptyNotes =
-		record.notes !== undefined ? record.notes.filter((note) => note.length > 0) : []
 	const hasPrompt = record.prompt !== undefined && record.prompt.length > 0
-	const hasNotes = nonEmptyNotes.length > 0
-	const parts = [...(hasPrompt ? [record.prompt ?? ''] : []), ...nonEmptyNotes, record.completion]
+	const notes = record.notes
+	const noteCheck = { hasNotes: false }
+	if (notes !== undefined) {
+		for (let index = 0; index < notes.length; index += 1) {
+			const note = notes[index]
+			if (note !== undefined && note.length > 0) {
+				noteCheck.hasNotes = true
+				break
+			}
+		}
+	}
+	if (!hasPrompt && !noteCheck.hasNotes) {
+		return scanHygiene(record.completion)
+	}
+	const parts: string[] = []
+	if (hasPrompt && record.prompt !== undefined) {
+		parts.push(record.prompt)
+	}
+	if (noteCheck.hasNotes && notes !== undefined) {
+		for (let index = 0; index < notes.length; index += 1) {
+			const note = notes[index]
+			if (note !== undefined && note.length > 0) {
+				parts.push(note)
+			}
+		}
+	}
+	parts.push(record.completion)
 	const combinedText = parts.join('\n')
 	const completionOffset = combinedText.length - record.completion.length
 	const baseFindings = scanHygiene(combinedText)
 	if (
-		(hasPrompt || hasNotes) &&
-		record.completion.trim().length === 0 &&
+		!FOUNDRY_NON_WHITESPACE_PATTERN.test(record.completion) &&
 		!baseFindings.some((item) => item.code === 'empty')
 	) {
+		const span: readonly [number, number] = Object.freeze([completionOffset, combinedText.length])
+		const emptyFinding: FoundryFinding = Object.freeze({ code: 'empty', span })
 		return Object.freeze(
-			[
-				...baseFindings,
-				Object.freeze({
-					code: 'empty' as const,
-					span: Object.freeze([completionOffset, combinedText.length] as const),
-				}),
-			].sort((left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1]),
+			[...baseFindings, emptyFinding].sort(
+				(left, right) => left.span[0] - right.span[0] || left.span[1] - right.span[1],
+			),
 		)
 	}
 	return baseFindings
@@ -1062,23 +1246,105 @@ export function computeHygieneMetrics(
 	record: FoundryRecord,
 	findings?: readonly FoundryFinding[],
 ): Readonly<Record<string, number>> {
-	const text = [
-		...(record.prompt !== undefined && record.prompt.length > 0 ? [record.prompt] : []),
-		...(record.notes !== undefined ? record.notes.filter((note) => note.length > 0) : []),
-		record.completion,
-	].join('\n')
+	const charsState = { total: record.completion.length }
+	if (record.prompt !== undefined && record.prompt.length > 0) {
+		charsState.total += record.prompt.length + 1
+	}
+	if (record.notes !== undefined) {
+		for (let index = 0; index < record.notes.length; index += 1) {
+			const note = record.notes[index]
+			if (note !== undefined && note.length > 0) {
+				charsState.total += note.length + 1
+			}
+		}
+	}
 	const activeFindings = findings ?? scanFoundryRecordHygiene(record)
-	const hygieneEntries = FOUNDRY_HYGIENE.map(
-		(code) =>
-			[
-				`hygiene.${code}`,
-				activeFindings.filter((finding) => finding.code === code).length,
-			] as const,
-	)
+	const counts = {
+		empty: 0,
+		mojibake: 0,
+		control: 0,
+		markup: 0,
+		boilerplate: 0,
+		repetition: 0,
+		truncation: 0,
+		spacing: 0,
+		foreign: 0,
+		marker: 0,
+		leak: 0,
+		table: 0,
+	}
+	for (let index = 0; index < activeFindings.length; index += 1) {
+		const finding = activeFindings[index]
+		if (finding === undefined) continue
+		switch (finding.code) {
+			case 'empty': {
+				counts.empty += 1
+				break
+			}
+			case 'mojibake': {
+				counts.mojibake += 1
+				break
+			}
+			case 'control': {
+				counts.control += 1
+				break
+			}
+			case 'markup': {
+				counts.markup += 1
+				break
+			}
+			case 'boilerplate': {
+				counts.boilerplate += 1
+				break
+			}
+			case 'repetition': {
+				counts.repetition += 1
+				break
+			}
+			case 'truncation': {
+				counts.truncation += 1
+				break
+			}
+			case 'spacing': {
+				counts.spacing += 1
+				break
+			}
+			case 'foreign': {
+				counts.foreign += 1
+				break
+			}
+			case 'marker': {
+				counts.marker += 1
+				break
+			}
+			case 'leak': {
+				counts.leak += 1
+				break
+			}
+			case 'table': {
+				counts.table += 1
+				break
+			}
+			default: {
+				break
+			}
+		}
+	}
 	return Object.freeze({
-		...Object.fromEntries(hygieneEntries),
+		'hygiene.empty': counts.empty,
+		'hygiene.mojibake': counts.mojibake,
+		'hygiene.control': counts.control,
+		'hygiene.markup': counts.markup,
+		'hygiene.boilerplate': counts.boilerplate,
+		'hygiene.repetition': counts.repetition,
+		'hygiene.truncation': counts.truncation,
+		'hygiene.spacing': counts.spacing,
+		'hygiene.foreign': counts.foreign,
+		'hygiene.marker': counts.marker,
+		'hygiene.leak': counts.leak,
+		'hygiene.table': counts.table,
 		'hygiene.total': activeFindings.length,
-		'length.chars': text.length,
+		'length.chars': charsState.total,
 		'length.completion': record.completion.length,
 	})
 }
@@ -1138,37 +1404,125 @@ export function normalizeFoundryText(
 			.replace(/^\n+|\n+$/gu, '')
 		return codeNormalized.replace(/[ \t\n\r]/gu, '').length === 0 ? '' : codeNormalized
 	}
-	const repaired = text
-		.replace(/\u00c2\u00a0/gu, ' ')
-		.replace(/\u00c2([\u00a2-\u00bf])/gu, '$1')
-		.replace(/\uFEFF|\u00ef\u00bb\u00bf|\u00AD|\u200B|\u2060/gu, '')
-		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2122|\u0099)/gu, "'")
-		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u02dc|\u0098)/gu, "'")
-		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2014|\u201d|\u0094)/gu, '\u2014')
-		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2013|\u201c|\u0093)/gu, '\u2013')
-		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u0153|\u009c)/gu, '"')
-		.replace(/\u00e2(?:\u20ac|\u0080)\u009d/gu, '"')
-		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2026|\u00a6)/gu, '\u2026')
-		.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2022|\u00a2)/gu, '\u2022')
-		.replace(/[\u00a0\u2000-\u200a\u202f\u205f]/gu, ' ')
-		.replace(/<!--[\s\S]*?-->/gu, ' ')
-		.replace(/&(?:nbsp|#160|#x0*a0);/giu, ' ')
-		.replace(/&mdash;/giu, '\u2014')
-		.replace(/&ndash;/giu, '\u2013')
-		.replace(/&(?:rsquo|lsquo|apos|#39|#x0*27);/giu, "'")
-		.replace(/&(?:rdquo|ldquo|quot);/giu, '"')
-		.replace(/&hellip;/giu, '\u2026')
-		.replace(/&amp;/giu, '&')
-		.replace(/\r\n?/gu, '\n')
-	const normalizedLines = repaired.split('\n').map((line) => {
+	const normFlags = {
+		hasNonAscii: false,
+		hasC2: false,
+		hasE2: false,
+		hasEuroOr80: false,
+		hasBomOrZeroWidth: false,
+		hasSpaceLike: false,
+		hasLt: false,
+		hasAmp: false,
+		hasSemi: false,
+		hasCr: false,
+	}
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index)
+		if (code >= 0x80) {
+			normFlags.hasNonAscii = true
+			if (code === 0x00c2) {
+				normFlags.hasC2 = true
+			} else if (code === 0x00e2) {
+				normFlags.hasE2 = true
+			} else if (code === 0x20ac || code === 0x0080) {
+				normFlags.hasEuroOr80 = true
+			} else if (
+				code === 0xfeff ||
+				code === 0x00ef ||
+				code === 0x00ad ||
+				code === 0x200b ||
+				code === 0x2060
+			) {
+				normFlags.hasBomOrZeroWidth = true
+			} else if (
+				code === 0x00a0 ||
+				(code >= 0x2000 && code <= 0x200a) ||
+				code === 0x202f ||
+				code === 0x205f
+			) {
+				normFlags.hasSpaceLike = true
+			}
+		} else if (code === 0x0d) {
+			normFlags.hasCr = true
+		} else if (code === 0x3c) {
+			normFlags.hasLt = true
+		} else if (code === 0x26) {
+			normFlags.hasAmp = true
+		} else if (code === 0x3b) {
+			normFlags.hasSemi = true
+		}
+	}
+	const state = { repaired: text }
+	if (normFlags.hasNonAscii) {
+		if (normFlags.hasC2) {
+			state.repaired = state.repaired
+				.replace(/\u00c2\u00a0/gu, ' ')
+				.replace(/\u00c2([\u00a2-\u00bf])/gu, '$1')
+		}
+		if (normFlags.hasBomOrZeroWidth) {
+			state.repaired = state.repaired.replace(
+				/\uFEFF|\u00ef\u00bb\u00bf|\u00AD|\u200B|\u2060/gu,
+				'',
+			)
+		}
+		if (normFlags.hasE2 && normFlags.hasEuroOr80) {
+			state.repaired = state.repaired
+				.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2122|\u0099)/gu, "'")
+				.replace(/\u00e2(?:\u20ac|\u0080)(?:\u02dc|\u0098)/gu, "'")
+				.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2014|\u201d|\u0094)/gu, '\u2014')
+				.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2013|\u201c|\u0093)/gu, '\u2013')
+				.replace(/\u00e2(?:\u20ac|\u0080)(?:\u0153|\u009c)/gu, '"')
+				.replace(/\u00e2(?:\u20ac|\u0080)\u009d/gu, '"')
+				.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2026|\u00a6)/gu, '\u2026')
+				.replace(/\u00e2(?:\u20ac|\u0080)(?:\u2022|\u00a2)/gu, '\u2022')
+		}
+		if (normFlags.hasSpaceLike) {
+			state.repaired = state.repaired.replace(/[\u00a0\u2000-\u200a\u202f\u205f]/gu, ' ')
+		}
+	}
+	if (normFlags.hasLt && state.repaired.includes('<!--')) {
+		state.repaired = state.repaired.replace(/<!--[\s\S]*?-->/gu, ' ')
+	}
+	if (normFlags.hasAmp && normFlags.hasSemi) {
+		state.repaired = state.repaired
+			.replace(/&(?:nbsp|#160|#x0*a0);/giu, ' ')
+			.replace(/&mdash;/giu, '\u2014')
+			.replace(/&ndash;/giu, '\u2013')
+			.replace(/&(?:rsquo|lsquo|apos|#39|#x0*27);/giu, "'")
+			.replace(/&(?:rdquo|ldquo|quot);/giu, '"')
+			.replace(/&hellip;/giu, '\u2026')
+			.replace(/&amp;/giu, '&')
+	}
+	if (normFlags.hasCr) {
+		state.repaired = state.repaired.replace(/\r\n?/gu, '\n')
+	}
+	const normalizedLines = state.repaired.split('\n').map((line) => {
 		const trimmedEnd = line.replace(/[ \t]+$/gu, '')
 		const collapsedLead = trimmedEnd.replace(/^[ \t]{3,}/gu, '  ')
 		return collapsedLead.replace(/(\S)[ \t]{2,}/gu, '$1 ')
 	})
-	return normalizedLines
-		.join('\n')
-		.replace(/\n{3,}/gu, '\n\n')
-		.replace(/^[ \t\n\r]+|[ \t\n\r]+$/gu, '')
+	const joined = normalizedLines.join('\n')
+	const collapsed = joined.includes('\n\n\n') ? joined.replace(/\n{3,}/gu, '\n\n') : joined
+	const trimState = { start: 0, end: collapsed.length }
+	for (let idx = 0; idx < collapsed.length; idx += 1) {
+		const code = collapsed.charCodeAt(idx)
+		if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
+			trimState.start = idx
+			break
+		}
+		trimState.start = idx + 1
+	}
+	if (trimState.start === collapsed.length) return ''
+	for (let idx = collapsed.length - 1; idx >= trimState.start; idx -= 1) {
+		const code = collapsed.charCodeAt(idx)
+		if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) {
+			trimState.end = idx + 1
+			break
+		}
+	}
+	return trimState.start === 0 && trimState.end === collapsed.length
+		? collapsed
+		: collapsed.slice(trimState.start, trimState.end)
 }
 
 /**
@@ -1185,128 +1539,126 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 	const allowUnlabeled = (options?.tables ?? true) && options?.modality !== 'tabular'
 
 	// Scrub multi-line secrets (such as PEM private keys) across the full text before splitting lines.
-	const piiSlot = Symbol.for('@orkestrel/foundry:piiRegexBundle')
-	const cachedBundle: unknown = Reflect.get(scrubFoundryPII, piiSlot)
-	const bundle =
-		isRecord(cachedBundle) &&
-		cachedBundle['secret'] instanceof RegExp &&
-		cachedBundle['email'] instanceof RegExp &&
-		cachedBundle['ssn'] instanceof RegExp &&
-		cachedBundle['labeledPhone'] instanceof RegExp &&
-		cachedBundle['prosePhone'] instanceof RegExp &&
-		cachedBundle['ip'] instanceof RegExp
-			? {
-					secret: cachedBundle['secret'],
-					email: cachedBundle['email'],
-					ssn: cachedBundle['ssn'],
-					labeledPhone: cachedBundle['labeledPhone'],
-					prosePhone: cachedBundle['prosePhone'],
-					ip: cachedBundle['ip'],
-				}
-			: {
-					secret: new RegExp(FOUNDRY_SECRET_PII_PATTERN.source, FOUNDRY_SECRET_PII_PATTERN.flags),
-					email: new RegExp(FOUNDRY_EMAIL_PII_PATTERN.source, FOUNDRY_EMAIL_PII_PATTERN.flags),
-					ssn: new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags),
-					labeledPhone: new RegExp(
-						FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
-						FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
-					),
-					prosePhone: new RegExp(
-						FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
-						FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
-					),
-					ip: new RegExp(FOUNDRY_PROSE_IP_PII_PATTERN.source, FOUNDRY_PROSE_IP_PII_PATTERN.flags),
-				}
-	if (!isRecord(cachedBundle)) {
-		Reflect.set(scrubFoundryPII, piiSlot, bundle)
+	const counts = {
+		secrets: 0,
+		emails: 0,
+		ssns: 0,
+		phones: 0,
+		ips: 0,
 	}
-	const secretRegex = bundle.secret
-	secretRegex.lastIndex = 0
-	const secrets = text.match(secretRegex)?.length ?? 0
-	const secretScrubbed = secrets === 0 ? text : text.replace(secretRegex, '[SECRET]')
+	const secretRegex = new RegExp(
+		FOUNDRY_SECRET_PII_PATTERN.source,
+		FOUNDRY_SECRET_PII_PATTERN.flags,
+	)
+	const secretScrubbed = text.replace(secretRegex, () => {
+		counts.secrets += 1
+		return '[SECRET]'
+	})
 	const lines = secretScrubbed.split(/\r?\n/u)
-	const emailRegex = bundle.email
-	const ssnRegex = bundle.ssn
-	const labeledPhoneRegex = bundle.labeledPhone
-	const prosePhoneRegex = bundle.prosePhone
-	const ipRegex = bundle.ip
-	emailRegex.lastIndex = 0
-	ssnRegex.lastIndex = 0
-	labeledPhoneRegex.lastIndex = 0
-	prosePhoneRegex.lastIndex = 0
-	ipRegex.lastIndex = 0
+	const regexes: {
+		email: RegExp | undefined
+		ssn: RegExp | undefined
+		labeledPhone: RegExp | undefined
+		prosePhone: RegExp | undefined
+		ip: RegExp | undefined
+	} = {
+		email: undefined,
+		ssn: undefined,
+		labeledPhone: undefined,
+		prosePhone: undefined,
+		ip: undefined,
+	}
+	const lineState: { outLines: string[] | undefined } = {
+		outLines: undefined,
+	}
 
-	const processedLines = lines.map((line) => {
-		const lineEmails = line.match(emailRegex)?.length ?? 0
-		const afterEmail = lineEmails === 0 ? line : line.replace(emailRegex, '[EMAIL]')
-		const lineSsns = afterEmail.match(ssnRegex)?.length ?? 0
-		const afterSsn = lineSsns === 0 ? afterEmail : afterEmail.replace(ssnRegex, '[SSN]')
-		const labeledMatches = (afterSsn.match(labeledPhoneRegex) ?? []).filter((match) =>
-			hasValidPhoneDigitCount(match, true),
-		)
-		const lineLabeledPhones = labeledMatches.length
-		const afterLabeledPhone =
-			lineLabeledPhones === 0
-				? afterSsn
-				: afterSsn.replace(labeledPhoneRegex, (match) =>
-						hasValidPhoneDigitCount(match, true) ? '[PHONE]' : match,
+	for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+		const line = lines[lineIdx] ?? ''
+		const current = { text: line }
+		if (current.text.includes('@')) {
+			if (regexes.email === undefined) {
+				regexes.email = new RegExp(
+					FOUNDRY_EMAIL_PII_PATTERN.source,
+					FOUNDRY_EMAIL_PII_PATTERN.flags,
+				)
+			}
+			current.text = current.text.replace(regexes.email, () => {
+				counts.emails += 1
+				return '[EMAIL]'
+			})
+		}
+		if (current.text.includes('-')) {
+			if (regexes.ssn === undefined) {
+				regexes.ssn = new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
+			}
+			current.text = current.text.replace(regexes.ssn, () => {
+				counts.ssns += 1
+				return '[SSN]'
+			})
+		}
+		if (regexes.labeledPhone === undefined) {
+			regexes.labeledPhone = new RegExp(
+				FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
+				FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
+			)
+		}
+		current.text = current.text.replace(regexes.labeledPhone, (match) => {
+			if (!hasValidPhoneDigitCount(match, true)) return match
+			counts.phones += 1
+			return '[PHONE]'
+		})
+		if (allowUnlabeled && !current.text.trimStart().startsWith('|')) {
+			if (regexes.prosePhone === undefined) {
+				regexes.prosePhone = new RegExp(
+					FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
+					FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
+				)
+			}
+			current.text = current.text.replace(regexes.prosePhone, (match) => {
+				if (!hasValidPhoneDigitCount(match, false)) return match
+				counts.phones += 1
+				return '[PHONE]'
+			})
+			if (current.text.includes('.')) {
+				if (regexes.ip === undefined) {
+					regexes.ip = new RegExp(
+						FOUNDRY_PROSE_IP_PII_PATTERN.source,
+						FOUNDRY_PROSE_IP_PII_PATTERN.flags,
 					)
-		const isTableLine = afterLabeledPhone.trimStart().startsWith('|')
-		if (!allowUnlabeled || isTableLine) {
-			return {
-				text: afterLabeledPhone,
-				emails: lineEmails,
-				ssns: lineSsns,
-				phones: lineLabeledPhones,
-				ips: 0,
+				}
+				current.text = current.text.replace(regexes.ip, (match, offset: number, whole: string) => {
+					const before = whole.slice(Math.max(0, offset - 16), offset)
+					if (FOUNDRY_VERSION_PREFIX_PATTERN.test(before)) return match
+					counts.ips += 1
+					return '[IP]'
+				})
 			}
 		}
-		const proseMatches = (afterLabeledPhone.match(prosePhoneRegex) ?? []).filter((match) =>
-			hasValidPhoneDigitCount(match, false),
-		)
-		const lineProsePhones = proseMatches.length
-		const afterProsePhone =
-			lineProsePhones === 0
-				? afterLabeledPhone
-				: afterLabeledPhone.replace(prosePhoneRegex, (match) =>
-						hasValidPhoneDigitCount(match, false) ? '[PHONE]' : match,
-					)
-		ipRegex.lastIndex = 0
-		const ipMatches = [...afterProsePhone.matchAll(ipRegex)]
-		const lineIps = ipMatches.filter((match) => {
-			const offset = match.index ?? 0
-			const before = afterProsePhone.slice(Math.max(0, offset - 16), offset)
-			return !FOUNDRY_VERSION_PREFIX_PATTERN.test(before)
-		}).length
-		const finalLine =
-			lineIps === 0
-				? afterProsePhone
-				: afterProsePhone.replace(ipRegex, (match, offset: number, whole: string) => {
-						const before = whole.slice(Math.max(0, offset - 16), offset)
-						return FOUNDRY_VERSION_PREFIX_PATTERN.test(before) ? match : '[IP]'
-					})
-		return {
-			text: finalLine,
-			emails: lineEmails,
-			ssns: lineSsns,
-			phones: lineLabeledPhones + lineProsePhones,
-			ips: lineIps,
+		if (current.text !== line) {
+			if (lineState.outLines === undefined) {
+				lineState.outLines = lines.slice(0, lineIdx)
+			}
+			lineState.outLines.push(current.text)
+		} else if (lineState.outLines !== undefined) {
+			lineState.outLines.push(line)
 		}
-	})
+	}
 
-	const emails = processedLines.reduce((acc, entry) => acc + entry.emails, 0)
-	const ssns = processedLines.reduce((acc, entry) => acc + entry.ssns, 0)
-	const phones = processedLines.reduce((acc, entry) => acc + entry.phones, 0)
-	const ips = processedLines.reduce((acc, entry) => acc + entry.ips, 0)
-	const replacements = emails + ssns + phones + ips + secrets
+	const finalText =
+		lineState.outLines !== undefined
+			? lineState.outLines.join('\n')
+			: secretScrubbed.includes('\r')
+				? lines.join('\n')
+				: secretScrubbed
+	const replacements = counts.emails + counts.ssns + counts.phones + counts.ips + counts.secrets
 	return Object.freeze({
-		text: processedLines.map((entry) => entry.text).join('\n'),
+		text: finalText,
 		replacements,
-		emails,
-		ssns,
-		phones,
-		ips,
-		secrets,
+		emails: counts.emails,
+		ssns: counts.ssns,
+		phones: counts.phones,
+		ips: counts.ips,
+		secrets: counts.secrets,
 	})
 }
 

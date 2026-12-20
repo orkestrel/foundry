@@ -72,7 +72,19 @@ export async function serveLakeCleanWorker(
 		port.on('message', async (message: unknown) => {
 			if (!isRecord(message)) return
 			if (message['shutdown'] === true) {
+				const verifyOutcome = attempt(() => seal.digest)
 				seal.close()
+				port.postMessage(
+					verifyOutcome.success
+						? { shutdownAck: true, digest: verifyOutcome.value }
+						: {
+								shutdownAck: true,
+								error:
+									verifyOutcome.error instanceof Error
+										? verifyOutcome.error.message
+										: String(verifyOutcome.error),
+							},
+				)
 				port.close()
 				resolveLoop()
 				return

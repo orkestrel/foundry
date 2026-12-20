@@ -25,7 +25,7 @@ import {
 	isLakeTokenBucket,
 	parseFoundryValue,
 } from '@src/core'
-import { TAR_BLOCK_BYTES } from './constants.js'
+import { FOUNDRY_SHARD_ROW_KEY_MAP, TAR_BLOCK_BYTES } from './constants.js'
 import { isLakeLicenceProof } from './validators.js'
 
 /** Parses a stored value into a validated trust zone literal, or returns `undefined`. */
@@ -98,41 +98,10 @@ export function parseTokenModeValue(value: unknown): 'exact' | 'estimated' | und
 /** Parses one unknown JSON shard value into a frozen `LakeShardRow`, or returns `undefined`. */
 export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 	if (!isRecord(value)) return undefined
-	const keysSlot = Symbol.for('@orkestrel/foundry:shardRowKeys')
-	const cachedKeys: unknown = Reflect.get(parseShardRowObject, keysSlot)
-	const declaredKeys =
-		cachedKeys instanceof Set
-			? cachedKeys
-			: new Set([
-					'record',
-					'text',
-					'source',
-					'key',
-					'domain',
-					'category',
-					'language',
-					'modality',
-					'structure',
-					'format',
-					'origin',
-					'generator',
-					'date',
-					'licence',
-					'evidence',
-					'attribution',
-					'digest',
-					'content',
-					'parent',
-					'chunk',
-					'seal',
-					'characters',
-					'tokens',
-				])
-	if (!(cachedKeys instanceof Set)) {
-		Reflect.set(parseShardRowObject, keysSlot, declaredKeys)
-	}
-	if (Object.keys(value).some((prop) => !declaredKeys.has(prop))) {
-		return undefined
+	for (const prop in value) {
+		if (Object.hasOwn(value, prop) && !Object.hasOwn(FOUNDRY_SHARD_ROW_KEY_MAP, prop)) {
+			return undefined
+		}
 	}
 	const record = value['record']
 	const text = value['text']
@@ -180,7 +149,6 @@ export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 		!isFoundryDigestString(parent) ||
 		!isFoundryDigestString(seal) ||
 		!isRecord(chunkRaw) ||
-		Object.keys(chunkRaw).some((prop) => prop !== 'index' && prop !== 'count') ||
 		!isSafeInteger(chunkRaw['index']) ||
 		chunkRaw['index'] < 0 ||
 		!isSafeInteger(chunkRaw['count']) ||
@@ -192,6 +160,11 @@ export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 		tokens <= 0
 	) {
 		return undefined
+	}
+	for (const prop in chunkRaw) {
+		if (Object.hasOwn(chunkRaw, prop) && prop !== 'index' && prop !== 'count') {
+			return undefined
+		}
 	}
 	return Object.freeze({
 		record,

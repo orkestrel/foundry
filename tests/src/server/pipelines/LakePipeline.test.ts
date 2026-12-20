@@ -1623,4 +1623,129 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			singleRes.sovereign?.shards[0]?.digest.raw,
 		)
 	}, 60_000)
+
+	it('merges cross-row canonical chunks sharing (sourceId, key) across filler batches without leftover temp dirs', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-merge-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Unrelated confidential benchmark sentinel spanning nine distinct normalized words.',
+			'utf8',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const sharedSource = {
+			name: 'merge-filings',
+			locator: 'https://example.org/merge-filings',
+			date: '2026-12-17',
+			publisher: 'Orkestrel',
+		}
+		const fillers = Array.from({ length: 5_000 }, (_unused, idx) => ({
+			...buildRawLakeInputFixture({
+				key: `filler-${String(idx).padStart(4, '0')}`,
+				locator: `https://example.org/fillers/${String(idx).padStart(4, '0')}`,
+				payload: `Filler sovereign filing entry ${String(idx).padStart(4, '0')} recording annual treasury liquidity.`,
+			}),
+			canonical: true,
+		}))
+		const inputs = [
+			{
+				...buildRawLakeInputFixture({
+					key: 'merged-doc',
+					payload: 'Single-chunk canonical disclosure preceding filler batch entries cleanly.',
+				}),
+				source: sharedSource,
+				canonical: true,
+				chunk: { index: 0, count: 1 },
+			},
+			...fillers,
+			{
+				...buildRawLakeInputFixture({
+					key: 'merged-doc',
+					payload: 'Split canonical disclosure part one arriving after filler batch entries.',
+				}),
+				source: sharedSource,
+				canonical: true,
+				chunk: { index: 1, count: 3 },
+			},
+			{
+				...buildRawLakeInputFixture({
+					key: 'merged-doc',
+					payload: 'Split canonical disclosure part two completing the merged canonical group.',
+				}),
+				source: sharedSource,
+				canonical: true,
+				chunk: { index: 2, count: 3 },
+			},
+		]
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ batch: 32, shards: { compress: false } })
+		const res = await pipeline.ingest({
+			release: 'v1-cross-merge',
+			root: lakeRoot,
+			seal,
+			compress: false,
+			inputs,
+		})
+		expect(res.counts.sovereign).toBe(5_003)
+		expect(readdirSync(lakeRoot).filter((name) => name.startsWith('.tmp-ingest-'))).toStrictEqual(
+			[],
+		)
+
+		const cat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(lakeRoot, 'sovereign-lake', 'v1-cross-merge', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => cat.close())
+		cat.open()
+		const mergedDocs = cat
+			.query({ limit: 6_000 })
+			.filter((doc) => doc.key === 'merged-doc')
+			.slice()
+			.sort((left, right) => left.chunk.index - right.chunk.index)
+		expect(mergedDocs).toHaveLength(3)
+		expect(mergedDocs.map((doc) => doc.chunk.index)).toStrictEqual([0, 1, 2])
+		expect(mergedDocs.every((doc) => doc.chunk.count === 3)).toBe(true)
+
+		const sourceId = mergedDocs[0]?.source ?? ''
+		const hasher = createHash('sha256')
+		hasher.update(`foundry-canonical-parent-v1\0${sourceId}\n`, 'utf8')
+		for (const doc of mergedDocs) {
+			hasher.update(`${String(doc.chunk.index)}:${doc.key}:${doc.digests.content}\n`, 'utf8')
+		}
+		const expectedParent = hasher.digest('hex')
+		expect(mergedDocs.every((doc) => doc.digests.parent === expectedParent)).toBe(true)
+	}, 120_000)
+
+	it('uses an index seek for canonical_groups row-value keyset pagination', () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-plan-' })
+		disposers.push(() => tmp.destroy())
+		const dbPath = join(tmp.path, 'metrics.sqlite')
+		const db = createSQLiteDatabase({ path: dbPath })
+		db.connect()
+		db.execute(`
+			CREATE TABLE canonical_groups (
+				group_key TEXT PRIMARY KEY,
+				source_id TEXT NOT NULL,
+				first_seq INTEGER NOT NULL
+			) WITHOUT ROWID, STRICT;
+			CREATE INDEX idx_canonical_groups_order ON canonical_groups (first_seq ASC, group_key ASC);
+		`)
+		db.close()
+
+		const plan = explainSQLiteQueryPlan(
+			dbPath,
+			'SELECT first_seq, group_key, source_id FROM canonical_groups WHERE (first_seq, group_key) > (?, ?) ORDER BY first_seq ASC, group_key ASC LIMIT 512',
+			[100, 'abc'],
+		)
+		const text = plan.join(' ')
+		expect(text).toMatch(/SEARCH canonical_groups USING INDEX idx_canonical_groups_order/i)
+		expect(text).not.toMatch(/SCAN canonical_groups/i)
+	})
 })

@@ -171,6 +171,17 @@ Imported from `@orkestrel/test`.
 | `MatrixTraceConflict`      | interface | `{ key, entries }`                                                                                                                                                                                                                                                                                                            | Records multiple distinct active outcome values concluded for one outcome key.                                                                                  |
 | `MatrixTrace`              | interface | `{ subject, time, matched, unread, outcomes, conflicts }`                                                                                                                                                                                                                                                                     | Captures the full rule trace, unread blockers, outcomes, and conflicts for one subject.                                                                         |
 | `MatrixTransitionOptions`  | interface | `{ states, events, initial, terminal?, from?, event?, to?, guards?, time? }`                                                                                                                                                                                                                                                  | Configures formal state-transition model checks performed by `scanMatrixTransitions`.                                                                           |
+| `TLARule`                  | type      | `'compile' \| 'note' \| 'skipped' \| 'unbounded' \| 'unused' \| 'import' \| 'exit' \| 'header' \| 'invariants' \| 'violation' \| 'deadlock' \| 'failure' \| 'warning' \| 'incomplete' \| 'budget' \| 'control' \| 'uncontrolled'`                                                                                             | Names the structural, soundness, or checking rule flagged by a `TLAFinding`.                                                                                    |
+| `TLATier`                  | type      | `'native' \| 'canonical'`                                                                                                                                                                                                                                                                                                     | Reports the execution tier selected by the TLA-ts compiler for a model.                                                                                         |
+| `TLAFinding`               | interface | `{ name, rule, detail, trace? }`                                                                                                                                                                                                                                                                                              | Describes one source fault, silent-skip risk, or model-check violation for a TLA-ts spec.                                                                       |
+| `TLAControl`               | interface | `{ target, from, to }`                                                                                                                                                                                                                                                                                                        | Describes one in-memory planted mutant proving an invariant or deadlock check can fail.                                                                         |
+| `TLACase`                  | interface | `{ name, subjects, deadlock, invariants, states, controls, contract?, stored?, heap? }`                                                                                                                                                                                                                                       | Declares the checked contract and budgets for one tracked `*.tla.ts` specification.                                                                             |
+| `TLASource`                | interface | `{ source, fileName, files }`                                                                                                                                                                                                                                                                                                 | Supplies a virtual POSIX single-file input to `TLAEngineInterface.compile`.                                                                                     |
+| `TLASpec`                  | interface | `{ source, config }`                                                                                                                                                                                                                                                                                                          | Describes the minimum compiled specification shape returned by `TLAEngineInterface.compile`.                                                                    |
+| `TLAConfig`                | interface | `{ checkDeadlock, invariants }`                                                                                                                                                                                                                                                                                               | Describes the parsed model configuration shape returned by `TLAEngineInterface.parseConfig`.                                                                    |
+| `TLAEngineInterface`       | interface | `{ compile(), check(), parseConfig(), formatValue() }`                                                                                                                                                                                                                                                                        | Describes the minimal structural engine surface required to compile and check TLA-ts specs.                                                                     |
+| `TLACitationSet`           | interface | `{ traces, contracts }`                                                                                                                                                                                                                                                                                                       | Holds parsed `// Traces:` and `// Contract boundary:` citations extracted from a spec header.                                                                   |
+| `TLAResult`                | interface | `{ name, tier?, generated, distinct, depth, findings }`                                                                                                                                                                                                                                                                       | Summarizes one completed TLA-ts scan including search statistics and all findings.                                                                              |
 
 Each interface's call-signature members are listed under [Methods](#methods). `Result`, `Success`,
 and `Failure` come from `@orkestrel/contract` (mirrored at [`contract.md`](contract.md)) and are not
@@ -187,20 +198,25 @@ The chooser wire contract is shared by the browser journey and its server comman
 
 #### Constants
 
-| Name                    | Kind  | Signature                                                                                                                                                                                                                                                     | Summary                                                                                    |
-| ----------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `TIMER_LEAD`            | const | `2`                                                                                                                                                                                                                                                           | Bounds how far a real timer can end short of its duration, in whole milliseconds.          |
-| `STATECHART_ATTRIBUTES` | const | `Readonly<{ status: "data-statechart-status"; passed: "data-statechart-passed"; failed: "data-statechart-failed"; total: "data-statechart-total"; scenario: "data-statechart-scenario"; result: "data-statechart-result"; state: "data-statechart-state"; }>` | Names the attributes a statechart harness publishes, keyed by the fact each one carries.   |
-| `STATECHART_STATUSES`   | const | `readonly ["pending", "idle", "running", "passed", "failed"]`                                                                                                                                                                                                 | Lists every value a statechart harness reports through its `status` attribute.             |
-| `MATRIX_READING`        | const | `"Reading"`                                                                                                                                                                                                                                                   | Names the required Markdown section heading explaining how matrix cells are read.          |
-| `MATRIX_AXES`           | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists the exact header cells identifying a matrix's axis declaration table.                |
-| `MATRIX_PARTS`          | const | `readonly MatrixPart[]`                                                                                                                                                                                                                                       | Lists the admitted `part` values for declared matrix axes.                                 |
-| `MATRIX_STATES`         | const | `readonly MatrixState[]`                                                                                                                                                                                                                                      | Lists the admitted `state` values for matrix rule rows.                                    |
-| `MATRIX_FIXED`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists fixed metadata column headers permitted on every rule table alongside declared axes. |
-| `MATRIX_EFFECTS`        | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists admitted qualification effects when a matrix row sets `effect`.                      |
-| `MATRIX_WORDS`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists leading operator keywords forbidden as unquoted scalar cell values.                  |
-| `MATRIX_SIGNS`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists syntax delimiters forbidden inside unquoted scalar cell values.                      |
-| `MATRIX_BOUNDS`         | const | `Readonly<Record<string, MatrixComparison>>`                                                                                                                                                                                                                  | Maps numeric boundary prefix operators in cells to `MatrixComparison` operators.           |
+| Name                    | Kind  | Signature                                                                                                                                                                                                                                                     | Summary                                                                                       |
+| ----------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `TIMER_LEAD`            | const | `2`                                                                                                                                                                                                                                                           | Bounds how far a real timer can end short of its duration, in whole milliseconds.             |
+| `STATECHART_ATTRIBUTES` | const | `Readonly<{ status: "data-statechart-status"; passed: "data-statechart-passed"; failed: "data-statechart-failed"; total: "data-statechart-total"; scenario: "data-statechart-scenario"; result: "data-statechart-result"; state: "data-statechart-state"; }>` | Names the attributes a statechart harness publishes, keyed by the fact each one carries.      |
+| `STATECHART_STATUSES`   | const | `readonly ["pending", "idle", "running", "passed", "failed"]`                                                                                                                                                                                                 | Lists every value a statechart harness reports through its `status` attribute.                |
+| `MATRIX_READING`        | const | `"Reading"`                                                                                                                                                                                                                                                   | Names the required Markdown section heading explaining how matrix cells are read.             |
+| `MATRIX_AXES`           | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists the exact header cells identifying a matrix's axis declaration table.                   |
+| `MATRIX_PARTS`          | const | `readonly MatrixPart[]`                                                                                                                                                                                                                                       | Lists the admitted `part` values for declared matrix axes.                                    |
+| `MATRIX_STATES`         | const | `readonly MatrixState[]`                                                                                                                                                                                                                                      | Lists the admitted `state` values for matrix rule rows.                                       |
+| `MATRIX_FIXED`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists fixed metadata column headers permitted on every rule table alongside declared axes.    |
+| `MATRIX_EFFECTS`        | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists admitted qualification effects when a matrix row sets `effect`.                         |
+| `MATRIX_WORDS`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists leading operator keywords forbidden as unquoted scalar cell values.                     |
+| `MATRIX_SIGNS`          | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists syntax delimiters forbidden inside unquoted scalar cell values.                         |
+| `MATRIX_BOUNDS`         | const | `Readonly<Record<string, MatrixComparison>>`                                                                                                                                                                                                                  | Maps numeric boundary prefix operators in cells to `MatrixComparison` operators.              |
+| `TLA_RULES`             | const | `readonly TLARule[]`                                                                                                                                                                                                                                          | Lists every rule category a `TLAFinding` can report.                                          |
+| `TLA_DEFAULT_STORED`    | const | `500000`                                                                                                                                                                                                                                                      | Sets the default `maxStoredValues` ceiling forwarded to `tla` checks.                         |
+| `TLA_DEFAULT_HEAP`      | const | `500000`                                                                                                                                                                                                                                                      | Sets the default `maxHeapObjects` ceiling forwarded to `tla` checks.                          |
+| `TLA_UNBOUNDED_TYPES`   | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists primitive and open TypeScript types that `tla` silently samples without emitting notes. |
+| `TLA_MUTATOR_METHODS`   | const | `readonly string[]`                                                                                                                                                                                                                                           | Lists array, set, and map mutating method names treated as state writes in static checks.     |
 
 A harness renders the attributes and a gate outside the page polls them, so the names are the whole
 contract between the two. `status`, `passed`, `failed`, and `total` belong on the harness root,
@@ -302,6 +318,10 @@ instead of propagating.
 | `sliceChunks`            | function | `(text: string, size: number) => readonly string[]`                                                                                                                                                                                         | Slices text into consecutive chunks of at most `size` UTF-16 code units.                                                                                                                        |
 | `buildChunkSequences`    | function | `(text: string, sizes?: readonly number[]) => ReadonlyArray<readonly string[]>`                                                                                                                                                             | Builds deterministic fixed-size and two-way split chunk sequences for chunk-invariance testing.                                                                                                 |
 | `partitionChunks`        | function | `(text: string, random: () => number) => readonly string[]`                                                                                                                                                                                 | Splits text into consecutive non-empty chunks using bounded pseudo-random step sizes.                                                                                                           |
+| `extractTLACitations`    | function | `(source: string) => TLACitationSet`                                                                                                                                                                                                        | Extracts `// Traces:` and `// Contract boundary:` source citations from a TLA-ts spec header.                                                                                                   |
+| `scanTLASource`          | function | `(name: string, source: string) => readonly TLAFinding[]`                                                                                                                                                                                   | Scans a TLA-ts specification statically for rules that prevent silent skips and vacuous models.                                                                                                 |
+| `describeTLAFinding`     | function | `(finding: TLAFinding) => string`                                                                                                                                                                                                           | Formats one `TLAFinding` as a concise single-line diagnostic string.                                                                                                                            |
+| `renderTLAFindings`      | function | `(findings: readonly TLAFinding[]) => string`                                                                                                                                                                                               | Formats a collection of `TLAFinding` entries with optional trace lines for assertions.                                                                                                          |
 
 `dropRegistration` is the mechanic `createSignal`'s one-shot and scope-abort paths share, exported
 because both of them call it rather than because a consumer was expected to. Reaching it takes a
@@ -1308,6 +1328,10 @@ adds it to a run whose command line names the reporters.
 | `wrapProgressConsole`     | function | `(previous?: ProgressConsoleFilter) => ProgressConsoleFilter`                                                                                                                   | Wraps an optional Vitest `onConsoleLog` handler so browser trace frames are stripped and suppressed.                                                                                                                             |
 | `installProgressConsole`  | function | `(config: { onConsoleLog?: ProgressConsoleFilter; }) => void`                                                                                                                   | Installs the branded trace-suppressing `onConsoleLog` filter onto a Vitest configuration once.                                                                                                                                   |
 | `renderProgressFailure`   | function | `(failure: ProgressFailure, options?: ProgressFailureOptions) => string`                                                                                                        | Renders one immediate failure diagnostic block with relation label, error location, buffered console lines, and recent journey steps.                                                                                            |
+| `listTLASpecs`            | function | `(directory: string \| URL) => readonly string[]`                                                                                                                               | Lists sorted TLA-ts specification stem names stored inside a directory.                                                                                                                                                          |
+| `readTLASpec`             | function | `(directory: string \| URL, name: string) => string`                                                                                                                            | Reads one named `*.tla.ts` specification inside a directory, refusing path traversal.                                                                                                                                            |
+| `scanTLACitations`        | function | `(root: string \| URL, entry: TLACase, source: string) => readonly TLAFinding[]`                                                                                                | Checks that every subject, contract citation, and header citation resolves inside `root`.                                                                                                                                        |
+| `scanTLA`                 | function | `<TSpec extends TLASpec, TConfig extends TLAConfig>(engine: TLAEngineInterface<TSpec, TConfig>, entry: TLACase, source: string) => Promise<TLAResult>`                          | Scans, hermetically compiles, model-checks, and mutant-controls one TLA-ts spec.                                                                                                                                                 |
 | `renderProgressPulse`     | function | `(heartbeat: ProgressHeartbeatEvent, options?: ProgressPulseOptions) => string`                                                                                                 | Renders one periodic heartbeat pulse line from a live progress snapshot.                                                                                                                                                         |
 | `renderProgressSummary`   | function | `(run: ProgressRun, options?: ProgressSummaryOptions) => string`                                                                                                                | Renders the final summary line for a completed or live progress run, including reporter overhead.                                                                                                                                |
 | `destroyScratch`          | function | `(scratch: ScratchInterface, options?: WaitOptions) => Promise<void>`                                                                                                           | Destroys a scratch directory, retrying until the host releases it.                                                                                                                                                               |
@@ -1528,6 +1552,15 @@ adopted.release()
 | ---------- | ------------------------ | -------------------------------------------------------------------- |
 | `validate` | `MatrixReasonValidation` | Validates a compiled `MatrixDefinition`.                             |
 | `reason`   | `MatrixReasonResult`     | Evaluates one `MatrixSubject` against a compiled `MatrixDefinition`. |
+
+#### `TLAEngineInterface`
+
+| Method        | Returns            | Summary                                                                                          |
+| ------------- | ------------------ | ------------------------------------------------------------------------------------------------ |
+| `compile`     | `Promise<unknown>` | Compiles one virtual POSIX TLA-ts specification into a raw spec object.                          |
+| `check`       | `Promise<unknown>` | Executes one bounded TLC model check over a compiled spec and config object.                     |
+| `parseConfig` | `unknown`          | Parses a raw TLA+ `.cfg` string into a structured config object (mirrors `tla`'s `parseConfig`). |
+| `formatValue` | `string`           | Formats one TLC trace value into a readable string (mirrors `tla`'s `formatValue`).              |
 
 #### `ProgressPluginInterface`
 
@@ -3506,6 +3539,80 @@ try {
 }
 ```
 
+### Check TLA-ts state models
+
+Statically audit, cite-check, compile, model-check, and mutant-control finite TypeScript state models:
+
+```ts
+import type { TLACase, TLAEngineInterface } from '@orkestrel/test'
+import {
+	describeTLAFinding,
+	extractTLACitations,
+	renderTLAFindings,
+	scanTLASource,
+} from '@orkestrel/test'
+import {
+	createScratch,
+	listTLASpecs,
+	readTLASpec,
+	scanTLA,
+	scanTLACitations,
+} from '@orkestrel/test/server'
+
+const spec = [
+	'// Traces: src/gate.ts:1',
+	'const state: { open: boolean } = { open: false }',
+	'export function toggle(): void { state.open = !state.open }',
+	'export function valid(): boolean { return state.open || !state.open }',
+].join('\n')
+const entry: TLACase = {
+	name: 'gate',
+	subjects: ['src/gate.ts'],
+	deadlock: false,
+	invariants: ['valid'],
+	states: 8,
+	controls: [{ target: 'valid', from: 'state.open || !state.open', to: '!state.open' }],
+}
+const scratch = createScratch({
+	files: {
+		'src/gate.ts': 'export const open = false\n',
+		'tla/gate.tla.ts': spec,
+	},
+})
+try {
+	const names = listTLASpecs(`${scratch.path}/tla`) // ['gate']
+	const source = readTLASpec(`${scratch.path}/tla`, names[0] ?? 'gate')
+	extractTLACitations(source).traces // ['src/gate.ts:1']
+	scanTLASource('gate', source) // []
+	scanTLACitations(scratch.path, entry, source) // []
+	const engine: TLAEngineInterface = {
+		compile: async () => ({
+			source: '',
+			config: 'INVARIANT valid',
+			exportCounts: { functions: 2, called: 2, calledOnLiterals: 0 },
+			notes: [],
+			preparedModules: [{ name: 'ESNative' }],
+		}),
+		parseConfig: () => ({ invariants: ['valid'], checkDeadlock: false }),
+		formatValue: String,
+		check: async (input) => ({
+			status: input.isContinued === true ? 'success' : 'invariant-violation',
+			generatedStates: 2,
+			distinctStates: 2,
+			queuedStates: 0,
+			depth: 1,
+			...(input.isContinued === true ? {} : { violation: { name: 'valid', trace: [] } }),
+		}),
+	}
+	const result = await scanTLA(engine, entry, source)
+	result.findings // []
+	describeTLAFinding({ name: 'gate', rule: 'header', detail: 'Missing header.' })
+	renderTLAFindings([]) // ''
+} finally {
+	scratch.destroy()
+}
+```
+
 ### Read a source inventory
 
 The pairing `resolveRoot` and `readInventory` is what a guides-parity suite needs: the workspace
@@ -3522,14 +3629,16 @@ const root = resolveRoot(import.meta)
 Object.keys(readInventory(root, ['src/core'], { extensions: ['.ts'] }))
 // ['src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
 //  'src/core/index.ts', 'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
-//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/tla/constants.ts', 'src/core/tla/helpers.ts',
+//  'src/core/tla/index.ts', 'src/core/tla/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 // A named file is included whatever `extensions` says, so one call takes the root files a suite
 // needs and the source tree it walks.
 Object.keys(readInventory(root, ['package.json', 'src/core'], { extensions: ['.ts'] }))
 // ['package.json', 'src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
 //  'src/core/index.ts', 'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
-//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/tla/constants.ts', 'src/core/tla/helpers.ts',
+//  'src/core/tla/index.ts', 'src/core/tla/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 Object.keys(
 	readInventory(root, ['src/core'], {
@@ -3539,7 +3648,8 @@ Object.keys(
 )
 // ['src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
 //  'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
-//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/tla/constants.ts', 'src/core/tla/helpers.ts',
+//  'src/core/tla/index.ts', 'src/core/tla/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 // A directory key takes every key below it.
 Object.keys(
@@ -3547,7 +3657,8 @@ Object.keys(
 )
 // ['src/core/Teardown.ts', 'src/core/constants.ts', 'src/core/factories.ts', 'src/core/helpers.ts',
 //  'src/core/index.ts', 'src/core/matrices/constants.ts', 'src/core/matrices/helpers.ts', 'src/core/matrices/index.ts',
-//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
+//  'src/core/matrices/parsers.ts', 'src/core/matrices/types.ts', 'src/core/tla/constants.ts', 'src/core/tla/helpers.ts',
+//  'src/core/tla/index.ts', 'src/core/tla/types.ts', 'src/core/types.ts', 'src/core/validators.ts']
 
 // An exclusion also applies to a target you name, so naming one file below an excluded directory
 // does not reinstate it.
@@ -5298,6 +5409,17 @@ Each entry names the contracts its file proves. The test names carry the cases.
   carries applied and handed back unmodified, a cookie replaced whatever attributes the second field
   carries, a deletion on `Max-Age=0` in whatever case and spacing the origin sends, and a field
   carrying no `name=value` pair read past and still returned.
+- [`tests/src/core/tla/helpers.test.ts`](../tests/src/core/tla/helpers.test.ts) — the static
+  `extractTLACitations`, `scanTLASource`, `describeTLAFinding`, and `renderTLAFindings` contracts,
+  covering inline and multi-line citations, type-only imports, conditional exits, value and dynamic
+  imports, unconditional `process.exit(0)`, missing trace headers, unbounded parameters, unused or
+  write-only state fields, and trace rendering.
+- [`tests/src/server/tla/helpers.test.ts`](../tests/src/server/tla/helpers.test.ts) — the
+  `listTLASpecs`, `readTLASpec`, `scanTLACitations`, and real `tla@0.0.22` `scanTLA` contracts,
+  covering traversal refusal, citation line bounds, all five mandatory negative controls (silent
+  skip, unbounded parameter, dead state fields, shadowed dual invariant violation, deadlock under
+  `isContinued: true`), throwing invariants, `onPrint` throws, mutant control checks, uncontrolled
+  targets, state budgets, and invariant drift.
 - [`tests/guides.test.ts`](../tests/guides.test.ts) — the doc ↔ source bijection contract: the
   `## Surface` ↔ source bijection, the barrel ↔ source bijection, the behavioral-interface ↔
   `## Methods` bijection and each group's members, the fence imports, and link resolution for this

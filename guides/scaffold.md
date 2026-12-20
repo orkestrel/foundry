@@ -2429,13 +2429,13 @@ row entering or leaving the manifest moves a test rather than passing unnoticed.
 of `STYLES_DEV_DEPENDENCIES`, is a seed as well: it carries the `^1.105.1` range the
 `@orkestrel/veneer` checkout declared on 2026-09-30, and that test names it in the seeded set.
 
-`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.28`, the version the committed
+`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.29`, the version the committed
 catalog lists, which exports the
 `buildCaptureWrapper` factory the seeded journey wrapper calls, only when the blueprint plans a
 journey: the `journey` axis with the base entry or an app-side browser face. The constants proof
 holds that seed at the catalog's version beside the three application-server seeds. `CAPTURE_UPSTREAM` withholds that
 seed from capture itself and its fleet runtime closure: `@orkestrel/codec`, `@orkestrel/console`,
-`@orkestrel/contract`, `@orkestrel/emitter`, `@orkestrel/html`, `@orkestrel/image`,
+`@orkestrel/contract`, `@orkestrel/csv`, `@orkestrel/emitter`, `@orkestrel/html`, `@orkestrel/image`,
 `@orkestrel/markdown`, `@orkestrel/ndjson`, `@orkestrel/process`, `@orkestrel/test`, which capture
 takes as a peer, and `@orkestrel/timeout`. The frozen, sorted list
 follows dependencies and peers from capture's installed manifests and moves with the capture

@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Model Concurrent Protocols'
+  short_description: 'Model-check async interleavings, leases, and locks with TLA-ts'
+  default_prompt: 'Use $orkestrel-tla to author const-state models under tests/fixtures/tla/, wire scanTLA and planted controls in tests/tree.test.ts, and repair each reproduced race in real code with a guard-removal mutation proof.'

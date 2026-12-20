@@ -114,7 +114,7 @@
 		"@microsoft/api-extractor": "^7.61.1",
 		"@orkestrel/guide": "^0.0.41",
 		"@orkestrel/probe": "^0.0.39",
-		"@orkestrel/scaffold": "^0.0.172",
+		"@orkestrel/scaffold": "^0.0.173",
 		"@orkestrel/test": "^0.0.63",
 		"@types/node": "^26.6.12",
 		"oxfmt": "^0.83.0",

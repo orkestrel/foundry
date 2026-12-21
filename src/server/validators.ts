@@ -229,6 +229,16 @@ export function isGDriveProject(value: unknown): value is string {
 	return isString(value) && /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/u.test(value)
 }
 
+/** Checks whether an unknown value is a valid bounded retry count (`0..10`) for transient Google Drive CLI errors. */
+export function isGDriveRetries(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 0 && value <= 10
+}
+
+/** Checks whether an unknown value is a valid base retry backoff delay (`0..60_000 ms`) for Google Drive CLI calls. */
+export function isGDriveRetryDelay(value: unknown): value is number {
+	return isSafeInteger(value) && value >= 0 && value <= 60_000
+}
+
 /** Checks whether an unknown value is an external command runner callback. */
 export function isExternalCommandFunction(value: unknown): value is ExternalCommandFunction {
 	return isFunction(value)

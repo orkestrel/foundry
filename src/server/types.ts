@@ -570,12 +570,14 @@ export type ExternalCommandFunction = (
 	options?: { readonly timeout?: number; readonly limit?: number },
 ) => Promise<{ readonly stdout: string; readonly stderr: string }>
 
-/** Configures `GDriveClient` subprocess timeout, buffer `limit`, optional GCP quota `project`, and `runner` seam. */
+/** Configures `GDriveClient` subprocess timeout, buffer `limit`, optional GCP quota `project`, `runner` seam, and transient retry controls. */
 export interface GDriveClientOptions {
 	readonly timeout?: number
 	readonly limit?: number
 	readonly project?: string
 	readonly runner?: ExternalCommandFunction
+	readonly retries?: number
+	readonly delay?: number
 }
 
 /** Abstracts Google Drive folder creation, file upload, and verification without mocking globals. */

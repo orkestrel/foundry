@@ -546,7 +546,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const hasAnyExisting =
 			existingRoot.length > 0 || existingShards.length > 0 || existingCatalog.length > 0
 
-		const gate4Concurrency = Math.min(this.#workers, 4)
+		const gate4Concurrency = Math.min(this.#workers, 2)
 		if (hasAnyExisting) {
 			if (input.resume !== true || existingRootMap.has('manifest.json')) {
 				throw new FoundryError(

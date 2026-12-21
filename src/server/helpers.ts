@@ -6364,6 +6364,23 @@ export async function auditFoundryFeed(
 	})
 }
 
+/** Checks whether a Google Drive CLI failure represents a transient rate-limit, server, or transport error safe to retry. */
+export function isTransientGDriveError(error: unknown): boolean {
+	if (
+		isFoundryError(error) &&
+		(error.context?.['truncated'] === true || error.context?.['aborted'] === true)
+	) {
+		return false
+	}
+	const message = error instanceof Error ? error.message : String(error)
+	const causeMessage =
+		error instanceof Error && error.cause instanceof Error ? error.cause.message : ''
+	const combined = causeMessage.length > 0 ? `${message} ${causeMessage}` : message
+	return /rateLimitExceeded|userRateLimitExceeded|sharingRateLimitExceeded|RATE_LIMIT_EXCEEDED|quotaExceeded|\b429\b|too many requests|TOO_MANY_REQUESTS|\b50[0234]\b|backend error|internal error|service unavailable|bad gateway|gateway timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up|\(timed out\)/iu.test(
+		combined,
+	)
+}
+
 /** Normalizes any thrown value into a `FoundryError` tagged with the enforcing publish `gate`. */
 export function wrapPublishGateError(
 	gate: 'argument' | 'seal' | 'digest' | 'provenance' | 'publish',

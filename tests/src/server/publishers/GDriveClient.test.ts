@@ -490,4 +490,158 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 			mismatchedRenameInfoClient.upload(renamedSrcFile, 'fld-ok', 'final.json'),
 		).rejects.toThrow(/Unexpected gdrive rename response/i)
 	})
+
+	it('retries transient rate-limit and server errors safely without duplicating folders or uploads', async () => {
+		const tmp = createScratch({ prefix: 'foundry-gd-retry-' })
+		disposers.push(() => tmp.destroy())
+
+		expect(() => new GDriveClient({ retries: -1 })).toThrow(/retries/i)
+		expect(() => new GDriveClient({ retries: 11 })).toThrow(/retries/i)
+		expect(() => new GDriveClient({ delay: -1 })).toThrow(/delay/i)
+		expect(() => new GDriveClient({ delay: 60_001 })).toThrow(/delay/i)
+
+		const payloadFile = join(tmp.path, 'shard.jsonl.zst')
+		writeFileSync(payloadFile, 'hello-world', 'utf8')
+
+		// 1. list, read, and digest recover cleanly from 403 RATE_LIMIT_EXCEEDED, 429, and 503
+		const readOps = { list: 0, dl: 0 }
+		const readRetryClient = new GDriveClient({
+			retries: 3,
+			delay: 0,
+			async runner(_command, args) {
+				if (args[0] === 'readonly' && args[1] === 'ls') {
+					readOps.list += 1
+					if (readOps.list === 1) throw new Error('403 RATE_LIMIT_EXCEEDED on Drive API')
+					return { stdout: JSON.stringify([{ id: 'f1', name: 'a.txt', size: '5' }]), stderr: '' }
+				}
+				if (args[0] === 'readonly' && args[1] === 'download') {
+					readOps.dl += 1
+					if (readOps.dl === 1) throw new Error('429 Too Many Requests')
+					if (readOps.dl === 3) throw new Error('503 Backend Error')
+					const outIdx = args.indexOf('--out')
+					writeFileSync(args[outIdx + 1] ?? '', 'hello', 'utf8')
+					return { stdout: '', stderr: '' }
+				}
+				return { stdout: '', stderr: '' }
+			},
+		})
+		const listed = await readRetryClient.list('fld-1')
+		expect(listed).toStrictEqual([{ id: 'f1', name: 'a.txt', bytes: 5 }])
+		expect(readOps.list).toBe(2)
+		expect(await readRetryClient.read('f1', 5)).toBe('hello')
+		expect(await readRetryClient.digest('f1', 5)).toHaveLength(64)
+		expect(readOps.dl).toBe(4)
+
+		// 2. mkdir discovers an already-created folder after transient 503 without duplicating
+		const mkdirState = { ls: 0, mkdir: 0 }
+		const mkdirRetryClient = new GDriveClient({
+			retries: 3,
+			delay: 0,
+			async runner(_command, args) {
+				if (args[0] === 'readonly' && args[1] === 'ls') {
+					mkdirState.ls += 1
+					if (mkdirState.ls === 1) return { stdout: '[]', stderr: '' }
+					return {
+						stdout: JSON.stringify([
+							{
+								id: 'fld-created',
+								name: 'foundry',
+								mimeType: 'application/vnd.google-apps.folder',
+							},
+						]),
+						stderr: '',
+					}
+				}
+				mkdirState.mkdir += 1
+				throw new Error('503 Service Unavailable')
+			},
+		})
+		expect(await mkdirRetryClient.mkdir('foundry')).toBe('fld-created')
+		expect(mkdirState.mkdir).toBe(1)
+		expect(mkdirState.ls).toBe(2)
+
+		// 3. upload retries on 403 rateLimitExceeded when missing, reuses when landed, and refuses size mismatch
+		const uploadMissing = { upload: 0, ls: 0 }
+		const uploadMissingClient = new GDriveClient({
+			retries: 3,
+			delay: 0,
+			async runner(_command, args) {
+				if (args[0] === 'readonly' && args[1] === 'ls') {
+					uploadMissing.ls += 1
+					return { stdout: '[]', stderr: '' }
+				}
+				uploadMissing.upload += 1
+				if (uploadMissing.upload === 1) throw new Error('403 rateLimitExceeded')
+				return {
+					stdout: JSON.stringify({ id: 'fil-ok', name: 'shard.jsonl.zst', size: 11 }),
+					stderr: '',
+				}
+			},
+		})
+		expect(await uploadMissingClient.upload(payloadFile, 'fld-1', 'shard.jsonl.zst')).toStrictEqual(
+			{ id: 'fil-ok', name: 'shard.jsonl.zst', bytes: 11 },
+		)
+		expect(uploadMissing.upload).toBe(2)
+		expect(uploadMissing.ls).toBe(1)
+
+		const uploadLanded = { upload: 0, ls: 0 }
+		const uploadLandedClient = new GDriveClient({
+			retries: 3,
+			delay: 0,
+			async runner(_command, args) {
+				if (args[0] === 'readonly' && args[1] === 'ls') {
+					uploadLanded.ls += 1
+					return {
+						stdout: JSON.stringify([{ id: 'fil-landed', name: 'shard.jsonl.zst', size: '11' }]),
+						stderr: '',
+					}
+				}
+				uploadLanded.upload += 1
+				throw new Error('503 Backend Error')
+			},
+		})
+		expect(await uploadLandedClient.upload(payloadFile, 'fld-1', 'shard.jsonl.zst')).toStrictEqual({
+			id: 'fil-landed',
+			name: 'shard.jsonl.zst',
+			bytes: 11,
+		})
+		expect(uploadLanded.upload).toBe(1)
+
+		const uploadMismatchClient = new GDriveClient({
+			retries: 3,
+			delay: 0,
+			async runner(_command, args) {
+				if (args[0] === 'readonly' && args[1] === 'ls') {
+					return {
+						stdout: JSON.stringify([{ id: 'fil-bad', name: 'shard.jsonl.zst', size: '99' }]),
+						stderr: '',
+					}
+				}
+				throw new Error('503 Backend Error')
+			},
+		})
+		await expect(
+			uploadMismatchClient.upload(payloadFile, 'fld-1', 'shard.jsonl.zst'),
+		).rejects.toThrow(/mismatches local artifact/i)
+
+		// 4. Non-transient errors abort immediately on attempt 1
+		for (const permanentMsg of [
+			'401 Unauthorized',
+			'404 Not Found',
+			'403 insufficientFilePermissions',
+			'no credentials found',
+		]) {
+			const permCalls = { count: 0 }
+			const permClient = new GDriveClient({
+				retries: 3,
+				delay: 0,
+				async runner() {
+					permCalls.count += 1
+					throw new Error(permanentMsg)
+				},
+			})
+			await expect(permClient.list('fld-1')).rejects.toThrow(permanentMsg)
+			expect(permCalls.count).toBe(1)
+		}
+	})
 })

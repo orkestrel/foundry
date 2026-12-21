@@ -16,16 +16,23 @@ import {
 	optionFaultToError,
 	parseJSON,
 	resolveOptions,
+	settle,
 } from '@orkestrel/contract'
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { resolve } from 'node:path'
+import { basename, resolve } from 'node:path'
 import { FoundryError, parseFoundryValue } from '@src/core'
-import { DEFAULT_GDRIVE_BUFFER_LIMIT, DEFAULT_GDRIVE_TIMEOUT } from '../constants.js'
+import {
+	DEFAULT_GDRIVE_BUFFER_LIMIT,
+	DEFAULT_GDRIVE_RETRIES,
+	DEFAULT_GDRIVE_RETRY_DELAY,
+	DEFAULT_GDRIVE_TIMEOUT,
+} from '../constants.js'
 import {
 	assertNoSymlinkPath,
 	computeFileDigestSync,
 	executeExternalCommand,
+	isTransientGDriveError,
 	requireGDriveEntries,
 	resolveContainedReleasePath,
 } from '../helpers.js'
@@ -33,6 +40,8 @@ import {
 	isExternalCommandFunction,
 	isGDriveBufferLimit,
 	isGDriveProject,
+	isGDriveRetries,
+	isGDriveRetryDelay,
 	isGDriveTimeout,
 } from '../validators.js'
 
@@ -42,8 +51,10 @@ export class GDriveClient implements DriveClientInterface {
 	readonly #limit: number
 	readonly #project: string | undefined
 	readonly #runner: ExternalCommandFunction
+	readonly #retries: number
+	readonly #delay: number
 
-	/** Creates a Google Drive CLI adapter configured with timeout, buffer cap, optional quota project, and runner. */
+	/** Creates a Google Drive CLI adapter configured with timeout, buffer cap, optional quota project, runner, and retry controls. */
 	constructor(options?: GDriveClientOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
@@ -52,6 +63,8 @@ export class GDriveClient implements DriveClientInterface {
 				limit: defaultOption(isGDriveBufferLimit, DEFAULT_GDRIVE_BUFFER_LIMIT),
 				project: optionalOption(isGDriveProject),
 				runner: defaultOption(isExternalCommandFunction, executeExternalCommand),
+				retries: defaultOption(isGDriveRetries, DEFAULT_GDRIVE_RETRIES),
+				delay: defaultOption(isGDriveRetryDelay, DEFAULT_GDRIVE_RETRY_DELAY),
 			},
 			{
 				door: 'GDriveClient',
@@ -66,6 +79,8 @@ export class GDriveClient implements DriveClientInterface {
 		this.#limit = resolved.limit
 		this.#project = resolved.project
 		this.#runner = resolved.runner
+		this.#retries = resolved.retries
+		this.#delay = resolved.delay
 	}
 
 	/** Creates nested Google Drive folders recursively and returns the leaf folder id. */
@@ -144,6 +159,7 @@ export class GDriveClient implements DriveClientInterface {
 		}
 		const fileSize = statOutcome.value.size
 		const uploadTimeout = this.#scaleTimeout(fileSize)
+		const localBaseName = basename(full)
 		const args = this.#withGlobalFlags([
 			'mutate',
 			'upload',
@@ -152,21 +168,87 @@ export class GDriveClient implements DriveClientInterface {
 			safeFolderId,
 			'--json',
 		])
-		const res = await this.#runner('gdrive', args, {
-			timeout: uploadTimeout,
-			limit: this.#limit,
-		})
-		const uploaded = this.#parseUploadResponse(res.stdout, full, fileSize)
-		if (uploaded.name !== name) {
-			const renameRes = await this.#runner(
-				'gdrive',
-				this.#withGlobalFlags(['mutate', 'rename', uploaded.id, name, '--json']),
-				{
-					timeout: this.#timeout,
+		const uploadedState: {
+			value: { readonly id: string; readonly name: string; readonly bytes: number } | undefined
+		} = { value: undefined }
+		for (let attemptIndex = 0; attemptIndex <= this.#retries; attemptIndex += 1) {
+			if (attemptIndex > 0) {
+				const existingEntries = await this.list(safeFolderId)
+				const exactMatch = existingEntries.find((entry) => entry.name === name)
+				if (exactMatch !== undefined) {
+					if (exactMatch.bytes !== fileSize) {
+						throw new FoundryError(
+							`Remote Drive file "${name}" size (${String(exactMatch.bytes)}) mismatches local artifact (${String(fileSize)}) after retry.`,
+							{ code: 'PUBLISH' },
+						)
+					}
+					return Object.freeze(exactMatch)
+				}
+				const preRenameMatch = existingEntries.find((entry) => entry.name === localBaseName)
+				if (preRenameMatch !== undefined) {
+					if (preRenameMatch.bytes !== fileSize) {
+						throw new FoundryError(
+							`Remote Drive file "${localBaseName}" size (${String(preRenameMatch.bytes)}) mismatches local artifact (${String(fileSize)}) after retry.`,
+							{ code: 'PUBLISH' },
+						)
+					}
+					uploadedState.value = preRenameMatch
+					break
+				}
+			}
+			const uploadOutcome = await settle(() =>
+				this.#runner('gdrive', args, {
+					timeout: uploadTimeout,
 					limit: this.#limit,
-				},
+				}),
 			)
-			await this.#verifyRenameResponse(renameRes.stdout, uploaded.id, name, full)
+			if (uploadOutcome.success) {
+				uploadedState.value = this.#parseUploadResponse(uploadOutcome.value.stdout, full, fileSize)
+				break
+			}
+			if (attemptIndex === this.#retries || !isTransientGDriveError(uploadOutcome.error)) {
+				throw uploadOutcome.error
+			}
+			await this.#waitBackoff(attemptIndex)
+		}
+		const uploaded = uploadedState.value
+		if (uploaded === undefined) {
+			throw new FoundryError(`Drive upload did not return metadata for "${full}".`, {
+				code: 'PUBLISH',
+			})
+		}
+		if (uploaded.name !== name) {
+			const renameArgs = this.#withGlobalFlags(['mutate', 'rename', uploaded.id, name, '--json'])
+			for (let renameAttempt = 0; renameAttempt <= this.#retries; renameAttempt += 1) {
+				if (renameAttempt > 0) {
+					const probeRes = await this.#runWithRetry(
+						this.#withGlobalFlags(['readonly', 'info', uploaded.id, '--json']),
+						this.#timeout,
+					)
+					const infoParsed = parseFoundryValue(probeRes.stdout, isRecord)
+					if (
+						infoParsed !== undefined &&
+						infoParsed['id'] === uploaded.id &&
+						infoParsed['name'] === name
+					) {
+						break
+					}
+				}
+				const renameOutcome = await settle(() =>
+					this.#runner('gdrive', renameArgs, {
+						timeout: this.#timeout,
+						limit: this.#limit,
+					}),
+				)
+				if (renameOutcome.success) {
+					await this.#verifyRenameResponse(renameOutcome.value.stdout, uploaded.id, name, full)
+					break
+				}
+				if (renameAttempt === this.#retries || !isTransientGDriveError(renameOutcome.error)) {
+					throw renameOutcome.error
+				}
+				await this.#waitBackoff(renameAttempt)
+			}
 		}
 		return Object.freeze({
 			id: uploaded.id,
@@ -178,13 +260,9 @@ export class GDriveClient implements DriveClientInterface {
 	/** Lists validated file entries inside `folderId`, failing closed on malformed JSON output. */
 	async list(folderId: string): Promise<readonly DriveRemoteEntry[]> {
 		const safeFolderId = this.#requireSafeDriveId(folderId, 'folder')
-		const res = await this.#runner(
-			'gdrive',
+		const res = await this.#runWithRetry(
 			this.#withGlobalFlags(['readonly', 'ls', safeFolderId, '--max', '0', '--json']),
-			{
-				timeout: this.#timeout,
-				limit: this.#limit,
-			},
+			this.#timeout,
 		)
 		return Object.freeze(requireGDriveEntries(res.stdout))
 	}
@@ -196,12 +274,11 @@ export class GDriveClient implements DriveClientInterface {
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-read-'))
 		const outPath = resolve(scratchDir, 'payload.txt')
 		try {
-			await this.#runner(
-				'gdrive',
+			await this.#runWithRetry(
 				this.#withGlobalFlags(['readonly', 'download', safeFileId, '--out', outPath]),
-				{
-					timeout,
-					limit: this.#limit,
+				timeout,
+				() => {
+					attempt(() => rmSync(outPath, { force: true }))
 				},
 			)
 			if (!existsSync(outPath)) {
@@ -222,12 +299,11 @@ export class GDriveClient implements DriveClientInterface {
 		const scratchDir = mkdtempSync(resolve(tmpdir(), 'foundry-gdrive-digest-'))
 		const outPath = resolve(scratchDir, 'payload.bin')
 		try {
-			await this.#runner(
-				'gdrive',
+			await this.#runWithRetry(
 				this.#withGlobalFlags(['readonly', 'download', safeFileId, '--out', outPath]),
-				{
-					timeout,
-					limit: this.#limit,
+				timeout,
+				() => {
+					attempt(() => rmSync(outPath, { force: true }))
 				},
 			)
 			if (!existsSync(outPath)) {
@@ -255,10 +331,6 @@ export class GDriveClient implements DriveClientInterface {
 			}
 			return parent
 		}
-		const existing = await this.#findFolderId(segment, parent)
-		if (existing !== undefined) {
-			return await this.#ensureSegments(segments, index + 1, existing)
-		}
 		const args = this.#withGlobalFlags([
 			'mutate',
 			'mkdir',
@@ -266,11 +338,34 @@ export class GDriveClient implements DriveClientInterface {
 			...(parent === undefined ? [] : ['--parent', parent]),
 			'--json',
 		])
-		const res = await this.#runner('gdrive', args, {
-			timeout: this.#timeout,
-			limit: this.#limit,
-		})
-		const id = this.#parseCreatedFolderId(res.stdout, segment)
+		const idState: { value: string | undefined } = { value: undefined }
+		for (let attemptIndex = 0; attemptIndex <= this.#retries; attemptIndex += 1) {
+			const existing = await this.#findFolderId(segment, parent)
+			if (existing !== undefined) {
+				idState.value = existing
+				break
+			}
+			const mkdirOutcome = await settle(() =>
+				this.#runner('gdrive', args, {
+					timeout: this.#timeout,
+					limit: this.#limit,
+				}),
+			)
+			if (mkdirOutcome.success) {
+				idState.value = this.#parseCreatedFolderId(mkdirOutcome.value.stdout, segment)
+				break
+			}
+			if (attemptIndex === this.#retries || !isTransientGDriveError(mkdirOutcome.error)) {
+				throw mkdirOutcome.error
+			}
+			await this.#waitBackoff(attemptIndex)
+		}
+		const id = idState.value
+		if (id === undefined) {
+			throw new FoundryError(`Failed to create or locate Drive folder "${segment}".`, {
+				code: 'PUBLISH',
+			})
+		}
 		return await this.#ensureSegments(segments, index + 1, id)
 	}
 
@@ -378,13 +473,9 @@ export class GDriveClient implements DriveClientInterface {
 				code: 'PUBLISH',
 			})
 		}
-		const infoRes = await this.#runner(
-			'gdrive',
+		const infoRes = await this.#runWithRetry(
 			this.#withGlobalFlags(['readonly', 'info', fileId, '--json']),
-			{
-				timeout: this.#timeout,
-				limit: this.#limit,
-			},
+			this.#timeout,
 		)
 		const infoParsed = parseFoundryValue(infoRes.stdout, isRecord)
 		if (infoParsed === undefined || infoParsed['id'] !== fileId || infoParsed['name'] !== name) {
@@ -426,10 +517,7 @@ export class GDriveClient implements DriveClientInterface {
 			'0',
 			'--json',
 		])
-		const res = await this.#runner('gdrive', args, {
-			timeout: this.#timeout,
-			limit: this.#limit,
-		})
+		const res = await this.#runWithRetry(args, this.#timeout)
 		const trimmed = res.stdout.trim()
 		if (trimmed.length === 0) {
 			throw new FoundryError('Drive CLI returned empty folder lookup output.', { code: 'PUBLISH' })
@@ -497,6 +585,37 @@ export class GDriveClient implements DriveClientInterface {
 			)
 		}
 		return matches[0]
+	}
+
+	async #runWithRetry(
+		args: readonly string[],
+		timeout: number,
+		onRetry?: () => void,
+	): Promise<{ readonly stdout: string; readonly stderr: string }> {
+		for (let attemptIndex = 0; attemptIndex <= this.#retries; attemptIndex += 1) {
+			const outcome = await settle(() =>
+				this.#runner('gdrive', args, {
+					timeout,
+					limit: this.#limit,
+				}),
+			)
+			if (outcome.success) return outcome.value
+			if (attemptIndex === this.#retries || !isTransientGDriveError(outcome.error)) {
+				throw outcome.error
+			}
+			onRetry?.()
+			await this.#waitBackoff(attemptIndex)
+		}
+		throw new FoundryError('Drive CLI retry loop exited unexpectedly.', { code: 'PUBLISH' })
+	}
+
+	async #waitBackoff(attemptIndex: number): Promise<void> {
+		if (this.#delay === 0) return
+		const base = Math.min(60_000, this.#delay * 2 ** attemptIndex)
+		const jitter = Math.floor(Math.random() * Math.min(1_000, Math.max(1, this.#delay)))
+		await new Promise<void>((resolveDelay) => {
+			setTimeout(resolveDelay, base + jitter)
+		})
 	}
 
 	#withGlobalFlags(args: readonly string[]): readonly string[] {

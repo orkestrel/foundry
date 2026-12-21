@@ -110,6 +110,12 @@ export const DEFAULT_CATALOG_BATCH = 5_000
 /** Holds the default subprocess execution timeout in milliseconds for Google Drive CLI calls. */
 export const DEFAULT_GDRIVE_TIMEOUT = 600_000
 
+/** Holds the default maximum retry attempts on transient Google Drive CLI rate-limit or server errors. */
+export const DEFAULT_GDRIVE_RETRIES = 6
+
+/** Holds the default base backoff delay in milliseconds between transient Google Drive CLI retries. */
+export const DEFAULT_GDRIVE_RETRY_DELAY = 2_000
+
 /** Holds the default buffered stdout/stderr limit in bytes for Google Drive CLI calls. */
 export const DEFAULT_GDRIVE_BUFFER_LIMIT = 16 * 1024 * 1024
 

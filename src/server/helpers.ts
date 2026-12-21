@@ -4,6 +4,7 @@ import type { DocumentDeclaration, ReadNumber } from '@orkestrel/interpret'
 import type { LayoutDocument, LayoutNode, LayoutTable } from '@orkestrel/markdown'
 import type { SQLiteDatabaseInterface, SQLiteRow, SQLiteValue } from '@orkestrel/sqlite'
 import type {
+	FoundryErrorCode,
 	FoundryScore,
 	FoundryZone,
 	LakeDensityClass,
@@ -61,6 +62,7 @@ import {
 	isString,
 	isSuccess,
 	parseJSON,
+	settle,
 } from '@orkestrel/contract'
 import { createCSVWriter } from '@orkestrel/csv'
 import { parseDocument } from '@orkestrel/html'
@@ -112,8 +114,12 @@ import {
 	resolve,
 	sep as pathSep,
 } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createZstdDecompress } from 'node:zlib'
 import {
+	classifyFoundryLicence,
 	classifyTokenBucket,
 	computeSampleKey,
 	FOUNDRY_ADAPTER_LICENCES,
@@ -6356,4 +6362,443 @@ export async function auditFoundryFeed(
 		}),
 		pii: Object.freeze({ ...piiStats }),
 	})
+}
+
+/** Normalizes any thrown value into a `FoundryError` tagged with the enforcing publish `gate`. */
+export function wrapPublishGateError(
+	gate: 'argument' | 'seal' | 'digest' | 'provenance' | 'publish',
+	fallbackCode: FoundryErrorCode,
+	error: unknown,
+): FoundryError {
+	if (isFoundryError(error)) {
+		if (error.context?.['gate'] !== undefined) return error
+		return new FoundryError(error.message, {
+			code: error.code,
+			context: { ...error.context, gate },
+			cause: error,
+		})
+	}
+	const message = error instanceof Error ? error.message : String(error)
+	return new FoundryError(message, {
+		code: fallbackCode,
+		context: { gate },
+		cause: error,
+	})
+}
+
+/** Streams a `.jsonl` or `.jsonl.zst` publish shard while accumulating raw byte count and SHA-256 digest. */
+export async function* streamPublishShardWithRawDigest(
+	shardPath: string,
+	rawState: { readonly hash: ReturnType<typeof createHash>; bytes: number },
+): AsyncGenerator<LakeShardRow> {
+	if (!isString(shardPath) || shardPath.trim().length === 0 || /\p{Cc}/u.test(shardPath)) {
+		throw new FoundryError('DrivePublisher requires a non-empty shard path.', {
+			code: 'ARCHIVE',
+		})
+	}
+	const full = resolve(shardPath)
+	const symOutcome = attempt(() => {
+		assertNoSymlinkPath(full)
+		if (!statSync(full).isFile()) {
+			throw new FoundryError(`Shard path "${full}" is not a regular file.`, { code: 'ARCHIVE' })
+		}
+	})
+	if (!symOutcome.success) {
+		throw new FoundryError(
+			symOutcome.error instanceof Error ? symOutcome.error.message : String(symOutcome.error),
+			{ code: 'ARCHIVE', cause: symOutcome.error },
+		)
+	}
+	const isCompressed = full.toLowerCase().endsWith('.zst')
+	const rawStream = createReadStream(full)
+	const decompress = isCompressed ? createZstdDecompress() : undefined
+	const pass = isCompressed ? new PassThrough() : undefined
+	const abort = isCompressed ? new AbortController() : undefined
+	const pipeResultPromise =
+		decompress !== undefined && pass !== undefined && abort !== undefined
+			? settle(() => pipeline(rawStream, decompress, pass, { signal: abort.signal }))
+			: undefined
+	const source = pass ?? rawStream
+	const decoder = new TextDecoder('utf-8', { fatal: true })
+	const pendingBytes = new TarByteQueue()
+	try {
+		for await (const chunk of source) {
+			const bytes = Buffer.isBuffer(chunk)
+				? chunk
+				: chunk instanceof Uint8Array
+					? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+					: Buffer.from(String(chunk))
+			rawState.hash.update(bytes)
+			rawState.bytes += bytes.byteLength
+			for (const lineBuf of drainByteQueueLines(pendingBytes, bytes)) {
+				const trimmed = decoder.decode(lineBuf).trim()
+				if (trimmed.length === 0) {
+					continue
+				}
+				const entry = parseFoundryValue(trimmed, isRecord)
+				if (entry === undefined) {
+					throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
+				}
+				yield requireShardRow(entry, full)
+			}
+		}
+		if (pendingBytes.length > 0) {
+			const trimmed = decoder
+				.decode(pendingBytes.take(pendingBytes.length) ?? FOUNDRY_EMPTY_BUFFER)
+				.trim()
+			if (trimmed.length > 0) {
+				const entry = parseFoundryValue(trimmed, isRecord)
+				if (entry === undefined) {
+					throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
+						code: 'ARCHIVE',
+					})
+				}
+				yield requireShardRow(entry, full)
+			}
+		}
+		if (pipeResultPromise !== undefined) {
+			const pipeOutcome = await pipeResultPromise
+			if (!pipeOutcome.success) {
+				throw pipeOutcome.error
+			}
+		}
+	} catch (error) {
+		if (isFoundryError(error)) throw error
+		throw new FoundryError(
+			`Failed streaming shard "${full}": ${error instanceof Error ? error.message : String(error)}`,
+			{ code: 'ARCHIVE', cause: error },
+		)
+	} finally {
+		abort?.abort()
+		rawStream.destroy()
+		decompress?.destroy()
+		pass?.destroy()
+		if (pipeResultPromise !== undefined) {
+			await pipeResultPromise
+		}
+	}
+}
+
+/** Verifies one sovereign publish shard end-to-end against catalog parity, provenance, seals, PII, and raw digests. */
+export async function verifyPublishShard(input: {
+	readonly shard: LakeShard
+	readonly shardPath: string
+	readonly seal: SealGuardInterface
+	readonly sealDigest: Digest
+	readonly catalog: CatalogStoreInterface
+	readonly sovereignSet: ReadonlySet<string>
+	readonly sourceNameCache: Map<string, string | undefined>
+	readonly cleanMetaSeal: Set<string>
+	readonly cleanPlainPii: Set<string>
+	readonly cleanTabularPii: Set<string>
+	readonly onRow?: (record: string, tokens: number) => boolean
+	readonly collectRows?: boolean
+}): Promise<{
+	readonly rows: number
+	readonly tokens: number
+	readonly bytes: number
+	readonly recordBytes?: Uint8Array
+	readonly rowTokens?: Float64Array
+}> {
+	const {
+		shard,
+		shardPath,
+		seal,
+		sealDigest,
+		catalog,
+		sovereignSet,
+		sourceNameCache,
+		cleanMetaSeal,
+		cleanPlainPii,
+		cleanTabularPii,
+		onRow,
+		collectRows = false,
+	} = input
+	const canonicalShardHash = createHash('sha256')
+	const frameState = { line: 0, offset: 0, bytes: 0, rows: 0, tokens: 0 }
+	const rawState = { hash: createHash('sha256'), bytes: 0 }
+	const collectedIds: string[] | undefined = collectRows ? [] : undefined
+	const collectedTokens: number[] | undefined = collectRows ? [] : undefined
+	const outcome = await settle(async () => {
+		const summaryIter = catalog.scan(shard.id)
+		try {
+			for await (const row of streamPublishShardWithRawDigest(shardPath, rawState)) {
+				const rowLine = frameState.line + 1
+				const rowOffset = frameState.offset
+				if (onRow !== undefined && !onRow(row.record, row.tokens)) {
+					throw new FoundryError(
+						`Duplicate shard record "${row.record}" encountered across shards.`,
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
+					)
+				}
+				if (row.seal !== sealDigest) {
+					throw new FoundryError(
+						`Shard row "${row.record}" carries stale seal digest "${row.seal}".`,
+						{ code: 'SEAL', context: { gate: 'seal' } },
+					)
+				}
+				const rowLicenceClass = classifyFoundryLicence({
+					identifier: row.licence,
+					evidence: row.evidence,
+					...(row.attribution === undefined ? {} : { attribution: row.attribution }),
+					verified: true,
+				})
+				if (!sovereignSet.has(row.licence) || rowLicenceClass.zone !== 'sovereign') {
+					throw new FoundryError(
+						`Non-sovereign licence "${row.licence}" in shard row "${row.record}".`,
+						{ code: 'SEAL', context: { gate: 'provenance' } },
+					)
+				}
+				const actualContent = createHash('sha256').update(row.text, 'utf8').digest('hex')
+				if (actualContent !== row.content) {
+					throw new FoundryError(`Shard text content digest mismatch on record "${row.record}".`, {
+						code: 'DIGEST',
+						context: { gate: 'digest' },
+					})
+				}
+				const nextStep = summaryIter.next()
+				if (nextStep.done) {
+					throw new FoundryError(
+						`Shard record "${row.record}" failed 1:1 catalog reconciliation.`,
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
+					)
+				}
+				const summary = nextStep.value
+				const cachedSource = sourceNameCache.has(summary.source)
+				const sourceName = cachedSource
+					? sourceNameCache.get(summary.source)
+					: catalog.source(summary.source)?.name
+				if (!cachedSource) {
+					if (sourceNameCache.size >= 4_096) sourceNameCache.clear()
+					sourceNameCache.set(summary.source, sourceName)
+				}
+				if (
+					summary.id !== row.record ||
+					!summary.eligible ||
+					summary.revoked ||
+					summary.zone !== 'sovereign' ||
+					summary.seal !== sealDigest ||
+					summary.content !== row.content ||
+					summary.parent !== row.parent ||
+					summary.chunk.index !== row.chunk.index ||
+					summary.chunk.count !== row.chunk.count ||
+					summary.licence !== row.licence ||
+					summary.tokens !== row.tokens ||
+					summary.key !== row.key ||
+					summary.category !== row.category ||
+					summary.domain !== row.domain ||
+					summary.language !== row.language ||
+					summary.modality !== row.modality ||
+					summary.structure !== row.structure ||
+					summary.format !== row.format ||
+					summary.origin !== row.origin ||
+					summary.generator !== row.generator ||
+					summary.shard !== shard.id ||
+					summary.characters !== row.characters ||
+					row.characters !== row.text.length ||
+					summary.evidence !== row.evidence ||
+					summary.attribution !== row.attribution ||
+					sourceName !== row.source
+				) {
+					throw new FoundryError(
+						`Shard record "${row.record}" failed 1:1 catalog reconciliation.`,
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
+					)
+				}
+				const provOutcome = attempt(() => {
+					checkRowProvenance({
+						source: row.source,
+						licence: row.licence,
+						generator: row.generator,
+						date: row.date,
+						digest: row.content,
+					})
+				})
+				if (!provOutcome.success) {
+					throw wrapPublishGateError('provenance', 'SEAL', provOutcome.error)
+				}
+				for (const candidateText of [
+					row.text,
+					row.key,
+					summary.cluster,
+					...(summary.signature.length === 0 ? [] : [summary.signature]),
+				]) {
+					const scanOutcome = attempt(() => seal.scan(candidateText))
+					if (!scanOutcome.success) {
+						throw wrapPublishGateError('seal', 'SEAL', scanOutcome.error)
+					}
+					if (!scanOutcome.value.clean) {
+						throw new FoundryError(
+							`Sealed exclusion matched inside shard "${shard.path}" record "${row.record}".`,
+							{ code: 'SEAL', context: { gate: 'provenance', match: scanOutcome.value.match } },
+						)
+					}
+				}
+				for (const metaText of [
+					row.source,
+					row.generator,
+					row.domain,
+					row.language,
+					row.evidence,
+					summary.category,
+					...(row.attribution === undefined ? [] : [row.attribution]),
+					...(summary.subdomain.length === 0 ? [] : [summary.subdomain]),
+					...(summary.tokenizer === undefined ? [] : [summary.tokenizer]),
+				]) {
+					const cacheable = metaText.length <= 256
+					if (cacheable && cleanMetaSeal.has(metaText)) continue
+					const scanOutcome = attempt(() => seal.scan(metaText))
+					if (!scanOutcome.success) {
+						throw wrapPublishGateError('seal', 'SEAL', scanOutcome.error)
+					}
+					if (!scanOutcome.value.clean) {
+						throw new FoundryError(
+							`Sealed exclusion matched inside shard "${shard.path}" record "${row.record}".`,
+							{ code: 'SEAL', context: { gate: 'provenance', match: scanOutcome.value.match } },
+						)
+					}
+					if (cacheable) {
+						if (cleanMetaSeal.size >= 8_192) cleanMetaSeal.clear()
+						cleanMetaSeal.add(metaText)
+					}
+				}
+				const isTabularRow = row.format === 'csv' || row.format === 'tsv'
+				const piiHit = { found: false }
+				const directPiiChecks: ReadonlyArray<readonly [string, boolean]> = [
+					[row.text, isTabularRow],
+					[row.key, true],
+					[summary.cluster, true],
+					...(summary.signature.length > 0 ? ([[summary.signature, true]] as const) : []),
+				]
+				for (const [val, tabular] of directPiiChecks) {
+					const piiOutcome = attempt(() =>
+						scrubFoundryPII(val, tabular ? { modality: 'tabular' } : undefined),
+					)
+					if (!piiOutcome.success) {
+						throw wrapPublishGateError('provenance', 'SEAL', piiOutcome.error)
+					}
+					if (piiOutcome.value.replacements > 0) {
+						piiHit.found = true
+						break
+					}
+				}
+				if (!piiHit.found) {
+					const metaPiiChecks: ReadonlyArray<readonly [string, boolean]> = [
+						[row.source, false],
+						[row.generator, false],
+						[row.domain, false],
+						[row.language, false],
+						[row.evidence, true],
+						...(row.attribution !== undefined ? ([[row.attribution, false]] as const) : []),
+						...(summary.subdomain.length > 0 ? ([[summary.subdomain, false]] as const) : []),
+						...(summary.tokenizer !== undefined ? ([[summary.tokenizer, true]] as const) : []),
+					]
+					for (const [val, tabular] of metaPiiChecks) {
+						const cache = tabular ? cleanTabularPii : cleanPlainPii
+						const cacheable = val.length <= 256
+						if (cacheable && cache.has(val)) continue
+						const piiOutcome = attempt(() =>
+							scrubFoundryPII(val, tabular ? { modality: 'tabular' } : undefined),
+						)
+						if (!piiOutcome.success) {
+							throw wrapPublishGateError('provenance', 'SEAL', piiOutcome.error)
+						}
+						if (piiOutcome.value.replacements > 0) {
+							piiHit.found = true
+							break
+						}
+						if (cacheable) {
+							if (cache.size >= 8_192) cache.clear()
+							cache.add(val)
+						}
+					}
+				}
+				if (piiHit.found) {
+					throw new FoundryError(
+						`Unscrubbed PII detected in shard "${shard.path}" record "${row.record}".`,
+						{ code: 'SEAL', context: { gate: 'provenance' } },
+					)
+				}
+				const canonicalLineBytes = UTF8_ENCODER.encode(`${JSON.stringify(row)}\n`)
+				if (
+					summary.line !== rowLine ||
+					summary.offset !== rowOffset ||
+					summary.length !== canonicalLineBytes.byteLength
+				) {
+					throw new FoundryError(
+						`Shard record "${row.record}" location metadata failed 1:1 catalog reconciliation.`,
+						{ code: 'PUBLISH', context: { gate: 'digest' } },
+					)
+				}
+				if (collectedIds !== undefined && collectedTokens !== undefined) {
+					if (row.record.length !== 64) {
+						throw new FoundryError(
+							`Shard record identifier "${row.record}" failed 64-hex length check.`,
+							{ code: 'PUBLISH', context: { gate: 'digest' } },
+						)
+					}
+					collectedIds.push(row.record)
+					collectedTokens.push(row.tokens)
+				}
+				canonicalShardHash.update(canonicalLineBytes)
+				frameState.line = rowLine
+				frameState.offset = rowOffset + canonicalLineBytes.byteLength
+				frameState.bytes += canonicalLineBytes.byteLength
+				frameState.rows += 1
+				frameState.tokens += row.tokens
+			}
+			if (!summaryIter.next().done) {
+				throw new FoundryError(
+					`Shard "${shard.id}" catalog reconciliation found extra unreferenced catalog rows.`,
+					{ code: 'PUBLISH', context: { gate: 'digest' } },
+				)
+			}
+		} finally {
+			summaryIter.return?.()
+		}
+		if (
+			frameState.bytes !== shard.bytes.raw ||
+			canonicalShardHash.digest('hex') !== shard.digest.raw ||
+			rawState.bytes !== shard.bytes.raw ||
+			rawState.hash.digest('hex') !== shard.digest.raw
+		) {
+			throw new FoundryError(
+				`Shard "${shard.path}" raw canonical byte stream mismatches manifest digest/size.`,
+				{ code: 'DIGEST', context: { gate: 'digest' } },
+			)
+		}
+	})
+	if (!outcome.success) {
+		throw wrapPublishGateError('digest', 'ARCHIVE', outcome.error)
+	}
+	if (frameState.rows !== shard.rows) {
+		throw new FoundryError(
+			`Shard "${shard.id}" row count (${String(frameState.rows)}) mismatches manifest declaration (${String(shard.rows)}).`,
+			{ code: 'PUBLISH', context: { gate: 'digest' } },
+		)
+	}
+	if (collectedIds !== undefined && collectedTokens !== undefined) {
+		const recordBytes = new Uint8Array(collectedIds.length * 64)
+		const rowTokens = new Float64Array(collectedIds.length)
+		for (let idx = 0; idx < collectedIds.length; idx += 1) {
+			const id = collectedIds[idx] ?? ''
+			const base = idx * 64
+			for (let charIdx = 0; charIdx < 64; charIdx += 1) {
+				recordBytes[base + charIdx] = id.charCodeAt(charIdx)
+			}
+			rowTokens[idx] = collectedTokens[idx] ?? 0
+		}
+		return {
+			rows: frameState.rows,
+			tokens: frameState.tokens,
+			bytes: frameState.bytes,
+			recordBytes,
+			rowTokens,
+		}
+	}
+	return {
+		rows: frameState.rows,
+		tokens: frameState.tokens,
+		bytes: frameState.bytes,
+	}
 }

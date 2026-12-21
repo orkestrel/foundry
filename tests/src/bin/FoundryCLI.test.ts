@@ -307,6 +307,8 @@ describe('FoundryCLI', () => {
 				'seal/seal-exclusions.sqlite',
 				'--key',
 				'seal/seal.key',
+				'--workers',
+				'2',
 				'--dry',
 				'--json',
 			])
@@ -381,6 +383,19 @@ describe('FoundryCLI', () => {
 				'0',
 			])
 			expect(badTimeoutCode).toBe(FOUNDRY_EXIT_USAGE)
+
+			const badWorkersCode = await cli.execute([
+				'publish',
+				'--root',
+				'lake',
+				'--release',
+				'v2',
+				'--database',
+				'seal/seal-exclusions.sqlite',
+				'--workers',
+				'0',
+			])
+			expect(badWorkersCode).toBe(FOUNDRY_EXIT_USAGE)
 
 			const missingPublishCode = await cli.execute([
 				'publish',

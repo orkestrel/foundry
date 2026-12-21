@@ -592,9 +592,10 @@ export interface DriveClientInterface {
 	digest(fileId: string, bytes?: number): Promise<Digest>
 }
 
-/** Configures `DrivePublisher` with an optional injected `DriveClientInterface` transport. */
+/** Configures `DrivePublisher` with an optional injected `DriveClientInterface` transport and Gate 3/4 worker parallelism. */
 export interface DrivePublisherOptions {
 	readonly client?: DriveClientInterface
+	readonly workers?: number
 }
 
 /** Configures publishing or dry-run validation of an immutable sovereign release to Google Drive. */

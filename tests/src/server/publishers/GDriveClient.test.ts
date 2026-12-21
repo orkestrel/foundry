@@ -59,6 +59,7 @@ describe('GDriveClient CLI adapter and strict listing validation', () => {
 			(inv) => inv.args[0] === 'readonly' && inv.args[1] === 'ls',
 		)
 		expect(lsCalls.length).toBeGreaterThanOrEqual(1)
+		expect(lsCalls[0]?.args[2]).toBe('root')
 		for (const lsCall of lsCalls) {
 			expect(lsCall.args).toContain('--max')
 			expect(lsCall.args).toContain('0')

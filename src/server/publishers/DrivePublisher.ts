@@ -1,6 +1,7 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface } from '@orkestrel/sqlite'
-import type { FoundryErrorCode, LakeReleaseManifest, LakeShardRow } from '@src/core'
+import type { FoundryErrorCode, LakeReleaseManifest, LakeShard } from '@src/core'
+import type { Worker } from 'node:worker_threads'
 import type {
 	DriveClientInterface,
 	DrivePublisherInterface,
@@ -12,9 +13,11 @@ import type {
 } from '../types.js'
 import {
 	attempt,
+	defaultOption,
 	isArray,
 	isBoolean,
 	isRecord,
+	isSafeInteger,
 	isString,
 	lazyOption,
 	optionFaultToError,
@@ -22,19 +25,16 @@ import {
 	settle,
 } from '@orkestrel/contract'
 import { createCSVWriter } from '@orkestrel/csv'
-import { UTF8_ENCODER } from '@orkestrel/infer'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { checkRowProvenance } from '@orkestrel/train'
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
-import { PassThrough } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
-import { createZstdDecompress } from 'node:zlib'
+import { Worker as NodeWorker } from 'node:worker_threads'
 import {
 	classifyFoundryLicence,
 	FOUNDRY_APPLICATION_IDS,
+	FOUNDRY_ERROR_CODES,
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_PII_VERSION,
 	FOUNDRY_SOVEREIGN_LICENCES,
@@ -45,31 +45,37 @@ import {
 	parseFoundryValue,
 	scrubFoundryPII,
 } from '@src/core'
-import { TarByteQueue } from '../archives/TarByteQueue.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import {
 	DEFAULT_CATALOG_TIMEOUT,
 	DEFAULT_DRIVE_RELEASE_PREFIX,
+	DEFAULT_PIPELINE_WORKERS,
+	DEFAULT_PUBLISH_WORKER_SOURCE,
 	FOUNDRY_CATALOG_CACHE_KB,
-	FOUNDRY_EMPTY_BUFFER,
 } from '../constants.js'
 import { createPublishSeenIndex } from '../factories.js'
 import {
 	assertLakeWorkspaceStable,
 	assertNoSymlinkPath,
 	computeFileDigestSync,
-	drainByteQueueLines,
 	readSQLiteNumber,
 	readSQLiteString,
-	requireShardRow,
 	resolveContainedReleasePath,
+	resolveWorkerServerModuleURL,
 	resolveZonePaths,
 	rowToLakeSource,
 	streamSealScanFile,
+	verifyPublishShard,
 	verifyReleaseManifestChecksums,
 	verifyReleaseSumsLedger,
+	wrapPublishGateError,
 } from '../helpers.js'
-import { isDriveClientInterface, isSafeReleaseName, isSealGuardInterface } from '../validators.js'
+import {
+	isDriveClientInterface,
+	isPipelineWorkerCount,
+	isSafeReleaseName,
+	isSealGuardInterface,
+} from '../validators.js'
 import { GDriveClient } from './GDriveClient.js'
 
 /**
@@ -77,13 +83,15 @@ import { GDriveClient } from './GDriveClient.js'
  */
 export class DrivePublisher implements DrivePublisherInterface {
 	readonly #client: DriveClientInterface
+	readonly #workers: number
 
-	/** Creates a release publisher backed by a lazy `GDriveClient` or injected transport. */
+	/** Creates a release publisher backed by a lazy `GDriveClient` or injected transport and optional Gate 3/4 workers. */
 	constructor(options?: DrivePublisherOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
 			{
 				client: lazyOption(isDriveClientInterface, () => new GDriveClient()),
+				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
 			},
 			{
 				door: 'DrivePublisher',
@@ -95,6 +103,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 			},
 		)
 		this.#client = resolved.client
+		this.#workers = resolved.workers
 	}
 
 	/** Validates all 4 zero-leak gates and publishes or dry-runs an immutable sovereign release. */
@@ -180,7 +189,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 					cause: manifestOutcome.error,
 				})
 			}
-			throw this.#wrapGateError('digest', 'PUBLISH', manifestOutcome.error)
+			throw wrapPublishGateError('digest', 'PUBLISH', manifestOutcome.error)
 		}
 		const {
 			manifest,
@@ -430,228 +439,27 @@ export class DrivePublisher implements DrivePublisherInterface {
 				rawCheckDB.close()
 			}
 
-			const sourceNameCache = new Map<string, string | undefined>()
-			const cleanMetaSeal = new Set<string>()
-			const cleanPlainPii = new Set<string>()
-			const cleanTabularPii = new Set<string>()
-
-			for (const shard of manifest.shards) {
-				if (shard.zone !== 'sovereign') {
-					throw new FoundryError(
-						`Manifest shard "${shard.id}" zone "${shard.zone}" is not sovereign.`,
-						{ code: 'SEAL', context: { gate: 'argument' } },
-					)
-				}
-				const shardPath = this.#executeGate('seal', 'PUBLISH', () =>
-					resolveContainedReleasePath(releaseDir, shard.path),
-				)
-				this.#executeGate('seal', 'SEAL', () => {
-					input.seal.guard(shardPath)
-				})
-				const rowsBefore = publishSeen.rows
-				const canonicalShardHash = createHash('sha256')
-				const frameState = { line: 0, offset: 0, bytes: 0 }
-				const rawState = { hash: createHash('sha256'), bytes: 0 }
-				await this.#executeAsyncGate('digest', 'ARCHIVE', async () => {
-					const summaryIter = catalog.scan(shard.id)
-					try {
-						for await (const row of this.#streamShardWithRawDigest(shardPath, rawState)) {
-							const rowLine = frameState.line + 1
-							const rowOffset = frameState.offset
-							if (!publishSeen.claim(row.record, row.tokens)) {
-								throw new FoundryError(
-									`Duplicate shard record "${row.record}" encountered across shards.`,
-									{ code: 'PUBLISH', context: { gate: 'digest' } },
-								)
-							}
-							if (row.seal !== sealDigest) {
-								throw new FoundryError(
-									`Shard row "${row.record}" carries stale seal digest "${row.seal}".`,
-									{ code: 'SEAL', context: { gate: 'seal' } },
-								)
-							}
-							const rowLicenceClass = classifyFoundryLicence({
-								identifier: row.licence,
-								evidence: row.evidence,
-								...(row.attribution === undefined ? {} : { attribution: row.attribution }),
-								verified: true,
-							})
-							if (!sovereignSet.has(row.licence) || rowLicenceClass.zone !== 'sovereign') {
-								throw new FoundryError(
-									`Non-sovereign licence "${row.licence}" in shard row "${row.record}".`,
-									{ code: 'SEAL', context: { gate: 'provenance' } },
-								)
-							}
-							const actualContent = createHash('sha256').update(row.text, 'utf8').digest('hex')
-							if (actualContent !== row.content) {
-								throw new FoundryError(
-									`Shard text content digest mismatch on record "${row.record}".`,
-									{ code: 'DIGEST', context: { gate: 'digest' } },
-								)
-							}
-							const nextStep = summaryIter.next()
-							if (nextStep.done) {
-								throw new FoundryError(
-									`Shard record "${row.record}" failed 1:1 catalog reconciliation.`,
-									{ code: 'PUBLISH', context: { gate: 'digest' } },
-								)
-							}
-							const summary = nextStep.value
-							const cachedSource = sourceNameCache.has(summary.source)
-							const sourceName = cachedSource
-								? sourceNameCache.get(summary.source)
-								: catalog.source(summary.source)?.name
-							if (!cachedSource) {
-								if (sourceNameCache.size >= 4_096) sourceNameCache.clear()
-								sourceNameCache.set(summary.source, sourceName)
-							}
-							if (
-								summary.id !== row.record ||
-								!summary.eligible ||
-								summary.revoked ||
-								summary.zone !== 'sovereign' ||
-								summary.seal !== sealDigest ||
-								summary.content !== row.content ||
-								summary.parent !== row.parent ||
-								summary.chunk.index !== row.chunk.index ||
-								summary.chunk.count !== row.chunk.count ||
-								summary.licence !== row.licence ||
-								summary.tokens !== row.tokens ||
-								summary.key !== row.key ||
-								summary.category !== row.category ||
-								summary.domain !== row.domain ||
-								summary.language !== row.language ||
-								summary.modality !== row.modality ||
-								summary.structure !== row.structure ||
-								summary.format !== row.format ||
-								summary.origin !== row.origin ||
-								summary.generator !== row.generator ||
-								summary.shard !== shard.id ||
-								summary.characters !== row.characters ||
-								row.characters !== row.text.length ||
-								summary.evidence !== row.evidence ||
-								summary.attribution !== row.attribution ||
-								sourceName !== row.source
-							) {
-								throw new FoundryError(
-									`Shard record "${row.record}" failed 1:1 catalog reconciliation.`,
-									{ code: 'PUBLISH', context: { gate: 'digest' } },
-								)
-							}
-							this.#executeGate('provenance', 'SEAL', () => {
-								checkRowProvenance({
-									source: row.source,
-									licence: row.licence,
-									generator: row.generator,
-									date: row.date,
-									digest: row.content,
-								})
-							})
-							for (const candidateText of [
-								row.text,
-								row.key,
-								summary.cluster,
-								...(summary.signature.length === 0 ? [] : [summary.signature]),
-							]) {
-								const scan = this.#executeGate('seal', 'SEAL', () => input.seal.scan(candidateText))
-								if (!scan.clean) {
-									throw new FoundryError(
-										`Sealed exclusion matched inside shard "${shard.path}" record "${row.record}".`,
-										{ code: 'SEAL', context: { gate: 'provenance', match: scan.match } },
-									)
-								}
-							}
-							for (const metaText of [
-								row.source,
-								row.generator,
-								row.domain,
-								row.language,
-								row.evidence,
-								summary.category,
-								...(row.attribution === undefined ? [] : [row.attribution]),
-								...(summary.subdomain.length === 0 ? [] : [summary.subdomain]),
-								...(summary.tokenizer === undefined ? [] : [summary.tokenizer]),
-							]) {
-								this.#scanMetaSeal(input.seal, metaText, cleanMetaSeal, shard.path, row.record)
-							}
-							const isTabularRow = row.format === 'csv' || row.format === 'tsv'
-							if (
-								scrubFoundryPII(row.text, isTabularRow ? { modality: 'tabular' } : undefined)
-									.replacements > 0 ||
-								scrubFoundryPII(row.key, { modality: 'tabular' }).replacements > 0 ||
-								scrubFoundryPII(summary.cluster, { modality: 'tabular' }).replacements > 0 ||
-								(summary.signature.length > 0 &&
-									scrubFoundryPII(summary.signature, { modality: 'tabular' }).replacements > 0) ||
-								this.#hasMetaPII(row.source, cleanPlainPii, false) ||
-								this.#hasMetaPII(row.generator, cleanPlainPii, false) ||
-								this.#hasMetaPII(row.domain, cleanPlainPii, false) ||
-								this.#hasMetaPII(row.language, cleanPlainPii, false) ||
-								this.#hasMetaPII(row.evidence, cleanTabularPii, true) ||
-								(row.attribution !== undefined &&
-									this.#hasMetaPII(row.attribution, cleanPlainPii, false)) ||
-								(summary.subdomain.length > 0 &&
-									this.#hasMetaPII(summary.subdomain, cleanPlainPii, false)) ||
-								(summary.tokenizer !== undefined &&
-									this.#hasMetaPII(summary.tokenizer, cleanTabularPii, true))
-							) {
-								throw new FoundryError(
-									`Unscrubbed PII detected in shard "${shard.path}" record "${row.record}".`,
-									{ code: 'SEAL', context: { gate: 'provenance' } },
-								)
-							}
-							const canonicalLineBytes = UTF8_ENCODER.encode(`${JSON.stringify(row)}\n`)
-							if (
-								summary.line !== rowLine ||
-								summary.offset !== rowOffset ||
-								summary.length !== canonicalLineBytes.byteLength
-							) {
-								throw new FoundryError(
-									`Shard record "${row.record}" location metadata failed 1:1 catalog reconciliation.`,
-									{ code: 'PUBLISH', context: { gate: 'digest' } },
-								)
-							}
-							canonicalShardHash.update(canonicalLineBytes)
-							frameState.line = rowLine
-							frameState.offset = rowOffset + canonicalLineBytes.byteLength
-							frameState.bytes += canonicalLineBytes.byteLength
-						}
-						if (!summaryIter.next().done) {
-							throw new FoundryError(
-								`Shard "${shard.id}" catalog reconciliation found extra unreferenced catalog rows.`,
-								{ code: 'PUBLISH', context: { gate: 'digest' } },
-							)
-						}
-					} finally {
-						summaryIter.return?.()
-					}
-					const canonicalRawBytes = frameState.bytes
-					if (
-						canonicalRawBytes !== shard.bytes.raw ||
-						canonicalShardHash.digest('hex') !== shard.digest.raw ||
-						rawState.bytes !== shard.bytes.raw ||
-						rawState.hash.digest('hex') !== shard.digest.raw
-					) {
-						throw new FoundryError(
-							`Shard "${shard.path}" raw canonical byte stream mismatches manifest digest/size.`,
-							{ code: 'DIGEST', context: { gate: 'digest' } },
-						)
-					}
-				})
-				const shardRowCount = publishSeen.rows - rowsBefore
-				if (shardRowCount !== shard.rows) {
-					throw new FoundryError(
-						`Shard "${shard.id}" row count (${String(shardRowCount)}) mismatches manifest declaration (${String(shard.rows)}).`,
-						{ code: 'PUBLISH', context: { gate: 'digest' } },
-					)
-				}
-				shardUploads.push(
-					Object.freeze({
-						localPath: shardPath,
-						name: basename(shardPath),
-						bytes: statSync(shardPath).size,
-						digest: shard.digest.compressed ?? shard.digest.raw,
-					}),
-				)
+			const verifiedShards =
+				this.#workers > 1 && manifest.shards.length > 1 && existsSync(input.seal.database)
+					? await this.#verifyShardsParallel({
+							shards: manifest.shards,
+							releaseDir,
+							catalogPath,
+							seal: input.seal,
+							sealDigest,
+							publishSeen,
+						})
+					: await this.#verifyShardsSequential({
+							shards: manifest.shards,
+							releaseDir,
+							catalog,
+							sovereignSet,
+							seal: input.seal,
+							sealDigest,
+							publishSeen,
+						})
+			for (const entry of verifiedShards) {
+				shardUploads.push(entry)
 			}
 
 			const declaredShardRows = manifest.shards.reduce((sum, s) => sum + s.rows, 0)
@@ -738,6 +546,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 		const hasAnyExisting =
 			existingRoot.length > 0 || existingShards.length > 0 || existingCatalog.length > 0
 
+		const gate4Concurrency = Math.min(this.#workers, 4)
 		if (hasAnyExisting) {
 			if (input.resume !== true || existingRootMap.has('manifest.json')) {
 				throw new FoundryError(
@@ -794,7 +603,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 				)
 			}
 			// Phase 3: Cryptographic digest parity for existing remote shards, catalog, and attribution.
-			for (const entry of existingShards) {
+			await this.#runBounded(existingShards, gate4Concurrency, async (entry) => {
 				const expectedShard = expectedShardInfo.get(entry.name)
 				if (expectedShard === undefined) {
 					throw new FoundryError(
@@ -811,7 +620,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 						{ code: 'PUBLISH', context: { gate: 'digest' } },
 					)
 				}
-			}
+			})
 			for (const entry of existingCatalog) {
 				const remoteCatalogDigest = await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 					this.#client.digest(entry.id, entry.bytes),
@@ -843,13 +652,15 @@ export class DrivePublisher implements DrivePublisherInterface {
 				this.#client.upload(sumsFile, releaseFolderId, sumsName),
 			)
 		}
-		for (const shardItem of shardUploads) {
-			if (existingShardMap.get(shardItem.name) === shardItem.bytes) continue
+		const pendingShardUploads = shardUploads.filter(
+			(shardItem) => existingShardMap.get(shardItem.name) !== shardItem.bytes,
+		)
+		await this.#runBounded(pendingShardUploads, gate4Concurrency, async (shardItem) => {
 			this.#assertLocalArtifactDigest(shardItem.localPath, shardItem.digest, shardItem.name)
 			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
 				this.#client.upload(shardItem.localPath, shardsFolderId, shardItem.name),
 			)
-		}
+		})
 		if (existingCatalogMap.get(catalogName) !== catalogBytes) {
 			this.#assertLocalArtifactDigest(catalogPath, manifest.catalog.digest, catalogName)
 			await this.#executeAsyncGate('publish', 'PUBLISH', () =>
@@ -882,7 +693,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 				context: { gate: 'publish' },
 			})
 		}
-		for (const shardItem of shardUploads) {
+		await this.#runBounded(shardUploads, gate4Concurrency, async (shardItem) => {
 			const remoteEntry = remoteShardByName.get(shardItem.name)
 			if (remoteEntry?.bytes !== shardItem.bytes) {
 				throw new FoundryError(`Remote verification failed for shard "${shardItem.name}".`, {
@@ -899,7 +710,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 					{ code: 'PUBLISH', context: { gate: 'publish' } },
 				)
 			}
-		}
+		})
 		if (preCatalogEntry?.bytes !== catalogBytes) {
 			throw new FoundryError(`Remote verification failed for catalog "${catalogName}".`, {
 				code: 'PUBLISH',
@@ -1201,130 +1012,484 @@ export class DrivePublisher implements DrivePublisherInterface {
 		}
 	}
 
-	#scanMetaSeal(
-		seal: SealGuardInterface,
-		value: string,
-		cache: Set<string>,
-		shardPath: string,
-		recordId: string,
-	): void {
-		const cacheable = value.length <= 256
-		if (cacheable && cache.has(value)) return
-		const scan = this.#executeGate('seal', 'SEAL', () => seal.scan(value))
-		if (!scan.clean) {
-			throw new FoundryError(
-				`Sealed exclusion matched inside shard "${shardPath}" record "${recordId}".`,
-				{ code: 'SEAL', context: { gate: 'provenance', match: scan.match } },
+	async #verifyShardsSequential(input: {
+		readonly shards: readonly LakeShard[]
+		readonly releaseDir: string
+		readonly catalog: CatalogStore
+		readonly sovereignSet: ReadonlySet<string>
+		readonly seal: SealGuardInterface
+		readonly sealDigest: Digest
+		readonly publishSeen: PublishSeenIndexInterface
+	}): Promise<
+		ReadonlyArray<{
+			readonly localPath: string
+			readonly name: string
+			readonly bytes: number
+			readonly digest: string
+		}>
+	> {
+		const sourceNameCache = new Map<string, string | undefined>()
+		const cleanMetaSeal = new Set<string>()
+		const cleanPlainPii = new Set<string>()
+		const cleanTabularPii = new Set<string>()
+		const uploads: Array<{
+			readonly localPath: string
+			readonly name: string
+			readonly bytes: number
+			readonly digest: string
+		}> = []
+		for (const shard of input.shards) {
+			if (shard.zone !== 'sovereign') {
+				throw new FoundryError(
+					`Manifest shard "${shard.id}" zone "${shard.zone}" is not sovereign.`,
+					{ code: 'SEAL', context: { gate: 'argument' } },
+				)
+			}
+			const shardPath = this.#executeGate('seal', 'PUBLISH', () =>
+				resolveContainedReleasePath(input.releaseDir, shard.path),
 			)
-		}
-		if (cacheable) {
-			if (cache.size >= 8_192) cache.clear()
-			cache.add(value)
-		}
-	}
-
-	#hasMetaPII(value: string, cache: Set<string>, tabular: boolean): boolean {
-		const cacheable = value.length <= 256
-		if (cacheable && cache.has(value)) return false
-		const hits = scrubFoundryPII(value, tabular ? { modality: 'tabular' } : undefined).replacements
-		if (hits > 0) return true
-		if (cacheable) {
-			if (cache.size >= 8_192) cache.clear()
-			cache.add(value)
-		}
-		return false
-	}
-
-	async *#streamShardWithRawDigest(
-		shardPath: string,
-		rawState: { readonly hash: ReturnType<typeof createHash>; bytes: number },
-	): AsyncGenerator<LakeShardRow> {
-		if (!isString(shardPath) || shardPath.trim().length === 0 || /\p{Cc}/u.test(shardPath)) {
-			throw new FoundryError('DrivePublisher requires a non-empty shard path.', {
-				code: 'ARCHIVE',
+			this.#executeGate('seal', 'SEAL', () => {
+				input.seal.guard(shardPath)
 			})
-		}
-		const full = resolve(shardPath)
-		const symOutcome = attempt(() => {
-			assertNoSymlinkPath(full)
-			if (!statSync(full).isFile()) {
-				throw new FoundryError(`Shard path "${full}" is not a regular file.`, { code: 'ARCHIVE' })
-			}
-		})
-		if (!symOutcome.success) {
-			throw new FoundryError(
-				symOutcome.error instanceof Error ? symOutcome.error.message : String(symOutcome.error),
-				{ code: 'ARCHIVE', cause: symOutcome.error },
+			await verifyPublishShard({
+				shard,
+				shardPath,
+				seal: input.seal,
+				sealDigest: input.sealDigest,
+				catalog: input.catalog,
+				sovereignSet: input.sovereignSet,
+				sourceNameCache,
+				cleanMetaSeal,
+				cleanPlainPii,
+				cleanTabularPii,
+				onRow: (record, tokens) => input.publishSeen.claim(record, tokens),
+			})
+			uploads.push(
+				Object.freeze({
+					localPath: shardPath,
+					name: basename(shardPath),
+					bytes: statSync(shardPath).size,
+					digest: shard.digest.compressed ?? shard.digest.raw,
+				}),
 			)
 		}
-		const isCompressed = full.toLowerCase().endsWith('.zst')
-		const rawStream = createReadStream(full)
-		const decompress = isCompressed ? createZstdDecompress() : undefined
-		const pass = isCompressed ? new PassThrough() : undefined
-		const abort = isCompressed ? new AbortController() : undefined
-		const pipeResultPromise =
-			decompress !== undefined && pass !== undefined && abort !== undefined
-				? settle(() => pipeline(rawStream, decompress, pass, { signal: abort.signal }))
-				: undefined
-		const source = pass ?? rawStream
-		const decoder = new TextDecoder('utf-8', { fatal: true })
-		const pendingBytes = new TarByteQueue()
-		try {
-			for await (const chunk of source) {
-				const bytes = Buffer.isBuffer(chunk)
-					? chunk
-					: chunk instanceof Uint8Array
-						? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-						: Buffer.from(String(chunk))
-				rawState.hash.update(bytes)
-				rawState.bytes += bytes.byteLength
-				for (const lineBuf of drainByteQueueLines(pendingBytes, bytes)) {
-					const trimmed = decoder.decode(lineBuf).trim()
-					if (trimmed.length === 0) {
-						continue
-					}
-					const entry = parseFoundryValue(trimmed, isRecord)
-					if (entry === undefined) {
-						throw new FoundryError(`Malformed shard row in "${full}".`, { code: 'ARCHIVE' })
-					}
-					yield requireShardRow(entry, full)
-				}
+		return uploads
+	}
+
+	async #verifyShardsParallel(input: {
+		readonly shards: readonly LakeShard[]
+		readonly releaseDir: string
+		readonly catalogPath: string
+		readonly seal: SealGuardInterface
+		readonly sealDigest: Digest
+		readonly publishSeen: PublishSeenIndexInterface
+	}): Promise<
+		ReadonlyArray<{
+			readonly localPath: string
+			readonly name: string
+			readonly bytes: number
+			readonly digest: string
+		}>
+	> {
+		const prepared = input.shards.map((shard, manifestIdx) => {
+			if (shard.zone !== 'sovereign') {
+				throw new FoundryError(
+					`Manifest shard "${shard.id}" zone "${shard.zone}" is not sovereign.`,
+					{ code: 'SEAL', context: { gate: 'argument' } },
+				)
 			}
-			if (pendingBytes.length > 0) {
-				const trimmed = decoder
-					.decode(pendingBytes.take(pendingBytes.length) ?? FOUNDRY_EMPTY_BUFFER)
-					.trim()
-				if (trimmed.length > 0) {
-					const entry = parseFoundryValue(trimmed, isRecord)
-					if (entry === undefined) {
-						throw new FoundryError(`Malformed trailing shard row in "${full}".`, {
-							code: 'ARCHIVE',
+			const shardPath = this.#executeGate('seal', 'PUBLISH', () =>
+				resolveContainedReleasePath(input.releaseDir, shard.path),
+			)
+			this.#executeGate('seal', 'SEAL', () => {
+				input.seal.guard(shardPath)
+			})
+			return { shard, shardPath, manifestIdx }
+		})
+		const uploads: Array<
+			| {
+					readonly localPath: string
+					readonly name: string
+					readonly bytes: number
+					readonly digest: string
+			  }
+			| undefined
+		> = Array.from({ length: prepared.length }, () => undefined)
+		const queue = [...prepared].sort((a, b) => b.shard.bytes.raw - a.shard.bytes.raw)
+		const poolSize = Math.min(this.#workers, queue.length)
+		const moduleHref = resolveWorkerServerModuleURL(import.meta.url)
+		const validCodes = new Set<string>(FOUNDRY_ERROR_CODES)
+		const validGates = new Set<string>(['argument', 'seal', 'digest', 'provenance', 'publish'])
+		const workers: Worker[] = []
+		const readySet = new Set<Worker>()
+		const liveSet = new Set<Worker>()
+		const activeJob = new Map<
+			Worker,
+			{
+				readonly jobId: number
+				readonly shard: LakeShard
+				readonly shardPath: string
+				readonly manifestIdx: number
+			}
+		>()
+		const shutdownResolvers = new Map<
+			Worker,
+			{
+				readonly resolve: (ack: { readonly digest?: string; readonly error?: string }) => void
+				timer: ReturnType<typeof setTimeout> | undefined
+			}
+		>()
+		const state: {
+			nextJobId: number
+			completed: number
+			closed: boolean
+			fatal: unknown
+			resolveDone: (() => void) | undefined
+			rejectDone: ((reason: unknown) => void) | undefined
+		} = {
+			nextJobId: 0,
+			completed: 0,
+			closed: false,
+			fatal: undefined,
+			resolveDone: undefined,
+			rejectDone: undefined,
+		}
+		const donePromise = new Promise<void>((resolveDone, rejectDone) => {
+			state.resolveDone = resolveDone
+			state.rejectDone = rejectDone
+		})
+		void donePromise.catch(() => undefined)
+
+		const driftErrors: string[] = []
+		try {
+			const readyPromises: Array<Promise<void>> = []
+			for (let idx = 0; idx < poolSize; idx += 1) {
+				const worker = new NodeWorker(DEFAULT_PUBLISH_WORKER_SOURCE, {
+					eval: true,
+					workerData: {
+						module: moduleHref,
+						database: resolve(input.seal.database),
+						key: resolve(input.seal.key),
+						digest: input.sealDigest,
+						catalogPath: resolve(input.catalogPath),
+						releaseDir: resolve(input.releaseDir),
+						recheck: 5_000,
+					},
+				})
+				workers.push(worker)
+				liveSet.add(worker)
+				readyPromises.push(
+					new Promise<void>((resolveReady, rejectReady) => {
+						worker.on('message', (message: unknown) => {
+							if (!isRecord(message)) return
+							if (message['ready'] === true) {
+								if (!readySet.has(worker)) {
+									readySet.add(worker)
+									resolveReady()
+									this.#dispatchParallelVerify(worker, state, liveSet, queue, activeJob)
+								}
+								return
+							}
+							if (message['shutdownAck'] === true) {
+								this.#settleWorkerShutdownAck(worker, shutdownResolvers, {
+									...(isString(message['digest']) ? { digest: message['digest'] } : {}),
+									...(isString(message['error']) ? { error: message['error'] } : {}),
+								})
+								return
+							}
+							if (state.closed || state.fatal !== undefined) return
+							const currentJob = activeJob.get(worker)
+							if (currentJob === undefined || message['jobId'] !== currentJob.jobId) return
+							activeJob.delete(worker)
+							if (isString(message['error'])) {
+								const rawCode = message['code']
+								const rawGate = message['gate']
+								const code: FoundryErrorCode =
+									isString(rawCode) && validCodes.has(rawCode)
+										? (FOUNDRY_ERROR_CODES.find((entry) => entry === rawCode) ?? 'ARCHIVE')
+										: 'ARCHIVE'
+								const gate = isString(rawGate) && validGates.has(rawGate) ? rawGate : 'digest'
+								const match = message['match']
+								this.#failParallelVerify(
+									state,
+									new FoundryError(message['error'], {
+										code,
+										context: {
+											gate,
+											...(match === undefined ? {} : { match }),
+										},
+									}),
+								)
+								return
+							}
+							const rows = message['rows']
+							const bytes = message['bytes']
+							const recordBytes = message['recordBytes']
+							const rowTokens = message['rowTokens']
+							if (
+								!isSafeInteger(rows) ||
+								rows !== currentJob.shard.rows ||
+								!isSafeInteger(bytes) ||
+								bytes !== currentJob.shard.bytes.raw ||
+								!(recordBytes instanceof Uint8Array) ||
+								!(rowTokens instanceof Float64Array) ||
+								recordBytes.byteLength !== rows * 64 ||
+								rowTokens.length !== rows
+							) {
+								this.#failParallelVerify(
+									state,
+									new FoundryError(
+										`Publish worker returned malformed verification response for shard "${currentJob.shard.id}".`,
+										{ code: 'PUBLISH', context: { gate: 'digest' } },
+									),
+								)
+								return
+							}
+							const claimOutcome = attempt(() => {
+								for (let rowIdx = 0; rowIdx < rows; rowIdx += 1) {
+									const id = Buffer.from(
+										recordBytes.buffer,
+										recordBytes.byteOffset + rowIdx * 64,
+										64,
+									).toString('ascii')
+									const tokens = rowTokens[rowIdx] ?? 0
+									if (!input.publishSeen.claim(id, tokens)) {
+										throw new FoundryError(
+											`Duplicate shard record "${id}" encountered across shards.`,
+											{ code: 'PUBLISH', context: { gate: 'digest' } },
+										)
+									}
+								}
+							})
+							if (!claimOutcome.success) {
+								this.#failParallelVerify(
+									state,
+									wrapPublishGateError('digest', 'PUBLISH', claimOutcome.error),
+								)
+								return
+							}
+							uploads[currentJob.manifestIdx] = Object.freeze({
+								localPath: currentJob.shardPath,
+								name: basename(currentJob.shardPath),
+								bytes: statSync(currentJob.shardPath).size,
+								digest: currentJob.shard.digest.compressed ?? currentJob.shard.digest.raw,
+							})
+							state.completed += 1
+							if (state.completed === prepared.length) {
+								state.resolveDone?.()
+								return
+							}
+							this.#dispatchParallelVerify(worker, state, liveSet, queue, activeJob)
+						})
+						worker.on('error', (error) => {
+							liveSet.delete(worker)
+							activeJob.delete(worker)
+							const wrapped = wrapPublishGateError('digest', 'ARCHIVE', error)
+							if (!readySet.has(worker)) rejectReady(wrapped)
+							if (!state.closed) this.#failParallelVerify(state, wrapped)
+						})
+						worker.on('exit', (code) => {
+							liveSet.delete(worker)
+							activeJob.delete(worker)
+							this.#settleWorkerShutdownAck(worker, shutdownResolvers, {})
+							if (state.closed) return
+							const exitErr = new FoundryError(
+								`Publish gate worker exited unexpectedly with code ${String(code)}.`,
+								{ code: 'ARCHIVE', context: { gate: 'digest' } },
+							)
+							if (!readySet.has(worker)) rejectReady(exitErr)
+							if (state.completed < prepared.length) this.#failParallelVerify(state, exitErr)
+						})
+					}),
+				)
+			}
+			await Promise.race([Promise.all(readyPromises), donePromise])
+			await donePromise
+		} finally {
+			state.closed = true
+			const hadFatal = state.fatal !== undefined
+			await Promise.all(
+				workers.map(async (worker) => {
+					if (!hadFatal && readySet.has(worker) && liveSet.has(worker) && !activeJob.has(worker)) {
+						const ack = await this.#awaitWorkerShutdownAck(worker, shutdownResolvers)
+						if (ack.error !== undefined) {
+							driftErrors.push(ack.error)
+						} else if (ack.digest !== input.sealDigest) {
+							driftErrors.push(
+								`expected ${input.sealDigest}, got ${ack.digest ?? 'missing shutdown ack'}`,
+							)
+						}
+					} else {
+						attempt(() => {
+							worker.postMessage({ shutdown: true })
 						})
 					}
-					yield requireShardRow(entry, full)
-				}
-			}
-			if (pipeResultPromise !== undefined) {
-				const pipeOutcome = await pipeResultPromise
-				if (!pipeOutcome.success) {
-					throw pipeOutcome.error
-				}
-			}
-		} catch (error) {
-			if (isFoundryError(error)) throw error
-			throw new FoundryError(
-				`Failed streaming shard "${full}": ${error instanceof Error ? error.message : String(error)}`,
-				{ code: 'ARCHIVE', cause: error },
+					await worker.terminate()
+				}),
 			)
-		} finally {
-			abort?.abort()
-			rawStream.destroy()
-			decompress?.destroy()
-			pass?.destroy()
-			if (pipeResultPromise !== undefined) {
-				await pipeResultPromise
-			}
+			liveSet.clear()
 		}
+		if (driftErrors.length > 0) {
+			throw new FoundryError(
+				`Worker seal snapshot digest drifted before publish shutdown: ${driftErrors.join('; ')}`,
+				{ code: 'SEAL', context: { gate: 'seal' } },
+			)
+		}
+
+		const ordered: Array<{
+			readonly localPath: string
+			readonly name: string
+			readonly bytes: number
+			readonly digest: string
+		}> = []
+		for (const item of uploads) {
+			if (item === undefined) {
+				throw new FoundryError('Parallel publish shard verification completed incompletely.', {
+					code: 'PUBLISH',
+					context: { gate: 'digest' },
+				})
+			}
+			ordered.push(item)
+		}
+		return ordered
+	}
+
+	#failParallelVerify(
+		state: {
+			fatal: unknown
+			rejectDone: ((reason: unknown) => void) | undefined
+		},
+		error: unknown,
+	): void {
+		if (state.fatal === undefined) {
+			state.fatal = error
+		}
+		state.rejectDone?.(state.fatal)
+	}
+
+	#dispatchParallelVerify(
+		worker: Worker,
+		state: {
+			nextJobId: number
+			closed: boolean
+			fatal: unknown
+			rejectDone: ((reason: unknown) => void) | undefined
+		},
+		liveSet: ReadonlySet<Worker>,
+		queue: Array<{
+			readonly shard: LakeShard
+			readonly shardPath: string
+			readonly manifestIdx: number
+		}>,
+		activeJob: Map<
+			Worker,
+			{
+				readonly jobId: number
+				readonly shard: LakeShard
+				readonly shardPath: string
+				readonly manifestIdx: number
+			}
+		>,
+	): void {
+		if (state.closed || state.fatal !== undefined || !liveSet.has(worker)) return
+		const job = queue.shift()
+		if (job === undefined) return
+		state.nextJobId += 1
+		const jobId = state.nextJobId
+		activeJob.set(worker, { jobId, ...job })
+		const postOutcome = attempt(() => {
+			worker.postMessage({ jobId, shard: job.shard })
+		})
+		if (!postOutcome.success) {
+			activeJob.delete(worker)
+			this.#failParallelVerify(state, wrapPublishGateError('digest', 'ARCHIVE', postOutcome.error))
+		}
+	}
+
+	async #runBounded<T>(
+		items: readonly T[],
+		concurrency: number,
+		task: (item: T) => Promise<void>,
+	): Promise<void> {
+		if (items.length === 0) return
+		const slotCount = Math.max(1, Math.min(concurrency, items.length))
+		if (slotCount === 1) {
+			for (const item of items) {
+				await task(item)
+			}
+			return
+		}
+		const cursor = { index: 0 }
+		const failure: { error: unknown } = { error: undefined }
+		await Promise.all(
+			Array.from({ length: slotCount }, async () => {
+				while (failure.error === undefined) {
+					const idx = cursor.index
+					if (idx >= items.length) return
+					cursor.index = idx + 1
+					const item = items[idx]
+					if (item === undefined) return
+					const outcome = await settle(() => task(item))
+					if (!outcome.success && failure.error === undefined) {
+						failure.error = outcome.error
+					}
+				}
+			}),
+		)
+		if (failure.error !== undefined) {
+			throw failure.error
+		}
+	}
+
+	#awaitWorkerShutdownAck(
+		worker: Worker,
+		resolvers: Map<
+			Worker,
+			{
+				readonly resolve: (ack: { readonly digest?: string; readonly error?: string }) => void
+				timer: ReturnType<typeof setTimeout> | undefined
+			}
+		>,
+	): Promise<{ readonly digest?: string; readonly error?: string }> {
+		return new Promise((resolveAck) => {
+			const entry: {
+				readonly resolve: (ack: { readonly digest?: string; readonly error?: string }) => void
+				timer: ReturnType<typeof setTimeout> | undefined
+			} = {
+				resolve: resolveAck,
+				timer: undefined,
+			}
+			entry.timer = setTimeout(() => this.#settleWorkerShutdownAck(worker, resolvers, {}), 10_000)
+			resolvers.set(worker, entry)
+			worker.once('exit', () => this.#settleWorkerShutdownAck(worker, resolvers, {}))
+			const postOutcome = attempt(() => {
+				worker.postMessage({ shutdown: true })
+			})
+			if (!postOutcome.success) {
+				this.#settleWorkerShutdownAck(worker, resolvers, {})
+			}
+		})
+	}
+
+	#settleWorkerShutdownAck(
+		worker: Worker,
+		resolvers: Map<
+			Worker,
+			{
+				readonly resolve: (ack: { readonly digest?: string; readonly error?: string }) => void
+				timer: ReturnType<typeof setTimeout> | undefined
+			}
+		>,
+		result: { readonly digest?: string; readonly error?: string },
+	): void {
+		const entry = resolvers.get(worker)
+		if (entry === undefined) return
+		resolvers.delete(worker)
+		if (entry.timer !== undefined) {
+			clearTimeout(entry.timer)
+			entry.timer = undefined
+		}
+		entry.resolve(result)
 	}
 
 	#executeGate<T>(
@@ -1334,7 +1499,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 	): T {
 		const outcome = attempt(step)
 		if (outcome.success) return outcome.value
-		throw this.#wrapGateError(gate, fallbackCode, outcome.error)
+		throw wrapPublishGateError(gate, fallbackCode, outcome.error)
 	}
 
 	async #executeAsyncGate<T>(
@@ -1344,27 +1509,6 @@ export class DrivePublisher implements DrivePublisherInterface {
 	): Promise<T> {
 		const outcome = await settle(step)
 		if (outcome.success) return outcome.value
-		throw this.#wrapGateError(gate, fallbackCode, outcome.error)
-	}
-
-	#wrapGateError(
-		gate: 'argument' | 'seal' | 'digest' | 'provenance' | 'publish',
-		fallbackCode: FoundryErrorCode,
-		error: unknown,
-	): FoundryError {
-		if (isFoundryError(error)) {
-			if (error.context?.['gate'] !== undefined) return error
-			return new FoundryError(error.message, {
-				code: error.code,
-				context: { ...error.context, gate },
-				cause: error,
-			})
-		}
-		const message = error instanceof Error ? error.message : String(error)
-		return new FoundryError(message, {
-			code: fallbackCode,
-			context: { gate },
-			cause: error,
-		})
+		throw wrapPublishGateError(gate, fallbackCode, outcome.error)
 	}
 }

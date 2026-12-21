@@ -421,7 +421,7 @@ export class GDriveClient implements DriveClientInterface {
 		const args = this.#withGlobalFlags([
 			'readonly',
 			'ls',
-			...(safeParent === undefined ? [] : [safeParent]),
+			safeParent ?? 'root',
 			'--max',
 			'0',
 			'--json',

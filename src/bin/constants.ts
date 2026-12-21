@@ -138,6 +138,7 @@ export const FOUNDRY_VERB_OPTIONS: Readonly<Record<FoundryCLIVerb, readonly stri
 			'prefix',
 			'project',
 			'timeout',
+			'workers',
 			'dry',
 			'resume',
 			'json',
@@ -156,6 +157,6 @@ export const FOUNDRY_USAGE_LINES: readonly string[] = Object.freeze([
 	'  reclean   Upgrade an existing sovereign release into an immutable target release (--no-compress)',
 	'  audit     Verify manifest checksums, catalog stats, seal index parity, or feed cleanliness (--feed, --strip)',
 	'  export    Sample a deterministic seeded kiln JSONL slice from sovereign-lake.sqlite (--context)',
-	'  publish   Run the 4-gate zero-leak check and mirror a sovereign release to Drive (--project, --timeout, --resume)',
+	'  publish   Run the 4-gate zero-leak check and mirror a sovereign release to Drive (--project, --timeout, --workers, --resume)',
 	'  verify    Execute independent self-checks over SQLite, seals, PII, and release gates',
 ])

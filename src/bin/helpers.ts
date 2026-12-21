@@ -563,6 +563,7 @@ export function validatePublishVerbArgs(
 	readonly prefix?: string
 	readonly project?: string
 	readonly timeout?: number
+	readonly workers?: number
 	readonly dry?: boolean
 	readonly resume?: boolean
 } {
@@ -584,6 +585,7 @@ export function validatePublishVerbArgs(
 			prefix: validateOptionalStringFlag(values.prefix, 'prefix'),
 			project,
 			timeout: validateOptionalIntegerFlag(values.timeout, 'timeout', { min: 1, max: 3_600_000 }),
+			workers: validateOptionalIntegerFlag(values.workers, 'workers', { min: 1, max: 64 }),
 			dry: validateBooleanFlag(values.dry, 'dry'),
 			resume: validateBooleanFlag(values.resume, 'resume'),
 		}),

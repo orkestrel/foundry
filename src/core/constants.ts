@@ -215,7 +215,7 @@ export const FOUNDRY_HYGIENE_CONFIG =
 	'f000327128523690059f2ba6a7c07d2680a92d16d77aa7382e5e3c93b59dfb96'
 
 /** Holds the active context-safe PII scrubber version. */
-export const FOUNDRY_PII_VERSION = '1.2.0'
+export const FOUNDRY_PII_VERSION = '1.2.1'
 
 /** Lists the four orthogonal diagnostic buckets crossing text hygiene with structural `interpret` coverage. */
 export const FOUNDRY_DIAGNOSTIC_BUCKETS = Object.freeze([

@@ -1550,10 +1550,25 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		FOUNDRY_SECRET_PII_PATTERN.source,
 		FOUNDRY_SECRET_PII_PATTERN.flags,
 	)
-	const secretScrubbed = text.replace(secretRegex, () => {
-		counts.secrets += 1
-		return '[SECRET]'
-	})
+	const secretState = { text, converged: false }
+	for (let pass = 0; pass < 16; pass += 1) {
+		secretRegex.lastIndex = 0
+		const nextSecretText = secretState.text.replace(secretRegex, () => {
+			counts.secrets += 1
+			return '[SECRET]'
+		})
+		if (nextSecretText === secretState.text) {
+			secretState.converged = true
+			break
+		}
+		secretState.text = nextSecretText
+	}
+	if (!secretState.converged) {
+		throw new FoundryError('PII secret scrubbing failed to converge within 16 passes.', {
+			code: 'SEAL',
+		})
+	}
+	const secretScrubbed = secretState.text
 	const lines = secretScrubbed.split(/\r?\n/u)
 	const regexes: {
 		email: RegExp | undefined
@@ -1574,65 +1589,85 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 
 	for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
 		const line = lines[lineIdx] ?? ''
-		const current = { text: line }
-		if (current.text.includes('@')) {
-			if (regexes.email === undefined) {
-				regexes.email = new RegExp(
-					FOUNDRY_EMAIL_PII_PATTERN.source,
-					FOUNDRY_EMAIL_PII_PATTERN.flags,
+		const current = { text: line, converged: false }
+		for (let pass = 0; pass < 16; pass += 1) {
+			const beforePass = current.text
+			if (current.text.includes('@')) {
+				if (regexes.email === undefined) {
+					regexes.email = new RegExp(
+						FOUNDRY_EMAIL_PII_PATTERN.source,
+						FOUNDRY_EMAIL_PII_PATTERN.flags,
+					)
+				}
+				regexes.email.lastIndex = 0
+				current.text = current.text.replace(regexes.email, () => {
+					counts.emails += 1
+					return '[EMAIL]'
+				})
+			}
+			if (current.text.includes('-')) {
+				if (regexes.ssn === undefined) {
+					regexes.ssn = new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
+				}
+				regexes.ssn.lastIndex = 0
+				current.text = current.text.replace(regexes.ssn, () => {
+					counts.ssns += 1
+					return '[SSN]'
+				})
+			}
+			if (regexes.labeledPhone === undefined) {
+				regexes.labeledPhone = new RegExp(
+					FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
+					FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
 				)
 			}
-			current.text = current.text.replace(regexes.email, () => {
-				counts.emails += 1
-				return '[EMAIL]'
-			})
-		}
-		if (current.text.includes('-')) {
-			if (regexes.ssn === undefined) {
-				regexes.ssn = new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
-			}
-			current.text = current.text.replace(regexes.ssn, () => {
-				counts.ssns += 1
-				return '[SSN]'
-			})
-		}
-		if (regexes.labeledPhone === undefined) {
-			regexes.labeledPhone = new RegExp(
-				FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
-				FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
-			)
-		}
-		current.text = current.text.replace(regexes.labeledPhone, (match) => {
-			if (!hasValidPhoneDigitCount(match, true)) return match
-			counts.phones += 1
-			return '[PHONE]'
-		})
-		if (allowUnlabeled && !current.text.trimStart().startsWith('|')) {
-			if (regexes.prosePhone === undefined) {
-				regexes.prosePhone = new RegExp(
-					FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
-					FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
-				)
-			}
-			current.text = current.text.replace(regexes.prosePhone, (match) => {
-				if (!hasValidPhoneDigitCount(match, false)) return match
+			regexes.labeledPhone.lastIndex = 0
+			current.text = current.text.replace(regexes.labeledPhone, (match) => {
+				if (!hasValidPhoneDigitCount(match, true)) return match
 				counts.phones += 1
 				return '[PHONE]'
 			})
-			if (current.text.includes('.')) {
-				if (regexes.ip === undefined) {
-					regexes.ip = new RegExp(
-						FOUNDRY_PROSE_IP_PII_PATTERN.source,
-						FOUNDRY_PROSE_IP_PII_PATTERN.flags,
+			if (allowUnlabeled && !current.text.trimStart().startsWith('|')) {
+				if (regexes.prosePhone === undefined) {
+					regexes.prosePhone = new RegExp(
+						FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
+						FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
 					)
 				}
-				current.text = current.text.replace(regexes.ip, (match, offset: number, whole: string) => {
-					const before = whole.slice(Math.max(0, offset - 16), offset)
-					if (FOUNDRY_VERSION_PREFIX_PATTERN.test(before)) return match
-					counts.ips += 1
-					return '[IP]'
+				regexes.prosePhone.lastIndex = 0
+				current.text = current.text.replace(regexes.prosePhone, (match) => {
+					if (!hasValidPhoneDigitCount(match, false)) return match
+					counts.phones += 1
+					return '[PHONE]'
 				})
+				if (current.text.includes('.')) {
+					if (regexes.ip === undefined) {
+						regexes.ip = new RegExp(
+							FOUNDRY_PROSE_IP_PII_PATTERN.source,
+							FOUNDRY_PROSE_IP_PII_PATTERN.flags,
+						)
+					}
+					regexes.ip.lastIndex = 0
+					current.text = current.text.replace(
+						regexes.ip,
+						(match, offset: number, whole: string) => {
+							const before = whole.slice(Math.max(0, offset - 16), offset)
+							if (FOUNDRY_VERSION_PREFIX_PATTERN.test(before)) return match
+							counts.ips += 1
+							return '[IP]'
+						},
+					)
+				}
 			}
+			if (current.text === beforePass) {
+				current.converged = true
+				break
+			}
+		}
+		if (!current.converged) {
+			throw new FoundryError('PII line scrubbing failed to converge within 16 passes.', {
+				code: 'SEAL',
+			})
 		}
 		if (current.text !== line) {
 			if (lineState.outLines === undefined) {

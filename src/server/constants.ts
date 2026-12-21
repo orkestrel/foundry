@@ -100,6 +100,10 @@ export const DEFAULT_PIPELINE_WORKER_BYTES = 524_288
 export const DEFAULT_CLEANER_WORKER_SOURCE =
 	"import { parentPort, workerData } from 'node:worker_threads'; const mod = await import(workerData.module); await mod.serveLakeCleanWorker(parentPort, workerData);"
 
+/** Holds the inline bootstrap script evaluated inside `DrivePublisher` Gate 3 verification worker threads. */
+export const DEFAULT_PUBLISH_WORKER_SOURCE =
+	"import { parentPort, workerData } from 'node:worker_threads'; const mod = await import(workerData.module); await mod.servePublishGateWorker(parentPort, workerData);"
+
 /** Holds the default SQLite transaction batch size during ingestion and re-cleaning. */
 export const DEFAULT_CATALOG_BATCH = 5_000
 

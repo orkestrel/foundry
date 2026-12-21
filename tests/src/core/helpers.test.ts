@@ -1138,4 +1138,28 @@ describe('foundry core helpers', () => {
 			secrets: 0,
 		})
 	})
+
+	it('converges scrubFoundryPII to a fixed point on chained phone cascades and adjacent PII', () => {
+		const pubmedChainOne = '++[PHONE][PHONE]+12.3456.789012.34+12.345.6789.01+12.3456abcdefg'
+		const firstOne = scrubFoundryPII(pubmedChainOne)
+		expect(firstOne.phones).toBe(2)
+		expect(firstOne.text).toBe('++[PHONE][PHONE][PHONE][PHONE]+12.3456abcdefg')
+		expect(scrubFoundryPII(firstOne.text).replacements).toBe(0)
+
+		const pubmedChainTwo = 'a)[PHONE][PHONE]+1.234.56.789Δ text 123/alpha'
+		const firstTwo = scrubFoundryPII(pubmedChainTwo)
+		expect(firstTwo.phones).toBe(1)
+		expect(firstTwo.text).toBe('a)[PHONE][PHONE][PHONE]Δ text 123/alpha')
+		expect(scrubFoundryPII(firstTwo.text).replacements).toBe(0)
+
+		const chainedMulti =
+			'+44 20 7946 0958+44 20 7946 0959+49 30 1234567+33 1 42 68 55 00 alice@example.com+14155550199'
+		const multiOut = scrubFoundryPII(chainedMulti)
+		expect(multiOut.emails).toBe(1)
+		expect(multiOut.phones).toBe(5)
+		expect(scrubFoundryPII(multiOut.text).replacements).toBe(0)
+
+		const excessChain = Array.from({ length: 18 }, () => '+12.3456.789012.34').join('')
+		expect(() => scrubFoundryPII(excessChain)).toThrow(/failed to converge within 16 passes/i)
+	})
 })

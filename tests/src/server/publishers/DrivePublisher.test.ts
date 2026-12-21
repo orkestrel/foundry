@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { FoundryError, isFoundryError } from '@src/core'
+import { FOUNDRY_PII_VERSION, FoundryError, isFoundryError } from '@src/core'
 import {
 	CatalogStore,
 	computeFileDigestSync,
@@ -698,7 +698,10 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			.publish({ root: lakeRoot, release: 'v1', seal, dry: true })
 			.catch((err: unknown) => err)
 		expect(isFoundryError(staleMetaErr) && staleMetaErr.context?.['gate']).toBe('provenance')
-		executeRawSQLite(catalogDbPath, "UPDATE catalog_meta SET pii_version = '1.2.0' WHERE id = 1;")
+		executeRawSQLite(
+			catalogDbPath,
+			`UPDATE catalog_meta SET pii_version = '${FOUNDRY_PII_VERSION}' WHERE id = 1;`,
+		)
 
 		// Unscrubbed PII in shard row text refuses at Gate 3 (gate: 'provenance')
 		const origShardText = readFileSync(shardFilePath, 'utf8')
@@ -1094,4 +1097,224 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			expect(isFoundryError(lineErr) && lineErr.context?.['gate']).toBe('digest')
 		}
 	})
+
+	it('publishes, dry-runs, resumes, and fails closed across multi-shard zstd releases with workers', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pub-workers-' })
+		disposers.push(() => tmp.destroy())
+
+		expect(() => new DrivePublisher({ client: createStubDriveClient(), workers: 0 })).toThrow(
+			/Invalid|workers/i,
+		)
+		expect(() => new DrivePublisher({ client: createStubDriveClient(), workers: 65 })).toThrow(
+			/Invalid|workers/i,
+		)
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential multi-worker sealed evaluation phrase spanning nine words.',
+			'utf8',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		const inputs = Array.from({ length: 12 }, (_, idx) =>
+			buildRawLakeInputFixture({
+				key: `mw-doc-${String(idx)}`,
+				payload: `Multi-worker sovereign corpus article ${String(idx)} discussing quarterly liquidity ratios, treasury yields, and reserve adequacy buffers cleanly. ${'Padding prose segment verifying zstd shard rotation invariants. '.repeat(6)}`,
+			}),
+		)
+		await new LakePipeline({ shards: { compress: true, limit: 2048 } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs,
+			seal,
+			compress: true,
+		})
+
+		const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
+		const manifestPath = join(releaseDir, 'manifest.json')
+		const origManifestRaw = readFileSync(manifestPath, 'utf8')
+		const manifestObj = JSON.parse(origManifestRaw)
+		expect(manifestObj.shards.length).toBeGreaterThanOrEqual(3)
+
+		const dryClient = createStubDriveClient()
+		const dryRes = await new DrivePublisher({ client: dryClient, workers: 4 }).publish({
+			root: lakeRoot,
+			release: 'v1',
+			seal,
+			dry: true,
+		})
+		expect(dryRes.dry).toBe(true)
+		expect(dryClient.uploads).toHaveLength(0)
+
+		const liveClient = createStubDriveClient()
+		const liveRes = await new DrivePublisher({ client: liveClient, workers: 4 }).publish({
+			root: lakeRoot,
+			release: 'v1',
+			seal,
+			dry: false,
+		})
+		expect(liveRes.dry).toBe(false)
+		expect(liveRes.matched).toBe(true)
+		expect(liveClient.uploads[0]?.name).toBe('SHA256SUMS')
+		expect(liveClient.uploads.at(-1)?.name).toBe('manifest.json')
+
+		// Resume with workers > 1 after partial upload (SHA256SUMS + first shard already uploaded)
+		const resumeClient = createStubDriveClient()
+		const remoteRootId = await resumeClient.mkdir('foundry/v1/sovereign/v1')
+		const remoteShardsId = await resumeClient.mkdir('foundry/v1/sovereign/v1/shards')
+		await resumeClient.upload(join(releaseDir, 'SHA256SUMS'), remoteRootId, 'SHA256SUMS')
+		const firstShardPath = join(releaseDir, manifestObj.shards[0].path)
+		const firstShardName = String(manifestObj.shards[0].path).split('/').at(-1) ?? ''
+		await resumeClient.upload(firstShardPath, remoteShardsId, firstShardName)
+		const resumeRes = await new DrivePublisher({ client: resumeClient, workers: 4 }).publish({
+			root: lakeRoot,
+			release: 'v1',
+			seal,
+			dry: false,
+			resume: true,
+		})
+		expect(resumeRes.matched).toBe(true)
+		expect(resumeClient.uploads.at(-1)?.name).toBe('manifest.json')
+
+		// Uncompressed multi-shard fixture for fast fail-closed Gate 3 parallel tests
+		const rawRoot = join(tmp.path, 'lake-raw')
+		await new LakePipeline({ shards: { compress: false, limit: 2048 } }).ingest({
+			release: 'v1',
+			root: rawRoot,
+			inputs,
+			seal,
+			compress: false,
+		})
+		const rawReleaseDir = join(rawRoot, 'sovereign-lake', 'v1')
+		const rawCatalogDb = join(rawReleaseDir, 'catalog', 'sovereign-lake.sqlite')
+		const rawManifest = JSON.parse(readFileSync(join(rawReleaseDir, 'manifest.json'), 'utf8'))
+		expect(rawManifest.shards.length).toBeGreaterThanOrEqual(3)
+		const shardAPath = join(rawReleaseDir, rawManifest.shards[0].path)
+		const shardBPath = join(rawReleaseDir, rawManifest.shards[1].path)
+		const origCatalogBytes = readFileSync(rawCatalogDb)
+		const origShardABytes = readFileSync(shardAPath)
+		const origShardBBytes = readFileSync(shardBPath)
+		const shardARows = origShardABytes
+			.toString('utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line))
+		const shardBRows = origShardBBytes
+			.toString('utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line))
+
+		// Fail-closed: unscrubbed PII inside shard row under workers > 1
+		const piiText = 'Parallel leak bob@example.com in shard row.'
+		const piiHash = createHash('sha256').update(piiText, 'utf8').digest('hex')
+		const piiRows = [
+			{ ...shardARows[0], text: piiText, content: piiHash, characters: piiText.length },
+			...shardARows.slice(1),
+		]
+		writeFileSync(
+			shardAPath,
+			`${piiRows.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+			'utf8',
+		)
+		executeRawSQLite(
+			rawCatalogDb,
+			`UPDATE records SET content_sha256 = '${piiHash}', char_count = ${String(piiText.length)} WHERE id = '${String(shardARows[0].record)}';`,
+		)
+		resignReleaseFixtures(rawReleaseDir)
+		const piiWorkerErr = await new DrivePublisher({ client: createStubDriveClient(), workers: 4 })
+			.publish({ root: rawRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(piiWorkerErr) && piiWorkerErr.code).toBe('SEAL')
+		expect(isFoundryError(piiWorkerErr) && piiWorkerErr.context?.['gate']).toBe('provenance')
+
+		// Fail-closed: sealed exclusion hit inside shard row under workers > 1
+		writeFileSync(rawCatalogDb, origCatalogBytes)
+		const leakText = 'Confidential multi-worker sealed evaluation phrase spanning nine words.'
+		const leakHash = createHash('sha256').update(leakText, 'utf8').digest('hex')
+		const leakRows = [
+			{ ...shardBRows[0], text: leakText, content: leakHash, characters: leakText.length },
+			...shardBRows.slice(1),
+		]
+		writeFileSync(shardAPath, origShardABytes)
+		writeFileSync(
+			shardBPath,
+			`${leakRows.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+			'utf8',
+		)
+		executeRawSQLite(
+			rawCatalogDb,
+			`UPDATE records SET content_sha256 = '${leakHash}', char_count = ${String(leakText.length)} WHERE id = '${String(shardBRows[0].record)}';`,
+		)
+		resignReleaseFixtures(rawReleaseDir)
+		const sealWorkerErr = await new DrivePublisher({ client: createStubDriveClient(), workers: 4 })
+			.publish({ root: rawRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(sealWorkerErr) && sealWorkerErr.code).toBe('SEAL')
+		expect(isFoundryError(sealWorkerErr) && sealWorkerErr.context?.['gate']).toBe('provenance')
+
+		// Fail-closed: cross-shard duplicate record ID under workers > 1
+		const dupRoot = join(tmp.path, 'lake-dup')
+		await new LakePipeline({ shards: { compress: false, limit: 1 } }).ingest({
+			release: 'v1',
+			root: dupRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'dup-doc-1',
+					payload: 'Alpha sovereign record holding identical token count across shards cleanly.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'dup-doc-2',
+					payload: 'Bravo sovereign record holding identical token count across shards cleanly.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+		const dupReleaseDir = join(dupRoot, 'sovereign-lake', 'v1')
+		const dupManifestPath = join(dupReleaseDir, 'manifest.json')
+		const dupManifestObj = JSON.parse(readFileSync(dupManifestPath, 'utf8'))
+		expect(dupManifestObj.shards).toHaveLength(2)
+		const firstDupShard = dupManifestObj.shards[0]
+		const dupCopyRel = 'shards/sovereign-v1-00000-dup.jsonl'
+		writeFileSync(
+			join(dupReleaseDir, dupCopyRel),
+			readFileSync(join(dupReleaseDir, firstDupShard.path)),
+		)
+		const nextDupManifest = {
+			...dupManifestObj,
+			shards: [firstDupShard, { ...firstDupShard, path: dupCopyRel }],
+			totals: {
+				...dupManifestObj.totals,
+				raw: firstDupShard.bytes.raw * 2,
+				compressed: firstDupShard.bytes.compressed * 2,
+			},
+		}
+		writeFileSync(dupManifestPath, `${JSON.stringify(nextDupManifest, null, 2)}\n`, 'utf8')
+		const dupCatalogDigest = nextDupManifest.catalog.digest
+		const dupAttrDigest = computeFileDigestSync(join(dupReleaseDir, 'attribution.csv'))
+		const dupShardDigest = firstDupShard.digest.raw
+		writeFileSync(
+			join(dupReleaseDir, 'SHA256SUMS'),
+			[
+				`${dupCatalogDigest}  ${nextDupManifest.catalog.path}`,
+				`${dupAttrDigest}  attribution.csv`,
+				`${dupShardDigest}  ${firstDupShard.path}`,
+				`${dupShardDigest}  ${dupCopyRel}`,
+			].join('\n') + '\n',
+			'utf8',
+		)
+		const dupWorkerErr = await new DrivePublisher({ client: createStubDriveClient(), workers: 2 })
+			.publish({ root: dupRoot, release: 'v1', seal, dry: true })
+			.catch((err: unknown) => err)
+		expect(isFoundryError(dupWorkerErr) && dupWorkerErr.code).toBe('PUBLISH')
+		expect(isFoundryError(dupWorkerErr) && dupWorkerErr.context?.['gate']).toBe('digest')
+		expect(dupWorkerErr instanceof Error ? dupWorkerErr.message : '').toMatch(
+			/Duplicate shard record/i,
+		)
+	}, 30_000)
 })

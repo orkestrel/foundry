@@ -331,7 +331,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 							: createGDriveClient(
 									pickDefined({ timeout: command.timeout, project: command.project }),
 								))
-					const publisher = createDrivePublisher(pickDefined({ client }))
+					const publisher = createDrivePublisher(pickDefined({ client, workers: command.workers }))
 					const result = await publisher.publish({
 						root: resolve(this.#cwd, command.root),
 						release: command.release,

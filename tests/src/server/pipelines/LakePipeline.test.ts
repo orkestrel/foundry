@@ -1,4 +1,5 @@
 import type { FoundryMetricHandler, LakeRawInput } from '@src/server'
+import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createRecorder, waitForCondition } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
@@ -24,6 +25,7 @@ import {
 	createSealGuard,
 	DEFAULT_PIPELINE_WORKER_BYTES,
 	DrivePublisher,
+	FOUNDRY_SIGNALS_VERSION,
 	LakeExporter,
 	LakePipeline,
 	measurePayloadBytes,
@@ -2577,6 +2579,53 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			}),
 		).rejects.toThrow(/SHA-256 mismatch/i)
 	}, 120_000)
+
+	it('misses a clean cache entry stored under another signals version and writes it again', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-signals-cache-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const rows = Array.from({ length: 3 }, (_, index) =>
+			buildRawLakeInputFixture({
+				key: `stamped-${String(index)}`,
+				payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside seasonal rainfall marker${String(index * 31)} and orchard yields.`,
+			}),
+		)
+		const directory = join(tmp.path, 'bucket-cache')
+		const cache = { directory, key: 'signals-bucket', sourceDigest: 'd'.repeat(64) }
+		const pipeline = new LakePipeline({ workers: 1, shards: { compress: false } })
+		const input = { release: 'v1', inputs: rows, seal, compress: false, cache }
+		await pipeline.ingest({ ...input, root: join(tmp.path, 'cold') })
+
+		const metadata = join(
+			directory,
+			readdirSync(directory).find((name) => name.endsWith('.cache.meta.json')) ?? '',
+		)
+		const stored = parseJSON(readFileSync(metadata, 'utf8'))
+		expect(stored).toMatchObject({ signalsVersion: FOUNDRY_SIGNALS_VERSION })
+		writeFileSync(
+			metadata,
+			JSON.stringify({ ...(isRecord(stored) ? stored : {}), signalsVersion: 'other-signals' }),
+			'utf8',
+		)
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		await pipeline.ingest({ ...input, root: join(tmp.path, 'again'), metric: recorder.handler })
+		expect(collectMetricReadings(recorder.calls).get('clean')).toMatchObject({
+			cache: { hits: 0, misses: 3 },
+		})
+		expect(parseJSON(readFileSync(metadata, 'utf8'))).toMatchObject({
+			signalsVersion: FOUNDRY_SIGNALS_VERSION,
+		})
+	})
 
 	it('keeps raw and compressed shard digests identical across 1W, 2W, and a warm clean cache', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-zst-' })

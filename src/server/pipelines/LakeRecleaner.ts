@@ -245,6 +245,11 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 						for (const revBatch of scratch.quarantines(this.#batch)) {
 							stressCatalog.quarantine(revBatch)
 						}
+						stressCatalog.stamp({
+							seal: ingestResult.sovereign.seal,
+							versions: ingestResult.sovereign.versions,
+							signals: ingestResult.sovereign.signals,
+						})
 						stressCatalog.compact()
 					} finally {
 						stressCatalog.close()

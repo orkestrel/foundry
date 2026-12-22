@@ -295,10 +295,16 @@ export class DrivePublisher implements DrivePublisherInterface {
 			if (
 				catalogMeta === undefined ||
 				catalogMeta.versions.pii !== FOUNDRY_PII_VERSION ||
-				catalogMeta.versions.hygiene !== FOUNDRY_HYGIENE_VERSION
+				catalogMeta.versions.hygiene !== FOUNDRY_HYGIENE_VERSION ||
+				catalogMeta.versions.signals !== manifest.versions.signals ||
+				catalogMeta.signals !== manifest.signals
 			) {
+				const found =
+					catalogMeta === undefined
+						? 'no catalog metadata row'
+						: `catalog pii=${catalogMeta.versions.pii}, hygiene=${catalogMeta.versions.hygiene}, versions.signals=${catalogMeta.versions.signals}, signals=${catalogMeta.signals}`
 				throw new FoundryError(
-					`Stale catalog cleaner versions on release "${input.release}" (expected pii=${FOUNDRY_PII_VERSION}, hygiene=${FOUNDRY_HYGIENE_VERSION}). Re-clean release before publishing.`,
+					`Stale catalog cleaner versions or signal mode on release "${input.release}" (${found}; expected pii=${FOUNDRY_PII_VERSION}, hygiene=${FOUNDRY_HYGIENE_VERSION}, versions.signals=${manifest.versions.signals}, signals=${manifest.signals}). Re-clean release before publishing.`,
 					{ code: 'PUBLISH', context: { gate: 'provenance' } },
 				)
 			}

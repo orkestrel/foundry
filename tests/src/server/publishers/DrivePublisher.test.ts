@@ -14,6 +14,7 @@ import {
 	computePipelineWorkers,
 	DrivePublisher,
 	LakePipeline,
+	readReleaseManifestFile,
 	SealGuard,
 } from '@src/server'
 import {
@@ -731,6 +732,55 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		expect(isFoundryError(rowPiiErr) && rowPiiErr.context?.['gate']).toBe('provenance')
 		expect(existsSync(manifestPath)).toBe(true)
 	})
+
+	it.each(['versions.signals', 'signals'] as const)(
+		'refuses a release whose manifest alone changes %s at Gate 2',
+		async (member) => {
+			const tmp = createScratch({ prefix: 'foundry-pub-signals-' })
+			disposers.push(() => tmp.destroy())
+
+			const sealedPath = join(tmp.path, 'sealed.txt')
+			writeFileSync(sealedPath, 'Strictly sealed benchmark passage for signals member gates.')
+			const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+			disposers.push(() => seal.close())
+			seal.build({ sealed: [sealedPath], ledgers: [] })
+
+			const lakeRoot = join(tmp.path, 'lake')
+			await new LakePipeline({ shards: { compress: false } }).ingest({
+				release: 'v1',
+				root: lakeRoot,
+				inputs: [buildRawLakeInputFixture({ key: 'pub-signals-1' })],
+				seal,
+				compress: false,
+			})
+			const releaseDir = join(lakeRoot, 'sovereign-lake', 'v1')
+			const publisher = new DrivePublisher({ client: createStubDriveClient() })
+			const input = { root: lakeRoot, release: 'v1', seal, dry: true }
+			expect((await publisher.publish(input)).dry).toBe(true)
+
+			const manifest = readReleaseManifestFile(releaseDir)
+			writeFileSync(
+				join(releaseDir, 'manifest.json'),
+				JSON.stringify(
+					member === 'signals'
+						? { ...manifest, signals: 'fast' }
+						: { ...manifest, versions: { ...manifest.versions, signals: 'other-signals' } },
+				),
+				'utf8',
+			)
+			const refused = await publisher.publish(input).catch((err: unknown) => err)
+			expect(refused).toMatchObject({ code: 'PUBLISH', context: { gate: 'provenance' } })
+			expect(String(refused)).toContain('Stale catalog cleaner versions or signal mode')
+			expect(String(refused)).toContain(
+				`versions.signals=${manifest.versions.signals}, signals=${manifest.signals}; expected`,
+			)
+			expect(String(refused)).toContain(
+				member === 'signals'
+					? 'signals=fast). Re-clean'
+					: 'versions.signals=other-signals, signals=',
+			)
+		},
+	)
 
 	it('refuses Gate 3 non-sovereign shard row evidence, field mismatch, quarantine events, and unexpected tables', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pub-g3-ext-' })

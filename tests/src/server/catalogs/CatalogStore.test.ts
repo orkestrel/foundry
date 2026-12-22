@@ -1,3 +1,4 @@
+import { captureError } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -650,8 +651,66 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			const catalog = new CatalogStore({ zone: 'sovereign', path, readonly })
 			disposers.push(() => catalog.close())
 			expect(() => catalog.open()).toThrow(
-				/Unexpected SQLite schema|Catalog schema object count mismatch|schema mismatch/i,
+				`${readonly ? 'Readonly catalog' : 'Catalog'} "${path}" schema_version 2 does not match 3.`,
 			)
+		}
+	})
+
+	it('refuses a version 2 catalog by its version before either open mode runs the table definitions', () => {
+		const tmp = createScratch({ prefix: 'foundry-cat-order-' })
+		disposers.push(() => tmp.destroy())
+
+		const legacy = buildZoneCatalogDDL('sovereign')
+			.replace(/\n\s*signals_version TEXT NOT NULL,/u, '')
+			.replace(/\n\s*signal_mode TEXT NOT NULL[^\n]*,/u, '')
+		const path = join(tmp.path, 'unrepaired.sqlite')
+		// The dropped index reappears if an open runs the definitions.
+		executeRawSQLite(
+			path,
+			`PRAGMA application_id = ${String(FOUNDRY_APPLICATION_IDS.sovereign)};
+			${legacy}
+			DROP INDEX idx_records_order;
+			INSERT INTO catalog_meta (id, schema_version, zone, seal_index_digest, pii_version, hygiene_version, updated_at)
+			VALUES (1, 2, 'sovereign', '${FOUNDRY_ZERO_DIGEST}', '1.2.1', '1.4.0', '2026-12-16T00:00:00.000Z');`,
+		)
+
+		for (const readonly of [false, true]) {
+			const catalog = new CatalogStore({ zone: 'sovereign', path, readonly })
+			disposers.push(() => catalog.close())
+			expect(() => catalog.open()).toThrow(/schema_version 2 does not match 3\./u)
+		}
+
+		const inspect = createSQLiteDatabase({ path, readonly: true })
+		inspect.connect()
+		try {
+			expect(
+				inspect
+					.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE name = 'idx_records_order'")
+					.get()?.['count'],
+			).toBe(0)
+		} finally {
+			inspect.close()
+		}
+	})
+
+	it('refuses a catalog whose metadata table holds no schema version by its table definition, naming no version', () => {
+		const tmp = createScratch({ prefix: 'foundry-cat-column-' })
+		disposers.push(() => tmp.destroy())
+
+		const path = join(tmp.path, 'column.sqlite')
+		executeRawSQLite(
+			path,
+			`PRAGMA application_id = ${String(FOUNDRY_APPLICATION_IDS.sovereign)};
+			CREATE TABLE catalog_meta (id INTEGER PRIMARY KEY, zone TEXT NOT NULL);
+			INSERT INTO catalog_meta (id, zone) VALUES (1, 'sovereign');`,
+		)
+
+		for (const readonly of [true, false]) {
+			const catalog = new CatalogStore({ zone: 'sovereign', path, readonly })
+			disposers.push(() => catalog.close())
+			const refused = captureError(() => catalog.open())
+			expect(refused).toMatchObject({ code: 'CATALOG', context: { reason: 'schema' } })
+			expect(String(refused)).not.toContain('schema_version')
 		}
 	})
 
@@ -674,7 +733,7 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 
 		const writer = new CatalogStore({ zone: 'sovereign', path })
 		disposers.push(() => writer.close())
-		expect(() => writer.open()).toThrow(/metadata mismatch \(zone=sovereign, version=2\)/u)
+		expect(() => writer.open()).toThrow(`Catalog "${path}" schema_version 2 does not match 3.`)
 	})
 
 	it('stamps the signals version and signal mode and keeps them when an update omits them', () => {

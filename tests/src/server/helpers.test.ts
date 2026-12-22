@@ -25,6 +25,7 @@ import {
 	FoundryError,
 	isFoundryOrigin,
 	isLakeSourceFormat,
+	isLakeStructure,
 	recordToRow,
 } from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
@@ -2628,6 +2629,8 @@ describe('server helper utilities', () => {
 		expect(FOUNDRY_SIGNALS_VERSION.split('+')[1]).toBe(
 			`interpret.${interpretManifest.version}.markdown.${markdownManifest.version}`,
 		)
+		expect(manifest.dependencies['@orkestrel/interpret']).toBe(`^${interpretManifest.version}`)
+		expect(manifest.dependencies['@orkestrel/markdown']).toBe(`^${markdownManifest.version}`)
 	})
 
 	it('admits one version for every ecosystem range that decides a signal reading', () => {
@@ -2666,6 +2669,7 @@ describe('server helper utilities', () => {
 					...buildRawLakeInputFixture({ payload: text }),
 					domain: entry.domain ?? 'finance',
 					origin: isFoundryOrigin(entry.origin) ? entry.origin : 'human',
+					...(isLakeStructure(entry.structure) ? { structure: entry.structure } : {}),
 				}
 				return isLakeSourceFormat(entry.format)
 					? [[mode, entry.load, evaluateChunkSignals(raw, entry.format, text, undefined, mode)]]
@@ -2678,7 +2682,7 @@ describe('server helper utilities', () => {
 			'A signal reading moved: raise the revision before the "+" in FOUNDRY_SIGNALS_VERSION, then record the digest of the moved readings beside it.',
 		).toStrictEqual({
 			version: '1.0.0+interpret.0.0.53.markdown.0.0.40',
-			digest: '7b38561d46d6934eb723be822624462a18f7c4cd325489c4d52516fbf167295e',
+			digest: '0343b31ffbb0bf998fb9b61404f3ab3d99939794088cb56f0a512800a2d93264',
 		})
 	})
 

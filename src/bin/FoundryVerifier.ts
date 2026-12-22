@@ -686,18 +686,21 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 					)
 				}
 				const meta = catalog.meta()
-				if (
-					meta === undefined ||
-					meta.zone !== 'sovereign' ||
-					meta.seal !== manifest.seal ||
-					meta.versions.pii !== manifest.versions.pii ||
-					meta.versions.hygiene !== manifest.versions.hygiene ||
-					meta.versions.signals !== manifest.versions.signals ||
-					meta.signals !== manifest.signals
-				) {
+				const agreement = {
+					zone: meta?.zone === 'sovereign',
+					seal: meta?.seal === manifest.seal,
+					'versions.pii': meta?.versions.pii === manifest.versions.pii,
+					'versions.hygiene': meta?.versions.hygiene === manifest.versions.hygiene,
+					'versions.signals': meta?.versions.signals === manifest.versions.signals,
+					signals: meta?.signals === manifest.signals,
+				}
+				const members = Object.entries(agreement)
+					.filter(([, agrees]) => !agrees)
+					.map(([member]) => member)
+				if (members.length > 0) {
 					throw new FoundryError(
-						`Release "${entry.name}" catalog metadata mismatches sovereign manifest seal, cleaner versions, or signal mode.`,
-						{ code: 'SEAL', context: { release: entry.name } },
+						`Release "${entry.name}" catalog_meta must equal the sovereign manifest; disagreeing members: ${members.join(', ')}.`,
+						{ code: 'SEAL', context: { release: entry.name, members } },
 					)
 				}
 				const integrityRow = rawDB

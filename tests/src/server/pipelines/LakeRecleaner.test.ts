@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
 	CatalogStore,
 	computePipelineWorkers,
+	FOUNDRY_SIGNALS_VERSION,
 	LakePipeline,
 	LakeRecleaner,
 	SealGuard,
@@ -211,6 +212,65 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		expect(created.count).toBe(hostCount)
 	}, 120_000)
+
+	it('stamps the signals version and signal mode on a stress catalog that only revocations create', async () => {
+		const tmp = createScratch({ prefix: 'foundry-rec-stress-stamp-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'stamp-kept',
+					payload: 'Clean sovereign row remaining active through the stamped reclean.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'stamp-revoked',
+					payload: 'Sovereign row scheduled for revocation before the stamped reclean.',
+				}),
+			],
+			seal,
+			compress: false,
+		})
+		const source = new CatalogStore({
+			zone: 'sovereign',
+			path: join(lakeRoot, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+		})
+		disposers.push(() => source.close())
+		source.open()
+		source.revoke({
+			record: source.query({}).find((doc) => doc.key === 'stamp-revoked')?.id ?? '',
+			revocation: 'takedown',
+			evidence: 'Notice',
+			date: '2026-12-16',
+		})
+		source.close()
+
+		const stressPath = join(lakeRoot, 'stress-lake', 'stress-lake.sqlite')
+		expect(existsSync(stressPath)).toBe(false)
+		await new LakeRecleaner({ shards: { compress: false }, signals: 'fast' }).reclean({
+			root: lakeRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+
+		const stress = new CatalogStore({ zone: 'stress', path: stressPath, readonly: true })
+		disposers.push(() => stress.close())
+		stress.open()
+		expect(stress.meta()?.signals).toBe('fast')
+		expect(stress.meta()?.versions.signals).toBe(FOUNDRY_SIGNALS_VERSION)
+		expect(stress.meta()?.seal).toBe(seal.digest)
+	})
 
 	it('meters a reclean around the ingestion inside it', async () => {
 		const tmp = createScratch({ prefix: 'foundry-rec-meter-' })

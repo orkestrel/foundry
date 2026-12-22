@@ -138,6 +138,12 @@
 			"load": "workload contacts",
 			"format": "text",
 			"body": "Support log 6. Contact user4821 at user4821@example.org or +1 (555) 412-9981 about order 481920113; card 4111 1111 1111 4821; host 10.12.200.7; the router review pending."
+		},
+		{
+			"load": "structure hint over prose",
+			"format": "text",
+			"structure": "dialogue",
+			"body": "The keeper asked for the ledger, and the clerk answered that it was filed."
 		}
 	]
 }

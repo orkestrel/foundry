@@ -285,15 +285,25 @@ describe('FoundryVerifier', () => {
 					expect(meta?.signals).toBe(signals)
 					expect((await verifier.execute({ root })).checks.root).toBe(true)
 
+					// A zone disagreement never reaches the check: the catalog open refuses it first.
 					const disagreements = [
-						{ ...manifest, signals: signals === 'full' ? 'fast' : 'full' },
-						{ ...manifest, versions: { ...manifest.versions, signals: 'other-signals' } },
-					]
-					for (const disagreement of disagreements) {
+						['seal', { ...manifest, seal: '0'.repeat(64) }],
+						['versions.pii', { ...manifest, versions: { ...manifest.versions, pii: 'other-pii' } }],
+						[
+							'versions.hygiene',
+							{ ...manifest, versions: { ...manifest.versions, hygiene: 'other-hygiene' } },
+						],
+						[
+							'versions.signals',
+							{ ...manifest, versions: { ...manifest.versions, signals: 'other-signals' } },
+						],
+						['signals', { ...manifest, signals: signals === 'full' ? 'fast' : 'full' }],
+					] as const
+					for (const [member, disagreement] of disagreements) {
 						writeFileSync(manifestPath, JSON.stringify(disagreement), 'utf8')
 						const refused = await verifier.execute({ root })
 						expect(refused.checks.root).toBe(false)
-						expect(refused.details.root).toContain('cleaner versions, or signal mode')
+						expect(refused.details.root).toContain(`disagreeing members: ${member}.`)
 					}
 
 					writeFileSync(manifestPath, original, 'utf8')

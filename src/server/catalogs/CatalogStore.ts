@@ -50,6 +50,7 @@ import {
 	buildCatalogQuerySQL,
 	buildZoneCatalogDDL,
 	readSQLiteNumber,
+	readSQLiteOptionalNumber,
 	readSQLiteOptionalString,
 	readSQLiteString,
 	requireCatalogField,
@@ -186,6 +187,21 @@ export class CatalogStore implements CatalogStoreInterface {
 			const expectedAppId = FOUNDRY_APPLICATION_IDS[this.zone]
 			const appRow = db.prepare('PRAGMA application_id').get()
 			const currentAppId = readSQLiteNumber(appRow, 'application_id')
+			const metaTable = db
+				.prepare(
+					"SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'catalog_meta'",
+				)
+				.get()
+			const versionRow =
+				metaTable === undefined ? undefined : db.prepare('SELECT * FROM catalog_meta LIMIT 1').get()
+			// A row with no numeric version falls through to the table definition comparison.
+			const storedVersion = readSQLiteOptionalNumber(versionRow, 'schema_version')
+			if (storedVersion !== undefined && storedVersion !== DEFAULT_CATALOG_SCHEMA_VERSION) {
+				throw new FoundryError(
+					`${this.#readonly ? 'Readonly catalog' : 'Catalog'} "${this.path}" schema_version ${storedVersion} does not match ${DEFAULT_CATALOG_SCHEMA_VERSION}.`,
+					{ code: 'CATALOG' },
+				)
+			}
 			if (this.#readonly) {
 				if (currentAppId !== expectedAppId) {
 					throw new FoundryError(
@@ -251,7 +267,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					const existingZone = parseFoundryZoneValue(existingMeta['zone'])
 					if (existingVersion !== DEFAULT_CATALOG_SCHEMA_VERSION || existingZone !== this.zone) {
 						throw new FoundryError(
-							`Catalog "${this.path}" metadata mismatch (zone=${existingZone}, version=${existingVersion}).`,
+							`Catalog "${this.path}" metadata mismatch (zone=${existingZone}, version=${existingVersion}; expected zone=${this.zone}, version=${DEFAULT_CATALOG_SCHEMA_VERSION}).`,
 							{ code: 'CATALOG' },
 						)
 					}

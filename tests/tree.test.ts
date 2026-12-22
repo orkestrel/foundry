@@ -1555,7 +1555,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 					legacyCatalog.open()
 					legacyCatalog.stamp({
 						seal: sealV1.digest,
-						versions: { pii: '1.0.0', hygiene: '1.0.0' },
+						versions: { pii: '1.0.0', hygiene: '1.0.0', signals: '1.0.0' },
 					})
 					const legacyDocuments: readonly LakeDocument[] = shardRows.map(
 						(row, idx): LakeDocument => ({

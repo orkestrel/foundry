@@ -1248,6 +1248,7 @@ export class LakePipeline implements LakePipelineInterface {
 				sealDigest,
 				piiVersion: FOUNDRY_PII_VERSION,
 				hygieneVersion: FOUNDRY_HYGIENE_VERSION,
+				signalsVersion: FOUNDRY_SIGNALS_VERSION,
 				normalizerVersion: FOUNDRY_NORMALIZER_VERSION,
 				signals: this.#signals,
 				tokenizerDigest: tokenizerDigest ?? null,

@@ -1,15 +1,18 @@
 import type { Digest } from '@orkestrel/infer'
 import type { Worker } from 'node:worker_threads'
 import type {
+	FoundryMetricHandler,
 	LakeCleanResult,
 	LakeRawInput,
 	LakeWorkerPoolInterface,
 	LakeWorkerPoolOptions,
+	LakeWorkerTelemetry,
 } from '../types.js'
 import {
 	attempt,
 	defaultOption,
 	isArray,
+	isNonNegativeNumber,
 	isRecord,
 	isSafeInteger,
 	isString,
@@ -24,6 +27,9 @@ import { FoundryError, isFoundryDigestString, isLakeSignalMode } from '@src/core
 import { DEFAULT_CLEANER_WORKER_SOURCE } from '../constants.js'
 import { resolveWorkerServerModuleURL } from '../helpers.js'
 import {
+	isFoundryMetricHandler,
+	isFoundryMetricName,
+	isFoundryReading,
 	isLakeCleanResultRecord,
 	isLakeTokenizerDescriptor,
 	isNonEmptyInputString,
@@ -44,6 +50,7 @@ import {
 export class LakeWorkerPool implements LakeWorkerPoolInterface {
 	readonly #workers: readonly Worker[]
 	readonly #expectedDigest: Digest
+	readonly #metric: FoundryMetricHandler | undefined
 	readonly #idle: Worker[] = []
 	readonly #shutdownResolvers = new Map<
 		Worker,
@@ -91,6 +98,7 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 				),
 				tokenizer: optionalOption(isLakeTokenizerDescriptor),
 				signals: defaultOption(isLakeSignalMode, 'full'),
+				metric: optionalOption(isFoundryMetricHandler),
 			},
 			{
 				door: 'LakeWorkerPool',
@@ -103,11 +111,20 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 		)
 
 		this.#expectedDigest = resolved.digest
+		this.#metric = resolved.metric
 		const moduleHref = resolveWorkerServerModuleURL(import.meta.url)
 		const readyPromises: Array<Promise<void>> = []
 		const spawned: Worker[] = []
 
 		for (let idx = 0; idx < resolved.workers; idx += 1) {
+			const telemetry: LakeWorkerTelemetry | undefined =
+				resolved.metric === undefined
+					? undefined
+					: {
+							worker: idx,
+							spawned: process.hrtime.bigint(),
+							resident: process.memoryUsage.rss(),
+						}
 			const worker = new NodeWorker(DEFAULT_CLEANER_WORKER_SOURCE, {
 				eval: true,
 				workerData: {
@@ -126,6 +143,7 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 									digest: resolved.tokenizer.digest,
 								},
 							}),
+					...(telemetry === undefined ? {} : { telemetry }),
 				},
 			})
 			spawned.push(worker)
@@ -135,6 +153,10 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 					this.#readyRejectors.add(rejectReady)
 					worker.on('message', (message: unknown) => {
 						if (!isRecord(message)) return
+						if (this.#metric !== undefined && message['metric'] !== undefined) {
+							this.#forwardReading(worker, idx, message)
+							return
+						}
 						if (message['ready'] === true) {
 							if (this.#closed || !this.#live.has(worker)) return
 							if (!this.#readySet.has(worker)) {
@@ -293,6 +315,29 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 				{ code: 'SEAL' },
 			)
 		}
+	}
+
+	// Forwards one worker reading. During `close`, only a worker still owing its shutdown answer reports,
+	// so a worker terminated while busy or before readiness reports nothing.
+	#forwardReading(
+		worker: Worker,
+		index: number,
+		message: Readonly<Record<PropertyKey, unknown>>,
+	): void {
+		const metric = this.#metric
+		const name = message['metric']
+		const value = message['value']
+		const reading = message['reading']
+		if (
+			metric === undefined ||
+			(this.#closed && !this.#shutdownResolvers.has(worker)) ||
+			!isFoundryMetricName(name) ||
+			!isNonNegativeNumber(value) ||
+			!isFoundryReading(reading)
+		) {
+			return
+		}
+		attempt(() => metric(name, value, Object.freeze({ ...reading, worker: index })))
 	}
 
 	#retireWorker(worker: Worker, error: unknown): void {

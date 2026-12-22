@@ -11,6 +11,8 @@ import type {
 	DrivePublisherOptions,
 	ExportScratchIndexInterface,
 	FoundryInterpretScorerOptions,
+	FoundryStopwatchInterface,
+	FoundryStopwatchOptions,
 	GDriveClientOptions,
 	LakeCleanerInterface,
 	LakeCleanerOptions,
@@ -65,6 +67,7 @@ import { DrivePublisher } from './publishers/DrivePublisher.js'
 import { GDriveClient } from './publishers/GDriveClient.js'
 import { InterpretScorer } from './scorers/InterpretScorer.js'
 import { SealGuard } from './seals/SealGuard.js'
+import { FoundryStopwatch } from './stopwatches/FoundryStopwatch.js'
 
 /** Creates a structural `@orkestrel/interpret` scorer implementing `FoundryScorerInterface`. */
 export function createInterpretScorer(
@@ -116,6 +119,24 @@ export function createLakeRecleaner(options?: LakeRecleanerOptions): LakeReclean
 /** Creates a deterministic sovereign curriculum exporter producing `kiln`-ready feeds. */
 export function createLakeExporter(options?: LakeExporterOptions): LakeExporterInterface {
 	return new LakeExporter(options)
+}
+
+/**
+ * Creates a live stage stopwatch for one metered call on one thread.
+ *
+ * @example
+ * ```ts
+ * const stopwatch = createFoundryStopwatch({
+ * 	metric: (name, value, reading) => console.log(name, value, reading.rows),
+ * })
+ * stopwatch.tally('shard', { rows: 2 }) // true
+ * stopwatch.stop() // reports `shard` with 2 rows
+ * ```
+ */
+export function createFoundryStopwatch(
+	options: FoundryStopwatchOptions,
+): FoundryStopwatchInterface {
+	return new FoundryStopwatch(options)
 }
 
 /** Creates an external `gdrive` CLI client implementing `DriveClientInterface`. */

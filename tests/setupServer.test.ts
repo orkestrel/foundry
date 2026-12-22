@@ -1,3 +1,4 @@
+import type { FoundryMetricHandler } from '@src/server'
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { existsSync, readFileSync } from 'node:fs'
@@ -10,6 +11,8 @@ import {
 	buildLakeShardRowFixture,
 	buildLakeSourceFixture,
 	buildRawLakeInputFixture,
+	burnProcessorTime,
+	collectMetricReadings,
 	createStubDriveClient,
 	createStubGDriveRunner,
 	explainSQLiteQueryPlan,
@@ -67,6 +70,25 @@ describe('server setup harness and builders', () => {
 		const tarOut = await collect(reader.extract(tarPath))
 		expect(tarOut).toHaveLength(1)
 		expect(Buffer.from(tarOut[0]?.bytes ?? []).toString('utf8')).toBe('hello tar')
+	})
+
+	it('collects one thread of stage readings in arrival order and refuses a repeated stage', () => {
+		const calls: Array<Parameters<FoundryMetricHandler>> = [
+			['spawn', 4, { worker: 1 }],
+			['read', 2, { rows: 3 }],
+			['ingest', 9, {}],
+		]
+		expect([...collectMetricReadings(calls)]).toStrictEqual([
+			['read', { value: 2, rows: 3 }],
+			['ingest', { value: 9 }],
+		])
+		expect([...collectMetricReadings(calls, 1).keys()]).toStrictEqual(['spawn'])
+		expect(() => collectMetricReadings([...calls, ['read', 1, {}]])).toThrow(/twice/)
+	})
+
+	it('burns processor time until the clock advances and refuses a clock that cannot in time', () => {
+		expect(burnProcessorTime(1)).toBeGreaterThanOrEqual(1)
+		expect(() => burnProcessorTime(60_000, 20)).toThrow(/advanced less than 60000 ms in 20 ms/)
 	})
 
 	it('records Drive uploads and CLI invocations without mocks and inspects SQLite query plans', async () => {

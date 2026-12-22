@@ -152,6 +152,88 @@ export const DEFAULT_MEMORY_DEDUP_MIN_RAM_BYTES = 32 * 1024 * 1024 * 1024
 /** Lists supported deduplication index backends (`auto`, `memory`, `sqlite`). */
 export const FOUNDRY_DEDUP_MODES = Object.freeze(['auto', 'memory', 'sqlite'] as const)
 
+/** Lists the measured lake stages in report order.
+ * @remarks `seal`, `ingest`, `reclean`, and `export` are whole-call stages: each times one call in
+ * one span on the calling thread. During an ingestion, `read`, `spawn`, `clean`, `order`, `shard`,
+ * `catalog`, and `manifest` nest in `ingest`; `ingest` is a whole-call stage that also nests in
+ * `reclean`. A directly metered worker pool reports `spawn` and `clean`, and a directly metered
+ * shard write reports `shard`, with no stage around them. Never add a stage's figures to those of
+ * a stage it nests in, except worker `cpu` as stated here. Spans of different stages can overlap
+ * on one thread, so never sum `value` or `cpu` across the stage names of one thread: read the
+ * calling thread's total from the whole-call stage. That total holds no worker time: a call's
+ * processor time is the whole-call `cpu` plus the `cpu` of every reading that carries `worker`.
+ * Compression threads appear in no `cpu`.
+ *
+ * Every reading carries `value`. It carries `cpu` where the stage was started, and `worker` where
+ * a worker thread reports. A stage carries only the further members its entry names, and a figure
+ * tallied at the end of a call is absent when the call throws:
+ * - `seal`: one `SealGuard.build` call. `rows` counts the distinct sealed records stored
+ *   (`SealSnapshot.records`) and `bytes` the bytes of the sealed input files. Carries `memory`.
+ * - `read`: the time the `inputs` iterable of an ingestion takes to produce each raw input,
+ *   Parquet expansion included; in a reclean, the read of the source release. `rows` counts the
+ *   raw inputs produced and `bytes` the bytes of their `payload` (UTF-8 bytes for a string).
+ *   `queue` is present when worker threads clean: `peak` counts batches dispatched and not yet
+ *   returned in input order, and `wait` is the milliseconds the reads stood parked because that
+ *   window was full. No `read` is reported when the clean cache replays.
+ * - `spawn`: one worker thread's start, reported by that worker when it becomes ready. `value`
+ *   runs from the pool's creation of the thread to the worker's `ready` post and covers module
+ *   load, the seal snapshot check, and the tokenizer load. `cpu` is the thread's processor time
+ *   over the same interval. Carries `memory`, where `heap` is the thread's heap in use at
+ *   readiness.
+ * - `clean`: `LakeCleaner.clean` calls. A worker thread opens one span per batch, so its `clean`
+ *   excludes the time between batches and `cpu` divided by `value` is its busy share inside
+ *   batches; it carries `memory`, where `heap` is the thread's heap change from the open of its
+ *   first batch to the close of its last. The calling thread reports `clean` when it cleans in
+ *   process, and when the clean cache replays, where the stage covers reading and parsing the
+ *   cached results, not the earlier check that the cache matches. `rows` counts the raw inputs
+ *   cleaned, or the cached results replayed. `bytes` counts the `payload` bytes of the inputs
+ *   cleaned and is absent on a replay. `cache` is present on the calling thread when
+ *   `LakeIngestInput.cache` is set: `hits` counts the results replayed and `misses` the results
+ *   cleaned because the cache did not match. Where worker threads cleaned them, that
+ *   calling-thread reading has `value` 0 and carries `cache` alone: the workers' readings hold
+ *   the rows and bytes.
+ * - `order`: deduplication and canonical ordering: the dedup transaction of each cleaned batch,
+ *   and the canonical flush, whose span stays open while it hands rows to the shard writers.
+ *   `rows` counts the cleaned chunks entering deduplication. `cache` is present when a canonical
+ *   flush ran: `hits` counts canonical source lookups answered from memory and `misses` those
+ *   read from scratch storage.
+ * - `shard`: `ShardWriter.write` and `ShardWriter.finish` for every zone of the call, with the
+ *   waits for compression, whose zstd work runs on other threads and stays out of `cpu`. `rows`
+ *   counts the rows of the shard segments closed and `bytes` their raw JSONL bytes before
+ *   compression (`LakeShard.bytes.raw`). `queue` is present inside an ingestion: `peak` counts
+ *   rows queued in one zone's channel, and `wait` is the milliseconds the ingestion stood parked
+ *   in `AsyncRowChannelInterface.push`, summed over the zone channels.
+ * - `catalog`: the zone catalog writes of an ingestion: the copy of an existing adapter or stress
+ *   catalog, the inserts, the stress quarantine flush, `stamp`, and `compact`. `rows` counts the
+ *   documents passed to `CatalogStoreInterface.insert`. The copy and `compact` scale with the
+ *   existing catalog, so `rows` divided by `value` is not an insert rate.
+ * - `manifest`: the sovereign release artifacts: the staged catalog's digest, the manifest, the
+ *   checksum ledger, and the attribution file. Reported when the ingestion wrote sovereign rows.
+ * - `ingest`: one `LakePipeline.ingest` call. `rows` counts the shard rows written across the
+ *   three zones. Carries `memory`. One raw input can yield several rows, so `ingest.rows` divided
+ *   by `read.rows` is not a survival rate. `ingest` also covers work no other stage reports, such
+ *   as writing and matching the clean cache, cleaner setup in process, spool writes, and the zone
+ *   swap.
+ * - `reclean`: one `LakeRecleaner.reclean` call. `rows` counts the source release rows scanned
+ *   (`LakeRecleanDiff.scanned`). Carries `memory`.
+ * - `export`: one `LakeExporter.export` call. `rows` counts the feed rows written
+ *   (`LakeExportResult.rows`) and `bytes` the bytes of the feed file. `cache` counts seal scans
+ *   of row metadata: `hits` the scans skipped because the same string already scanned clean,
+ *   and `misses` the scans run. Carries `memory`. */
+export const FOUNDRY_METRICS = Object.freeze([
+	'seal',
+	'read',
+	'spawn',
+	'clean',
+	'order',
+	'shard',
+	'catalog',
+	'manifest',
+	'ingest',
+	'reclean',
+	'export',
+] as const)
+
 /** Holds the default look ledger relative paths verified across every guard snapshot. */
 export const DEFAULT_SEAL_LEDGERS: readonly string[] = Object.freeze([
 	'tmp/scratch-tier1/looks.json',

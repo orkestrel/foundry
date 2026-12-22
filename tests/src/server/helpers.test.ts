@@ -50,6 +50,7 @@ import {
 	collectSealedFileTexts,
 	commitLakeZoneSwap,
 	compressZstdFrames,
+	computeCacheCounts,
 	computeCanonicalDigestSync,
 	computeFastMinHashFromWords,
 	drainByteQueueLines,
@@ -74,8 +75,10 @@ import {
 	matchesSealEntityText,
 	matchesZoneReleaseShardName,
 	measureExportTokens,
+	measurePayloadBytes,
 	normalizeSealEntity,
 	openZstdFrameWriter,
+	readProcessorTime,
 	readReleaseManifestFile,
 	readZip64ExtraField,
 	recoverLakeZoneSwapJournal,
@@ -106,6 +109,7 @@ import {
 	buildLakeShardRowFixture,
 	buildRawLakeInputFixture,
 	buildTarFrame,
+	burnProcessorTime,
 	verifySymlinkContainmentIfSupported,
 	writeSyntheticZip,
 } from '../../setupServer.js'
@@ -2543,5 +2547,26 @@ describe('server helper utilities', () => {
 			expect(verifiedModel.document.taxonomy.verifier).toBe(verifier)
 			expect(verifiedModel.shardRow.verifier).toBe(verifier)
 		}
+	})
+
+	it('measures payload bytes in UTF-8 and answers 0 for a value that is no payload', () => {
+		expect(measurePayloadBytes('réseau')).toBe(7)
+		expect(measurePayloadBytes(new Uint8Array(5))).toBe(5)
+		expect(measurePayloadBytes(undefined)).toBe(0)
+		expect(measurePayloadBytes({ length: 9 })).toBe(0)
+	})
+
+	it('counts answered lookups as hits and the rest as misses', () => {
+		expect(computeCacheCounts([true, false, true])).toStrictEqual({ hits: 2, misses: 1 })
+		expect(computeCacheCounts([])).toStrictEqual({ hits: 0, misses: 0 })
+	})
+
+	it('reads a processor clock that never decreases and advances while the thread spins', () => {
+		const readings = Array.from({ length: 50 }, () => readProcessorTime())
+		expect(readings.every((reading) => Number.isFinite(reading) && reading >= 0)).toBe(true)
+		expect(readings.toSorted((left, right) => left - right)).toStrictEqual(readings)
+		const before = readProcessorTime()
+		burnProcessorTime(1)
+		expect(readProcessorTime()).toBeGreaterThan(before)
 	})
 })

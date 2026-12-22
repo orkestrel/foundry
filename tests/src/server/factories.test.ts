@@ -1,3 +1,5 @@
+import type { FoundryMetricHandler } from '@src/server'
+import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -6,6 +8,7 @@ import {
 	createCatalogStore,
 	createDrivePublisher,
 	createExportScratchIndex,
+	createFoundryStopwatch,
 	createGDriveClient,
 	createInterpretScorer,
 	createLakeExporter,
@@ -20,6 +23,7 @@ import {
 	createStreamingDedupIndex,
 	createTarArchiveStream,
 	createZipArchiveStream,
+	FoundryStopwatch,
 	isDriveClientInterface,
 	isSealGuardInterface,
 } from '@src/server'
@@ -97,6 +101,15 @@ describe('server factory constructors', () => {
 		expect(recleanIdx.scanned).toBe(0)
 		expect(publishIdx.rows).toBe(0)
 		expect(sourceAcc.count).toBe(0)
+	})
+
+	it('creates a live stopwatch whose handler receives its stage', () => {
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const stopwatch = createFoundryStopwatch({ metric: recorder.handler })
+		expect(stopwatch).toBeInstanceOf(FoundryStopwatch)
+		expect(stopwatch.tally('read', { rows: 1 })).toBe(true)
+		stopwatch.stop()
+		expect(recorder.calls).toStrictEqual([['read', 0, { rows: 1 }]])
 	})
 
 	it('rejects malformed options forwarded into factory doors', () => {

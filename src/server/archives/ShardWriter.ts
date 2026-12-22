@@ -1,5 +1,6 @@
 import type { FoundryZone, LakeShard, LakeShardRow } from '@src/core'
 import type {
+	FoundryStopwatchInterface,
 	ShardRowLocation,
 	ShardSegmentInterface,
 	ShardWriteResult,
@@ -23,7 +24,12 @@ import { basename, resolve } from 'node:path'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryZone } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
 import { assertNoSymlinkPath, assertZstdFrames, compressZstdFrames } from '../helpers.js'
-import { isSafeReleaseName, isShardLimit, isZstdLevel } from '../validators.js'
+import {
+	isFoundryStopwatchInterface,
+	isSafeReleaseName,
+	isShardLimit,
+	isZstdLevel,
+} from '../validators.js'
 import { ShardSegment } from './ShardSegment.js'
 
 /**
@@ -56,6 +62,7 @@ export class ShardWriter implements ShardWriterInterface {
 	readonly #compress: boolean
 	readonly #level: number
 	readonly #locate: ((location: ShardRowLocation) => void) | undefined
+	readonly #stopwatch: FoundryStopwatchInterface | undefined
 	readonly #lineBuf = Buffer.allocUnsafe(128 * 1024)
 	readonly #completed = new Map<number, LakeShard>()
 	readonly #pending: Array<{
@@ -96,6 +103,7 @@ export class ShardWriter implements ShardWriterInterface {
 				locate: optionalOption((value): value is (location: ShardRowLocation) => void =>
 					isFunction(value),
 				),
+				stopwatch: optionalOption(isFoundryStopwatchInterface),
 			},
 			{
 				door: 'ShardWriter',
@@ -124,80 +132,93 @@ export class ShardWriter implements ShardWriterInterface {
 		this.#compress = resolved.compress
 		this.#level = resolved.level
 		this.#locate = resolved.locate
+		this.#stopwatch = resolved.stopwatch
 	}
 
 	/** Writes one canonical shard row, rotating to a new shard file when raw size exceeds limit. */
 	async write(row: LakeShardRow): Promise<void> {
-		if (this.#aborted) {
-			throw new FoundryError('ShardWriter has been aborted.', { code: 'ARCHIVE' })
-		}
-		const encodedLine = `${JSON.stringify(row)}\n`
-		const lineByteLength = Buffer.byteLength(encodedLine, 'utf8')
-		if (
-			this.#active !== undefined &&
-			this.#active.rows > 0 &&
-			this.#active.bytes + lineByteLength > this.#limit
-		) {
-			await this.#rotateActive()
-		}
-		if (this.#active === undefined) {
-			this.#active = this.#openNext()
-		}
-		const useScratch = encodedLine.length * 3 <= this.#lineBuf.byteLength
-		const encoded = useScratch ? UTF8_ENCODER.encodeInto(encodedLine, this.#lineBuf) : undefined
-		const lineBytes =
-			encoded !== undefined
-				? this.#lineBuf.subarray(0, encoded.written ?? 0)
-				: UTF8_ENCODER.encode(encodedLine)
-		const segment = this.#active
-		const { line, offset } = segment.append(lineBytes)
-		const location: ShardRowLocation = Object.freeze({
-			record: row.record,
-			shard: segment.id,
-			line,
-			offset,
-			length: lineBytes.byteLength,
-		})
-		if (this.#locate !== undefined) {
-			this.#locate(location)
-		} else {
-			this.#locations.push(location)
+		this.#stopwatch?.start('shard')
+		try {
+			if (this.#aborted) {
+				throw new FoundryError('ShardWriter has been aborted.', { code: 'ARCHIVE' })
+			}
+			const encodedLine = `${JSON.stringify(row)}\n`
+			const lineByteLength = Buffer.byteLength(encodedLine, 'utf8')
+			if (
+				this.#active !== undefined &&
+				this.#active.rows > 0 &&
+				this.#active.bytes + lineByteLength > this.#limit
+			) {
+				await this.#rotateActive()
+			}
+			if (this.#active === undefined) {
+				this.#active = this.#openNext()
+			}
+			const useScratch = encodedLine.length * 3 <= this.#lineBuf.byteLength
+			const encoded = useScratch ? UTF8_ENCODER.encodeInto(encodedLine, this.#lineBuf) : undefined
+			const lineBytes =
+				encoded !== undefined
+					? this.#lineBuf.subarray(0, encoded.written ?? 0)
+					: UTF8_ENCODER.encode(encodedLine)
+			const segment = this.#active
+			const { line, offset } = segment.append(lineBytes)
+			const location: ShardRowLocation = Object.freeze({
+				record: row.record,
+				shard: segment.id,
+				line,
+				offset,
+				length: lineBytes.byteLength,
+			})
+			if (this.#locate !== undefined) {
+				this.#locate(location)
+			} else {
+				this.#locations.push(location)
+			}
+		} finally {
+			this.#stopwatch?.stop('shard')
 		}
 	}
 
 	/** Finalizes the active shard handle and returns all written shard descriptors and locations. */
 	async finish(): Promise<ShardWriteResult> {
-		if (this.#active !== undefined && this.#active.rows > 0) {
-			await this.#rotateActive()
-		} else if (this.#active !== undefined) {
-			this.#discardActive()
-		}
-		const jobs = this.#pending.splice(0)
-		const settled = await Promise.allSettled(jobs.map((job) => job.promise))
-		const failure: { has: boolean; error: unknown } = { has: false, error: undefined }
-		for (const [index, result] of settled.entries()) {
-			const job = jobs[index]
-			if (result.status === 'fulfilled' && job !== undefined) {
-				this.#completed.set(job.slot, result.value)
-			} else if (result.status === 'rejected' && !failure.has) {
-				failure.has = true
-				failure.error = result.reason
+		this.#stopwatch?.start('shard')
+		try {
+			if (this.#active !== undefined && this.#active.rows > 0) {
+				await this.#rotateActive()
+			} else if (this.#active !== undefined) {
+				this.#discardActive()
 			}
-		}
-		if (failure.has) {
-			throw failure.error
-		}
-		const shards: LakeShard[] = []
-		for (let slot = 0; slot < this.#nextSlot; slot += 1) {
-			const shard = this.#completed.get(slot)
-			if (shard !== undefined) {
-				shards.push(shard)
+			const jobs = this.#pending.splice(0)
+			const settled = await Promise.allSettled(jobs.map((job) => job.promise))
+			const failure: { has: boolean; error: unknown } = { has: false, error: undefined }
+			for (const [index, result] of settled.entries()) {
+				const job = jobs[index]
+				if (result.status === 'fulfilled' && job !== undefined) {
+					this.#completed.set(job.slot, result.value)
+				} else if (result.status === 'rejected' && !failure.has) {
+					failure.has = true
+					failure.error = result.reason
+				}
 			}
+			if (failure.has) {
+				throw failure.error
+			}
+			const shards: LakeShard[] = []
+			for (let slot = 0; slot < this.#nextSlot; slot += 1) {
+				const shard = this.#completed.get(slot)
+				if (shard !== undefined) {
+					shards.push(shard)
+				}
+			}
+			// A writer that closed no segment still reports the zero it measured.
+			this.#stopwatch?.tally('shard', { rows: 0, bytes: 0 })
+			return Object.freeze({
+				shards: Object.freeze(shards),
+				locations: Object.freeze([...this.#locations]),
+			})
+		} finally {
+			this.#stopwatch?.stop('shard')
 		}
-		return Object.freeze({
-			shards: Object.freeze(shards),
-			locations: Object.freeze([...this.#locations]),
-		})
 	}
 
 	/** Closes, cancels in-flight compression, and cleans up unfinished shard files on failure or abort. */
@@ -281,6 +302,7 @@ export class ShardWriter implements ShardWriterInterface {
 		}
 		const rowCount = segment.rows
 		const rawBytesCount = segment.bytes
+		this.#stopwatch?.tally('shard', { rows: rowCount, bytes: rawBytesCount })
 		const rawDigest = segment.digest()
 		const created = new Date().toISOString()
 		const id = segment.id

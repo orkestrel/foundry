@@ -24,10 +24,126 @@ import type {
 	LakeTokenBucket,
 	LakeTokenCount,
 } from '@src/core'
-import type { FOUNDRY_DEDUP_MODES } from './constants.js'
+import type { FOUNDRY_DEDUP_MODES, FOUNDRY_METRICS } from './constants.js'
 
 /** Names the deduplication index backend selected for an ingestion run. */
 export type LakeDedupMode = (typeof FOUNDRY_DEDUP_MODES)[number]
+
+/** Names one measured lake stage, one of the `FOUNDRY_METRICS` members.
+ * @remarks A lake stage is a timed part of a lake call, never a scorer figure such as the one
+ * `FoundryBar.metric` names. */
+export type FoundryMetricName = (typeof FOUNDRY_METRICS)[number]
+
+/** Carries the work, cache, processor, memory, and queue figures of one measured stage.
+ * @remarks `FOUNDRY_METRICS` states which members each stage carries and what each counts there.
+ * An absent member was not measured; it never means zero. `worker` is the zero-based index of the
+ * reporting worker thread, absent on the calling thread. `rows` and `bytes` count work the stage
+ * completed. `cpu` is the user plus system milliseconds the reporting thread consumed over the
+ * same spans as the stage's wall time, so `cpu` divided by that wall time is the thread's busy
+ * share in the stage. A span left open across an `await` counts everything the reporting thread
+ * runs until the span closes, whichever stage owns that work, and counts no other thread. `cpu`
+ * is absent on a stage that was tallied and never started. `cache.hits` counts the lookups a cache
+ * answered and `cache.misses` the lookups it did not. `queue.peak` is the largest queued count
+ * observed, in the unit the stage names, and `queue.wait` is the milliseconds a producer stood
+ * parked on a full queue.
+ *
+ * `memory` is the signed byte change over a window: `resident` for the whole process and `heap`
+ * for the reporting thread. Only these readings carry it: a whole-call stage (`seal`, `ingest`,
+ * `reclean`, `export`) on the calling thread, where the window is the stage's one span; a
+ * worker's `spawn`; and a worker's `clean`. `resident` is process-wide, so a worker's window also
+ * holds what every other thread allocated: read `resident` from the whole-call stage. A stopwatch
+ * reads memory only for a stage that carries it, when the stage's first span opens and each time
+ * its last open span closes, so reads fall at the ends of a call or of a worker batch and never
+ * per row. */
+export interface FoundryReading {
+	readonly worker?: number
+	readonly rows?: number
+	readonly bytes?: number
+	readonly cpu?: number
+	readonly cache?: { readonly hits: number; readonly misses: number }
+	readonly memory?: { readonly resident: number; readonly heap: number }
+	readonly queue?: { readonly peak: number; readonly wait: number }
+}
+
+/** Receives one stage's name, wall milliseconds, and reading.
+ * @remarks `value` is the elapsed milliseconds covered by the union of the stage's spans on the
+ * reporting thread: overlapping spans of one stage count one time, and a span left open across an
+ * `await` includes the time parked. `value` is 0 for a stage that was tallied and never started.
+ *
+ * Per metered call, a stage arrives at most one time from the calling thread and at most one time
+ * from each worker thread. Readings of one stopwatch arrive in `FOUNDRY_METRICS` order. A
+ * worker's readings arrive when that worker posts them, and those of a nested ingestion arrive
+ * before `reclean`. A call that throws still reports the stages it measured.
+ *
+ * To combine readings that share a name across threads, sum `value`, `rows`, `bytes`, `cpu`,
+ * `cache.hits`, `cache.misses`, and `queue.wait`; take the larger `queue.peak`; never sum
+ * `memory`. A summed `value` is thread time and can exceed the call's elapsed time.
+ *
+ * A throw from the handler is contained and the thrown error is discarded: it stops neither the
+ * call nor the remaining reports. With no `metric` passed, telemetry reads no clock, no processor
+ * time, and no memory figure. The handler is synchronous: a promise it returns is not awaited, and
+ * its rejection is not contained. */
+export type FoundryMetricHandler = (
+	name: FoundryMetricName,
+	value: number,
+	reading: FoundryReading,
+) => void
+
+/** Configures a `FoundryStopwatch` for one metered call on one thread.
+ * @remarks `metric` receives each stage reading. `worker` is the zero-based index of the worker
+ * thread the stopwatch runs on, copied to every reading it reports; omit it on the calling
+ * thread. */
+export interface FoundryStopwatchOptions {
+	readonly metric: FoundryMetricHandler
+	readonly worker?: number
+}
+
+/** Accumulates stage spans for one metered call on one thread and reports each measured stage one time.
+ * @remarks The stopwatch observes and never throws: each method states through its return value
+ * whether the call took effect. Spans of one stage nest by count: `start` on a stage with an open
+ * span opens one more, `stop(name)` closes one, and wall and processor time accumulate while at
+ * least one span of the stage is open. A stage is measured after its first `start` or `tally`.
+ * From the call of the final `stop()`, including inside the handler, `start` and `tally` have no
+ * effect and return `false`, `stop(name)` returns `false`, and a repeated `stop()` reports nothing.
+ * Every component that runs on the same thread inside the call shares one stopwatch, and only its
+ * creator calls `stop()`. An ingestion inside a reclean is its own metered call with its own
+ * stopwatch. */
+export interface FoundryStopwatchInterface {
+	/** Opens one more span of the named stage.
+	 * @returns True if the span opened; false otherwise. */
+	start(name: FoundryMetricName): boolean
+	/** Ends the stopwatch with `stop()`, or closes one span of the named stage with `stop(name)`; only `stop()` is final.
+	 * @remarks `stop()` closes every open span and reports each measured stage in `FOUNDRY_METRICS`
+	 * order. `stop(name)` leaves the stopwatch live, so a later `start` of that stage opens a span.
+	 * @returns True if `stop(name)` closed a span; false otherwise. */
+	stop(): void
+	// Closes one span of the named stage and leaves the stopwatch live. True if a span closed; false otherwise.
+	stop(name: FoundryMetricName): boolean
+	/** Tallies completed work into the named stage's reading and marks the stage measured: sums rows, bytes, hits, misses, and wait, and keeps the larger peak.
+	 * @returns True if the work was tallied; false otherwise. */
+	tally(
+		name: FoundryMetricName,
+		work: Pick<FoundryReading, 'rows' | 'bytes' | 'cache' | 'queue'>,
+	): boolean
+}
+
+/** Accumulates the spans and tallies of one stage on one thread for a `FoundryStopwatch`.
+ * @remarks `measured` is true after the first `start` or `tally`. `value` is the wall milliseconds
+ * covered by the union of the closed spans, and `reading` carries the figures measured so far. */
+export interface FoundryStageInterface {
+	readonly measured: boolean
+	readonly value: number
+	readonly reading: Omit<FoundryReading, 'worker'>
+	/** Opens one more span and marks the stage measured. */
+	start(): void
+	/** Closes one span.
+	 * @returns True if a span closed; false otherwise. */
+	stop(): boolean
+	/** Closes every open span. */
+	close(): void
+	/** Tallies completed work and marks the stage measured: sums rows, bytes, hits, misses, and wait, and keeps the larger peak. */
+	tally(work: Pick<FoundryReading, 'rows' | 'bytes' | 'cache' | 'queue'>): void
+}
 
 /** Locates a serialized tokenizer by path and digest so each worker thread can load its own copy. */
 export interface LakeTokenizerDescriptor {
@@ -264,11 +380,13 @@ export interface SealGuardOptions {
 	readonly recheck?: number
 }
 
-/** Specifies local sealed suite files, ledger files, and FinQA tickers hashed into `seal-exclusions.sqlite`. */
+/** Specifies local sealed suite files, ledger files, and FinQA tickers hashed into `seal-exclusions.sqlite`.
+ * @remarks Pass `metric` to receive the `seal` stage reading. */
 export interface SealBuildInput {
 	readonly sealed: readonly string[]
 	readonly ledgers?: readonly string[]
 	readonly tickers?: readonly string[]
+	readonly metric?: FoundryMetricHandler
 }
 
 /** Summarizes the local sealed exclusion index without exposing sealed plaintext or raw hashes. */
@@ -373,7 +491,10 @@ export interface ShardStoreOptions {
 }
 
 /** Configures per-write sharded JSONL/JSONL.ZST output sizing and determinism.
- * @remarks Pass `locate` to stream per-row offsets incrementally without retaining a full heap array. */
+ * @remarks Pass `locate` to stream per-row offsets incrementally without retaining a full heap array.
+ * Pass `stopwatch` to meter this write as the `shard` stage of your metered call: the write opens
+ * and closes `shard` spans and tallies rows and bytes on it, and never ends it. End the stopwatch
+ * with `stop()` after the write settles. */
 export interface ShardWriteOptions {
 	readonly release: string
 	readonly zone: FoundryZone
@@ -382,9 +503,13 @@ export interface ShardWriteOptions {
 	readonly compress?: boolean
 	readonly level?: number
 	readonly locate?: (location: ShardRowLocation) => void
+	readonly stopwatch?: FoundryStopwatchInterface
 }
 
-/** Configures construction options for a single-use `ShardWriter` instance. */
+/** Configures construction options for a single-use `ShardWriter` instance.
+ * @remarks Pass `stopwatch` to meter `write` and `finish` as the `shard` stage of your metered
+ * call. The writer opens and closes `shard` spans and tallies rows and bytes on it, and never
+ * ends it. */
 export interface ShardWriterOptions {
 	readonly directory: string
 	readonly release: string
@@ -394,6 +519,7 @@ export interface ShardWriterOptions {
 	readonly compress?: boolean
 	readonly level?: number
 	readonly locate?: (location: ShardRowLocation) => void
+	readonly stopwatch?: FoundryStopwatchInterface
 }
 
 /** Maps a written row digest to its shard id, line number, byte offset, and byte length. */
@@ -531,7 +657,8 @@ export interface LakePipelineOptions {
 	readonly signals?: LakeSignalMode
 }
 
-/** Configures an end-to-end streaming ingestion run writing isolated zone SQLite DBs and shards. */
+/** Configures an end-to-end streaming ingestion run writing isolated zone SQLite DBs and shards.
+ * @remarks Pass `metric` to receive the `ingest` stage reading and those of the stages inside it. */
 export interface LakeIngestInput {
 	readonly release: string
 	readonly root: string
@@ -548,6 +675,7 @@ export interface LakeIngestInput {
 	readonly cache?: LakeCleanCacheOptions
 	readonly compress?: boolean
 	readonly ledgers?: readonly string[]
+	readonly metric?: FoundryMetricHandler
 }
 
 /** Summarizes completed zone outputs emitted by `LakePipeline.ingest`. */
@@ -580,7 +708,8 @@ export interface LakeRecleanerOptions {
 	readonly signals?: LakeSignalMode
 }
 
-/** Configures an immutable versioned re-clean pass from an existing release/catalog into `v(N+1)`. */
+/** Configures an immutable versioned re-clean pass from an existing release/catalog into `v(N+1)`.
+ * @remarks Pass `metric` to receive the `reclean` stage reading and those of the ingestion inside it. */
 export interface LakeRecleanInput {
 	readonly source: string
 	readonly release: string
@@ -595,6 +724,7 @@ export interface LakeRecleanInput {
 		| LakeTokenizerDescriptor
 	readonly compress?: boolean
 	readonly ledgers?: readonly string[]
+	readonly metric?: FoundryMetricHandler
 }
 
 /** Summarizes diff and output manifests produced by `LakeRecleaner.reclean`. */
@@ -618,7 +748,8 @@ export interface LakeExporterOptions {
 /** Encodes UTF-8 text into model token ids for exact export chunking. */
 export type LakeTokenizerFunction = (text: string) => readonly number[]
 
-/** Configures deterministic curriculum sampling from `sovereign-lake.sqlite` to a `kiln`-ready feed. */
+/** Configures deterministic curriculum sampling from `sovereign-lake.sqlite` to a `kiln`-ready feed.
+ * @remarks Pass `metric` to receive the `export` stage reading. */
 export interface LakeExportInput {
 	readonly root: string
 	readonly release: string
@@ -630,6 +761,7 @@ export interface LakeExportInput {
 	readonly tokenizer?: LakeTokenizerFunction
 	readonly query?: CatalogQuery
 	readonly ledgers?: readonly string[]
+	readonly metric?: FoundryMetricHandler
 }
 
 /** Summarizes an exported `kiln`-compatible sovereign scratch feed. */
@@ -772,13 +904,21 @@ export interface TarArchiveStreamInterface {
 	stream(options?: ArchiveStreamOptions): AsyncGenerator<ArchiveStreamChunk>
 }
 
-/** Configures bounded backpressure capacity on an `AsyncRowChannel`. */
+/** Configures bounded backpressure capacity on an `AsyncRowChannel`.
+ * @remarks If `metered` is `true`, the channel records `queue`; if `false`, it reads no clock and
+ * `queue` is `undefined`. Default: `false`. */
 export interface AsyncRowChannelOptions {
 	readonly limit?: number
+	readonly metered?: boolean
 }
 
-/** Coordinates bounded producer-consumer row streaming with error propagation. */
+/** Coordinates bounded producer-consumer row streaming with error propagation.
+ * @remarks `queue` holds the backpressure figures so far: `peak` is the largest number of items
+ * queued at one time, and `wait` is the milliseconds `push` calls stood parked at the limit,
+ * counted when each park ends, whichever way it ends. `queue` is `undefined` on a channel created
+ * without `metered`. */
 export interface AsyncRowChannelInterface<T> {
+	readonly queue: { readonly peak: number; readonly wait: number } | undefined
 	/** Enqueues one item onto the bounded channel, waiting for consumer capacity. */
 	push(value: T): Promise<void>
 	/** Signals end-of-stream cleanly after all queued items flush. */
@@ -1130,7 +1270,13 @@ export interface LakeCleanerInterface {
 	clean(raw: LakeRawInput): Promise<LakeCleanResult>
 }
 
-/** Configures a fixed-size worker thread pool running parallel `LakeCleaner` instances. */
+/** Configures a fixed-size worker thread pool running parallel `LakeCleaner` instances.
+ * @remarks Pass `metric` to receive each worker thread's readings, with `worker` set to the
+ * thread's zero-based index: at most one `spawn` and at most one `clean` reading per worker
+ * thread. A worker reports `spawn` when it becomes ready and `clean` when `close` shuts it down.
+ * A worker that received no batch reports no `clean`, and a worker terminated before shutdown
+ * (busy at `close`, or after a worker failure) reports no `clean`. A worker that never becomes
+ * ready reports nothing. */
 export interface LakeWorkerPoolOptions {
 	readonly workers: number
 	readonly database: string
@@ -1140,6 +1286,16 @@ export interface LakeWorkerPoolOptions {
 	readonly recheck?: number
 	readonly tokenizer?: LakeTokenizerDescriptor
 	readonly signals?: LakeSignalMode
+	readonly metric?: FoundryMetricHandler
+}
+
+/** Carries what a metered pool hands each worker thread so the thread can measure its own start.
+ * @remarks `worker` is the zero-based index of the thread. `spawned` is the `process.hrtime.bigint()`
+ * stamp and `resident` the resident bytes of the process, both read before the thread was created. */
+export interface LakeWorkerTelemetry {
+	readonly worker: number
+	readonly spawned: bigint
+	readonly resident: number
 }
 
 /** Executes batches of raw lake inputs across worker threads in deterministic input order. */

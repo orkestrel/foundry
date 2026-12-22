@@ -13,12 +13,15 @@ import type {
 	DriveClientInterface,
 	DriveRemoteEntry,
 	ExternalCommandFunction,
+	FoundryMetricHandler,
+	FoundryMetricName,
+	FoundryReading,
 	LakeRawInput,
 	SealGuardInterface,
 } from '@src/server'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest, FoundryError } from '@src/core'
-import { computeFileDigestSync } from '@src/server'
+import { computeFileDigestSync, readProcessorTime } from '@src/server'
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -1101,6 +1104,38 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		],
 	},
 ])
+
+/** Collects one thread's stage readings in arrival order, where an absent `worker` selects the calling thread. Throws when a stage arrived twice. */
+export function collectMetricReadings(
+	calls: ReadonlyArray<Parameters<FoundryMetricHandler>>,
+	worker?: number,
+): ReadonlyMap<FoundryMetricName, FoundryReading & { readonly value: number }> {
+	const own = calls.filter(([, , reading]) => reading.worker === worker)
+	const readings = new Map(
+		own.map(([name, value, reading]) => [name, { value, ...reading }] as const),
+	)
+	if (readings.size !== own.length) {
+		throw new Error(`A stage arrived twice: ${own.map(([name]) => name).join(', ')}`)
+	}
+	return readings
+}
+
+/** Bounds in milliseconds one wait on real cleaning workers. One start takes about 750 ms on an idle host and several times that beside a full suite. A case that starts workers takes a 120-second timeout, so this wait fails first and names its condition. */
+export const LAKE_WORKER_WAIT = 30_000
+
+/** Spins until the thread's processor clock advances by `advance` milliseconds and returns the advance. Throws after `limit` elapsed milliseconds, because that clock moves in host-sized steps. */
+export function burnProcessorTime(advance: number, limit = 10_000): number {
+	const before = readProcessorTime()
+	const deadline = performance.now() + limit
+	while (readProcessorTime() - before < advance) {
+		if (performance.now() > deadline) {
+			throw new Error(
+				`The processor clock advanced less than ${String(advance)} ms in ${String(limit)} ms.`,
+			)
+		}
+	}
+	return readProcessorTime() - before
+}
 
 /** Wraps a `SealGuardInterface` so `scan()` rejects text containing `blockedToken`. */
 export function wrapSealWithBlockedToken(

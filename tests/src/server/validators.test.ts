@@ -4,9 +4,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
 	buildFoundryIntake,
+	createFoundryStopwatch,
 	createGDriveClient,
 	createSealGuard,
 	createTarByteQueue,
+	FOUNDRY_METRICS,
 	isArchiveLimitCount,
 	isArchiveRatioLimit,
 	isArchiveReaderLimits,
@@ -14,6 +16,10 @@ import {
 	isCatalogTimeout,
 	isDriveClientInterface,
 	isExternalCommandFunction,
+	isFoundryMetricHandler,
+	isFoundryMetricName,
+	isFoundryReading,
+	isFoundryStopwatchInterface,
 	isGDriveBufferLimit,
 	isGDriveTimeout,
 	isIntakeObject,
@@ -22,6 +28,7 @@ import {
 	isLakeLicenceProof,
 	isLakeParquetFunction,
 	isLakeRawInputRecord,
+	isLakeWorkerTelemetry,
 	isNonEmptyInputString,
 	isPipelineWorkerCount,
 	isSafeArchiveMember,
@@ -47,6 +54,121 @@ describe('server type guards and option validators', () => {
 		while (disposers.length > 0) {
 			disposers.pop()?.()
 		}
+	})
+
+	it('accepts exactly the listed stage names and callable handlers', () => {
+		expect(FOUNDRY_METRICS.every(isFoundryMetricName)).toBe(true)
+		expect(['accuracy', 'INGEST', '', 0, undefined].some(isFoundryMetricName)).toBe(false)
+		expect(isFoundryMetricHandler(() => undefined)).toBe(true)
+		expect(isFoundryMetricHandler({ metric: 'read' })).toBe(false)
+	})
+
+	it.each([
+		{ label: 'an empty reading', value: {}, accepted: true },
+		{
+			label: 'a full reading',
+			value: {
+				worker: 0,
+				rows: 1,
+				bytes: 2,
+				cpu: 0.5,
+				cache: { hits: 1, misses: 0 },
+				memory: { resident: -4, heap: 8 },
+				queue: { peak: 1, wait: 0 },
+			},
+			accepted: true,
+		},
+		{ label: 'an array', value: [], accepted: false },
+		{ label: 'a text row count', value: { rows: '1' }, accepted: false },
+		{ label: 'a cpu that is not a number', value: { cpu: Number.NaN }, accepted: false },
+		{ label: 'a cache without misses', value: { cache: { hits: 1 } }, accepted: false },
+		{ label: 'a memory without heap', value: { memory: { resident: 1 } }, accepted: false },
+		{ label: 'a queue without wait', value: { queue: { peak: 1 } }, accepted: false },
+		{ label: 'a numeric queue', value: { queue: 3 }, accepted: false },
+		{ label: 'a negative worker', value: { worker: -1 }, accepted: false },
+		{ label: 'a negative row count', value: { rows: -5 }, accepted: false },
+		{ label: 'a negative byte count', value: { bytes: -1 }, accepted: false },
+		{ label: 'a negative cpu', value: { cpu: -0.5 }, accepted: false },
+		{ label: 'negative hits', value: { cache: { hits: -1, misses: 0 } }, accepted: false },
+		{ label: 'negative misses', value: { cache: { hits: 0, misses: -1 } }, accepted: false },
+		{ label: 'a negative peak', value: { queue: { peak: -1, wait: 0 } }, accepted: false },
+		{ label: 'a negative wait', value: { queue: { peak: 0, wait: -1 } }, accepted: false },
+		{
+			label: 'a throwing accessor',
+			value: {
+				get cache() {
+					throw new Error('unreadable')
+				},
+			},
+			accepted: false,
+		},
+		{
+			label: 'a throwing proxy',
+			value: new Proxy(
+				{},
+				{
+					get() {
+						throw new Error('unreadable')
+					},
+				},
+			),
+			accepted: false,
+		},
+	])('answers $accepted for $label', ({ value, accepted }) => {
+		expect(isFoundryReading(value)).toBe(accepted)
+	})
+
+	it.each([
+		{
+			label: 'a complete setup',
+			value: { worker: 0, spawned: 5n, resident: 4096 },
+			accepted: true,
+		},
+		{ label: 'an absent setup', value: undefined, accepted: false },
+		{ label: 'a setup without a baseline', value: { worker: 0, spawned: 5n }, accepted: false },
+		{
+			label: 'a numeric spawn stamp',
+			value: { worker: 0, spawned: 5, resident: 4096 },
+			accepted: false,
+		},
+		{
+			label: 'a negative worker index',
+			value: { worker: -1, spawned: 5n, resident: 4096 },
+			accepted: false,
+		},
+		{
+			label: 'a fractional baseline',
+			value: { worker: 0, spawned: 5n, resident: 0.5 },
+			accepted: false,
+		},
+		{
+			label: 'a throwing accessor',
+			value: {
+				worker: 0,
+				get spawned() {
+					throw new Error('unreadable')
+				},
+				resident: 4096,
+			},
+			accepted: false,
+		},
+	])('answers $accepted for $label as worker telemetry', ({ value, accepted }) => {
+		expect(isLakeWorkerTelemetry(value)).toBe(accepted)
+	})
+
+	it('accepts a live stopwatch and refuses a partial or throwing one', () => {
+		expect(isFoundryStopwatchInterface(createFoundryStopwatch({ metric: () => undefined }))).toBe(
+			true,
+		)
+		expect(isFoundryStopwatchInterface({ start: () => true, stop: () => true })).toBe(false)
+		expect(isFoundryStopwatchInterface(undefined)).toBe(false)
+		expect(
+			isFoundryStopwatchInterface({
+				get start() {
+					throw new Error('unreadable')
+				},
+			}),
+		).toBe(false)
 	})
 
 	it('validates numeric bounds, path safety, and enum literals strictly', () => {

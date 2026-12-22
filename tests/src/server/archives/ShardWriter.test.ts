@@ -1,4 +1,5 @@
-import { collect } from '@orkestrel/test'
+import type { FoundryMetricHandler } from '@src/server'
+import { collect, createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
@@ -7,8 +8,14 @@ import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { createZstdDecompress, zstdDecompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createShardWriter, DEFAULT_ZSTD_FRAME_BYTES, ShardStore, ShardWriter } from '@src/server'
-import { buildLakeShardRowFixture } from '../../../setupServer.js'
+import {
+	createFoundryStopwatch,
+	createShardWriter,
+	DEFAULT_ZSTD_FRAME_BYTES,
+	ShardStore,
+	ShardWriter,
+} from '@src/server'
+import { buildLakeShardRowFixture, collectMetricReadings } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -47,6 +54,77 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 					limit: 0,
 				}),
 		).toThrow(/limit/i)
+		expect(() =>
+			Reflect.construct(ShardWriter, [
+				{ directory: tmp.path, release: 'v1', zone: 'sovereign', stopwatch: { start: 1 } },
+			]),
+		).toThrow(/stopwatch/i)
+	})
+
+	it('reports the closed segments through a shared stopwatch it never stops', async () => {
+		const tmp = createScratch({ prefix: 'foundry-sw-meter-' })
+		disposers.push(() => tmp.destroy())
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const stopwatch = createFoundryStopwatch({ metric: recorder.handler })
+		const writer = createShardWriter({
+			directory: join(tmp.path, 'shards'),
+			release: 'v1',
+			zone: 'sovereign',
+			limit: 900,
+			compress: true,
+			stopwatch,
+		})
+		await writer.write(buildLakeShardRowFixture('1'.repeat(64), 'Alpha content '.repeat(35)))
+		await writer.write(buildLakeShardRowFixture('2'.repeat(64), 'Beta content '.repeat(35)))
+		await writer.write(buildLakeShardRowFixture('3'.repeat(64), 'Gamma content '.repeat(35)))
+		const { shards } = await writer.finish()
+		expect(shards.length).toBeGreaterThanOrEqual(2)
+		expect(recorder.count).toBe(0)
+		stopwatch.stop()
+
+		expect(recorder.calls.map(([name]) => name)).toStrictEqual(['shard'])
+		const shard = collectMetricReadings(recorder.calls).get('shard')
+		expect(shard?.rows).toBe(3)
+		expect(shard?.bytes).toBe(shards.reduce((sum, { bytes }) => sum + bytes.raw, 0))
+		expect(shard?.value).toBeGreaterThan(0)
+		// A short span can fall between two steps of the processor clock.
+		expect(Number.isFinite(shard?.cpu)).toBe(true)
+		expect(shard?.cpu).toBeGreaterThanOrEqual(0)
+	})
+
+	it('reports a refused write and a writer that closed no segment', async () => {
+		const tmp = createScratch({ prefix: 'foundry-sw-zero-' })
+		disposers.push(() => tmp.destroy())
+
+		const empty = createRecorder<Parameters<FoundryMetricHandler>>()
+		const emptyWatch = createFoundryStopwatch({ metric: empty.handler })
+		await new ShardWriter({
+			directory: join(tmp.path, 'empty'),
+			release: 'v1',
+			zone: 'sovereign',
+			stopwatch: emptyWatch,
+		}).finish()
+		emptyWatch.stop()
+		expect(collectMetricReadings(empty.calls).get('shard')).toMatchObject({ rows: 0, bytes: 0 })
+
+		const refused = createRecorder<Parameters<FoundryMetricHandler>>()
+		const refusedWatch = createFoundryStopwatch({ metric: refused.handler })
+		const writer = new ShardWriter({
+			directory: join(tmp.path, 'refused'),
+			release: 'v1',
+			zone: 'sovereign',
+			stopwatch: refusedWatch,
+		})
+		writer.abort()
+		await expect(writer.write(buildLakeShardRowFixture('1'.repeat(64), 'Alpha'))).rejects.toThrow(
+			/aborted/,
+		)
+		// The refused write closed its own span.
+		expect(refusedWatch.stop('shard')).toBe(false)
+		refusedWatch.stop()
+		expect(refused.calls.map(([name]) => name)).toStrictEqual(['shard'])
+		expect(refused.calls[0]?.[2].rows).toBeUndefined()
 	})
 
 	it.each([{ compress: true }, { compress: false }])(

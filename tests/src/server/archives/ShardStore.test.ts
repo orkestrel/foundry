@@ -1,12 +1,13 @@
-import { collect } from '@orkestrel/test'
+import type { FoundryMetricHandler } from '@src/server'
+import { collect, createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { isFoundryError } from '@src/core'
-import { DEFAULT_ZSTD_FRAME_BYTES, ShardStore } from '@src/server'
-import { buildLakeShardRowFixture } from '../../../setupServer.js'
+import { createFoundryStopwatch, DEFAULT_ZSTD_FRAME_BYTES, ShardStore } from '@src/server'
+import { buildLakeShardRowFixture, collectMetricReadings } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -21,6 +22,30 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 		expect(() => new ShardStore({ limit: 0 })).toThrow(/limit/i)
 		expect(() => new ShardStore({ level: 0 })).toThrow(/level/i)
 		expect(() => new ShardStore({ level: 23 })).toThrow(/level/i)
+	})
+
+	it('forwards the caller stopwatch to its writer and leaves the shard bytes unchanged', async () => {
+		const tmp = createScratch({ prefix: 'foundry-shard-meter-' })
+		disposers.push(() => tmp.destroy())
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const stopwatch = createFoundryStopwatch({ metric: recorder.handler })
+		const store = new ShardStore({ compress: false })
+		const rows = [
+			buildLakeShardRowFixture('1'.repeat(64), 'Alpha content'),
+			buildLakeShardRowFixture('2'.repeat(64), 'Beta content'),
+		]
+		const options = { release: 'v1', zone: 'sovereign' as const }
+		const plain = await store.write(join(tmp.path, 'plain'), rows, options)
+		const metered = await store.write(join(tmp.path, 'metered'), rows, { ...options, stopwatch })
+		stopwatch.stop()
+		expect(metered.shards.map((shard) => shard.digest)).toStrictEqual(
+			plain.shards.map((shard) => shard.digest),
+		)
+		expect(collectMetricReadings(recorder.calls).get('shard')).toMatchObject({
+			rows: 2,
+			bytes: metered.shards[0]?.bytes.raw,
+		})
 	})
 
 	it('rotates compressed shards and preserves U+2028 and U+2029 inside shard rows intact', async () => {

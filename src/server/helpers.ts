@@ -38,6 +38,7 @@ import type {
 	FoundryNumericDefect,
 	FoundryOperandOrigin,
 	FoundryPercentScale,
+	FoundryReading,
 	LakeParquetFunction,
 	LakeRawInput,
 	LakeTokenizerFunction,
@@ -6432,6 +6433,49 @@ export function auditFoundryNumericSample(
 		ground,
 		percent: auditState.percent,
 	})
+}
+
+/**
+ * Reads the user plus system processor milliseconds the calling thread has consumed since it started.
+ *
+ * @example
+ * ```ts
+ * const before = readProcessorTime()
+ * readProcessorTime() - before // the milliseconds consumed between the two reads
+ * ```
+ */
+export function readProcessorTime(): number {
+	const usage = process.threadCpuUsage()
+	return (usage.user + usage.system) / 1000
+}
+
+/**
+ * Measures one raw input payload in bytes, counting the UTF-8 bytes of a string.
+ *
+ * @example
+ * ```ts
+ * measurePayloadBytes('café') // 5
+ * measurePayloadBytes(undefined) // 0
+ * ```
+ */
+export function measurePayloadBytes(payload: unknown): number {
+	if (isString(payload)) return Buffer.byteLength(payload, 'utf8')
+	return payload instanceof Uint8Array ? payload.byteLength : 0
+}
+
+/**
+ * Computes cache hits and misses from a log of lookups, where `true` marks an answered lookup.
+ *
+ * @example
+ * ```ts
+ * computeCacheCounts([true, false, true]) // { hits: 2, misses: 1 }
+ * ```
+ */
+export function computeCacheCounts(
+	lookups: readonly boolean[],
+): NonNullable<FoundryReading['cache']> {
+	const hits = lookups.filter(Boolean).length
+	return Object.freeze({ hits, misses: lookups.length - hits })
 }
 
 /** Resolves the worker server entrypoint module file URL from built dist artifacts or live bundle. */

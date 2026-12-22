@@ -85,6 +85,7 @@ export class ShardStore implements ShardStoreInterface {
 			level: options.level ?? this.#level,
 			...(options.prefix === undefined ? {} : { prefix: options.prefix }),
 			...(options.locate === undefined ? {} : { locate: options.locate }),
+			...(options.stopwatch === undefined ? {} : { stopwatch: options.stopwatch }),
 		})
 		try {
 			for await (const row of rows) {

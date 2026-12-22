@@ -4,12 +4,16 @@ import type {
 	ArchiveReaderOptions,
 	DriveClientInterface,
 	ExternalCommandFunction,
+	FoundryMetricHandler,
+	FoundryReading,
+	FoundryStopwatchInterface,
 	LakeCleanCacheOptions,
 	LakeCleanChunk,
 	LakeCleanResult,
 	LakeParquetFunction,
 	LakeRawInput,
 	LakeTokenizerDescriptor,
+	LakeWorkerTelemetry,
 	SealGuardInterface,
 	ShardStoreOptions,
 	TarByteQueueInterface,
@@ -20,6 +24,8 @@ import {
 	isBoolean,
 	isFiniteNumber,
 	isFunction,
+	isNonNegativeInteger,
+	isNonNegativeNumber,
 	isObject,
 	isRecord,
 	isSafeInteger,
@@ -31,10 +37,106 @@ import {
 	DEFAULT_CATALOG_BATCH_LIMIT,
 	FOUNDRY_DEDUP_MODES,
 	FOUNDRY_INTERPRET_LENGTH,
+	FOUNDRY_METRICS,
 } from './constants.js'
 
 /** Checks whether an unknown value is a declared `LakeDedupMode` literal. */
 export const isLakeDedupMode = literalOf(FOUNDRY_DEDUP_MODES)
+
+/**
+ * Checks whether an unknown value names a measured lake stage.
+ *
+ * @example
+ * ```ts
+ * isFoundryMetricName('clean') // true
+ * isFoundryMetricName('sweep') // false
+ * ```
+ */
+export const isFoundryMetricName = literalOf(FOUNDRY_METRICS)
+
+/**
+ * Checks whether an unknown value is a stage reading callback.
+ *
+ * @example
+ * ```ts
+ * isFoundryMetricHandler(() => undefined) // true
+ * isFoundryMetricHandler('clean') // false
+ * ```
+ */
+export function isFoundryMetricHandler(value: unknown): value is FoundryMetricHandler {
+	return isFunction(value)
+}
+
+/**
+ * Checks whether an unknown value is a stage reading whose every present figure is a finite number.
+ *
+ * @remarks Only the `memory` figures can be negative, because only they are signed changes.
+ * @example
+ * ```ts
+ * isFoundryReading({ rows: 2, memory: { resident: -4096, heap: 0 } }) // true
+ * isFoundryReading({ rows: -2 }) // false
+ * ```
+ */
+export function isFoundryReading(value: unknown): value is FoundryReading {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		const { worker, rows, bytes, cpu, cache, memory, queue } = value
+		return (
+			(worker === undefined || isNonNegativeInteger(worker)) &&
+			[rows, bytes, cpu].every((figure) => figure === undefined || isNonNegativeNumber(figure)) &&
+			(cache === undefined ||
+				(isRecord(cache) &&
+					isNonNegativeNumber(cache['hits']) &&
+					isNonNegativeNumber(cache['misses']))) &&
+			(memory === undefined ||
+				(isRecord(memory) &&
+					isFiniteNumber(memory['resident']) &&
+					isFiniteNumber(memory['heap']))) &&
+			(queue === undefined ||
+				(isRecord(queue) &&
+					isNonNegativeNumber(queue['peak']) &&
+					isNonNegativeNumber(queue['wait'])))
+		)
+	})
+}
+
+/**
+ * Checks whether an unknown value is the start telemetry a metered pool hands a worker thread.
+ *
+ * @example
+ * ```ts
+ * isLakeWorkerTelemetry({ worker: 0, spawned: process.hrtime.bigint(), resident: 4096 }) // true
+ * isLakeWorkerTelemetry({ worker: 0 }) // false
+ * ```
+ */
+export function isLakeWorkerTelemetry(value: unknown): value is LakeWorkerTelemetry {
+	return holds(
+		() =>
+			isRecord(value) &&
+			isNonNegativeInteger(value['worker']) &&
+			typeof value['spawned'] === 'bigint' &&
+			isNonNegativeInteger(value['resident']),
+	)
+}
+
+/**
+ * Checks whether an unknown value satisfies the stage stopwatch interface contract.
+ *
+ * @example
+ * ```ts
+ * isFoundryStopwatchInterface(createFoundryStopwatch({ metric: () => undefined })) // true
+ * isFoundryStopwatchInterface({ start: () => true }) // false
+ * ```
+ */
+export function isFoundryStopwatchInterface(value: unknown): value is FoundryStopwatchInterface {
+	return holds(
+		() =>
+			isObject(value) &&
+			isFunction(Reflect.get(value, 'start')) &&
+			isFunction(Reflect.get(value, 'stop')) &&
+			isFunction(Reflect.get(value, 'tally')),
+	)
+}
 
 /** Checks whether an unknown value is a valid bounded worker-thread pool size (`1..64`). */
 export function isPipelineWorkerCount(value: unknown): value is number {

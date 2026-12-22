@@ -15,11 +15,18 @@ import {
 	parseFoundryValue,
 } from '@src/core'
 import { CatalogStore } from './catalogs/CatalogStore.js'
-import { createLakeCleaner, createSealGuard } from './factories.js'
-import { decodeStrictUTF8, resolveContainedReleasePath, verifyPublishShard } from './helpers.js'
+import { createFoundryStopwatch, createLakeCleaner, createSealGuard } from './factories.js'
+import {
+	decodeStrictUTF8,
+	measurePayloadBytes,
+	readProcessorTime,
+	resolveContainedReleasePath,
+	verifyPublishShard,
+} from './helpers.js'
 import {
 	isLakeRawInputRecord,
 	isLakeTokenizerDescriptor,
+	isLakeWorkerTelemetry,
 	isNonEmptyInputString,
 	isSealWindowWidth,
 } from './validators.js'
@@ -112,12 +119,33 @@ export async function serveLakeCleanWorker(
 		throw initOutcome.error
 	}
 	const cleaner = initOutcome.value
+	const telemetry = setup['telemetry']
+	const stopwatch = isLakeWorkerTelemetry(telemetry)
+		? createFoundryStopwatch({
+				metric: (metric, value, reading) => port.postMessage({ metric, value, reading }),
+				worker: telemetry.worker,
+			})
+		: undefined
+	// Precedes `ready`, so the pool holds every worker's `spawn` before it dispatches the first batch.
+	if (isLakeWorkerTelemetry(telemetry)) {
+		const usage = process.memoryUsage()
+		port.postMessage({
+			metric: 'spawn',
+			value: Number(process.hrtime.bigint() - telemetry.spawned) / 1_000_000,
+			reading: {
+				worker: telemetry.worker,
+				cpu: readProcessorTime(),
+				memory: { resident: usage.rss - telemetry.resident, heap: usage.heapUsed },
+			},
+		})
+	}
 	port.postMessage({ ready: true })
 
 	await new Promise<void>((resolveLoop) => {
 		port.on('message', async (message: unknown) => {
 			if (!isRecord(message)) return
 			if (message['shutdown'] === true) {
+				stopwatch?.stop()
 				const verifyOutcome = attempt(() => seal.digest)
 				seal.close()
 				port.postMessage(
@@ -146,13 +174,27 @@ export async function serveLakeCleanWorker(
 			}
 			try {
 				const results: LakeCleanResult[] = []
-				for (const entry of rows) {
-					if (!isLakeRawInputRecord(entry)) {
-						throw new FoundryError('Worker received malformed LakeRawInput entry.', {
-							code: 'ARGUMENT',
-						})
+				stopwatch?.start('clean')
+				try {
+					for (const entry of rows) {
+						if (!isLakeRawInputRecord(entry)) {
+							throw new FoundryError('Worker received malformed LakeRawInput entry.', {
+								code: 'ARGUMENT',
+							})
+						}
+						results.push(await cleaner.clean(entry))
 					}
-					results.push(await cleaner.clean(entry))
+				} finally {
+					stopwatch?.stop('clean')
+					stopwatch?.tally('clean', {
+						rows: results.length,
+						bytes: rows
+							.slice(0, results.length)
+							.reduce<number>(
+								(sum, entry) => sum + (isRecord(entry) ? measurePayloadBytes(entry['payload']) : 0),
+								0,
+							),
+					})
 				}
 				port.postMessage({ batchId, results })
 			} catch (error) {

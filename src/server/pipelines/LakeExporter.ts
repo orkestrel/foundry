@@ -2,12 +2,14 @@ import type { Digest } from '@orkestrel/infer'
 import type {
 	CatalogRecordSummary,
 	ExportScratchIndexInterface,
+	FoundryStopwatchInterface,
 	LakeExporterInterface,
 	LakeExporterOptions,
 	LakeExportInput,
 	LakeExportResult,
 } from '../types.js'
 import {
+	attempt,
 	defaultOption,
 	isSafeInteger,
 	isString,
@@ -26,6 +28,7 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
+	statSync,
 } from 'node:fs'
 import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 import { classifyFoundryLicence, FOUNDRY_APPLICATION_IDS, FoundryError } from '@src/core'
@@ -36,12 +39,13 @@ import {
 	DEFAULT_CATALOG_TIMEOUT,
 	FOUNDRY_SCRATCH_CACHE_KB,
 } from '../constants.js'
-import { createExportScratchIndex } from '../factories.js'
+import { createExportScratchIndex, createFoundryStopwatch } from '../factories.js'
 import {
 	assertLakeWorkspaceStable,
 	assertNoSymlinkPath,
 	buildExportProjectionSQL,
 	buildLakeFeedRow,
+	computeCacheCounts,
 	findNearestExistingAncestor,
 	measureExportTokens,
 	readReleaseManifestFile,
@@ -95,6 +99,27 @@ export class LakeExporter implements LakeExporterInterface {
 
 	/** Exports a deterministic seeded token-budgeted sovereign JSONL slice safe for training. */
 	async export(input: LakeExportInput): Promise<LakeExportResult> {
+		const metric = input.metric
+		if (metric === undefined) return this.#exportFeed(input, undefined)
+		const stopwatch = createFoundryStopwatch({ metric })
+		stopwatch.start('export')
+		try {
+			const result = await this.#exportFeed(input, stopwatch)
+			const size = attempt(() => statSync(result.out).size)
+			stopwatch.tally('export', {
+				rows: result.rows,
+				...(size.success ? { bytes: size.value } : {}),
+			})
+			return result
+		} finally {
+			stopwatch.stop()
+		}
+	}
+
+	async #exportFeed(
+		input: LakeExportInput,
+		stopwatch: FoundryStopwatchInterface | undefined,
+	): Promise<LakeExportResult> {
 		if (!isSafeReleaseName(input.release)) {
 			throw new FoundryError(`Invalid release identifier "${String(input.release)}".`, {
 				code: 'ARGUMENT',
@@ -323,6 +348,8 @@ export class LakeExporter implements LakeExporterInterface {
 			const outBuf = Buffer.allocUnsafe(256 * 1024)
 			const outState = { pos: 0 }
 			const cleanMetaSeal = new Set<string>()
+			// An export that selects no row still reports the zero lookups it measured.
+			stopwatch?.tally('export', { cache: { hits: 0, misses: 0 } })
 			try {
 				for (const shardId of scratch.shards()) {
 					const relPath = shardRelativePathById.get(shardId)
@@ -396,29 +423,38 @@ export class LakeExporter implements LakeExporterInterface {
 								)
 							}
 						}
-						for (const candidateText of [
-							row.source,
-							row.generator,
-							row.domain,
-							row.category,
-							row.language,
-							row.evidence,
-							catalogRecord.category,
-							...(catalogRecord.subdomain.length === 0 ? [] : [catalogRecord.subdomain]),
-							...(row.attribution === undefined ? [] : [row.attribution]),
-						]) {
-							const cacheable = candidateText.length <= 256
-							if (cacheable && cleanMetaSeal.has(candidateText)) continue
-							const check = input.seal.scan(candidateText)
-							if (!check.clean) {
-								throw new FoundryError(
-									`Sealed exclusion detected while exporting record "${row.record}".`,
-									{ code: 'SEAL', context: { match: check.match } },
-								)
+						const lookups: boolean[] | undefined = stopwatch === undefined ? undefined : []
+						try {
+							for (const candidateText of [
+								row.source,
+								row.generator,
+								row.domain,
+								row.category,
+								row.language,
+								row.evidence,
+								catalogRecord.category,
+								...(catalogRecord.subdomain.length === 0 ? [] : [catalogRecord.subdomain]),
+								...(row.attribution === undefined ? [] : [row.attribution]),
+							]) {
+								const cacheable = candidateText.length <= 256
+								const skipped = cacheable && cleanMetaSeal.has(candidateText)
+								lookups?.push(skipped)
+								if (skipped) continue
+								const check = input.seal.scan(candidateText)
+								if (!check.clean) {
+									throw new FoundryError(
+										`Sealed exclusion detected while exporting record "${row.record}".`,
+										{ code: 'SEAL', context: { match: check.match } },
+									)
+								}
+								if (cacheable) {
+									if (cleanMetaSeal.size >= 8_192) cleanMetaSeal.clear()
+									cleanMetaSeal.add(candidateText)
+								}
 							}
-							if (cacheable) {
-								if (cleanMetaSeal.size >= 8_192) cleanMetaSeal.clear()
-								cleanMetaSeal.add(candidateText)
+						} finally {
+							if (lookups !== undefined) {
+								stopwatch?.tally('export', { cache: computeCacheCounts(lookups) })
 							}
 						}
 						const feedRows =

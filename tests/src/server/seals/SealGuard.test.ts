@@ -1,4 +1,6 @@
+import type { FoundryMetricHandler } from '@src/server'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
+import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import {
@@ -20,7 +22,7 @@ import {
 	SealGuard,
 	stripSealBoilerplate,
 } from '@src/server'
-import { executeRawSQLite } from '../../../setupServer.js'
+import { collectMetricReadings, executeRawSQLite } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
 const SYMLINK_DIR_TYPE: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir'
@@ -30,6 +32,90 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		while (disposers.length > 0) {
 			disposers.pop()?.()
 		}
+	})
+
+	it('reports one seal reading whose rows and bytes match the snapshot and the sealed files', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-meter-' })
+		disposers.push(() => tmp.destroy())
+
+		const first = join(tmp.path, 'first.ndjson')
+		const second = join(tmp.path, 'second.txt')
+		writeFileSync(
+			first,
+			[
+				JSON.stringify({ text: 'Audited municipal bond coverage ratios stayed above plan.' }),
+				JSON.stringify({ text: 'Regional freight tonnage climbed through the winter season.' }),
+			].join('\n'),
+		)
+		writeFileSync(second, 'Orchard yields beside the harbor réseau rose in the second quarter.')
+		const seal = createSealGuard({
+			database: join(tmp.path, 'seal.sqlite'),
+			key: join(tmp.path, 'seal.key'),
+		})
+		disposers.push(() => seal.close())
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const input = { sealed: [first, second], ledgers: [] }
+		const snapshot = seal.build({ ...input, metric: recorder.handler })
+		expect(recorder.calls.map(([name]) => name)).toStrictEqual(['seal'])
+		const reading = collectMetricReadings(recorder.calls).get('seal')
+		expect(reading?.rows).toBe(snapshot.records)
+		expect(reading?.bytes).toBe(statSync(first).size + statSync(second).size)
+		expect(reading?.value).toBeGreaterThan(0)
+		expect(reading?.memory).toBeDefined()
+
+		// A metered and an unmetered build of the same files seal the same vault.
+		expect(seal.build(input).digest).toBe(snapshot.digest)
+		expect(recorder.count).toBe(1)
+	})
+
+	it('counts a sealed file listed two times one time and reads the handler one time', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-distinct-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealed = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealed, 'Audited municipal bond coverage ratios stayed above plan this year.')
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const reads = createRecorder<readonly []>()
+		seal.build({
+			sealed: [sealed, `${tmp.path}/./sealed.txt`],
+			ledgers: [],
+			get metric() {
+				reads.handler()
+				return recorder.handler
+			},
+		})
+		expect(collectMetricReadings(recorder.calls).get('seal')?.bytes).toBe(statSync(sealed).size)
+		expect(reads.count).toBe(1)
+	})
+
+	it('reports a refused build without rows and contains a handler that throws', () => {
+		const tmp = createScratch({ prefix: 'foundry-seal-refuse-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealed = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealed, 'Audited municipal bond coverage ratios stayed above plan this year.')
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		expect(() => seal.build({ sealed: [], ledgers: [], metric: recorder.handler })).toThrow(
+			FoundryError,
+		)
+		expect(recorder.calls.map(([name]) => name)).toStrictEqual(['seal'])
+		expect(recorder.calls[0]?.[2].rows).toBeUndefined()
+		expect(
+			seal.build({
+				sealed: [sealed],
+				ledgers: [],
+				metric: () => {
+					throw new Error('handler refused')
+				},
+			}).records,
+		).toBeGreaterThan(0)
 	})
 
 	it('detects exact docs, 8/13-word shingles, nested JSON, BRK.A tickers, and CIKs cleanly', () => {

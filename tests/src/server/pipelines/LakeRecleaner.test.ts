@@ -1,4 +1,6 @@
+import type { FoundryMetricHandler } from '@src/server'
 import { isRecord, parseJSON } from '@orkestrel/contract'
+import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import {
@@ -14,6 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard, ShardStore } from '@src/server'
 import {
 	buildRawLakeInputFixture,
+	collectMetricReadings,
 	createCommitDriftSealGuard,
 	executeRawSQLite,
 	resignReleaseFixtures,
@@ -146,6 +149,78 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		expect(v3Result.manifest.version).toBe(3)
 		expect(v3Result.diff.dropped.revoked).toBe(1)
+	})
+
+	it('meters a reclean around the ingestion inside it', async () => {
+		const tmp = createScratch({ prefix: 'foundry-rec-meter-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: Array.from({ length: 4 }, (_, index) =>
+				buildRawLakeInputFixture({
+					key: `row-${String(index)}`,
+					payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+				}),
+			),
+			seal,
+			compress: false,
+		})
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const input = { root: lakeRoot, source: 'v1', seal, compress: false }
+		const recleaner = new LakeRecleaner({ shards: { compress: false } })
+		const reads = createRecorder<readonly []>()
+		const metered = await recleaner.reclean({
+			...input,
+			release: 'v2',
+			get metric() {
+				reads.handler()
+				return recorder.handler
+			},
+		})
+		// A later read would let a caller swap the handler while the call runs.
+		expect(reads.count).toBe(1)
+		const readings = collectMetricReadings(recorder.calls)
+		expect([...readings.keys()]).toStrictEqual([
+			'read',
+			'clean',
+			'order',
+			'shard',
+			'catalog',
+			'manifest',
+			'ingest',
+			'reclean',
+		])
+		expect(recorder.count).toBe(readings.size)
+		expect(readings.get('reclean')?.rows).toBe(metered.diff.scanned)
+		expect(readings.get('read')?.rows).toBe(4)
+		expect(readings.get('ingest')?.rows).toBe(metered.manifest.totals.rows)
+		expect(readings.get('reclean')?.value).toBeGreaterThan(
+			readings.get('ingest')?.value ?? Infinity,
+		)
+		expect(readings.get('reclean')?.memory).toBeDefined()
+		// Every recleaned chunk is canonical, and all four rows share one source.
+		expect(readings.get('order')?.cache).toStrictEqual({ hits: 3, misses: 1 })
+
+		const plain = await recleaner.reclean({ ...input, release: 'v3' })
+		expect(plain.manifest.totals.raw).toBe(metered.manifest.totals.raw)
+		expect(plain.diff).toStrictEqual(metered.diff)
+		expect(recorder.count).toBe(readings.size)
+
+		const refused = createRecorder<Parameters<FoundryMetricHandler>>()
+		await expect(
+			recleaner.reclean({ ...input, source: 'absent', release: 'v4', metric: refused.handler }),
+		).rejects.toThrow(/absent/)
+		expect(refused.calls.map(([name]) => name)).toStrictEqual(['reclean'])
+		expect(refused.calls[0]?.[2].rows).toBeUndefined()
 	})
 
 	it('refuses recleaning when source release checksums fail verification', async () => {

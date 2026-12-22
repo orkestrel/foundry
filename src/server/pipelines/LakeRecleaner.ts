@@ -1,6 +1,7 @@
 import type { Digest } from '@orkestrel/infer'
 import type { LakeReleaseManifest, LakeSignalMode } from '@src/core'
 import type {
+	FoundryMetricHandler,
 	LakeDedupMode,
 	LakeIngestResult,
 	LakeRecleanerInterface,
@@ -24,7 +25,7 @@ import { FoundryError, isFoundryError, isLakeSignalMode } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH, DEFAULT_PIPELINE_WORKERS } from '../constants.js'
-import { createRecleanScratchIndex } from '../factories.js'
+import { createFoundryStopwatch, createRecleanScratchIndex } from '../factories.js'
 import {
 	acquireLakeWriteLock,
 	assertNoSymlinkPath,
@@ -96,6 +97,23 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 
 	/** Re-cleans every surviving record from `input.source` into a version-incremented release. */
 	async reclean(input: LakeRecleanInput): Promise<LakeRecleanResult> {
+		const metric = input.metric
+		if (metric === undefined) return this.#recleanRelease(input, undefined)
+		const stopwatch = createFoundryStopwatch({ metric })
+		stopwatch.start('reclean')
+		try {
+			const result = await this.#recleanRelease(input, metric)
+			stopwatch.tally('reclean', { rows: result.diff.scanned })
+			return result
+		} finally {
+			stopwatch.stop()
+		}
+	}
+
+	async #recleanRelease(
+		input: LakeRecleanInput,
+		metric: FoundryMetricHandler | undefined,
+	): Promise<LakeRecleanResult> {
 		if (!isSafeReleaseName(input.source) || !isSafeReleaseName(input.release)) {
 			throw new FoundryError('LakeRecleaner requires valid source and release identifiers.', {
 				code: 'ARGUMENT',
@@ -200,6 +218,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 					input,
 					scratch,
 					nowIso,
+					metric,
 				)
 
 				if (ingestResult.sovereign === undefined) {
@@ -349,6 +368,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		input: LakeRecleanInput,
 		scratch: RecleanScratchIndexInterface,
 		nowIso: string,
+		metric: FoundryMetricHandler | undefined,
 	): Promise<LakeIngestResult> {
 		sourceCatalog.open()
 		try {
@@ -441,6 +461,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				...(input.tokenizer === undefined ? {} : { tokenizer: input.tokenizer }),
 				...(input.compress === undefined ? {} : { compress: input.compress }),
 				...(input.ledgers === undefined ? {} : { ledgers: input.ledgers }),
+				...(metric === undefined ? {} : { metric }),
 			})
 		} finally {
 			sourceCatalog.close()

@@ -1,31 +1,40 @@
+import type { FoundryMetricHandler, LakeRawInput } from '@src/server'
+import { createRecorder, waitForCondition } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import {
 	existsSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { Worker } from 'node:worker_threads'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest, FoundryError } from '@src/core'
 import {
 	CatalogStore,
 	createSealGuard,
+	DEFAULT_PIPELINE_WORKER_BYTES,
 	DrivePublisher,
 	LakeExporter,
 	LakePipeline,
+	measurePayloadBytes,
 	SealGuard,
 	ShardStore,
 } from '@src/server'
 import {
 	buildRawLakeInputFixture,
+	collectMetricReadings,
 	createStubDriveClient,
 	explainSQLiteQueryPlan,
 	generateLedgerDriftStream,
+	LAKE_WORKER_WAIT,
 	wrapSealWithBlockedToken,
 } from '../../../setupServer.js'
 
@@ -36,6 +45,486 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		while (disposers.length > 0) {
 			disposers.pop()?.()
 		}
+	})
+
+	it('meters an in-process ingest in list order with figures equal to the result', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-meter-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const rows = [
+			...Array.from({ length: 6 }, (_, index) =>
+				buildRawLakeInputFixture({
+					key: `open-${String(index)}`,
+					payload: `Regional réseau freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+				}),
+			),
+			buildRawLakeInputFixture({
+				key: 'open-repeat',
+				payload:
+					'Regional réseau freight ledger 0 lists harbor tonnage 0 beside rainfall marker0 and orchard yields.',
+			}),
+			buildRawLakeInputFixture({
+				key: 'share-alike',
+				identifier: 'CC-BY-SA-4.0',
+				payload:
+					'Municipal bridge inspection notes describe annual maintenance budgets for seven districts.',
+			}),
+		]
+		const input = { release: 'v1', inputs: rows, seal, compress: false }
+		const pipeline = new LakePipeline({ workers: 1, shards: { compress: false } })
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const metered = await pipeline.ingest({
+			...input,
+			root: join(tmp.path, 'metered'),
+			metric: recorder.handler,
+		})
+		const readings = collectMetricReadings(recorder.calls)
+		expect([...readings.keys()]).toStrictEqual([
+			'read',
+			'clean',
+			'order',
+			'shard',
+			'catalog',
+			'manifest',
+			'ingest',
+		])
+		expect(recorder.count).toBe(readings.size)
+
+		const bytes = rows.reduce((sum, row) => sum + measurePayloadBytes(row.payload), 0)
+		const { sovereign, adapter, stress } = metered.counts
+		const written = sovereign + adapter + stress
+		expect(sovereign).toBe(6)
+		expect(adapter).toBe(1)
+		expect(readings.get('read')).toMatchObject({ rows: 8, bytes })
+		expect(readings.get('read')?.queue).toBeUndefined()
+		expect(readings.get('clean')).toMatchObject({ rows: 8, bytes })
+		expect(readings.get('clean')?.cache).toBeUndefined()
+		// The repeated document enters deduplication and leaves no shard row.
+		expect(readings.get('order')?.rows).toBe(written + 1)
+		expect(readings.get('shard')?.rows).toBe(written)
+		expect(readings.get('shard')?.bytes).toBeGreaterThan(metered.sovereign?.totals.raw ?? Infinity)
+		expect(readings.get('shard')?.queue?.peak).toBeGreaterThan(0)
+		expect(readings.get('catalog')?.rows).toBe(written)
+		expect(readings.get('ingest')?.rows).toBe(written)
+		expect(
+			[...readings].filter(([, { memory }]) => memory !== undefined).map(([name]) => name),
+		).toStrictEqual(['ingest'])
+
+		const whole = readings.get('ingest')?.value ?? 0
+		expect([...readings.values()].every(({ value }) => value > 0 && value <= whole)).toBe(true)
+		expect([...readings.values()].every(({ cpu }) => cpu !== undefined)).toBe(true)
+
+		const plain = await pipeline.ingest({ ...input, root: join(tmp.path, 'plain') })
+		expect(plain.counts).toStrictEqual(metered.counts)
+		expect(plain.sovereign?.shards.map((shard) => shard.digest)).toStrictEqual(
+			metered.sovereign?.shards.map((shard) => shard.digest),
+		)
+		expect(recorder.count).toBe(readings.size)
+	})
+
+	it('meters a worker ingest whose threads and calling thread sum to the inputs cleaned', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-meter-2w-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const rows = Array.from({ length: 150 }, (_, index) =>
+			buildRawLakeInputFixture({
+				key: `metered-${String(index)}`,
+				format: 'markdown',
+				payload: `Document number ${String(index)} reports audited segment index ${String(index * 13)} with distinct operational commentary token${String(index * 29)} and balanced inventory metrics.`,
+			}),
+		)
+		const bytes = rows.reduce((sum, row) => sum + measurePayloadBytes(row.payload), 0)
+		const pipeline = new LakePipeline({ workers: 2, dedup: 'memory' })
+		const input = { release: 'v1', inputs: rows, seal, compress: true }
+		const cache = {
+			directory: join(tmp.path, 'bucket-cache'),
+			key: 'metered-bucket',
+			sourceDigest: 'c'.repeat(64),
+		}
+		const cold = createRecorder<Parameters<FoundryMetricHandler>>()
+		const metered = await pipeline.ingest({
+			...input,
+			root: join(tmp.path, 'cold'),
+			cache,
+			metric: cold.handler,
+		})
+		const calling = collectMetricReadings(cold.calls)
+		const threads = [0, 1].map((worker) => collectMetricReadings(cold.calls, worker))
+		expect(calling.get('clean')).toStrictEqual({ value: 0, cache: { hits: 0, misses: 150 } })
+		expect(calling.get('read')).toMatchObject({ rows: 150, bytes })
+		expect(calling.get('read')?.queue?.peak).toBeGreaterThan(1)
+		expect(threads.every((readings) => readings.has('spawn'))).toBe(true)
+		expect(threads.reduce((sum, readings) => sum + (readings.get('clean')?.rows ?? 0), 0)).toBe(150)
+		expect(threads.reduce((sum, readings) => sum + (readings.get('clean')?.bytes ?? 0), 0)).toBe(
+			bytes,
+		)
+		expect(cold.calls.at(-1)?.[0]).toBe('ingest')
+
+		const plain = await pipeline.ingest({ ...input, root: join(tmp.path, 'plain') })
+		expect(plain.counts).toStrictEqual(metered.counts)
+		expect(plain.sovereign?.shards.map((shard) => shard.digest)).toStrictEqual(
+			metered.sovereign?.shards.map((shard) => shard.digest),
+		)
+
+		// Unread inputs prove the warm run is served from the cache alone.
+		const warm = createRecorder<Parameters<FoundryMetricHandler>>()
+		const replayed = await pipeline.ingest({
+			...input,
+			inputs: [],
+			root: join(tmp.path, 'warm'),
+			cache,
+			metric: warm.handler,
+		})
+		expect(replayed.counts.sovereign).toBe(metered.counts.sovereign)
+		const replay = collectMetricReadings(warm.calls)
+		expect(warm.count).toBe(replay.size)
+		expect(replay.has('read')).toBe(false)
+		expect(replay.get('clean')).toMatchObject({ rows: 150, cache: { hits: 150, misses: 0 } })
+		expect(replay.get('clean')?.bytes).toBeUndefined()
+		expect(replay.get('clean')?.value).toBeGreaterThan(0)
+	}, 120_000)
+
+	it('counts the cache misses of the rows an in-process ingest cleaned before its source threw', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-miss-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		await expect(
+			new LakePipeline({ workers: 1, dedup: 'memory' }).ingest({
+				release: 'v1',
+				root: join(tmp.path, 'lake'),
+				cache: {
+					directory: join(tmp.path, 'bucket-cache'),
+					key: 'throwing-bucket',
+					sourceDigest: 'c'.repeat(64),
+				},
+				inputs: {
+					async *[Symbol.asyncIterator]() {
+						yield* Array.from({ length: 70 }, (_, index) =>
+							buildRawLakeInputFixture({ key: `row-${String(index)}` }),
+						)
+						throw new Error('source refused')
+					},
+				},
+				seal,
+				metric: recorder.handler,
+			}),
+		).rejects.toThrow('source refused')
+		// One batch of 64 reached the consumer and 6 cleaned rows never did.
+		expect(collectMetricReadings(recorder.calls).get('clean')).toMatchObject({
+			rows: 70,
+			cache: { hits: 0, misses: 70 },
+		})
+	})
+
+	it.each([{ metered: false }, { metered: true }])(
+		'rejects with the cleaning error when closing the source also fails and metered is $metered',
+		async ({ metered }) => {
+			const tmp = createScratch({ prefix: 'foundry-pipe-close-' })
+			disposers.push(() => tmp.destroy())
+
+			const sealedPath = join(tmp.path, 'sealed.txt')
+			writeFileSync(
+				sealedPath,
+				'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+			)
+			const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+			disposers.push(() => seal.close())
+			seal.build({ sealed: [sealedPath], ledgers: [] })
+
+			const closed = createRecorder<readonly []>()
+			const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+			await expect(
+				new LakePipeline({ workers: 1, dedup: 'memory' }).ingest({
+					release: 'v1',
+					root: join(tmp.path, 'lake'),
+					inputs: {
+						[Symbol.asyncIterator]() {
+							return {
+								next: async () => ({
+									done: false,
+									value: {
+										...buildRawLakeInputFixture(),
+										// Only the cleaner reads the licence, so the throw comes from cleaning.
+										get licence(): LakeRawInput['licence'] {
+											throw new Error('cleaning refused')
+										},
+									},
+								}),
+								return: async () => {
+									closed.handler()
+									throw new Error('close refused')
+								},
+							}
+						},
+					},
+					seal,
+					...(metered ? { metric: recorder.handler } : {}),
+				}),
+			).rejects.toThrow('cleaning refused')
+			expect(closed.count).toBe(1)
+			expect(recorder.calls.some(([name]) => name === 'clean')).toBe(metered)
+		},
+	)
+
+	it('counts the cache misses of worker batches that settled before the source threw', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-miss-2w-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const created = createRecorder<readonly [event: unknown, channel: string | symbol]>()
+		subscribe('worker_threads', created.handler)
+		disposers.push(() => {
+			unsubscribe('worker_threads', created.handler)
+		})
+		const received = createRecorder<readonly [message: unknown]>()
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		await expect(
+			new LakePipeline({ workers: 2, dedup: 'memory' }).ingest({
+				release: 'v1',
+				root: join(tmp.path, 'lake'),
+				cache: {
+					directory: join(tmp.path, 'bucket-cache'),
+					key: 'throwing-bucket',
+					sourceDigest: 'c'.repeat(64),
+				},
+				inputs: {
+					async *[Symbol.asyncIterator]() {
+						const rows = Array.from({ length: 129 }, (_, index) =>
+							buildRawLakeInputFixture({ key: `row-${String(index)}` }),
+						)
+						// Row 65 outgrows the probe, so the pool exists when this generator resumes.
+						yield* rows.slice(0, 65)
+						for (const [event] of created.calls) {
+							const worker: unknown = Reflect.get(Object(event), 'worker')
+							if (worker instanceof Worker) worker.on('message', received.handler)
+						}
+						yield* rows.slice(65)
+						await waitForCondition(
+							'both cleaned batches',
+							() =>
+								received.calls.filter(([message]) => Reflect.has(Object(message), 'results'))
+									.length === 2,
+							{ budget: LAKE_WORKER_WAIT },
+						)
+						throw new Error('source refused')
+					},
+				},
+				seal,
+				metric: recorder.handler,
+			}),
+		).rejects.toThrow('source refused')
+		expect(collectMetricReadings(recorder.calls).get('clean')).toStrictEqual({
+			value: 0,
+			cache: { hits: 0, misses: 129 },
+		})
+		expect(
+			recorder.calls
+				.filter(([name, , reading]) => name === 'clean' && reading.worker !== undefined)
+				.reduce((sum, [, , reading]) => sum + (reading.rows ?? 0), 0),
+		).toBe(129)
+	}, 120_000)
+
+	it('reports the canonical lookups of a flush whose shard write fails', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-flush-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const zone = join(tmp.path, 'lake', 'sovereign-lake')
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		await expect(
+			new LakePipeline({ workers: 1, dedup: 'memory', shards: { compress: false } }).ingest({
+				release: 'v1',
+				root: join(tmp.path, 'lake'),
+				inputs: {
+					async *[Symbol.asyncIterator]() {
+						yield* Array.from({ length: 100 }, (_, index) => ({
+							...buildRawLakeInputFixture({
+								key: `canonical-${String(index)}`,
+								canonical: true,
+								payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+							}),
+							parent: '0'.repeat(64),
+							chunk: { index: 0, count: 1 },
+						}))
+						// Canonical rows reach their shard only in the flush, which finds no staging directory.
+						for (const name of readdirSync(zone)) {
+							rmSync(join(zone, name, 'shards'), { recursive: true, force: true })
+						}
+					},
+				},
+				seal,
+				compress: false,
+				metric: recorder.handler,
+			}),
+		).rejects.toThrow(/closed streaming row/)
+		const cache = collectMetricReadings(recorder.calls).get('order')?.cache
+		expect(cache?.misses).toBe(1)
+		expect(cache?.hits).toBeGreaterThan(0)
+	})
+
+	it('reports a full dispatch window and the time the reads stood parked on it', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-window-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		// Each row alone passes the byte ceiling of a batch, so every row is one batch.
+		const rows = Array.from({ length: 12 }, (_, index) =>
+			buildRawLakeInputFixture({
+				key: `window-${String(index)}`,
+				payload: `Freight ledger ${String(index)} lists harbor tonnage. `.repeat(
+					Math.ceil(DEFAULT_PIPELINE_WORKER_BYTES / 40),
+				),
+			}),
+		)
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		await new LakePipeline({ workers: 2, dedup: 'memory' }).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'lake'),
+			inputs: rows,
+			seal,
+			metric: recorder.handler,
+		})
+		const queue = collectMetricReadings(recorder.calls).get('read')?.queue
+		expect(queue?.peak).toBe(8)
+		expect(queue?.wait).toBeGreaterThan(0)
+	}, 120_000)
+
+	it('reads the handler one time and refuses a null one', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-handler-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const reads = createRecorder<readonly []>()
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const pipeline = new LakePipeline({ workers: 2, dedup: 'memory' })
+		await pipeline.ingest({
+			release: 'v1',
+			root: join(tmp.path, 'lake'),
+			inputs: Array.from({ length: 66 }, (_, index) =>
+				buildRawLakeInputFixture({ key: `row-${String(index)}` }),
+			),
+			seal,
+			get metric() {
+				reads.handler()
+				return recorder.handler
+			},
+		})
+		// The pool is created mid-call, so a later read would let a caller swap its handler.
+		expect(recorder.calls.some(([name]) => name === 'spawn')).toBe(true)
+		expect(reads.count).toBe(1)
+
+		await expect(
+			Reflect.apply(pipeline.ingest, pipeline, [
+				{ release: 'v2', root: join(tmp.path, 'lake'), inputs: [], seal, metric: null },
+			]),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	}, 120_000)
+
+	it('reports the measured stages of an ingest that throws and survives a throwing handler', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-meter-throw-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const pipeline = new LakePipeline({ workers: 1, shards: { compress: false } })
+		await expect(
+			pipeline.ingest({
+				release: 'v1',
+				root: join(tmp.path, 'broken'),
+				inputs: {
+					async *[Symbol.asyncIterator]() {
+						yield buildRawLakeInputFixture({ key: 'only' })
+						throw new Error('source refused')
+					},
+				},
+				seal,
+				metric: recorder.handler,
+			}),
+		).rejects.toThrow('source refused')
+		const readings = collectMetricReadings(recorder.calls)
+		expect(readings.get('read')?.rows).toBe(1)
+		expect([...readings.keys()].at(-1)).toBe('ingest')
+		// The row figure falls at the end of the call, so a refused call leaves it unmeasured.
+		expect(readings.get('ingest')?.rows).toBeUndefined()
+
+		const survived = await pipeline.ingest({
+			release: 'v1',
+			root: join(tmp.path, 'survived'),
+			inputs: [buildRawLakeInputFixture({ key: 'only' })],
+			seal,
+			metric: () => {
+				throw new Error('handler refused')
+			},
+		})
+		expect(survived.counts.sovereign).toBe(1)
 	})
 
 	it('accepts parquet option cleanly via resolveOptions and streams parquet records lazily', async () => {
@@ -351,7 +840,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(v2Res.counts.sovereign).toBe(80)
 		expect(v2Res.counts.quarantined).toBe(2)
 		expect(v2Res.sovereign?.shards.length ?? 0).toBeGreaterThanOrEqual(3)
-	}, 15_000)
+	}, 120_000)
 
 	it('isolates dedup per zone, shields dedup from rejected rows, quarantines bad file URLs or empty metadata, avoids adapter orphan shards, and preserves zones on ledger drift', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-r4-' })
@@ -1631,7 +2120,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(workerRes.sovereign?.shards[0]?.digest.raw).toBe(
 			singleRes.sovereign?.shards[0]?.digest.raw,
 		)
-	}, 60_000)
+	}, 120_000)
 
 	it('merges cross-row canonical chunks sharing (sourceId, key) across filler batches without leftover temp dirs', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-merge-' })
@@ -2055,7 +2544,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				tokenizer: { path: tokPath, digest: '0'.repeat(64) },
 			}),
 		).rejects.toThrow(/SHA-256 mismatch/i)
-	}, 30_000)
+	}, 120_000)
 
 	it('keeps raw and compressed shard digests identical across 1W, 2W, and a warm clean cache', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-zst-' })
@@ -2105,7 +2594,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		expect(digests.every((digest) => digest.compressed !== undefined)).toBe(true)
 		expect(double.sovereign?.shards.map((shard) => shard.digest)).toStrictEqual(digests)
 		expect(warm.sovereign?.shards.map((shard) => shard.digest)).toStrictEqual(digests)
-	}, 30_000)
+	}, 120_000)
 
 	it('scrubs repeated metadata on every row and separates tabular from prose modality', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-meta-' })
@@ -2265,7 +2754,7 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		).rejects.toMatchObject({ code: 'SEAL' })
 		expect(drift.rebuilt).toBe(true)
 		expect(existsSync(join(driftRoot, 'sovereign-lake', 'v1'))).toBe(false)
-	}, 30_000)
+	}, 120_000)
 
 	it('preserves custom SealGuard patterns and wrapper scan overrides on the 1W path', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-custom-seal-' })

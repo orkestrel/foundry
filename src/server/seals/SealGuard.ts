@@ -48,6 +48,7 @@ import {
 	DEFAULT_SEAL_NORMALIZER_VERSION,
 	SEAL_BOILERPLATE_HINT_PATTERN,
 } from '../constants.js'
+import { createFoundryStopwatch } from '../factories.js'
 import {
 	assertNoSymlinkPath,
 	buildEmptySealBloom,
@@ -299,6 +300,25 @@ export class SealGuard implements SealGuardInterface {
 
 	/** Hashes sealed suites, word windows, entities, and look ledgers into the SQLite exclusion vault. */
 	build(input: SealBuildInput): SealSnapshot {
+		const metric = input.metric
+		if (metric === undefined) return this.#buildSnapshot(input)
+		const stopwatch = createFoundryStopwatch({ metric })
+		stopwatch.start('seal')
+		try {
+			const snapshot = this.#buildSnapshot(input)
+			const files = new Set(input.sealed.map((sealedPath) => resolve(sealedPath)))
+			const sizes = attempt(() => [...files].map((file) => statSync(file).size))
+			stopwatch.tally('seal', {
+				rows: snapshot.records,
+				...(sizes.success ? { bytes: sizes.value.reduce((sum, size) => sum + size, 0) } : {}),
+			})
+			return snapshot
+		} finally {
+			stopwatch.stop()
+		}
+	}
+
+	#buildSnapshot(input: SealBuildInput): SealSnapshot {
 		if (!isArray(input.sealed) || input.sealed.length === 0) {
 			throw new FoundryError('SealGuard.build() requires at least one sealed file.', {
 				code: 'SEAL',

@@ -1,3 +1,4 @@
+import type { FoundryMetricName, FoundryReading } from '@src/server'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseJSON, isRecord } from '@orkestrel/contract'
@@ -27,7 +28,10 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'manifest.digest.length // 64',
 	"const seal = createSealGuard({ database: '/tmp/foundry/seal-exclusions.sqlite' })",
 	'const publisher = createDrivePublisher({ client })',
+	'const totals = new Map<FoundryMetricName, FoundryReading & { readonly value: number }>()',
 ])
+/** Matches the combining handler as one block, from its signature to the closing line at the same indent. */
+const HANDLER_BLOCK = /^(\t+)metric\(name, value, reading\) \{\n[\s\S]*?\n\1\},$/mu
 
 await new GuideCommand({
 	root: new URL('../', import.meta.url),
@@ -253,6 +257,91 @@ await new GuideCommand({
 					})
 					expect(dry.dry).toBe(true)
 					expect(dry.files).toBe(5)
+				} finally {
+					seal.close()
+				}
+			} finally {
+				scratch.destroy()
+			}
+		})
+
+		it('combines the readings of repeated stages the way the metering fence claims', async () => {
+			// The handler executed in this case stays the guide's own, line for line.
+			const [documented, executed] = [guideText, files['tests/guides.test.ts'] ?? ''].map(
+				(text) => {
+					const match = HANDLER_BLOCK.exec(text)
+					return match?.[0].replaceAll(new RegExp(`^${match[1] ?? ''}`, 'gmu'), '')
+				},
+			)
+			expect(documented).toBeDefined()
+			expect(executed).toBe(documented)
+
+			const scratch = createScratch({ prefix: 'foundry-guide-meter-' })
+			try {
+				const sealedFile = join(scratch.path, 'sealed.txt')
+				writeFileSync(
+					sealedFile,
+					'Held out benchmark exclusion sequence spanning eight words.',
+					'utf8',
+				)
+				const seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+				try {
+					seal.build({ sealed: [sealedFile], ledgers: [] })
+					const totals = new Map<FoundryMetricName, FoundryReading & { readonly value: number }>()
+					const snapshots: Array<ReadonlyMap<FoundryMetricName, FoundryReading>> = []
+					// Two calls share the handler, so every stage repeats without a worker thread or a built bundle.
+					// The single row comes last. Its queue holds at most one row, so a handler that keeps the last peak drops below the first.
+					for (const [release, count] of Object.entries({ v1: 12, v2: 1 })) {
+						await createLakePipeline({ shards: { compress: false } }).ingest({
+							release,
+							root: join(scratch.path, release),
+							compress: false,
+							seal,
+							inputs: Array.from({ length: count }, (_, index) => ({
+								key: `meter-row-${String(index)}`,
+								source: { name: 'guide-src', locator: 'https://example.org/guide-src' },
+								format: 'text',
+								origin: 'human',
+								licence: {
+									identifier: 'CC0-1.0',
+									evidence: 'Public domain dedication',
+									proof: 'repository_file',
+									verified: true,
+								},
+								payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+							})),
+							metric(name, value, reading) {
+								const total = totals.get(name)
+								totals.set(name, {
+									value: (total?.value ?? 0) + value,
+									rows: (total?.rows ?? 0) + (reading.rows ?? 0),
+									bytes: (total?.bytes ?? 0) + (reading.bytes ?? 0),
+									cpu: (total?.cpu ?? 0) + (reading.cpu ?? 0),
+									cache: {
+										hits: (total?.cache?.hits ?? 0) + (reading.cache?.hits ?? 0),
+										misses: (total?.cache?.misses ?? 0) + (reading.cache?.misses ?? 0),
+									},
+									queue: {
+										peak: Math.max(total?.queue?.peak ?? 0, reading.queue?.peak ?? 0),
+										wait: (total?.queue?.wait ?? 0) + (reading.queue?.wait ?? 0),
+									},
+								})
+							},
+						})
+						snapshots.push(new Map(totals))
+					}
+					const [first, both] = snapshots
+					expect(first?.get('clean')?.rows).toBe(12)
+					expect(both?.get('clean')?.rows).toBe(13)
+					expect(both?.get('clean')?.bytes).toBeGreaterThan(first?.get('clean')?.bytes ?? Infinity)
+					// The handler writes a zero for a member the stage did not measure.
+					expect(both?.get('clean')?.cache).toStrictEqual({ hits: 0, misses: 0 })
+					const peak = first?.get('shard')?.queue?.peak
+					expect(peak).toBeGreaterThan(1)
+					expect(both?.get('shard')?.queue?.peak).toBe(peak)
+					const ingest = requireValue(totals.get('ingest'), 'Missing combined stage: ingest')
+					expect(ingest.rows).toBe(13)
+					expect(ingest).not.toHaveProperty('memory')
 				} finally {
 					seal.close()
 				}

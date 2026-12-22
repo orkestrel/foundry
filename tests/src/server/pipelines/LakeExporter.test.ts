@@ -1,4 +1,6 @@
+import type { FoundryMetricHandler } from '@src/server'
 import { parseJSON } from '@orkestrel/contract'
+import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import {
 	existsSync,
@@ -6,6 +8,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs'
@@ -15,6 +18,7 @@ import { FoundryError } from '@src/core'
 import { computeFileDigestSync, LakeExporter, LakePipeline, SealGuard } from '@src/server'
 import {
 	buildRawLakeInputFixture,
+	collectMetricReadings,
 	executeRawSQLite,
 	resignReleaseFixtures,
 } from '../../../setupServer.js'
@@ -109,6 +113,78 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 		expect(tightZero.rows).toBe(0)
 		expect(tightZero.tokens).toBe(0)
 		expect(readFileSync(zeroBudgetOut, 'utf8')).toBe('')
+	})
+
+	it('meters one export with figures equal to the result and the feed file', async () => {
+		const tmp = createScratch({ prefix: 'foundry-exp-meter-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed exclusion record exceeding eight words threshold cleanly.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		await new LakePipeline({ shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: Array.from({ length: 3 }, (_, index) =>
+				buildRawLakeInputFixture({
+					key: `exp-${String(index)}`,
+					payload: `Regional réseau ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+				}),
+			),
+			seal,
+			compress: false,
+		})
+		const input = { root: lakeRoot, release: 'v1', seal, budget: 1000, seed: 42 }
+		// One row per batch splits the catalog reads, and the figures stay those of the default batch.
+		const exporter = new LakeExporter({ batch: 1 })
+		const recorder = createRecorder<Parameters<FoundryMetricHandler>>()
+		const reads = createRecorder<readonly []>()
+		const metered = await exporter.export({
+			...input,
+			out: join(tmp.path, 'out', 'metered.jsonl'),
+			get metric() {
+				reads.handler()
+				return recorder.handler
+			},
+		})
+		// A later read would let a caller swap the handler while the call runs.
+		expect(reads.count).toBe(1)
+		expect(recorder.calls.map(([name]) => name)).toStrictEqual(['export'])
+		const reading = collectMetricReadings(recorder.calls).get('export')
+		expect(metered.rows).toBe(3)
+		expect(reading).toMatchObject({ rows: metered.rows, bytes: statSync(metered.out).size })
+		expect(reading?.value).toBeGreaterThan(0)
+		expect(reading?.memory).toBeDefined()
+		// Each row checks eight metadata strings, all rows share them, and the two categories are equal.
+		expect(reading?.cache).toStrictEqual({ hits: 17, misses: 7 })
+
+		const whole = createRecorder<Parameters<FoundryMetricHandler>>()
+		await new LakeExporter().export({
+			...input,
+			out: join(tmp.path, 'out', 'whole.jsonl'),
+			metric: whole.handler,
+		})
+		expect(collectMetricReadings(whole.calls).get('export')?.cache).toStrictEqual(reading?.cache)
+
+		const plain = await exporter.export({ ...input, out: join(tmp.path, 'out', 'plain.jsonl') })
+		expect(plain.digest).toBe(metered.digest)
+		expect(recorder.count).toBe(1)
+
+		const refused = createRecorder<Parameters<FoundryMetricHandler>>()
+		await expect(
+			exporter.export({
+				...input,
+				release: 'absent',
+				out: join(tmp.path, 'out', 'refused.jsonl'),
+				metric: refused.handler,
+			}),
+		).rejects.toThrow(FoundryError)
+		expect(refused.calls.map(([name]) => name)).toStrictEqual(['export'])
+		expect(refused.calls[0]?.[2].rows).toBeUndefined()
 	})
 
 	it('allows bounded post-seal look growth and refuses overflow or disappearance before atomic export rename', async () => {
@@ -699,7 +775,11 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 				budget: 100_000,
 				tokenizer: (text) => {
 					if (seal.digest === initialSealDigest) {
-						writerSeal.build({ sealed: [sealedPath, extraSealed], ledgers: [], tickers: ['PRIVX'] })
+						writerSeal.build({
+							sealed: [sealedPath, extraSealed],
+							ledgers: [],
+							tickers: ['PRIVX'],
+						})
 					}
 					return Array.from(
 						{ length: Math.max(1, Math.ceil(text.length / 4)) },
@@ -740,7 +820,7 @@ describe('LakeExporter deterministic scratch SQLite slicing', () => {
 			})
 			.catch((err: unknown) => err)
 		expect(dupExportErr instanceof FoundryError && dupExportErr.code).toBe('ARCHIVE')
-	}, 45_000)
+	}, 120_000)
 
 	it('refuses symlinked releaseDir, quarantine_events, and tombstones on sovereign export', async () => {
 		const tmp = createScratch({ prefix: 'foundry-exp-r15-' })

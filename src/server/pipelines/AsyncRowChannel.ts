@@ -1,5 +1,5 @@
 import type { AsyncRowChannelInterface, AsyncRowChannelOptions } from '../types.js'
-import { defaultOption, optionFaultToError, resolveOptions } from '@orkestrel/contract'
+import { defaultOption, isBoolean, optionFaultToError, resolveOptions } from '@orkestrel/contract'
 import { FoundryError } from '@src/core'
 import { DEFAULT_CHANNEL_HIGH_WATER } from '../constants.js'
 import { isCatalogBatchSize } from '../validators.js'
@@ -27,6 +27,9 @@ export class AsyncRowChannel<T> implements AsyncRowChannelInterface<T> {
 		readonly resolve: () => void
 		readonly reject: (reason: unknown) => void
 	}> = []
+	readonly #metered: boolean
+	#peak = 0
+	#wait = 0
 	#done = false
 	#error: unknown = undefined
 
@@ -36,6 +39,7 @@ export class AsyncRowChannel<T> implements AsyncRowChannelInterface<T> {
 			options ?? {},
 			{
 				limit: defaultOption(isCatalogBatchSize, DEFAULT_CHANNEL_HIGH_WATER),
+				metered: defaultOption(isBoolean, false),
 			},
 			{
 				door: 'AsyncRowChannel',
@@ -47,6 +51,12 @@ export class AsyncRowChannel<T> implements AsyncRowChannelInterface<T> {
 			},
 		)
 		this.#limit = resolved.limit
+		this.#metered = resolved.metered
+	}
+
+	/** Returns the backpressure figures so far, or `undefined` on an unmetered channel. */
+	get queue(): { readonly peak: number; readonly wait: number } | undefined {
+		return this.#metered ? Object.freeze({ peak: this.#peak, wait: this.#wait }) : undefined
 	}
 
 	/** Enqueues one item onto the bounded channel, suspending when at capacity. */
@@ -65,10 +75,16 @@ export class AsyncRowChannel<T> implements AsyncRowChannelInterface<T> {
 			return
 		}
 		this.#queue.push(value)
+		if (this.#metered) this.#peak = Math.max(this.#peak, this.#queue.length)
 		if (this.#queue.length >= this.#limit) {
-			await new Promise<void>((resolveDrain, rejectDrain) => {
-				this.#drainWaiters.push({ resolve: resolveDrain, reject: rejectDrain })
-			})
+			const parked = this.#metered ? performance.now() : undefined
+			try {
+				await new Promise<void>((resolveDrain, rejectDrain) => {
+					this.#drainWaiters.push({ resolve: resolveDrain, reject: rejectDrain })
+				})
+			} finally {
+				if (parked !== undefined) this.#wait += performance.now() - parked
+			}
 		}
 	}
 

@@ -758,7 +758,10 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		staleCat.close()
 		writeFileSync(
 			join(staleV1Dir, 'manifest.json'),
-			JSON.stringify({ ...staleManifest, versions: { pii: '1.0.0', hygiene: '1.2.0' } }),
+			JSON.stringify({
+				...staleManifest,
+				versions: { ...staleManifest.versions, pii: '1.0.0', hygiene: '1.2.0' },
+			}),
 			'utf8',
 		)
 		await recleaner.reclean({
@@ -818,7 +821,10 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		)
 		writeFileSync(
 			join(distinctV1Dir, 'manifest.json'),
-			JSON.stringify({ ...distinctV1Manifest, versions: { pii: '1.0.0', hygiene: '1.2.0' } }),
+			JSON.stringify({
+				...distinctV1Manifest,
+				versions: { ...distinctV1Manifest.versions, pii: '1.0.0', hygiene: '1.2.0' },
+			}),
 			'utf8',
 		)
 		await recleaner.reclean({

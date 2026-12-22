@@ -89,6 +89,7 @@ import {
 	DEFAULT_MEMORY_DEDUP_MIN_RAM_BYTES,
 	DEFAULT_MINHASH_CODE_THRESHOLD,
 	DEFAULT_MINHASH_PROSE_THRESHOLD,
+	FOUNDRY_SIGNALS_VERSION,
 	DEFAULT_PIPELINE_WORKER_BATCH,
 	DEFAULT_PIPELINE_WORKER_BYTES,
 	DEFAULT_SPOOL_BUFFER_BYTES,
@@ -654,7 +655,12 @@ export class LakePipeline implements LakePipelineInterface {
 
 				const versionUpdate = {
 					seal: sealDigest,
-					versions: { pii: FOUNDRY_PII_VERSION, hygiene: FOUNDRY_HYGIENE_VERSION },
+					versions: Object.freeze({
+						pii: FOUNDRY_PII_VERSION,
+						hygiene: FOUNDRY_HYGIENE_VERSION,
+						signals: FOUNDRY_SIGNALS_VERSION,
+					}),
+					signals: this.#signals,
 				}
 
 				const sovereignManifest: LakeReleaseManifest | undefined =
@@ -2167,7 +2173,12 @@ export class LakePipeline implements LakePipelineInterface {
 		sealDigest: Digest,
 		versionUpdate: {
 			readonly seal: Digest
-			readonly versions: { readonly pii: string; readonly hygiene: string }
+			readonly versions: {
+				readonly pii: string
+				readonly hygiene: string
+				readonly signals: string
+			}
+			readonly signals: LakeSignalMode
 		},
 		nowIso: string,
 		sovCount: number,
@@ -2210,10 +2221,8 @@ export class LakePipeline implements LakePipelineInterface {
 				zone: 'sovereign',
 				eligible: true,
 				seal: sealDigest,
-				versions: Object.freeze({
-					pii: FOUNDRY_PII_VERSION,
-					hygiene: FOUNDRY_HYGIENE_VERSION,
-				}),
+				versions: versionUpdate.versions,
+				signals: versionUpdate.signals,
 				created: nowIso,
 				totals: Object.freeze({
 					rows: sovCount,

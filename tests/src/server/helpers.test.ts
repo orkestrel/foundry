@@ -19,8 +19,17 @@ import { constants as zlibConstants, gzipSync, zstdDecompressSync } from 'node:z
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
 import type { LakeReleaseManifest } from '@src/core'
-import { FoundryError, recordToRow } from '@src/core'
+import {
+	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_SIGNAL_MODES,
+	FoundryError,
+	isFoundryOrigin,
+	isLakeSourceFormat,
+	recordToRow,
+} from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
+import interpretManifest from '@orkestrel/interpret/package.json' with { type: 'json' }
+import markdownManifest from '@orkestrel/markdown/package.json' with { type: 'json' }
 import { parseLayout, parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeMinHashSignature, extractNormalizedWords } from '@orkestrel/train'
@@ -64,6 +73,7 @@ import {
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
 	executeExternalCommand,
+	FOUNDRY_SIGNALS_VERSION,
 	extractCachedNormalizedWords,
 	extractRawInputContent,
 	extractSealedRecordStrings,
@@ -108,6 +118,9 @@ import {
 	writeAllSync,
 	writeReleaseArtifacts,
 } from '@src/server'
+import manifest from '../../../package.json' with { type: 'json' }
+import hygieneCorpus from '../../fixtures/hygiene.json' with { type: 'json' }
+import signalsCorpus from '../../fixtures/signals.json' with { type: 'json' }
 import { buildFoundryRecordFixture } from '../../setup.js'
 import {
 	buildLakeShardRowFixture,
@@ -365,7 +378,8 @@ describe('server helper utilities', () => {
 			zone: 'sovereign' as const,
 			eligible: true,
 			seal: 'a'.repeat(64),
-			versions: Object.freeze({ pii: '1.0.0', hygiene: '1.0.0' }),
+			versions: Object.freeze({ pii: '1.0.0', hygiene: '1.0.0', signals: '1.0.0' }),
+			signals: 'full' as const,
 			created: '2026-12-16T00:00:00.000Z',
 			totals: Object.freeze({ rows: 505, tokens: 505, raw: 100, compressed: 100 }),
 			shards: Object.freeze([]),
@@ -637,7 +651,8 @@ describe('server helper utilities', () => {
 			zone: 'sovereign',
 			eligible: true,
 			seal: 'c'.repeat(64),
-			versions: { pii: '1.0.0', hygiene: '1.0.0' },
+			versions: { pii: '1.0.0', hygiene: '1.0.0', signals: '1.0.0' },
+			signals: 'full',
 			created: '2026-12-16T00:00:00.000Z',
 			totals: { rows: 0, tokens: 0, raw: 0, compressed: 0 },
 			shards: [],
@@ -2607,5 +2622,79 @@ describe('server helper utilities', () => {
 	it('holds four frozen default entries', () => {
 		expect(Object.isFrozen(PIPELINE_WORKER_DEFAULTS)).toBe(true)
 		expect(PIPELINE_WORKER_DEFAULTS).toHaveLength(4)
+	})
+
+	it('embeds the installed interpret and markdown versions in the signals version', () => {
+		expect(FOUNDRY_SIGNALS_VERSION.split('+')[1]).toBe(
+			`interpret.${interpretManifest.version}.markdown.${markdownManifest.version}`,
+		)
+	})
+
+	it('admits one version for every ecosystem range that decides a signal reading', () => {
+		const ranges = [
+			Object.entries(manifest.dependencies).filter(
+				([name]) => name === '@orkestrel/interpret' || name === '@orkestrel/markdown',
+			),
+			Object.entries(interpretManifest.dependencies),
+			Object.entries(markdownManifest.dependencies),
+		]
+			.flat()
+			.filter(([name]) => name.startsWith('@orkestrel/'))
+		expect(ranges.map(([name]) => name)).toStrictEqual(
+			expect.arrayContaining([
+				'@orkestrel/interpret',
+				'@orkestrel/markdown',
+				'@orkestrel/contract',
+				'@orkestrel/reason',
+				'@orkestrel/html',
+			]),
+		)
+		expect(
+			ranges.filter(([, range]) => !/^(?:\^0\.0\.\d+|\d+\.\d+\.\d+)$/u.test(range)),
+		).toStrictEqual([])
+	})
+
+	it('keeps the pinned signal readings in both modes under the recorded signals version', () => {
+		const readings = FOUNDRY_SIGNAL_MODES.flatMap((mode) =>
+			signalsCorpus.cases.flatMap((entry) => {
+				const text =
+					`${entry.head ?? ''}${entry.body.repeat(entry.repeat ?? 1)}${entry.tail ?? ''}`.slice(
+						0,
+						entry.limit,
+					)
+				const raw = {
+					...buildRawLakeInputFixture({ payload: text }),
+					domain: entry.domain ?? 'finance',
+					origin: isFoundryOrigin(entry.origin) ? entry.origin : 'human',
+				}
+				return isLakeSourceFormat(entry.format)
+					? [[mode, entry.load, evaluateChunkSignals(raw, entry.format, text, undefined, mode)]]
+					: []
+			}),
+		)
+		expect(readings).toHaveLength(signalsCorpus.cases.length * FOUNDRY_SIGNAL_MODES.length)
+		expect(
+			{ version: FOUNDRY_SIGNALS_VERSION, digest: computeCanonicalDigestSync(readings) },
+			'A signal reading moved: raise the revision before the "+" in FOUNDRY_SIGNALS_VERSION, then record the digest of the moved readings beside it.',
+		).toStrictEqual({
+			version: '1.0.0+interpret.0.0.53.markdown.0.0.40',
+			digest: '7b38561d46d6934eb723be822624462a18f7c4cd325489c4d52516fbf167295e',
+		})
+	})
+
+	it('keeps the pinned hygiene readings across text, code, and csv under the recorded hygiene version', () => {
+		const readings = hygieneCorpus.cases.map((entry) => [
+			entry.load,
+			evaluateChunkHygiene(entry.text, 'text'),
+			evaluateChunkHygiene(entry.text, 'code'),
+			evaluateChunkHygiene(entry.text, 'csv'),
+		])
+		expect(
+			{ version: FOUNDRY_HYGIENE_VERSION, digest: computeCanonicalDigestSync(readings) },
+			'A hygiene reading moved: raise FOUNDRY_HYGIENE_VERSION, then record the digest of the moved readings beside it.',
+		).toStrictEqual({
+			version: '1.4.0',
+			digest: '8a1d653c9c1732c5a8728079a92d4155f7b26530f4de3065396dc22a2ad33903',
+		})
 	})
 })

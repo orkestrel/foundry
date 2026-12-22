@@ -1,0 +1,48 @@
+{
+	"cases": [
+		{ "load": "clean prose", "text": "The ledger records every signed entry in order." },
+		{ "load": "blank text", "text": "   \n\t " },
+		{ "load": "control characters", "text": "value\u0007 and\u200b more\u00ad text\u0001 here" },
+		{
+			"load": "replacement and utf8 mojibake",
+			"text": "Caf\ufffd and Caf\u00c3\u00a9 \u00e2\u20ac\u0153quoted\u00e2\u20ac\u009d"
+		},
+		{ "load": "escaped byte mojibake", "text": "The 201cquoted201d sum of 20ac 5 rose a0million" },
+		{
+			"load": "markup tags and entities",
+			"text": "<div class=\"note\">A &amp; B</div> <!-- hidden -->"
+		},
+		{
+			"load": "generic type parameters",
+			"text": "export const tag = \"<T extends Record<string, string>>\""
+		},
+		{
+			"load": "boilerplate notice",
+			"text": "All rights reserved. Page 3 of 9. Do not distribute."
+		},
+		{ "load": "repeated word", "text": "again again again again again in the log" },
+		{
+			"load": "repeated line",
+			"text": "the same row here\nthe same row here\nthe same row here\nthe same row here\n"
+		},
+		{ "load": "truncated tail", "text": "The remaining clauses of the agreement..." },
+		{ "load": "wide spacing", "text": "left     right\n\n\n\nbelow\u00a0\u00a0end" },
+		{ "load": "carriage returns", "text": "first line\r\nsecond line\r\n" },
+		{ "load": "indented code", "text": "function run() {\n      return 1\n}\n" },
+		{ "load": "aligned columns", "text": "region     units     share\nnorth      42        18\n" },
+		{
+			"load": "foreign script",
+			"text": "\u0420\u0443\u0441\u0441\u043a\u0438\u0439 and \u65e5\u672c\u8a9e text"
+		},
+		{ "load": "special tokens", "text": "<|im_start|>system [INST] <think>plan</think> <<SYS>>" },
+		{ "load": "sealed label leak", "text": "Copied from sealed-l2 and looks.json into the row." },
+		{
+			"load": "duplicate table header",
+			"text": "| name | name |\n| --- | --- |\n| a | b |\n"
+		},
+		{
+			"load": "findings past the quarantine bound",
+			"text": "<b>a</b> <i>b</i> <u>c</u> All rights reserved..."
+		}
+	]
+}

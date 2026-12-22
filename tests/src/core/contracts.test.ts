@@ -71,4 +71,16 @@ describe('foundry core contracts', () => {
 			}),
 		).toBe(false)
 	})
+
+	it('refuses a release manifest that lacks either signals member or names no signal mode', () => {
+		const release = buildFoundryReleaseManifestFixture()
+		const { signals: _mode, ...modeless } = release
+		const { signals: _version, ...versions } = release.versions
+
+		expect(FOUNDRY_CONTRACTS.release.is(release)).toBe(true)
+		expect(FOUNDRY_CONTRACTS.release.is({ ...release, signals: 'fast' })).toBe(true)
+		expect(FOUNDRY_CONTRACTS.release.is(modeless)).toBe(false)
+		expect(FOUNDRY_CONTRACTS.release.is({ ...release, versions })).toBe(false)
+		expect(FOUNDRY_CONTRACTS.release.is({ ...release, signals: 'slow' })).toBe(false)
+	})
 })

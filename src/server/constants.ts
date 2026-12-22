@@ -21,8 +21,15 @@ export const FOUNDRY_INTERPRET_VERSION = '1.0.0'
 export const FOUNDRY_INTERPRET_CONFIG =
 	'aab9273ef216a7790d7c6e11330e9f48c58b7a959bd23d8afb5fbb0e60a43ce7'
 
+/** Holds the active signals version: the revision of `evaluateChunkSignals`, then the `@orkestrel/interpret` and `@orkestrel/markdown` versions whose scans decide its readings.
+ * @remarks A release records this value as `LakeReleaseManifest.versions.signals` and
+ * `CatalogMeta.versions.signals`. Compare by string equality, never by precedence. Raise the
+ * revision before the `+` when a change in this package moves a signal reading, and rewrite the
+ * `interpret` and `markdown` versions when `package.json` moves either dependency. */
+export const FOUNDRY_SIGNALS_VERSION = '1.0.0+interpret.0.0.53.markdown.0.0.40'
+
 /** Holds the current SQLite catalog schema version. */
-export const DEFAULT_CATALOG_SCHEMA_VERSION = 2
+export const DEFAULT_CATALOG_SCHEMA_VERSION = 3
 
 /** Holds the upper bound enforced on SQLite catalog batch sizes and query limits. */
 export const DEFAULT_CATALOG_BATCH_LIMIT = 1_000_000

@@ -686,7 +686,10 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		const origManifestObj = JSON.parse(origManifestRaw)
 		writeFileSync(
 			manifestPath,
-			JSON.stringify({ ...origManifestObj, versions: { pii: '1.0.0', hygiene: '1.0.0' } }),
+			JSON.stringify({
+				...origManifestObj,
+				versions: { ...origManifestObj.versions, pii: '1.0.0', hygiene: '1.0.0' },
+			}),
 			'utf8',
 		)
 		const staleManErr = await new DrivePublisher({ client: createStubDriveClient() })

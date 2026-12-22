@@ -4,7 +4,14 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { createLakePipeline, createSealGuard } from '@src/server'
+import { FOUNDRY_SIGNAL_MODES } from '@src/core'
+import {
+	createCatalogStore,
+	createLakePipeline,
+	createSealGuard,
+	FOUNDRY_SIGNALS_VERSION,
+	readReleaseManifestFile,
+} from '@src/server'
 import { FoundryVerifier } from '../../../src/bin/FoundryVerifier.js'
 import {
 	buildRawLakeInputFixture,
@@ -232,6 +239,68 @@ describe('FoundryVerifier', () => {
 				expect(licRes.checks.root).toBe(false)
 			} finally {
 				r14Seal.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	}, 30_000)
+
+	it('accepts a stamped release in each signal mode and refuses a manifest that disagrees with its catalog', async () => {
+		const scratch = createScratch({ prefix: 'foundry-verify-stamp-' })
+		try {
+			const verifier = new FoundryVerifier({ verbose: false })
+			const sealFile = join(scratch.path, 'sealed.txt')
+			writeFileSync(
+				sealFile,
+				'Confidential benchmark question exceeding eight words verified here.',
+				'utf8',
+			)
+			const seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+			seal.build({ sealed: [sealFile], ledgers: [] })
+			try {
+				for (const signals of FOUNDRY_SIGNAL_MODES) {
+					const root = join(scratch.path, `root-${signals}`)
+					await createLakePipeline({ shards: { compress: false }, signals }).ingest({
+						release: 'v1',
+						root,
+						seal,
+						inputs: [buildRawLakeInputFixture({ key: `ver-stamp-${signals}` })],
+					})
+					const relDir = join(root, 'sovereign-lake', 'v1')
+					const manifestPath = join(relDir, 'manifest.json')
+					const original = readFileSync(manifestPath, 'utf8')
+					const manifest = readReleaseManifestFile(relDir)
+					const catalog = createCatalogStore({
+						zone: 'sovereign',
+						path: join(relDir, manifest.catalog.path),
+						readonly: true,
+					})
+					catalog.open()
+					const meta = catalog.meta()
+					catalog.close()
+
+					expect(manifest.versions.signals).toBe(FOUNDRY_SIGNALS_VERSION)
+					expect(manifest.signals).toBe(signals)
+					expect(meta?.versions.signals).toBe(FOUNDRY_SIGNALS_VERSION)
+					expect(meta?.signals).toBe(signals)
+					expect((await verifier.execute({ root })).checks.root).toBe(true)
+
+					const disagreements = [
+						{ ...manifest, signals: signals === 'full' ? 'fast' : 'full' },
+						{ ...manifest, versions: { ...manifest.versions, signals: 'other-signals' } },
+					]
+					for (const disagreement of disagreements) {
+						writeFileSync(manifestPath, JSON.stringify(disagreement), 'utf8')
+						const refused = await verifier.execute({ root })
+						expect(refused.checks.root).toBe(false)
+						expect(refused.details.root).toContain('cleaner versions, or signal mode')
+					}
+
+					writeFileSync(manifestPath, original, 'utf8')
+					expect((await verifier.execute({ root })).checks.root).toBe(true)
+				}
+			} finally {
+				seal.close()
 			}
 		} finally {
 			scratch.destroy()

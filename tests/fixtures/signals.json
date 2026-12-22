@@ -1,0 +1,143 @@
+{
+	"cases": [
+		{
+			"load": "prose with numbers",
+			"format": "text",
+			"body": "Revenue reached 42 million dollars in 2026 while margin held at 18 percent."
+		},
+		{
+			"load": "prose without numbers",
+			"format": "text",
+			"body": "The archive keeps every signed ledger in a quiet room beside the reading desk."
+		},
+		{
+			"load": "threshold labels",
+			"format": "markdown",
+			"body": "Maximum exposure limit: 5 percent\nMinimum capital threshold: 12 million\nThe ratio shall not exceed 40 percent."
+		},
+		{
+			"load": "worked math cue words",
+			"format": "text",
+			"body": "Step 1: rewrite the equation. Therefore x equals 4, which completes the proof of the lemma."
+		},
+		{
+			"load": "markdown table under the mixed bound",
+			"format": "markdown",
+			"head": "| Region | Revenue |\n| --- | --- |\n",
+			"body": "| North | 42 |\n",
+			"repeat": 3
+		},
+		{
+			"load": "markdown table over the mixed bound",
+			"format": "markdown",
+			"head": "| Region | Revenue |\n| --- | --- |\n",
+			"body": "| North | 42 |\n",
+			"repeat": 100
+		},
+		{
+			"load": "rendered csv",
+			"format": "csv",
+			"body": "| region | revenue | share |\n| --- | --- | --- |\n| North | 42 | 18% |\n| South | 37 | 21% |\n"
+		},
+		{
+			"load": "tab separated values",
+			"format": "tsv",
+			"body": "| region | units |\n| --- | --- |\n| East | 1,200 |\n"
+		},
+		{
+			"load": "code under 8192 characters without a pipe",
+			"format": "code",
+			"body": "export function add(a: number, b: number): number {\n\treturn a + b + 42\n}\n"
+		},
+		{
+			"load": "code under 8192 characters with a pipe",
+			"format": "code",
+			"body": "export type Mode = 'full' | 'fast'\nexport const limit = 42\n"
+		},
+		{
+			"load": "code over 8192 characters without a pipe",
+			"format": "code",
+			"body": "export const total = 42 + 17\n",
+			"repeat": 400
+		},
+		{
+			"load": "code over 8192 characters with a pipe",
+			"format": "code",
+			"body": "export type Mode = 'full' | 'fast'\n",
+			"repeat": 400
+		},
+		{
+			"load": "code with a table inside the first 8192 characters",
+			"format": "code",
+			"head": "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n",
+			"body": "const value = 1\n",
+			"repeat": 600
+		},
+		{
+			"load": "code with a table beyond 8192 characters",
+			"format": "code",
+			"body": "const value = 1\n",
+			"repeat": 600,
+			"tail": "\n| a | b |\n| --- | --- |\n| 1 | 2 |\n"
+		},
+		{
+			"load": "symbolic origin",
+			"format": "text",
+			"origin": "symbolic",
+			"body": "x = 2y + 3 where y = 7"
+		},
+		{
+			"load": "message",
+			"format": "msg",
+			"body": "Subject: quarterly figures\nWe shipped 1,200 units and booked 3.5 million in revenue."
+		},
+		{
+			"load": "tabular domain read by fast mode",
+			"format": "text",
+			"domain": "edgar",
+			"body": "Total assets were 900 million dollars and total debt was 120 million dollars."
+		},
+		{
+			"load": "foreign script and unreadable numbers",
+			"format": "text",
+			"body": "The report cites \u0664\u0662 units, \uff14\uff12 crates, 1,23,45 parcels, 12-14 pallets, and 1.234.567,89 boxes."
+		},
+		{
+			"load": "chunk at the character limit",
+			"format": "text",
+			"body": "Revenue reached 42 million dollars under audited reporting. ",
+			"repeat": 1000,
+			"limit": 58000
+		},
+		{
+			"load": "workload prose",
+			"format": "text",
+			"body": "Cohort k_1a2b3c verified the lattice sampler via bounded sweeps attaining stable recall across independent run r_1_0. Cohort k_4d5e6f verified the shard index via paired trials attaining lower drift across independent run r_1_1."
+		},
+		{
+			"load": "workload markdown",
+			"format": "markdown",
+			"body": "# Report 2 on the shard index\n\nCohort k_9z verified the router via replay.\n\n## Measurements\n\n| Subject | Value | Share | Date |\n| --- | ---: | ---: | --- |\n| router | 512.25 | 42% | 2026-03-15 |\n| sampler | 88.10 | 17% | 2026-07-15 |\n\n## Findings\n\n- bounded sweeps yields stable recall\n\n```ts\nexport function compute2(left: number, right: number): number {\n\treturn left * 31 + right\n}\n```\n\nSee [the appendix](https://example.org/appendix/2) for **method** notes and _limits_."
+		},
+		{
+			"load": "workload figures",
+			"format": "text",
+			"body": "Statement 3. In fiscal 2014, revenue of $4120.55 million rose 12.4% while margin held at 8.1 percent and headcount reached 4210 across 12 regions, a ratio of 3:5 at 3.5e4 units and 41.250 kg per 6 h."
+		},
+		{
+			"load": "workload code",
+			"format": "code",
+			"body": "/** Computes one stable recall figure. */\nexport function scanItem4x0(input: readonly number[], scale = 17): number {\n\tlet total = 0\n\tfor (let index = 0; index < input.length; index++) {\n\t\ttotal += (input[index] ?? 0) * scale + 512\n\t}\n\treturn total\n}"
+		},
+		{
+			"load": "workload unicode",
+			"format": "text",
+			"body": "Note 5: Caf\u00e9 na\u00efve r\u00e9sum\u00e9 co\u00f6p\u00e9rate fa\u00e7ade \u2014 the router \u2116 412 \u201cquoted\u201d stable recall. \u65e5\u672c\u8a9e\u306e\u30c6\u30ad\u30b9\u30c8\u51e6\u7406 \u2014 the sampler \u2116 9001 \u201cquoted\u201d lower drift."
+		},
+		{
+			"load": "workload contacts",
+			"format": "text",
+			"body": "Support log 6. Contact user4821 at user4821@example.org or +1 (555) 412-9981 about order 481920113; card 4111 1111 1111 4821; host 10.12.200.7; the router review pending."
+		}
+	]
+}

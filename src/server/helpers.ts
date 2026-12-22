@@ -290,6 +290,8 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			seal_index_digest TEXT NOT NULL,
 			pii_version TEXT NOT NULL,
 			hygiene_version TEXT NOT NULL,
+			signals_version TEXT NOT NULL,
+			signal_mode TEXT NOT NULL CHECK (signal_mode IN ('full', 'fast')),
 			updated_at TEXT NOT NULL
 		) STRICT;
 

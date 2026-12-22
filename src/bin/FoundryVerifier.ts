@@ -691,10 +691,12 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 					meta.zone !== 'sovereign' ||
 					meta.seal !== manifest.seal ||
 					meta.versions.pii !== manifest.versions.pii ||
-					meta.versions.hygiene !== manifest.versions.hygiene
+					meta.versions.hygiene !== manifest.versions.hygiene ||
+					meta.versions.signals !== manifest.versions.signals ||
+					meta.signals !== manifest.signals
 				) {
 					throw new FoundryError(
-						`Release "${entry.name}" catalog metadata mismatches sovereign manifest seal or cleaner versions.`,
+						`Release "${entry.name}" catalog metadata mismatches sovereign manifest seal, cleaner versions, or signal mode.`,
 						{ code: 'SEAL', context: { release: entry.name } },
 					)
 				}

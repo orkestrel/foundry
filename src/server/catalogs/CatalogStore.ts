@@ -36,12 +36,14 @@ import {
 	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
 	isFoundryZone,
+	isLakeSignalMode,
 } from '@src/core'
 import {
 	DEFAULT_CATALOG_BATCH_LIMIT,
 	DEFAULT_CATALOG_SCHEMA_VERSION,
 	DEFAULT_CATALOG_TIMEOUT,
 	FOUNDRY_CATALOG_CACHE_KB,
+	FOUNDRY_SIGNALS_VERSION,
 } from '../constants.js'
 import {
 	assertNoSymlinkPath,
@@ -233,13 +235,15 @@ export class CatalogStore implements CatalogStoreInterface {
 					.get()
 				if (existingMeta === undefined) {
 					db.prepare(
-						'INSERT INTO catalog_meta (id, schema_version, zone, seal_index_digest, pii_version, hygiene_version, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?)',
+						'INSERT INTO catalog_meta (id, schema_version, zone, seal_index_digest, pii_version, hygiene_version, signals_version, signal_mode, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)',
 					).execute([
 						DEFAULT_CATALOG_SCHEMA_VERSION,
 						this.zone,
 						FOUNDRY_ZERO_DIGEST,
 						FOUNDRY_PII_VERSION,
 						FOUNDRY_HYGIENE_VERSION,
+						FOUNDRY_SIGNALS_VERSION,
+						'full',
 						new Date().toISOString(),
 					])
 				} else {
@@ -312,6 +316,7 @@ export class CatalogStore implements CatalogStoreInterface {
 				{ code: 'CATALOG' },
 			)
 		}
+		const mode = row['signal_mode']
 		return Object.freeze({
 			schema,
 			zone: requireCatalogField(parseFoundryZoneValue(row['zone']), 'zone', row['zone']),
@@ -319,12 +324,14 @@ export class CatalogStore implements CatalogStoreInterface {
 			versions: Object.freeze({
 				pii: readSQLiteString(row, 'pii_version'),
 				hygiene: readSQLiteString(row, 'hygiene_version'),
+				signals: readSQLiteString(row, 'signals_version'),
 			}),
+			signals: requireCatalogField(isLakeSignalMode(mode) ? mode : undefined, 'signal mode', mode),
 			updated: readSQLiteString(row, 'updated_at'),
 		})
 	}
 
-	/** Updates the catalog seal snapshot digest and active cleaner versions in `catalog_meta`. */
+	/** Updates the catalog seal snapshot digest, cleaner versions, and signal mode. */
 	stamp(update: CatalogMetaUpdate): void {
 		const { writable } = this.#ensureWritableStatements()
 		const current = this.meta()
@@ -332,6 +339,8 @@ export class CatalogStore implements CatalogStoreInterface {
 			update.seal,
 			update.versions?.pii ?? current?.versions.pii ?? FOUNDRY_PII_VERSION,
 			update.versions?.hygiene ?? current?.versions.hygiene ?? FOUNDRY_HYGIENE_VERSION,
+			update.versions?.signals ?? current?.versions.signals ?? FOUNDRY_SIGNALS_VERSION,
+			update.signals ?? current?.signals ?? 'full',
 			new Date().toISOString(),
 		])
 	}
@@ -780,7 +789,7 @@ export class CatalogStore implements CatalogStoreInterface {
 			? undefined
 			: Object.freeze({
 					stampUpdate: db.prepare(
-						'UPDATE catalog_meta SET seal_index_digest = ?, pii_version = ?, hygiene_version = ?, updated_at = ? WHERE id = 1',
+						'UPDATE catalog_meta SET seal_index_digest = ?, pii_version = ?, hygiene_version = ?, signals_version = ?, signal_mode = ?, updated_at = ? WHERE id = 1',
 					),
 					findSource: db.prepare('SELECT 1 AS hit FROM sources WHERE id = ?'),
 					insertSource: db.prepare(

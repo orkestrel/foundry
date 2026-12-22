@@ -4,8 +4,14 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { isFoundryError } from '@src/core'
-import { buildExportProjectionSQL, CatalogStore } from '@src/server'
+import { FOUNDRY_APPLICATION_IDS, FOUNDRY_ZERO_DIGEST, isFoundryError } from '@src/core'
+import {
+	buildExportProjectionSQL,
+	buildZoneCatalogDDL,
+	CatalogStore,
+	DEFAULT_CATALOG_SCHEMA_VERSION,
+	FOUNDRY_SIGNALS_VERSION,
+} from '@src/server'
 import {
 	buildLakeDocumentFixture,
 	buildLakeShardFixture,
@@ -620,6 +626,82 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 		}
 	})
 
+	it('refuses a catalog built from the version 2 table definitions on both open modes', () => {
+		const tmp = createScratch({ prefix: 'foundry-cat-legacy-' })
+		disposers.push(() => tmp.destroy())
+
+		const current = buildZoneCatalogDDL('sovereign')
+		const legacy = current
+			.replace(/\n\s*signals_version TEXT NOT NULL,/u, '')
+			.replace(/\n\s*signal_mode TEXT NOT NULL[^\n]*,/u, '')
+		expect(current).toMatch(/signals_version|signal_mode/u)
+		expect(legacy).not.toMatch(/signals_version|signal_mode/u)
+
+		const path = join(tmp.path, 'legacy.sqlite')
+		executeRawSQLite(
+			path,
+			`PRAGMA application_id = ${String(FOUNDRY_APPLICATION_IDS.sovereign)};
+			${legacy}
+			INSERT INTO catalog_meta (id, schema_version, zone, seal_index_digest, pii_version, hygiene_version, updated_at)
+			VALUES (1, 2, 'sovereign', '${FOUNDRY_ZERO_DIGEST}', '1.2.1', '1.4.0', '2026-12-16T00:00:00.000Z');`,
+		)
+
+		for (const readonly of [true, false]) {
+			const catalog = new CatalogStore({ zone: 'sovereign', path, readonly })
+			disposers.push(() => catalog.close())
+			expect(() => catalog.open()).toThrow(
+				/Unexpected SQLite schema|Catalog schema object count mismatch|schema mismatch/i,
+			)
+		}
+	})
+
+	it('refuses a current table definition whose stored schema version is not the current one', () => {
+		const tmp = createScratch({ prefix: 'foundry-cat-version-' })
+		disposers.push(() => tmp.destroy())
+
+		const path = join(tmp.path, 'versioned.sqlite')
+		const catalog = new CatalogStore({ zone: 'sovereign', path })
+		disposers.push(() => catalog.close())
+		catalog.open()
+		expect(catalog.meta()?.schema).toBe(DEFAULT_CATALOG_SCHEMA_VERSION)
+		executeRawSQLite(path, 'UPDATE catalog_meta SET schema_version = 2 WHERE id = 1;')
+		expect(() => catalog.meta()).toThrow(/schema_version 2 does not match 3/u)
+		catalog.close()
+
+		const reader = new CatalogStore({ zone: 'sovereign', path, readonly: true })
+		disposers.push(() => reader.close())
+		expect(() => reader.open()).toThrow(/schema_version 2 does not match 3/u)
+
+		const writer = new CatalogStore({ zone: 'sovereign', path })
+		disposers.push(() => writer.close())
+		expect(() => writer.open()).toThrow(/metadata mismatch \(zone=sovereign, version=2\)/u)
+	})
+
+	it('stamps the signals version and signal mode and keeps them when an update omits them', () => {
+		const tmp = createScratch({ prefix: 'foundry-cat-stamp-' })
+		disposers.push(() => tmp.destroy())
+
+		const path = join(tmp.path, 'stamped.sqlite')
+		const catalog = new CatalogStore({ zone: 'sovereign', path })
+		disposers.push(() => catalog.close())
+		catalog.open()
+		expect(catalog.meta()?.versions.signals).toBe(FOUNDRY_SIGNALS_VERSION)
+		expect(catalog.meta()?.signals).toBe('full')
+
+		catalog.stamp({
+			seal: FOUNDRY_ZERO_DIGEST,
+			versions: { signals: 'stored-signals' },
+			signals: 'fast',
+		})
+		catalog.stamp({ seal: FOUNDRY_ZERO_DIGEST })
+		expect(catalog.meta()?.versions.signals).toBe('stored-signals')
+		expect(catalog.meta()?.signals).toBe('fast')
+
+		expect(() =>
+			executeRawSQLite(path, "UPDATE catalog_meta SET signal_mode = 'slow' WHERE id = 1;"),
+		).toThrow(/CHECK constraint failed/i)
+	})
+
 	it('persists DDL v2 origin/verifier columns, filters CatalogQuery axes, and preserves constraint errors under ON CONFLICT DO NOTHING', async () => {
 		const tmp = createScratch({ prefix: 'foundry-cat-v2-' })
 		disposers.push(() => tmp.destroy())
@@ -627,7 +709,7 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 		const cat = new CatalogStore({ zone: 'sovereign', path: join(tmp.path, 'sovereign-v2.sqlite') })
 		disposers.push(() => cat.close())
 		cat.open()
-		expect(cat.meta()?.schema).toBe(2)
+		expect(cat.meta()?.schema).toBe(3)
 
 		const source = await buildLakeSourceFixture('MIT')
 		const shard = buildLakeShardFixture('sovereign')

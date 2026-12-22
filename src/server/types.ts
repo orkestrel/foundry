@@ -193,7 +193,9 @@ export interface CatalogStoreOptions {
 	readonly timeout?: number
 }
 
-/** Summarizes catalog metadata stored in `catalog_meta`. */
+/** Summarizes catalog metadata stored in `catalog_meta`.
+ * @remarks `versions.signals` holds the `FOUNDRY_SIGNALS_VERSION` and `signals` the signal mode of
+ * the ingestion that stamped the catalog last. */
 export interface CatalogMeta {
 	readonly schema: number
 	readonly zone: FoundryZone
@@ -201,17 +203,22 @@ export interface CatalogMeta {
 	readonly versions: {
 		readonly pii: string
 		readonly hygiene: string
+		readonly signals: string
 	}
+	readonly signals: LakeSignalMode
 	readonly updated: string
 }
 
-/** Carries updated stamp fields recorded on `catalog_meta`. */
+/** Carries updated stamp fields recorded on `catalog_meta`.
+ * @remarks An omitted member keeps the stored value. */
 export interface CatalogMetaUpdate {
 	readonly seal: Digest
 	readonly versions?: {
 		readonly pii?: string
 		readonly hygiene?: string
+		readonly signals?: string
 	}
+	readonly signals?: LakeSignalMode
 }
 
 /** Filters cataloged records deterministically without exposing raw SQL. */
@@ -339,7 +346,7 @@ export interface CatalogStoreInterface {
 	compact(): void
 	/** Reads the current catalog metadata row, or returns undefined before initialization. */
 	meta(): CatalogMeta | undefined
-	/** Updates the catalog seal snapshot digest and cleaner versions. */
+	/** Updates the catalog seal snapshot digest, cleaner versions, and signal mode. */
 	stamp(update: CatalogMetaUpdate): void
 	/** Retrieves one stored source entry by digest, if present. */
 	source(id: Digest): LakeSource | undefined

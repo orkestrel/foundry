@@ -15,6 +15,7 @@ import {
 	FOUNDRY_ORIGINS,
 	FOUNDRY_REVOCATIONS,
 	FOUNDRY_SCOPES,
+	FOUNDRY_SIGNAL_MODES,
 	FOUNDRY_TRACKS,
 	FOUNDRY_ZONES,
 } from './constants.js'
@@ -140,7 +141,9 @@ export const FOUNDRY_RELEASE_MANIFEST_CONTRACT = createContract(
 		versions: objectShape({
 			pii: foundryNonEmptyTextShape,
 			hygiene: foundryNonEmptyTextShape,
+			signals: foundryNonEmptyTextShape,
 		}),
+		signals: literalShape(FOUNDRY_SIGNAL_MODES),
 		created: foundryNonEmptyTextShape,
 		totals: objectShape({
 			rows: integerShape({ min: 0 }),

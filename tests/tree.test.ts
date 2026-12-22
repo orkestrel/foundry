@@ -1670,7 +1670,8 @@ describe('Foundry decision matrices and live contract parity', () => {
 					zone: 'sovereign',
 					eligible: true,
 					seal: sealV1.digest,
-					versions: { pii: '1.0.0', hygiene: '1.0.0' },
+					versions: { pii: '1.0.0', hygiene: '1.0.0', signals: '1.0.0' },
+					signals: 'full',
 					created: '2026-12-16T00:00:00.000Z',
 					totals: {
 						rows: shardRows.length,

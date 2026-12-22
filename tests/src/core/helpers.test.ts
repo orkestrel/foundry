@@ -73,6 +73,75 @@ import {
 	buildFoundryRecordFixture,
 	buildFoundryTombstoneFixture,
 } from '../../setup.js'
+import corpus from '../../fixtures/text.json' with { type: 'json' }
+
+describe('foundry text corpus', () => {
+	it('covers every recorded input stratum', () => {
+		expect([...new Set(corpus.cases.map((entry) => entry.stratum))].toSorted()).toStrictEqual([
+			'boundary',
+			'control',
+			'line',
+			'mixture',
+			'prose',
+			'return',
+			'rule',
+			'trigger',
+			'wide',
+		])
+	})
+
+	it('returns the recorded scanHygiene findings in order under every profile', () => {
+		expect(
+			corpus.cases.map(({ text }) => ({
+				text,
+				default: scanHygiene(text).map(describeFinding).join(' '),
+				code: scanHygiene(text, { profile: 'code' }).map(describeFinding).join(' '),
+				tabular: scanHygiene(text, { profile: 'tabular' }).map(describeFinding).join(' '),
+			})),
+		).toStrictEqual(
+			corpus.cases.map((entry) => ({
+				text: entry.text,
+				default: entry.default,
+				code: entry.code,
+				tabular: entry.tabular,
+			})),
+		)
+	})
+
+	it('reports every control code unit under every profile', () => {
+		const units = [
+			[0x00, 0x08],
+			[0x0b, 0x0c],
+			[0x0e, 0x1f],
+			[0x7f, 0x9f],
+			[0xad, 0xad],
+			[0x200b, 0x200d],
+			[0x202a, 0x202e],
+			[0x2060, 0x2060],
+			[0x2066, 0x2069],
+			[0xfeff, 0xfeff],
+		].flatMap(([first = 0, last = 0]) =>
+			Array.from({ length: last - first + 1 }, (_, offset) => first + offset),
+		)
+		expect(units).toHaveLength(77)
+		expect(
+			units.flatMap((unit) =>
+				FOUNDRY_HYGIENE_PROFILES.filter(
+					(profile) =>
+						!scanHygiene(`${String.fromCharCode(unit)}lead`, { profile })
+							.map(describeFinding)
+							.includes('control@[0,1)'),
+				).map((profile) => `U+${unit.toString(16).padStart(4, '0')} ${profile}`),
+			),
+		).toStrictEqual([])
+	})
+
+	it('returns the recorded normalizeFoundryText output', () => {
+		expect(
+			corpus.cases.map(({ text }) => ({ text, normalized: normalizeFoundryText(text) })),
+		).toStrictEqual(corpus.cases.map(({ text, normalized }) => ({ text, normalized })))
+	})
+})
 
 describe('foundry core helpers', () => {
 	it('computes deterministic canonical digests regardless of key order', async () => {

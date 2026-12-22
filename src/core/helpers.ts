@@ -914,94 +914,112 @@ export function scanHygiene(
 		newlineRun: 0,
 		nbspRun: 0,
 	}
-	for (let index = 0; index < text.length; index += 1) {
-		const code = text.charCodeAt(index)
-		if (code === 0x20 || code === 0x09) {
-			triggers.spaceTabRun += 1
-			if (triggers.spaceTabRun === 3) triggers.hasTripleSpaceOrTab = true
-			triggers.newlineRun = 0
-			triggers.nbspRun = 0
-		} else if (code === 0x0a) {
-			triggers.hasNewline = true
-			triggers.newlineRun += 1
-			if (triggers.newlineRun === 3) triggers.hasTripleNewline = true
-			triggers.spaceTabRun = 0
-			triggers.nbspRun = 0
-		} else if (code === 0x00a0) {
-			triggers.hasNonAscii = true
-			triggers.nbspRun += 1
-			if (triggers.nbspRun === 2) triggers.hasDoubleNbsp = true
-			triggers.spaceTabRun = 0
-			triggers.newlineRun = 0
-		} else {
-			triggers.spaceTabRun = 0
-			triggers.newlineRun = 0
-			triggers.nbspRun = 0
-			if (code >= 0x80) {
+	// Only a control character other than tab, LF, and CR, or a non-ASCII one, needs the ordered walk.
+	if (/[^\t\n\r -~]/.test(text)) {
+		for (let index = 0; index < text.length; index += 1) {
+			const code = text.charCodeAt(index)
+			if (code === 0x20 || code === 0x09) {
+				triggers.spaceTabRun += 1
+				if (triggers.spaceTabRun === 3) triggers.hasTripleSpaceOrTab = true
+				triggers.newlineRun = 0
+				triggers.nbspRun = 0
+			} else if (code === 0x0a) {
+				triggers.hasNewline = true
+				triggers.newlineRun += 1
+				if (triggers.newlineRun === 3) triggers.hasTripleNewline = true
+				triggers.spaceTabRun = 0
+				triggers.nbspRun = 0
+			} else if (code === 0x00a0) {
 				triggers.hasNonAscii = true
-				if (
-					code === 0xfffd ||
-					code === 0x00c3 ||
-					code === 0x00e2 ||
-					code === 0x00c2 ||
-					code === 0x00ef
-				) {
-					triggers.hasMojibakeLead = true
-				} else if (code === 0x2026) {
-					triggers.hasDotOrEllipsis = true
-				}
-				if (
-					code <= 0x9f ||
-					code === 0x00ad ||
-					(code >= 0x200b && code <= 0x200d) ||
-					(code >= 0x202a && code <= 0x202e) ||
-					code === 0x2060 ||
-					(code >= 0x2066 && code <= 0x2069) ||
-					code === 0xfeff
-				) {
-					const span: readonly [number, number] = Object.freeze([index, index + 1])
-					findings.push(Object.freeze({ code: 'control', span }))
-				}
-			} else if (code <= 0x1f || code === 0x7f) {
-				if (code === 0x0d) {
-					triggers.hasCr = true
-				} else {
-					const span: readonly [number, number] = Object.freeze([index, index + 1])
-					findings.push(Object.freeze({ code: 'control', span }))
-				}
+				triggers.nbspRun += 1
+				if (triggers.nbspRun === 2) triggers.hasDoubleNbsp = true
+				triggers.spaceTabRun = 0
+				triggers.newlineRun = 0
 			} else {
-				switch (code) {
-					case 0x26:
-						triggers.hasAmp = true
-						break
-					case 0x2d:
-						triggers.hasHyphen = true
-						break
-					case 0x2e:
-						triggers.hasDot = true
+				triggers.spaceTabRun = 0
+				triggers.newlineRun = 0
+				triggers.nbspRun = 0
+				if (code >= 0x80) {
+					triggers.hasNonAscii = true
+					if (
+						code === 0xfffd ||
+						code === 0x00c3 ||
+						code === 0x00e2 ||
+						code === 0x00c2 ||
+						code === 0x00ef
+					) {
+						triggers.hasMojibakeLead = true
+					} else if (code === 0x2026) {
 						triggers.hasDotOrEllipsis = true
-						break
-					case 0x30:
-						triggers.hasDigit0 = true
-						break
-					case 0x32:
-						triggers.hasDigit2 = true
-						break
-					case 0x3b:
-						triggers.hasSemi = true
-						break
-					case 0x3c:
-						triggers.hasLt = true
-						break
-					case 0x5b:
-						triggers.hasBracket = true
-						break
-					case 0x7c:
-						triggers.hasPipe = true
-						break
+					}
+					if (
+						code <= 0x9f ||
+						code === 0x00ad ||
+						(code >= 0x200b && code <= 0x200d) ||
+						(code >= 0x202a && code <= 0x202e) ||
+						code === 0x2060 ||
+						(code >= 0x2066 && code <= 0x2069) ||
+						code === 0xfeff
+					) {
+						const span: readonly [number, number] = Object.freeze([index, index + 1])
+						findings.push(Object.freeze({ code: 'control', span }))
+					}
+				} else if (code <= 0x1f || code === 0x7f) {
+					if (code === 0x0d) {
+						triggers.hasCr = true
+					} else {
+						const span: readonly [number, number] = Object.freeze([index, index + 1])
+						findings.push(Object.freeze({ code: 'control', span }))
+					}
+				} else {
+					switch (code) {
+						case 0x26:
+							triggers.hasAmp = true
+							break
+						case 0x2d:
+							triggers.hasHyphen = true
+							break
+						case 0x2e:
+							triggers.hasDot = true
+							triggers.hasDotOrEllipsis = true
+							break
+						case 0x30:
+							triggers.hasDigit0 = true
+							break
+						case 0x32:
+							triggers.hasDigit2 = true
+							break
+						case 0x3b:
+							triggers.hasSemi = true
+							break
+						case 0x3c:
+							triggers.hasLt = true
+							break
+						case 0x5b:
+							triggers.hasBracket = true
+							break
+						case 0x7c:
+							triggers.hasPipe = true
+							break
+					}
 				}
 			}
 		}
+	} else {
+		triggers.hasLt = text.includes('<')
+		triggers.hasAmp = text.includes('&')
+		triggers.hasSemi = text.includes(';')
+		triggers.hasCr = text.includes('\r')
+		triggers.hasNewline = text.includes('\n')
+		triggers.hasBracket = text.includes('[')
+		triggers.hasDot = text.includes('.')
+		triggers.hasDotOrEllipsis = triggers.hasDot
+		triggers.hasHyphen = text.includes('-')
+		triggers.hasPipe = text.includes('|')
+		triggers.hasDigit0 = text.includes('0')
+		triggers.hasDigit2 = text.includes('2')
+		triggers.hasTripleSpaceOrTab = /[ \t]{3}/u.test(text)
+		triggers.hasTripleNewline = text.includes('\n\n\n')
 	}
 	if (triggers.hasDotOrEllipsis) {
 		for (let idx = text.length - 1; idx >= 0; idx -= 1) {
@@ -1015,18 +1033,23 @@ export function scanHygiene(
 	}
 	if (!isCode && (triggers.hasNewline || triggers.hasCr)) {
 		const firstState = { end: text.length, sepLen: 0 }
-		for (let pos = 0; pos < text.length; pos += 1) {
-			const ch = text.charCodeAt(pos)
-			if (ch === 0x0a) {
-				firstState.end = pos
-				firstState.sepLen = 1
-				break
+		if (triggers.hasCr) {
+			for (let pos = 0; pos < text.length; pos += 1) {
+				const ch = text.charCodeAt(pos)
+				if (ch === 0x0a) {
+					firstState.end = pos
+					firstState.sepLen = 1
+					break
+				}
+				if (ch === 0x0d) {
+					firstState.end = pos
+					firstState.sepLen = text.charCodeAt(pos + 1) === 0x0a ? 2 : 1
+					break
+				}
 			}
-			if (ch === 0x0d) {
-				firstState.end = pos
-				firstState.sepLen = text.charCodeAt(pos + 1) === 0x0a ? 2 : 1
-				break
-			}
+		} else {
+			firstState.end = text.indexOf('\n')
+			firstState.sepLen = 1
 		}
 		const win = {
 			scanCursor: firstState.end + firstState.sepLen,
@@ -1042,17 +1065,25 @@ export function scanHygiene(
 			const nextStart = win.scanCursor
 			const nextState = { end: text.length, sepLen: 0 }
 			if (win.hasNext) {
-				for (let nextPos = nextStart; nextPos < text.length; nextPos += 1) {
-					const ch = text.charCodeAt(nextPos)
-					if (ch === 0x0a) {
-						nextState.end = nextPos
-						nextState.sepLen = 1
-						break
+				if (triggers.hasCr) {
+					for (let nextPos = nextStart; nextPos < text.length; nextPos += 1) {
+						const ch = text.charCodeAt(nextPos)
+						if (ch === 0x0a) {
+							nextState.end = nextPos
+							nextState.sepLen = 1
+							break
+						}
+						if (ch === 0x0d) {
+							nextState.end = nextPos
+							nextState.sepLen = text.charCodeAt(nextPos + 1) === 0x0a ? 2 : 1
+							break
+						}
 					}
-					if (ch === 0x0d) {
-						nextState.end = nextPos
-						nextState.sepLen = text.charCodeAt(nextPos + 1) === 0x0a ? 2 : 1
-						break
+				} else {
+					const nextEnd = text.indexOf('\n', nextStart)
+					if (nextEnd !== -1) {
+						nextState.end = nextEnd
+						nextState.sepLen = 1
 					}
 				}
 				win.scanCursor = nextState.end + nextState.sepLen
@@ -1416,41 +1447,48 @@ export function normalizeFoundryText(
 		hasSemi: false,
 		hasCr: false,
 	}
-	for (let index = 0; index < text.length; index += 1) {
-		const code = text.charCodeAt(index)
-		if (code >= 0x80) {
-			normFlags.hasNonAscii = true
-			if (code === 0x00c2) {
-				normFlags.hasC2 = true
-			} else if (code === 0x00e2) {
-				normFlags.hasE2 = true
-			} else if (code === 0x20ac || code === 0x0080) {
-				normFlags.hasEuroOr80 = true
-			} else if (
-				code === 0xfeff ||
-				code === 0x00ef ||
-				code === 0x00ad ||
-				code === 0x200b ||
-				code === 0x2060
-			) {
-				normFlags.hasBomOrZeroWidth = true
-			} else if (
-				code === 0x00a0 ||
-				(code >= 0x2000 && code <= 0x200a) ||
-				code === 0x202f ||
-				code === 0x205f
-			) {
-				normFlags.hasSpaceLike = true
+	if (/[\u0080-\uffff]/.test(text)) {
+		for (let index = 0; index < text.length; index += 1) {
+			const code = text.charCodeAt(index)
+			if (code >= 0x80) {
+				normFlags.hasNonAscii = true
+				if (code === 0x00c2) {
+					normFlags.hasC2 = true
+				} else if (code === 0x00e2) {
+					normFlags.hasE2 = true
+				} else if (code === 0x20ac || code === 0x0080) {
+					normFlags.hasEuroOr80 = true
+				} else if (
+					code === 0xfeff ||
+					code === 0x00ef ||
+					code === 0x00ad ||
+					code === 0x200b ||
+					code === 0x2060
+				) {
+					normFlags.hasBomOrZeroWidth = true
+				} else if (
+					code === 0x00a0 ||
+					(code >= 0x2000 && code <= 0x200a) ||
+					code === 0x202f ||
+					code === 0x205f
+				) {
+					normFlags.hasSpaceLike = true
+				}
+			} else if (code === 0x0d) {
+				normFlags.hasCr = true
+			} else if (code === 0x3c) {
+				normFlags.hasLt = true
+			} else if (code === 0x26) {
+				normFlags.hasAmp = true
+			} else if (code === 0x3b) {
+				normFlags.hasSemi = true
 			}
-		} else if (code === 0x0d) {
-			normFlags.hasCr = true
-		} else if (code === 0x3c) {
-			normFlags.hasLt = true
-		} else if (code === 0x26) {
-			normFlags.hasAmp = true
-		} else if (code === 0x3b) {
-			normFlags.hasSemi = true
 		}
+	} else {
+		normFlags.hasCr = text.includes('\r')
+		normFlags.hasLt = text.includes('<')
+		normFlags.hasAmp = text.includes('&')
+		normFlags.hasSemi = text.includes(';')
 	}
 	const state = { repaired: text }
 	if (normFlags.hasNonAscii) {
@@ -1501,12 +1539,21 @@ export function normalizeFoundryText(
 	if (normFlags.hasCr) {
 		state.repaired = state.repaired.replace(/\r\n?/gu, '\n')
 	}
-	const normalizedLines = state.repaired.split('\n').map((line) => {
-		const trimmedEnd = line.replace(/[ \t]+$/gu, '')
-		const collapsedLead = trimmedEnd.replace(/^[ \t]{3,}/gu, '  ')
-		return collapsedLead.replace(/(\S)[ \t]{2,}/gu, '$1 ')
-	})
-	const joined = normalizedLines.join('\n')
+	// Every line rule needs two adjacent spaces, a tab, or a space that ends a line.
+	const joined =
+		state.repaired.includes('  ') ||
+		state.repaired.includes('\t') ||
+		state.repaired.includes(' \n') ||
+		state.repaired.endsWith(' ')
+			? state.repaired
+					.split('\n')
+					.map((line) => {
+						const trimmedEnd = line.replace(/[ \t]+$/gu, '')
+						const collapsedLead = trimmedEnd.replace(/^[ \t]{3,}/gu, '  ')
+						return collapsedLead.replace(/(\S)[ \t]{2,}/gu, '$1 ')
+					})
+					.join('\n')
+			: state.repaired
 	const collapsed = joined.includes('\n\n\n') ? joined.replace(/\n{3,}/gu, '\n\n') : joined
 	const trimState = { start: 0, end: collapsed.length }
 	for (let idx = 0; idx < collapsed.length; idx += 1) {

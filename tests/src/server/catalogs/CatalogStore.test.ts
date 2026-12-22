@@ -619,4 +619,93 @@ describe('CatalogStore isolated zone SQLite enforcement', () => {
 			inspect.close()
 		}
 	})
+
+	it('persists DDL v2 origin/verifier columns, filters CatalogQuery axes, and preserves constraint errors under ON CONFLICT DO NOTHING', async () => {
+		const tmp = createScratch({ prefix: 'foundry-cat-v2-' })
+		disposers.push(() => tmp.destroy())
+
+		const cat = new CatalogStore({ zone: 'sovereign', path: join(tmp.path, 'sovereign-v2.sqlite') })
+		disposers.push(() => cat.close())
+		cat.open()
+		expect(cat.meta()?.schema).toBe(2)
+
+		const source = await buildLakeSourceFixture('MIT')
+		const shard = buildLakeShardFixture('sovereign')
+		const baseHuman = await buildLakeDocumentFixture(source.id, shard.id, {
+			key: 'human-row',
+			content: 'a'.repeat(64),
+		})
+		const verifiedModelBase = await buildLakeDocumentFixture(source.id, shard.id, {
+			key: 'model-verified',
+			content: 'b'.repeat(64),
+		})
+		const verifiedModel = {
+			...verifiedModelBase,
+			tier: 'verified' as const,
+			taxonomy: {
+				...verifiedModelBase.taxonomy,
+				origin: 'model' as const,
+				verifier: 'compiler' as const,
+				generator: 'teacher:qwen3-coder',
+			},
+		}
+		const synthModelBase = await buildLakeDocumentFixture(source.id, shard.id, {
+			key: 'model-synth',
+			content: 'c'.repeat(64),
+		})
+		const synthModel = {
+			...synthModelBase,
+			tier: 'synthetic' as const,
+			taxonomy: {
+				...synthModelBase.taxonomy,
+				origin: 'model' as const,
+				generator: 'teacher:gemma4',
+			},
+		}
+
+		const firstRes = cat.insert({
+			sources: [source],
+			shards: [shard],
+			documents: [baseHuman, verifiedModel, synthModel],
+		})
+		expect(firstRes).toStrictEqual({ inserted: 3, skipped: 0 })
+
+		const dupRes = cat.insert({
+			sources: [source],
+			shards: [shard],
+			documents: [baseHuman, verifiedModel],
+		})
+		expect(dupRes).toStrictEqual({ inserted: 0, skipped: 2 })
+
+		// Foreign key violations must still throw instead of being swallowed by ON CONFLICT DO NOTHING.
+		const orphanBase = await buildLakeDocumentFixture('9'.repeat(64), shard.id, {
+			key: 'orphan-row',
+			content: '9'.repeat(64),
+		})
+		expect(() => cat.insert({ sources: [], shards: [], documents: [orphanBase] })).toThrow(
+			/FOREIGN KEY/i,
+		)
+
+		expect(cat.record(verifiedModel.id)?.taxonomy.origin).toBe('model')
+		expect(cat.record(verifiedModel.id)?.taxonomy.verifier).toBe('compiler')
+		expect(cat.record(synthModel.id)?.taxonomy.verifier).toBeUndefined()
+
+		const scanned = [...cat.scan()]
+		const scannedVerified = scanned.find((row) => row.id === verifiedModel.id)
+		expect(scannedVerified?.origin).toBe('model')
+		expect(scannedVerified?.verifier).toBe('compiler')
+
+		expect(
+			cat
+				.query({ origin: 'model' })
+				.map((d) => d.id)
+				.sort(),
+		).toStrictEqual([verifiedModel.id, synthModel.id].sort())
+		expect(cat.query({ verifier: 'compiler' }).map((d) => d.id)).toStrictEqual([verifiedModel.id])
+		expect(cat.query({ generator: 'teacher:gemma4' }).map((d) => d.id)).toStrictEqual([
+			synthModel.id,
+		])
+		expect(cat.query({ tier: 'synthetic' }).map((d) => d.id)).toStrictEqual([synthModel.id])
+		expect(cat.query({ origin: 'human' }).map((d) => d.id)).toStrictEqual([baseHuman.id])
+	})
 })

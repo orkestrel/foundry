@@ -1,6 +1,7 @@
 import type { Digest } from '@orkestrel/infer'
-import type { LakeReleaseManifest } from '@src/core'
+import type { LakeReleaseManifest, LakeSignalMode } from '@src/core'
 import type {
+	LakeDedupMode,
 	LakeIngestResult,
 	LakeRecleanerInterface,
 	LakeRecleanerOptions,
@@ -19,7 +20,7 @@ import {
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { FoundryError, isFoundryError } from '@src/core'
+import { FoundryError, isFoundryError, isLakeSignalMode } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
 import { DEFAULT_CATALOG_BATCH, DEFAULT_PIPELINE_WORKERS } from '../constants.js'
@@ -40,6 +41,7 @@ import {
 } from '../helpers.js'
 import {
 	isCatalogBatchSize,
+	isLakeDedupMode,
 	isPipelineWorkerCount,
 	isSafeReleaseName,
 	isSealGuardInterface,
@@ -53,6 +55,8 @@ import { LakePipeline } from './LakePipeline.js'
 export class LakeRecleaner implements LakeRecleanerInterface {
 	readonly #batch: number
 	readonly #workers: number
+	readonly #dedup: LakeDedupMode
+	readonly #signals: LakeSignalMode
 	readonly #shards: ShardStore
 	readonly #pipeline: LakePipeline
 
@@ -64,6 +68,8 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				batch: defaultOption(isCatalogBatchSize, DEFAULT_CATALOG_BATCH),
 				shards: defaultOption(isShardStoreOptions, {}),
 				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
+				dedup: defaultOption(isLakeDedupMode, 'auto'),
+				signals: defaultOption(isLakeSignalMode, 'full'),
 			},
 			{
 				door: 'LakeRecleaner',
@@ -76,11 +82,15 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		)
 		this.#batch = resolved.batch
 		this.#workers = resolved.workers
+		this.#dedup = resolved.dedup
+		this.#signals = resolved.signals
 		this.#shards = new ShardStore(resolved.shards)
 		this.#pipeline = new LakePipeline({
 			batch: this.#batch,
 			shards: resolved.shards,
 			workers: this.#workers,
+			dedup: this.#dedup,
+			signals: this.#signals,
 		})
 	}
 

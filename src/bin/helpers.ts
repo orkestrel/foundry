@@ -2,12 +2,16 @@ import type { OptionFault } from '@orkestrel/contract'
 import type {
 	FoundryErrorCode,
 	FoundryHygieneProfile,
+	FoundryOrigin,
+	FoundryTier,
+	FoundryVerifierClass,
 	FoundryZone,
 	LakeDensityClass,
 	LakeModality,
+	LakeSignalMode,
 	LakeTokenBucket,
 } from '@src/core'
-import type { CatalogQuery, LakeRawInput } from '@src/server'
+import type { CatalogQuery, LakeDedupMode, LakeRawInput } from '@src/server'
 import type { FoundryCLIVerb } from './types.js'
 import {
 	attempt,
@@ -27,9 +31,13 @@ import {
 	isFoundryDigestString,
 	isFoundryError,
 	isFoundryHygieneProfile,
+	isFoundryOrigin,
+	isFoundryTier,
+	isFoundryVerifierClass,
 	isFoundryZone,
 	isLakeDensityClass,
 	isLakeModality,
+	isLakeSignalMode,
 	isLakeSourceFormat,
 	isLakeStructure,
 	isLakeTokenBucket,
@@ -37,6 +45,7 @@ import {
 } from '@src/core'
 import {
 	isGDriveProject,
+	isLakeDedupMode,
 	isLakeLicenceProof,
 	isSafeReleaseName,
 	parseLakeLicenceProof,
@@ -321,6 +330,64 @@ export function validateDensityFlag(value: unknown): LakeDensityClass | undefine
 	return raw
 }
 
+/** Validates an optional `--origin` export filter against `FOUNDRY_ORIGINS`. */
+export function validateOriginFlag(value: unknown): FoundryOrigin | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'origin')
+	if (!isFoundryOrigin(raw)) {
+		throw new UsageError(
+			`Unsupported origin "${raw}" for --origin; expected symbolic, human, or model.`,
+		)
+	}
+	return raw
+}
+
+/** Validates an optional `--verifier` export filter against `FOUNDRY_VERIFIER_CLASSES`. */
+export function validateVerifierFlag(value: unknown): FoundryVerifierClass | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'verifier')
+	if (!isFoundryVerifierClass(raw)) {
+		throw new UsageError(
+			`Unsupported verifier "${raw}" for --verifier; expected none, compiler, executor, validator, or replay.`,
+		)
+	}
+	return raw
+}
+
+/** Validates an optional `--tier` export filter against `FOUNDRY_TIERS`. */
+export function validateTierFlag(value: unknown): FoundryTier | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'tier')
+	if (!isFoundryTier(raw)) {
+		throw new UsageError(
+			`Unsupported tier "${raw}" for --tier; expected verified, audited, or synthetic.`,
+		)
+	}
+	return raw
+}
+
+/** Validates an optional `--signals` extraction mode against `FOUNDRY_SIGNAL_MODES`. */
+export function validateSignalsFlag(value: unknown): LakeSignalMode | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'signals')
+	if (!isLakeSignalMode(raw)) {
+		throw new UsageError(`Unsupported signal mode "${raw}" for --signals; expected full or fast.`)
+	}
+	return raw
+}
+
+/** Validates an optional `--dedup` index backend against `FOUNDRY_DEDUP_MODES`. */
+export function validateDedupFlag(value: unknown): LakeDedupMode | undefined {
+	if (value === undefined) return undefined
+	const raw = requireStringFlag(value, 'dedup')
+	if (!isLakeDedupMode(raw)) {
+		throw new UsageError(
+			`Unsupported dedup mode "${raw}" for --dedup; expected auto, memory, or sqlite.`,
+		)
+	}
+	return raw
+}
+
 /** Validates parsed `seal` options into a frozen execution payload. */
 export function validateSealVerbArgs(
 	values: Readonly<Record<string, unknown>>,
@@ -363,6 +430,8 @@ export function validateIngestVerbArgs(
 	readonly ledger: readonly string[]
 	readonly compress?: boolean
 	readonly workers?: number
+	readonly signals?: LakeSignalMode
+	readonly dedup?: LakeDedupMode
 } {
 	return Object.freeze({
 		help: false,
@@ -376,6 +445,8 @@ export function validateIngestVerbArgs(
 			key: validateOptionalStringFlag(values.key, 'key'),
 			compress: validateBooleanFlag(values.compress, 'compress'),
 			workers: validateOptionalIntegerFlag(values.workers, 'workers', { min: 1, max: 64 }),
+			signals: validateSignalsFlag(values.signals),
+			dedup: validateDedupFlag(values.dedup),
 		}),
 		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
 	})
@@ -397,6 +468,8 @@ export function validateRecleanVerbArgs(
 	readonly ledger: readonly string[]
 	readonly compress?: boolean
 	readonly workers?: number
+	readonly signals?: LakeSignalMode
+	readonly dedup?: LakeDedupMode
 } {
 	const source = validateReleaseFlag(values.source, 'source')
 	const release = validateReleaseFlag(values.release, 'release')
@@ -415,6 +488,8 @@ export function validateRecleanVerbArgs(
 			key: validateOptionalStringFlag(values.key, 'key'),
 			compress: validateBooleanFlag(values.compress, 'compress'),
 			workers: validateOptionalIntegerFlag(values.workers, 'workers', { min: 1, max: 64 }),
+			signals: validateSignalsFlag(values.signals),
+			dedup: validateDedupFlag(values.dedup),
 		}),
 		ledger: validateRepeatedStringFlag(values.ledger, 'ledger'),
 	})
@@ -526,6 +601,10 @@ export function validateExportVerbArgs(
 			licence: validateOptionalStringFlag(values.licence, 'licence'),
 			bucket: validateBucketFlag(values.bucket),
 			density: validateDensityFlag(values.density),
+			origin: validateOriginFlag(values.origin),
+			verifier: validateVerifierFlag(values.verifier),
+			generator: validateOptionalStringFlag(values.generator, 'generator'),
+			tier: validateTierFlag(values.tier),
 		}),
 	)
 	return Object.freeze({
@@ -750,9 +829,16 @@ export function requireLakeRawInputRecord(
 		)
 	}
 	const originRaw = value['origin']
-	if (originRaw !== undefined && originRaw !== 'human' && originRaw !== 'symbolic') {
+	if (originRaw !== undefined && !isFoundryOrigin(originRaw)) {
 		throw new FoundryError(
 			`Unsupported origin "${String(originRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
+			{ code: 'ARGUMENT' },
+		)
+	}
+	const verifierRaw = value['verifier']
+	if (verifierRaw !== undefined && !isFoundryVerifierClass(verifierRaw)) {
+		throw new FoundryError(
+			`Unsupported verifier "${String(verifierRaw)}" at ${sourceLabel}:${String(lineNumber)}.`,
 			{ code: 'ARGUMENT' },
 		)
 	}

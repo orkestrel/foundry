@@ -181,18 +181,22 @@ export class FoundryCLI implements FoundryCLIInterface {
 				try {
 					const inputs = command.inputs.map((entry) => resolve(this.#cwd, entry))
 					const ledgers = this.#resolveLedgers(command.ledger)
-					const result = await createLakePipeline(pickDefined({ workers: command.workers })).ingest(
-						{
-							release: command.release,
-							root: resolve(this.#cwd, command.root),
-							inputs: this.#streamInputs(inputs),
-							seal,
-							...pickDefined({
-								compress: command.compress,
-								ledgers,
-							}),
-						},
-					)
+					const result = await createLakePipeline(
+						pickDefined({
+							workers: command.workers,
+							dedup: command.dedup,
+							signals: command.signals,
+						}),
+					).ingest({
+						release: command.release,
+						root: resolve(this.#cwd, command.root),
+						inputs: this.#streamInputs(inputs),
+						seal,
+						...pickDefined({
+							compress: command.compress,
+							ledgers,
+						}),
+					})
 					this.#emit({ verb: 'ingest', ...result }, command.json)
 					return FOUNDRY_EXIT_CLEAN
 				} finally {
@@ -211,7 +215,11 @@ export class FoundryCLI implements FoundryCLIInterface {
 				try {
 					const ledgers = this.#resolveLedgers(command.ledger)
 					const result = await createLakeRecleaner(
-						pickDefined({ workers: command.workers }),
+						pickDefined({
+							workers: command.workers,
+							dedup: command.dedup,
+							signals: command.signals,
+						}),
 					).reclean({
 						source: command.source,
 						release: command.release,

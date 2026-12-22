@@ -9,6 +9,8 @@ import {
 import {
 	isFoundryDateString,
 	isFoundryDigestString,
+	isFoundryOrigin,
+	isFoundryVerifierClass,
 	isLakeSourceFormat,
 	isLakeStructure,
 	parseFoundryValue,
@@ -44,7 +46,9 @@ export function parseLakeRawInputRecord(value: unknown): LakeRawInput | undefine
 	const structureRaw = value['structure']
 	if (structureRaw !== undefined && !isLakeStructure(structureRaw)) return undefined
 	const originRaw = value['origin']
-	if (originRaw !== undefined && originRaw !== 'human' && originRaw !== 'symbolic') return undefined
+	if (originRaw !== undefined && !isFoundryOrigin(originRaw)) return undefined
+	const verifierRaw = value['verifier']
+	if (verifierRaw !== undefined && !isFoundryVerifierClass(verifierRaw)) return undefined
 	const canonicalRaw = value['canonical']
 	if (canonicalRaw !== undefined && typeof canonicalRaw !== 'boolean') return undefined
 	const verifiedRaw = licenceRaw['verified']
@@ -126,6 +130,7 @@ export function parseLakeRawInputRecord(value: unknown): LakeRawInput | undefine
 		...(encodingRaw === undefined ? {} : { encoding: encodingRaw }),
 		...(structureRaw === undefined ? {} : { structure: structureRaw }),
 		...(originRaw === undefined ? {} : { origin: originRaw }),
+		...(verifierRaw === undefined ? {} : { verifier: verifierRaw }),
 		...(canonicalRaw === undefined ? {} : { canonical: canonicalRaw }),
 		...(parentRaw === undefined ? {} : { parent: parentRaw }),
 		...(chunk === undefined ? {} : { chunk }),

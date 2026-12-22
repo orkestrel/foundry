@@ -4,10 +4,12 @@ import type {
 	ArchiveReaderOptions,
 	DriveClientInterface,
 	ExternalCommandFunction,
+	LakeCleanCacheOptions,
 	LakeCleanChunk,
 	LakeCleanResult,
 	LakeParquetFunction,
 	LakeRawInput,
+	LakeTokenizerDescriptor,
 	SealGuardInterface,
 	ShardStoreOptions,
 	TarByteQueueInterface,
@@ -22,9 +24,17 @@ import {
 	isRecord,
 	isSafeInteger,
 	isString,
+	literalOf,
 } from '@orkestrel/contract'
 import { isFoundryDigestString, isFoundryTokenizer, isFoundryZone } from '@src/core'
-import { DEFAULT_CATALOG_BATCH_LIMIT, FOUNDRY_INTERPRET_LENGTH } from './constants.js'
+import {
+	DEFAULT_CATALOG_BATCH_LIMIT,
+	FOUNDRY_DEDUP_MODES,
+	FOUNDRY_INTERPRET_LENGTH,
+} from './constants.js'
+
+/** Checks whether an unknown value is a declared `LakeDedupMode` literal. */
+export const isLakeDedupMode = literalOf(FOUNDRY_DEDUP_MODES)
 
 /** Checks whether an unknown value is a valid bounded worker-thread pool size (`1..64`). */
 export function isPipelineWorkerCount(value: unknown): value is number {
@@ -54,6 +64,26 @@ export function isTokenizerBinding(
 		isRecord(value) &&
 		isFoundryTokenizer(value['instance']) &&
 		isFoundryDigestString(value['digest'])
+	)
+}
+
+/** Checks whether an unknown value is a path-and-digest tokenizer descriptor without a live instance. */
+export function isLakeTokenizerDescriptor(value: unknown): value is LakeTokenizerDescriptor {
+	return (
+		isRecord(value) &&
+		!('instance' in value) &&
+		isNonEmptyInputString(value['path']) &&
+		isFoundryDigestString(value['digest'])
+	)
+}
+
+/** Checks whether an unknown value configures a resumable clean-result cache. */
+export function isLakeCleanCacheOptions(value: unknown): value is LakeCleanCacheOptions {
+	return (
+		isRecord(value) &&
+		isNonEmptyInputString(value['directory']) &&
+		isNonEmptyInputString(value['key']) &&
+		isFoundryDigestString(value['sourceDigest'])
 	)
 }
 

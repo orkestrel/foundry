@@ -2,6 +2,7 @@ import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createFoundryInputStream } from '../../../src/bin/factories.js'
 import { FoundryInputStream } from '../../../src/bin/FoundryInputStream.js'
@@ -177,6 +178,57 @@ describe('FoundryInputStream bounded streaming input decoder', () => {
 		rmSync(danglingTarget, { recursive: true, force: true })
 		await expect(collect(createFoundryInputStream(danglingInput).iterate())).rejects.toThrow(
 			/Refused symlinked path/i,
+		)
+	})
+
+	it('streams .jsonl.zst and .ndjson.zst identically and rejects truncated or malformed zst inputs', async () => {
+		const tmp = createScratch({ prefix: 'foundry-in-zst-' })
+		disposers.push(() => tmp.destroy())
+
+		const rows = [
+			buildRawLakeInputFixture({ key: 'zst-1', payload: 'First zstd record alpha beta gamma.' }),
+			buildRawLakeInputFixture({ key: 'zst-2', payload: 'Second zstd record delta epsilon zeta.' }),
+			buildRawLakeInputFixture({ key: 'zst-3', payload: 'Third zstd record eta theta iota.' }),
+		]
+		const rawText = `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`
+		const compressed = zstdCompressSync(Buffer.from(rawText, 'utf8'))
+
+		const plainPath = join(tmp.path, 'sample.jsonl')
+		const jsonlZstPath = join(tmp.path, 'sample.jsonl.zst')
+		const ndjsonZstPath = join(tmp.path, 'sample.ndjson.zst')
+		writeFileSync(plainPath, rawText, 'utf8')
+		writeFileSync(jsonlZstPath, compressed)
+		writeFileSync(ndjsonZstPath, compressed)
+
+		const expected = await collect(createFoundryInputStream(plainPath, { chunk: 64 }).iterate())
+		const fromJsonlZst = await collect(
+			createFoundryInputStream(jsonlZstPath, { chunk: 64 }).iterate(),
+		)
+		const fromNdjsonZst = await collect(
+			createFoundryInputStream(ndjsonZstPath, { chunk: 64 }).iterate(),
+		)
+		expect(fromJsonlZst).toStrictEqual(expected)
+		expect(fromNdjsonZst).toStrictEqual(expected)
+
+		// Truncated .zst must fail closed instead of silently dropping records.
+		const truncatedPath = join(tmp.path, 'truncated.jsonl.zst')
+		writeFileSync(truncatedPath, compressed.subarray(0, Math.max(1, compressed.byteLength - 6)))
+		await expect(collect(createFoundryInputStream(truncatedPath).iterate())).rejects.toThrow(
+			/unexpected|end|failed|zst|corrupt|decompr|truncated|archive/i,
+		)
+
+		// Malformed UTF-8 inside valid .zst frame must throw.
+		const badUtf8Path = join(tmp.path, 'bad-utf8.jsonl.zst')
+		writeFileSync(badUtf8Path, zstdCompressSync(Buffer.from([0xff, 0xfe, 0x0a])))
+		await expect(collect(createFoundryInputStream(badUtf8Path).iterate())).rejects.toThrow(
+			/invalid UTF-8/i,
+		)
+
+		// Malformed JSON inside valid .zst frame must throw.
+		const badJsonPath = join(tmp.path, 'bad-json.jsonl.zst')
+		writeFileSync(badJsonPath, zstdCompressSync(Buffer.from('{not-json\n', 'utf8')))
+		await expect(collect(createFoundryInputStream(badJsonPath).iterate())).rejects.toThrow(
+			/malformed NDJSON/i,
 		)
 	})
 })

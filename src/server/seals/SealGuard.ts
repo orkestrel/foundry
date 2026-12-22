@@ -56,6 +56,7 @@ import {
 	computeKeyedBufferHMAC,
 	computeKeyedHMAC,
 	deriveSealBloomSeeds,
+	extractCachedNormalizedWords,
 	extractSealEntityCandidates,
 	findNearestExistingAncestor,
 	foldSealTypography,
@@ -171,6 +172,28 @@ export class SealGuard implements SealGuardInterface {
 		)
 		this.#windows = Object.freeze([...new Set(resolved.windows)].sort((a, b) => a - b))
 		this.#recheck = resolved.recheck
+		const hasCustomPatterns =
+			this.#patterns.length !== DEFAULT_FORBIDDEN_EXPORT_PATTERNS.length ||
+			this.#patterns.some((pattern, idx) => {
+				const def = DEFAULT_FORBIDDEN_EXPORT_PATTERNS[idx]
+				return (
+					def === undefined ||
+					pattern.source !== def.source ||
+					pattern.flags !== def.flags.replace(/g/gu, '')
+				)
+			})
+		Reflect.defineProperty(this, Symbol.for('@orkestrel/foundry:sealCustomPatterns'), {
+			value: hasCustomPatterns,
+			enumerable: false,
+			writable: false,
+			configurable: false,
+		})
+		Reflect.defineProperty(this, Symbol.for('@orkestrel/foundry:sealWindows'), {
+			value: this.#windows,
+			enumerable: false,
+			writable: false,
+			configurable: false,
+		})
 	}
 
 	/** Exposes the normalized SQLite exclusion vault path backing this guard. */
@@ -204,7 +227,7 @@ export class SealGuard implements SealGuardInterface {
 			this.close()
 			return
 		}
-		for (const suffix of ['', '-wal', '-shm']) {
+		for (const suffix of ['-wal', '-shm']) {
 			const sidecarPath = `${this.#dbPath}${suffix}`
 			const sidecarStat = attempt(() => lstatSync(sidecarPath))
 			if (
@@ -215,11 +238,19 @@ export class SealGuard implements SealGuardInterface {
 				return
 			}
 		}
-		if (!existsSync(this.#dbPath)) {
+		const dbStatOutcome = attempt(() => lstatSync(this.#dbPath))
+		if (
+			!dbStatOutcome.success ||
+			dbStatOutcome.value.isSymbolicLink() ||
+			!dbStatOutcome.value.isFile() ||
+			this.#vaultState === undefined ||
+			dbStatOutcome.value.mtimeMs !== this.#vaultState.mtimeMs ||
+			dbStatOutcome.value.size !== this.#vaultState.size ||
+			dbStatOutcome.value.ino !== this.#vaultState.ino
+		) {
 			this.close()
 			return
 		}
-		const dbStatOutcome = attempt(() => lstatSync(this.#dbPath))
 		const db = this.#db
 		const verOutcome =
 			db !== undefined
@@ -230,16 +261,7 @@ export class SealGuard implements SealGuardInterface {
 					})
 				: undefined
 		const dataVersion = verOutcome?.success === true ? verOutcome.value : -1
-		if (
-			!dbStatOutcome.success ||
-			dbStatOutcome.value.isSymbolicLink() ||
-			!dbStatOutcome.value.isFile() ||
-			this.#vaultState === undefined ||
-			dbStatOutcome.value.mtimeMs !== this.#vaultState.mtimeMs ||
-			dbStatOutcome.value.size !== this.#vaultState.size ||
-			dbStatOutcome.value.ino !== this.#vaultState.ino ||
-			dataVersion !== this.#vaultState.dataVersion
-		) {
+		if (dataVersion !== this.#vaultState.dataVersion) {
 			this.close()
 			return
 		}
@@ -702,10 +724,12 @@ export class SealGuard implements SealGuardInterface {
 		const normalizedCandidate = foldSealTypography(
 			SEAL_BOILERPLATE_HINT_PATTERN.test(candidate) ? stripSealBoilerplate(candidate) : candidate,
 		)
-		const words = extractNormalizedWords(normalizedCandidate)
+		const { words, isAscii } = extractCachedNormalizedWords(normalizedCandidate)
 		if (words.length > 0) {
-			const exactHMAC = computeKeyedHMAC(cache.key, words.join(' '))
-			if (cache.records.has(exactHMAC)) {
+			if (
+				cache.records.size > 0 &&
+				cache.records.has(computeKeyedHMAC(cache.key, words.join(' ')))
+			) {
 				return Object.freeze({
 					clean: false,
 					match: 'exact_hmac',
@@ -717,8 +741,28 @@ export class SealGuard implements SealGuardInterface {
 			const hasShortWindow = this.#hasShortWindow
 			if (words.length >= 4) {
 				const [wordH1, wordH2] = this.#hashWords(words, cache.bloom.seeds)
+				const bloomBytes = cache.bloom.bytes
+				const bitCount = bloomBytes.length * 8
+				const bloomMask = this.#bloomMask
 				for (let offset = 0; offset <= words.length - 4; offset += 1) {
-					if (this.#matchesQuadBit(cache.bloom.bytes, 0x53345334, wordH1, wordH2, offset)) {
+					// Inline the first shingle bit of #matchesQuadBit, which refuses most offsets.
+					const raw =
+						(Math.imul(
+							Math.imul(
+								Math.imul((0x53345334 ^ (wordH1[offset] ?? 0)) >>> 0, 0x01000193) ^
+									(wordH1[offset + 1] ?? 0),
+								0x85ebca6b,
+							) ^ (wordH1[offset + 2] ?? 0),
+							0xc2b2ae35,
+						) ^
+							(wordH1[offset + 3] ?? 0)) >>>
+						0
+					const mixed = raw ^ (raw >>> 16)
+					const bit = bloomMask !== 0 ? mixed & bloomMask : (mixed >>> 0) % bitCount
+					if (
+						((bloomBytes[bit >>> 3] ?? 0) & (1 << (bit & 7))) !== 0 &&
+						this.#matchesQuadBit(bloomBytes, 0x53345334, wordH1, wordH2, offset)
+					) {
 						for (const width of this.#windows) {
 							if (width < 4 || offset + width > words.length) continue
 							const widthSet = cache.shingles.get(width)
@@ -736,10 +780,7 @@ export class SealGuard implements SealGuardInterface {
 							}
 						}
 					}
-					if (
-						hasEntity4 &&
-						this.#matchesQuadBit(cache.bloom.bytes, 0x45344534, wordH1, wordH2, offset)
-					) {
+					if (hasEntity4 && this.#matchesQuadBit(bloomBytes, 0x45344534, wordH1, wordH2, offset)) {
 						const shortMax = Math.min(
 							cache.minimum - 1,
 							DEFAULT_SEAL_MAX_ENTITY_WORDS,
@@ -806,6 +847,7 @@ export class SealGuard implements SealGuardInterface {
 				const entityHit = this.#scanEntities(
 					normalizedCandidate,
 					words,
+					isAscii,
 					cache,
 					hasSingleEntity,
 					hasMultiTicker,
@@ -1479,22 +1521,269 @@ export class SealGuard implements SealGuardInterface {
 		return ((bloom[h2 >>> 3] ?? 0) & (1 << (h2 & 7))) !== 0
 	}
 
+	#matchesEnt1BloomSlice(cache: SealGuardCache, text: string, start: number, end: number): boolean {
+		const bloom = cache.bloom.bytes
+		const s3 = cache.bloom.seeds[3]
+		let rawH1 = this.#ent1PrefixH1
+		for (let idx = start; idx < end; idx += 1) {
+			const raw = text.charCodeAt(idx)
+			const code = raw >= 65 && raw <= 90 ? raw + 32 : raw
+			rawH1 = Math.imul(rawH1 ^ (code + s3), 0x01000193) >>> 0
+		}
+		const bitCount = bloom.length * 8
+		const h1Mixed = rawH1 ^ (rawH1 >>> 16)
+		const h1 = this.#bloomMask !== 0 ? h1Mixed & this.#bloomMask : (h1Mixed >>> 0) % bitCount
+		if (((bloom[h1 >>> 3] ?? 0) & (1 << (h1 & 7))) === 0) return false
+		let rawH2 = this.#ent1PrefixH2
+		for (let idx = start; idx < end; idx += 1) {
+			const raw = text.charCodeAt(idx)
+			const code = raw >= 65 && raw <= 90 ? raw + 32 : raw
+			rawH2 = Math.imul(rawH2 ^ code, 0x27d4eb2f) >>> 0
+		}
+		const h2Mixed = rawH2 ^ (rawH2 >>> 15)
+		const h2 = this.#bloomMask !== 0 ? h2Mixed & this.#bloomMask : (h2Mixed >>> 0) % bitCount
+		return ((bloom[h2 >>> 3] ?? 0) & (1 << (h2 & 7))) !== 0
+	}
+
+	#stripPossessive(token: string): string {
+		if (token.endsWith("'s") && token.length > 2) return token.slice(0, -2)
+		if (token.endsWith("'") && token.length > 1) return token.slice(0, -1)
+		return token
+	}
+
+	#matchesPunctSingleEntity(
+		token: string,
+		hasApos: boolean,
+		hasSplit: boolean,
+		hasAmp: boolean,
+		cache: SealGuardCache,
+		seenSingles: Set<string>,
+	): boolean {
+		const baseToken = hasApos ? this.#stripPossessive(token) : token
+		for (const variant of baseToken === token ? [token] : [token, baseToken]) {
+			if (!seenSingles.has(variant)) {
+				seenSingles.add(variant)
+				if (this.#matchesSingleEntity(variant, cache)) return true
+			}
+			if (hasSplit || hasAmp) {
+				if (hasSplit) {
+					const dotted = variant.replace(/[/._-]+/gu, '.')
+					if (dotted !== variant && !seenSingles.has(dotted)) {
+						seenSingles.add(dotted)
+						if (this.#matchesSingleEntity(dotted, cache)) return true
+					}
+					for (const seg of variant.split(/[/._-]+/u)) {
+						if (seg.length === 0) continue
+						const baseSeg = this.#stripPossessive(seg)
+						if (!seenSingles.has(seg)) {
+							seenSingles.add(seg)
+							if (this.#matchesSingleEntity(seg, cache)) return true
+						}
+						if (baseSeg !== seg && !seenSingles.has(baseSeg)) {
+							seenSingles.add(baseSeg)
+							if (this.#matchesSingleEntity(baseSeg, cache)) return true
+						}
+						if (!hasAmp) {
+							const firstCode = seg.charCodeAt(0)
+							if (
+								seg.length >= 4 &&
+								seg.length <= 10 &&
+								firstCode >= 48 &&
+								firstCode <= 57 &&
+								/^\d{4,10}$/u.test(seg)
+							) {
+								const digits = seg.replace(/^0+/u, '')
+								const cik = `cik:${digits.length === 0 ? '0' : digits}`
+								if (!seenSingles.has(cik)) {
+									seenSingles.add(cik)
+									if (this.#matchesSingleEntity(cik, cache)) return true
+								}
+							}
+						}
+					}
+				}
+				if (hasAmp) {
+					for (const part of variant.split(/[&/._-]+/u)) {
+						if (part.length === 0) continue
+						const basePart = this.#stripPossessive(part)
+						if (!seenSingles.has(part)) {
+							seenSingles.add(part)
+							if (this.#matchesSingleEntity(part, cache)) return true
+						}
+						if (basePart !== part && !seenSingles.has(basePart)) {
+							seenSingles.add(basePart)
+							if (this.#matchesSingleEntity(basePart, cache)) return true
+						}
+						const firstCode = part.charCodeAt(0)
+						if (
+							part.length >= 4 &&
+							part.length <= 10 &&
+							firstCode >= 48 &&
+							firstCode <= 57 &&
+							/^\d{4,10}$/u.test(part)
+						) {
+							const digits = part.replace(/^0+/u, '')
+							const cik = `cik:${digits.length === 0 ? '0' : digits}`
+							if (!seenSingles.has(cik)) {
+								seenSingles.add(cik)
+								if (this.#matchesSingleEntity(cik, cache)) return true
+							}
+						}
+					}
+				}
+			} else {
+				const firstCode = variant.charCodeAt(0)
+				if (
+					variant.length >= 4 &&
+					variant.length <= 10 &&
+					firstCode >= 48 &&
+					firstCode <= 57 &&
+					/^\d{4,10}$/u.test(variant)
+				) {
+					const digits = variant.replace(/^0+/u, '')
+					const cik = `cik:${digits.length === 0 ? '0' : digits}`
+					if (!seenSingles.has(cik)) {
+						seenSingles.add(cik)
+						if (this.#matchesSingleEntity(cik, cache)) return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	#scanAsciiSingleEntities(normalizedText: string, cache: SealGuardCache): boolean {
+		const len = normalizedText.length
+		const state: {
+			i: number
+			allDigits: boolean
+			hasApos: boolean
+			hasSplit: boolean
+			hasAmp: boolean
+			seenSingles: Set<string> | undefined
+		} = {
+			i: 0,
+			allDigits: false,
+			hasApos: false,
+			hasSplit: false,
+			hasAmp: false,
+			seenSingles: undefined,
+		}
+		while (state.i < len) {
+			const r0 = normalizedText.charCodeAt(state.i)
+			const c0 = r0 >= 65 && r0 <= 90 ? r0 + 32 : r0
+			if (c0 === 38) {
+				if (this.#matchesSingleEntity('&', cache)) return true
+				state.i += 1
+				continue
+			}
+			const isStartAlnum = (c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57)
+			const isDollarStart =
+				c0 === 36 &&
+				state.i + 1 < len &&
+				(((normalizedText.charCodeAt(state.i + 1) | 32) >= 97 &&
+					(normalizedText.charCodeAt(state.i + 1) | 32) <= 122) ||
+					(normalizedText.charCodeAt(state.i + 1) >= 48 &&
+						normalizedText.charCodeAt(state.i + 1) <= 57))
+			if (!isStartAlnum && !isDollarStart) {
+				state.i += 1
+				continue
+			}
+			const tokenStart = isDollarStart ? state.i + 1 : state.i
+			const firstCode = isDollarStart ? normalizedText.charCodeAt(tokenStart) : r0
+			state.allDigits = firstCode >= 48 && firstCode <= 57
+			state.hasApos = false
+			state.hasSplit = false
+			state.hasAmp = false
+			state.i = tokenStart + 1
+			while (state.i < len) {
+				const ri = normalizedText.charCodeAt(state.i)
+				const ci = ri >= 65 && ri <= 90 ? ri + 32 : ri
+				if (ci >= 48 && ci <= 57) {
+					state.i += 1
+					continue
+				}
+				if (ci >= 97 && ci <= 122) {
+					state.allDigits = false
+					state.i += 1
+					continue
+				}
+				if (
+					state.i + 1 < len &&
+					(ci === 38 || ci === 39 || ci === 47 || ci === 46 || ci === 95 || ci === 45)
+				) {
+					const rn = normalizedText.charCodeAt(state.i + 1)
+					const cn = rn >= 65 && rn <= 90 ? rn + 32 : rn
+					if ((cn >= 97 && cn <= 122) || (cn >= 48 && cn <= 57)) {
+						state.allDigits = false
+						if (ci === 39) state.hasApos = true
+						else if (ci === 38) state.hasAmp = true
+						else state.hasSplit = true
+						state.i += 2
+						continue
+					}
+				}
+				break
+			}
+			if (state.i < len && normalizedText.charCodeAt(state.i) === 39) {
+				state.allDigits = false
+				state.hasApos = true
+				state.i += 1
+			}
+			const end = state.i
+			if (end <= tokenStart) continue
+			if (!state.hasApos && !state.hasSplit && !state.hasAmp) {
+				if (this.#matchesEnt1BloomSlice(cache, normalizedText, tokenStart, end)) {
+					const token = normalizedText.slice(tokenStart, end).toLowerCase()
+					if (cache.entities.has(computeKeyedHMAC(cache.key, `entity:${token}`))) return true
+				}
+				const tokenLen = end - tokenStart
+				if (state.allDigits && tokenLen >= 4 && tokenLen <= 10) {
+					const digits = normalizedText.slice(tokenStart, end).replace(/^0+/u, '')
+					if (this.#matchesSingleEntity(`cik:${digits.length === 0 ? '0' : digits}`, cache)) {
+						return true
+					}
+				}
+			} else {
+				const token = normalizedText.slice(tokenStart, end).toLowerCase()
+				if (state.seenSingles === undefined) state.seenSingles = new Set<string>()
+				if (
+					this.#matchesPunctSingleEntity(
+						token,
+						state.hasApos,
+						state.hasSplit,
+						state.hasAmp,
+						cache,
+						state.seenSingles,
+					)
+				) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	#scanEntities(
 		normalizedText: string,
 		words: readonly string[],
+		isAscii: boolean,
 		cache: SealGuardCache,
 		hasSingleEntity: boolean,
 		hasMultiTicker: boolean,
 	): SealCheckResult | undefined {
-		const matched = matchesSealEntityText(normalizedText, {
-			singles: hasSingleEntity,
-			phrases: hasMultiTicker,
-			limit: DEFAULT_SEAL_MAX_ENTITY_WORDS,
-			words,
-			single: (candidate) => this.#matchesSingleEntity(candidate, cache),
-			pair: (first, second) => this.#matchesEnt2BloomBit(cache, first, second),
-			phrase: (phrase) => cache.entities.has(computeKeyedHMAC(cache.key, `entity:${phrase}`)),
-		})
+		const matched =
+			hasSingleEntity && !hasMultiTicker && isAscii && !words.some((word) => word.startsWith('cik'))
+				? this.#scanAsciiSingleEntities(normalizedText, cache)
+				: matchesSealEntityText(normalizedText, {
+						singles: hasSingleEntity,
+						phrases: hasMultiTicker,
+						limit: DEFAULT_SEAL_MAX_ENTITY_WORDS,
+						words,
+						single: (candidate) => this.#matchesSingleEntity(candidate, cache),
+						pair: (first, second) => this.#matchesEnt2BloomBit(cache, first, second),
+						phrase: (phrase) => cache.entities.has(computeKeyedHMAC(cache.key, `entity:${phrase}`)),
+					})
 		return matched
 			? Object.freeze({
 					clean: false,
@@ -1536,10 +1825,20 @@ export class SealGuard implements SealGuardInterface {
 		words: readonly string[],
 		seeds: readonly [number, number, number, number],
 	): readonly [Uint32Array, Uint32Array] {
-		const reuse = words.length <= 4096
-		const h1 = reuse ? (this.#wordH1 ?? new Uint32Array(4096)) : new Uint32Array(words.length)
-		const h2 = reuse ? (this.#wordH2 ?? new Uint32Array(4096)) : new Uint32Array(words.length)
-		if (reuse) {
+		const count = words.length
+		const heldH1 = this.#wordH1
+		const heldH2 = this.#wordH2
+		const capacity =
+			count > 32_768 ? count : Math.max(4096, 2 ** Math.ceil(Math.log2(Math.max(1, count))))
+		const fits =
+			count <= 32_768 &&
+			heldH1 !== undefined &&
+			heldH2 !== undefined &&
+			heldH1.length >= count &&
+			heldH2.length >= count
+		const h1 = fits ? heldH1 : new Uint32Array(capacity)
+		const h2 = fits ? heldH2 : new Uint32Array(capacity)
+		if (!fits && count <= 32_768) {
 			this.#wordH1 = h1
 			this.#wordH2 = h2
 		}

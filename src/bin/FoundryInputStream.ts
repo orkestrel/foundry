@@ -10,6 +10,7 @@ import {
 } from '@orkestrel/contract'
 import { createReadStream, statSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { createZstdDecompress } from 'node:zlib'
 import { FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
 import {
 	assertNoSymlinkPath,
@@ -22,7 +23,7 @@ import { requireLakeRawInputRecord } from './helpers.js'
 import { isStreamChunkBytes } from './validators.js'
 
 /**
- * Streams validated `LakeRawInput` records in O(1) memory from a `.ndjson`, `.jsonl`, `.zip`, or `.tar.gz` file.
+ * Streams validated `LakeRawInput` records in O(1) memory from a `.ndjson`, `.jsonl`, `.ndjson.zst`, `.jsonl.zst`, `.zip`, or `.tar.gz` file.
  *
  * @example
  * ```ts
@@ -190,18 +191,27 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 			return
 		}
 
-		if (!lower.endsWith('.ndjson') && !lower.endsWith('.jsonl')) {
+		const compressed = lower.endsWith('.ndjson.zst') || lower.endsWith('.jsonl.zst')
+		if (!compressed && !lower.endsWith('.ndjson') && !lower.endsWith('.jsonl')) {
 			throw new FoundryError(
-				`Unsupported input file "${this.#rawPath}"; expected .ndjson, .jsonl, .zip, or .tar.gz.`,
+				`Unsupported input file "${this.#rawPath}"; expected .ndjson, .jsonl, .ndjson.zst, .jsonl.zst, .zip, or .tar.gz.`,
 				{ code: 'ARCHIVE', context: { path: this.#rawPath } },
 			)
 		}
 
-		const stream = createReadStream(this.#fullPath, { highWaterMark: this.#chunk })
+		const fileStream = createReadStream(this.#fullPath, { highWaterMark: this.#chunk })
+		const zstdStream = compressed ? createZstdDecompress() : undefined
+		if (zstdStream !== undefined) {
+			// `pipe` forwards no errors, so a failed file read must end the decompressor itself.
+			fileStream.on('error', (error) => {
+				zstdStream.destroy(error)
+			})
+			fileStream.pipe(zstdStream)
+		}
 		const decoder = new TextDecoder('utf-8', { fatal: true })
 		const pendingBytes = new TarByteQueue()
 		try {
-			for await (const rawChunk of stream) {
+			for await (const rawChunk of zstdStream ?? fileStream) {
 				const buf = Buffer.isBuffer(rawChunk)
 					? rawChunk
 					: rawChunk instanceof Uint8Array
@@ -259,7 +269,8 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 				{ code: 'ARCHIVE', cause: error, context: { path: this.#rawPath } },
 			)
 		} finally {
-			stream.destroy()
+			fileStream.destroy()
+			zstdStream?.destroy()
 		}
 	}
 }

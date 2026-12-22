@@ -1,19 +1,28 @@
 import type { MessagePort } from 'node:worker_threads'
 import type { LakeCleanResult } from './types.js'
 import { attempt, isArray, isRecord, isSafeInteger } from '@orkestrel/contract'
+import { createTokenizer, tokenizerToMetadata } from '@orkestrel/infer'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import {
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FoundryError,
 	isFoundryDigestString,
 	isFoundryError,
 	isLakeShard,
+	isLakeSignalMode,
 	parseFoundryValue,
 } from '@src/core'
 import { CatalogStore } from './catalogs/CatalogStore.js'
 import { createLakeCleaner, createSealGuard } from './factories.js'
-import { resolveContainedReleasePath, verifyPublishShard } from './helpers.js'
-import { isLakeRawInputRecord, isNonEmptyInputString, isSealWindowWidth } from './validators.js'
+import { decodeStrictUTF8, resolveContainedReleasePath, verifyPublishShard } from './helpers.js'
+import {
+	isLakeRawInputRecord,
+	isLakeTokenizerDescriptor,
+	isNonEmptyInputString,
+	isSealWindowWidth,
+} from './validators.js'
 
 /** Services incoming record-cleaning batches over a `worker_threads` message port. */
 export async function serveLakeCleanWorker(
@@ -30,11 +39,15 @@ export async function serveLakeCleanWorker(
 	const digest = setup['digest']
 	const now = setup['now']
 	const recheck = setup['recheck']
+	const signals = setup['signals'] === undefined ? 'full' : setup['signals']
+	const tokenizer = setup['tokenizer']
 	if (
 		!isNonEmptyInputString(database) ||
 		(key !== undefined && !isNonEmptyInputString(key)) ||
 		!isFoundryDigestString(digest) ||
-		!isNonEmptyInputString(now)
+		!isNonEmptyInputString(now) ||
+		!isLakeSignalMode(signals) ||
+		(tokenizer !== undefined && !isLakeTokenizerDescriptor(tokenizer))
 	) {
 		throw new FoundryError('serveLakeCleanWorker received invalid setup configuration.', {
 			code: 'ARGUMENT',
@@ -68,7 +81,31 @@ export async function serveLakeCleanWorker(
 				code: 'SEAL',
 			})
 		}
-		return createLakeCleaner({ seal, digest, now })
+		if (tokenizer === undefined) return createLakeCleaner({ seal, digest, now, signals })
+		const tokenizerBytes = readFileSync(tokenizer.path)
+		if (createHash('sha256').update(tokenizerBytes).digest('hex') !== tokenizer.digest) {
+			throw new FoundryError(`Tokenizer SHA-256 mismatch for "${tokenizer.path}".`, {
+				code: 'DIGEST',
+				context: { path: tokenizer.path },
+			})
+		}
+		const tokenizerText = decodeStrictUTF8(tokenizerBytes)
+		if (tokenizerText === undefined) {
+			throw new FoundryError(`Tokenizer "${tokenizer.path}" is not valid UTF-8.`, {
+				code: 'ARGUMENT',
+				context: { path: tokenizer.path },
+			})
+		}
+		return createLakeCleaner({
+			seal,
+			digest,
+			now,
+			signals,
+			tokenizer: {
+				instance: createTokenizer(tokenizerToMetadata(tokenizerText)),
+				digest: tokenizer.digest,
+			},
+		})
 	})
 	if (!initOutcome.success) {
 		seal.close()

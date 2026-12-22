@@ -1,7 +1,9 @@
 import type { DriveRemoteEntry, ShardRowLocation, TarEntryHeader } from './types.js'
 import type {
+	FoundryOrigin,
 	FoundryRevocation,
 	FoundryTier,
+	FoundryVerifierClass,
 	FoundryZone,
 	LakeDensityClass,
 	LakeLicenceProof,
@@ -15,8 +17,10 @@ import { isArray, isNonEmptyString, isRecord, isSafeInteger, isString } from '@o
 import {
 	isFoundryDateString,
 	isFoundryDigestString,
+	isFoundryOrigin,
 	isFoundryRevocation,
 	isFoundryTier,
+	isFoundryVerifierClass,
 	isFoundryZone,
 	isLakeDensityClass,
 	isLakeModality,
@@ -49,8 +53,13 @@ export function parseFoundryRevocationValue(value: unknown): FoundryRevocation |
 }
 
 /** Parses a stored value into a validated data origin literal, or returns `undefined`. */
-export function parseFoundryOriginValue(value: unknown): 'human' | 'symbolic' | undefined {
-	return value === 'human' || value === 'symbolic' ? value : undefined
+export function parseFoundryOriginValue(value: unknown): FoundryOrigin | undefined {
+	return isFoundryOrigin(value) ? value : undefined
+}
+
+/** Parses a stored value into a validated verifier class literal, or returns `undefined`. */
+export function parseFoundryVerifierClass(value: unknown): FoundryVerifierClass | undefined {
+	return isFoundryVerifierClass(value) ? value : undefined
 }
 
 /** Parses a stored value into a validated modality literal, or returns `undefined`. */
@@ -126,6 +135,9 @@ export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 	const structure = parseLakeStructureValue(value['structure'])
 	const format = parseLakeSourceFormatValue(value['format'])
 	const origin = parseFoundryOriginValue(value['origin'])
+	const verifierRaw = value['verifier']
+	const verifier = verifierRaw === undefined ? undefined : parseFoundryVerifierClass(verifierRaw)
+	if (verifierRaw !== undefined && verifier === undefined) return undefined
 	if (
 		!isFoundryDigestString(record) ||
 		!isString(text) ||
@@ -178,6 +190,7 @@ export function parseShardRowObject(value: unknown): LakeShardRow | undefined {
 		structure,
 		format,
 		origin,
+		...(verifier === undefined ? {} : { verifier }),
 		generator,
 		date,
 		licence,

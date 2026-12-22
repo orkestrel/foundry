@@ -22,7 +22,7 @@ export const FOUNDRY_INTERPRET_CONFIG =
 	'aab9273ef216a7790d7c6e11330e9f48c58b7a959bd23d8afb5fbb0e60a43ce7'
 
 /** Holds the current SQLite catalog schema version. */
-export const DEFAULT_CATALOG_SCHEMA_VERSION = 1
+export const DEFAULT_CATALOG_SCHEMA_VERSION = 2
 
 /** Holds the upper bound enforced on SQLite catalog batch sizes and query limits. */
 export const DEFAULT_CATALOG_BATCH_LIMIT = 1_000_000
@@ -84,17 +84,26 @@ export const ZIP64_EXTRA_ID = 0x0001
 /** Holds the default zstd compression level (`6`) balancing ratio and speed. */
 export const DEFAULT_ZSTD_LEVEL = 6
 
+/** Holds the uncompressed byte size (`1 MiB`) of each independent zstd frame. */
+export const DEFAULT_ZSTD_FRAME_BYTES = 1_048_576
+
+/** Holds the default number of zstd frames compressed at once, matching the default libuv thread pool. */
+export const DEFAULT_ZSTD_FRAME_CONCURRENCY = 4
+
 /** Holds the default SQLite busy timeout in milliseconds. */
 export const DEFAULT_CATALOG_TIMEOUT = 5_000
 
 /** Holds the default number of cleaner worker threads spawned by `LakePipeline`. */
-export const DEFAULT_PIPELINE_WORKERS = 1
+export const DEFAULT_PIPELINE_WORKERS = 8
 
 /** Holds the default batch row ceiling dispatched per worker-pool cleaning request. */
 export const DEFAULT_PIPELINE_WORKER_BATCH = 64
 
 /** Holds the default UTF-8 byte ceiling per worker-pool cleaning batch (`512 KiB`). */
 export const DEFAULT_PIPELINE_WORKER_BYTES = 524_288
+
+/** Holds the default buffered byte ceiling (`256 KiB`) before a spool writer flushes to disk. */
+export const DEFAULT_SPOOL_BUFFER_BYTES = 262_144
 
 /** Holds the inline bootstrap script evaluated inside `LakeWorkerPool` threads. */
 export const DEFAULT_CLEANER_WORKER_SOURCE =
@@ -124,6 +133,18 @@ export const DEFAULT_MINHASH_BAND_WIDTH = 4
 
 /** Holds the Jaccard similarity threshold required to mark a streaming document near-duplicate. */
 export const DEFAULT_MINHASH_THRESHOLD = 0.85
+
+/** Holds the Jaccard similarity threshold marking prose documents near-duplicate. */
+export const DEFAULT_MINHASH_PROSE_THRESHOLD = 0.75
+
+/** Holds the Jaccard similarity threshold marking code documents near-duplicate. */
+export const DEFAULT_MINHASH_CODE_THRESHOLD = 0.85
+
+/** Holds the minimum host RAM (`32 GiB`) required before `auto` dedup selects the in-memory index. */
+export const DEFAULT_MEMORY_DEDUP_MIN_RAM_BYTES = 32 * 1024 * 1024 * 1024
+
+/** Lists supported deduplication index backends (`auto`, `memory`, `sqlite`). */
+export const FOUNDRY_DEDUP_MODES = Object.freeze(['auto', 'memory', 'sqlite'] as const)
 
 /** Holds the default look ledger relative paths verified across every guard snapshot. */
 export const DEFAULT_SEAL_LEDGERS: readonly string[] = Object.freeze([
@@ -264,7 +285,7 @@ export const SEAL_BOILERPLATE_ABSTAIN_REASON_MAP: Readonly<Record<string, true>>
 	none: true,
 })
 
-/** Maps the 23 canonical `LakeShardRow` property names for `O(1)` shard JSON key validation. */
+/** Maps the 24 canonical `LakeShardRow` property names for `O(1)` shard JSON key validation. */
 export const FOUNDRY_SHARD_ROW_KEY_MAP: Readonly<Record<string, true>> = Object.freeze({
 	record: true,
 	text: true,
@@ -277,6 +298,7 @@ export const FOUNDRY_SHARD_ROW_KEY_MAP: Readonly<Record<string, true>> = Object.
 	structure: true,
 	format: true,
 	origin: true,
+	verifier: true,
 	generator: true,
 	date: true,
 	licence: true,

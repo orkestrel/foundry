@@ -12,12 +12,21 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest, FoundryError } from '@src/core'
-import { CatalogStore, DrivePublisher, LakePipeline, SealGuard, ShardStore } from '@src/server'
+import {
+	CatalogStore,
+	createSealGuard,
+	DrivePublisher,
+	LakeExporter,
+	LakePipeline,
+	SealGuard,
+	ShardStore,
+} from '@src/server'
 import {
 	buildRawLakeInputFixture,
 	createStubDriveClient,
 	explainSQLiteQueryPlan,
 	generateLedgerDriftStream,
+	wrapSealWithBlockedToken,
 } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -1747,5 +1756,581 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		const text = plan.join(' ')
 		expect(text).toMatch(/SEARCH canonical_groups USING INDEX idx_canonical_groups_order/i)
 		expect(text).not.toMatch(/SCAN canonical_groups/i)
+	})
+
+	it('quarantines missing origin, separates prose 0.75 vs code 0.85 dedup, and filters two-class exports', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-p2-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Unique sealed validation sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const proseA =
+			'Consolidated operating revenue increased steadily across regulated municipal infrastructure divisions during fiscal quarter four.'
+		const proseB =
+			'Consolidated operating revenue increased steadily across regulated municipal infrastructure divisions during fiscal quarter five.'
+		const codeA = Array.from(
+			{ length: 12 },
+			(_, idx) => `const item${String(idx)} = ${String(idx * 3)};`,
+		).join('\n')
+		const codeB = [
+			...Array.from({ length: 10 }, (_, idx) => `const item${String(idx)} = ${String(idx * 3)};`),
+			'const alpha = 100;',
+			'const beta = 200;',
+		].join('\n')
+
+		const base = buildRawLakeInputFixture({ key: 'missing-origin-doc' })
+		const missingOrigin = {
+			key: base.key,
+			source: base.source,
+			domain: 'finance',
+			language: 'en',
+			payload: 'Independent valid sentence that must still fail closed without an origin label.',
+			licence: base.licence,
+		}
+		const lakeRoot = join(tmp.path, 'lake')
+		const pipeline = new LakePipeline({ workers: 1, dedup: 'memory', shards: { compress: false } })
+		const res = await pipeline.ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: [
+				missingOrigin,
+				buildRawLakeInputFixture({ key: 'prose-a', format: 'markdown', payload: proseA }),
+				buildRawLakeInputFixture({ key: 'prose-b', format: 'markdown', payload: proseB }),
+				buildRawLakeInputFixture({ key: 'code-a', format: 'code', payload: codeA }),
+				buildRawLakeInputFixture({ key: 'code-b', format: 'code', payload: codeB }),
+				{
+					...buildRawLakeInputFixture({
+						key: 'model-ver',
+						payload:
+							'Compiler checked TypeScript interface refactor eliminating redundant nullable branch.',
+					}),
+					origin: 'model',
+					verifier: 'compiler',
+					generator: 'teacher:qwen3-coder',
+				},
+				{
+					...buildRawLakeInputFixture({
+						key: 'model-syn',
+						payload:
+							'Unverified draft summary covering regional energy transmission reserve allocations.',
+					}),
+					origin: 'model',
+					generator: 'teacher:gemma4',
+				},
+			],
+			seal,
+			compress: false,
+		})
+		expect(res.counts.quarantined).toBe(1)
+		expect(res.counts.duplicate).toBe(1)
+		expect(res.counts.sovereign).toBe(5)
+
+		const stressCat = new CatalogStore({
+			zone: 'stress',
+			path: join(lakeRoot, 'stress-lake', 'stress-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => stressCat.close())
+		stressCat.open()
+		const qEvents = stressCat.quarantines(10)
+		expect(qEvents.some((e) => e.stage === 'provenance' && e.reason === 'missing_origin')).toBe(
+			true,
+		)
+
+		const exporter = new LakeExporter()
+		const verifiedOnly = await exporter.export({
+			root: lakeRoot,
+			release: 'v1',
+			out: join(tmp.path, 'verified-model.jsonl'),
+			seal,
+			budget: 10_000,
+			query: { origin: 'model', verifier: 'compiler' },
+		})
+		expect(verifiedOnly.rows).toBe(1)
+		const synthOnly = await exporter.export({
+			root: lakeRoot,
+			release: 'v1',
+			out: join(tmp.path, 'synth-model.jsonl'),
+			seal,
+			budget: 10_000,
+			query: { tier: 'synthetic' },
+		})
+		expect(synthOnly.rows).toBe(1)
+	})
+
+	it('maintains 1W vs 2W parity across full/fast signals, resume cache hits/misses, and LakeTokenizerDescriptor', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-p1-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const rows = Array.from({ length: 70 }, (_, idx) =>
+			idx % 5 === 0
+				? buildRawLakeInputFixture({
+						key: `tbl-${String(idx)}`,
+						format: 'markdown',
+						payload: `| Metric | Value |\n| --- | --- |\n| Item ${String(idx)} | ${String(idx * 17)} |`,
+					})
+				: buildRawLakeInputFixture({
+						key: `prose-${String(idx)}`,
+						format: 'markdown',
+						payload: `Document number ${String(idx)} reports audited segment index ${String(idx * 13)} with distinct operational commentary token${String(idx * 29)} and balanced inventory metrics.`,
+					}),
+		)
+
+		const rootFull1 = join(tmp.path, 'full-1w')
+		const rootFull2 = join(tmp.path, 'full-2w')
+		const rootFast1 = join(tmp.path, 'fast-1w')
+		const rootFast2 = join(tmp.path, 'fast-2w')
+		const cacheDir = join(tmp.path, 'bucket-cache')
+		const rootWarm = join(tmp.path, 'fast-warm')
+		const rootDrift = join(tmp.path, 'fast-drift')
+
+		const full1 = await new LakePipeline({
+			workers: 1,
+			dedup: 'sqlite',
+			signals: 'full',
+			shards: { compress: false },
+		}).ingest({ release: 'v1', root: rootFull1, inputs: rows, seal, compress: false })
+		const full2 = await new LakePipeline({
+			workers: 2,
+			dedup: 'memory',
+			signals: 'full',
+			shards: { compress: false },
+		}).ingest({ release: 'v1', root: rootFull2, inputs: rows, seal, compress: false })
+		expect(full2.counts).toStrictEqual(full1.counts)
+		expect(full2.sovereign?.totals).toStrictEqual(full1.sovereign?.totals)
+		expect(full2.sovereign?.shards.map((s) => s.digest.raw)).toStrictEqual(
+			full1.sovereign?.shards.map((s) => s.digest.raw),
+		)
+
+		const fast1 = await new LakePipeline({
+			workers: 1,
+			dedup: 'sqlite',
+			signals: 'fast',
+			shards: { compress: false },
+		}).ingest({
+			release: 'v1',
+			root: rootFast1,
+			inputs: rows,
+			seal,
+			compress: false,
+			cache: { directory: cacheDir, key: 'unit-bucket', sourceDigest: 'a'.repeat(64) },
+		})
+		const fast2 = await new LakePipeline({
+			workers: 2,
+			dedup: 'memory',
+			signals: 'fast',
+			shards: { compress: false },
+		}).ingest({ release: 'v1', root: rootFast2, inputs: rows, seal, compress: false })
+		expect(fast2.counts).toStrictEqual(fast1.counts)
+		expect(fast2.sovereign?.shards.map((s) => s.digest.raw)).toStrictEqual(
+			fast1.sovereign?.shards.map((s) => s.digest.raw),
+		)
+
+		// Warm cache hit matches byte-for-byte.
+		const fastWarm = await new LakePipeline({
+			workers: 2,
+			dedup: 'memory',
+			signals: 'fast',
+			shards: { compress: false },
+		}).ingest({
+			release: 'v1',
+			root: rootWarm,
+			inputs: rows,
+			seal,
+			compress: false,
+			cache: { directory: cacheDir, key: 'unit-bucket', sourceDigest: 'a'.repeat(64) },
+		})
+		expect(fastWarm.sovereign?.shards.map((s) => s.digest.raw)).toStrictEqual(
+			fast1.sovereign?.shards.map((s) => s.digest.raw),
+		)
+
+		// Drifted sourceDigest triggers a clean miss and recomputes.
+		const fastDrift = await new LakePipeline({
+			workers: 1,
+			dedup: 'memory',
+			signals: 'fast',
+			shards: { compress: false },
+		}).ingest({
+			release: 'v1',
+			root: rootDrift,
+			inputs: rows.slice(0, 10),
+			seal,
+			compress: false,
+			cache: { directory: cacheDir, key: 'unit-bucket', sourceDigest: 'b'.repeat(64) },
+		})
+		expect(fastDrift.counts.sovereign).toBe(10)
+
+		const fastCat = new CatalogStore({
+			zone: 'sovereign',
+			path: join(rootFast1, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => fastCat.close())
+		fastCat.open()
+		const tblDoc = fastCat.query({}).find((d) => d.key === 'tbl-0')
+		const proseDoc = fastCat.query({}).find((d) => d.key === 'prose-1')
+		expect((tblDoc?.metrics.tables ?? 0) >= 1).toBe(true)
+		expect(proseDoc?.metrics.declarations).toBe(0)
+		expect(proseDoc?.metrics.tables).toBe(0)
+
+		// Minimal self-contained byte-level BPE tokenizer.json for descriptor verification.
+		const vocab: Record<string, number> = { '<|bos|>': 0, '<|eos|>': 1, Ċ: 2 }
+		for (let code = 32; code < 127; code += 1) {
+			const ch = code === 32 ? 'Ġ' : String.fromCharCode(code)
+			vocab[ch] = Object.keys(vocab).length
+		}
+		const tokJSON = JSON.stringify({
+			version: '1.0',
+			normalizer: null,
+			post_processor: null,
+			added_tokens: [
+				{ id: 0, content: '<|bos|>', special: true },
+				{ id: 1, content: '<|eos|>', special: true },
+			],
+			pre_tokenizer: {
+				type: 'ByteLevel',
+				add_prefix_space: false,
+				trim_offsets: true,
+				use_regex: true,
+			},
+			decoder: { type: 'ByteLevel' },
+			model: { type: 'BPE', vocab, merges: [] },
+		})
+		const tokPath = join(tmp.path, 'mini-tok.json')
+		writeFileSync(tokPath, tokJSON, 'utf8')
+		const tokDigest = createHash('sha256').update(tokJSON, 'utf8').digest('hex')
+
+		const tok1 = await new LakePipeline({
+			workers: 1,
+			dedup: 'memory',
+			shards: { compress: false },
+		}).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'tok-1w'),
+			inputs: rows,
+			seal,
+			compress: false,
+			tokenizer: { path: tokPath, digest: tokDigest },
+		})
+		const tok2 = await new LakePipeline({
+			workers: 2,
+			dedup: 'memory',
+			shards: { compress: false },
+		}).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'tok-2w'),
+			inputs: rows,
+			seal,
+			compress: false,
+			tokenizer: { path: tokPath, digest: tokDigest },
+		})
+		expect(tok2.sovereign?.totals).toStrictEqual(tok1.sovereign?.totals)
+		expect(tok2.sovereign?.shards.map((s) => s.digest.raw)).toStrictEqual(
+			tok1.sovereign?.shards.map((s) => s.digest.raw),
+		)
+
+		await expect(
+			new LakePipeline({ workers: 2, shards: { compress: false } }).ingest({
+				release: 'v1',
+				root: join(tmp.path, 'tok-bad'),
+				inputs: rows,
+				seal,
+				compress: false,
+				tokenizer: { path: tokPath, digest: '0'.repeat(64) },
+			}),
+		).rejects.toThrow(/SHA-256 mismatch/i)
+	}, 30_000)
+
+	it('keeps raw and compressed shard digests identical across 1W, 2W, and a warm clean cache', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-zst-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const rows = Array.from({ length: 70 }, (_, idx) =>
+			buildRawLakeInputFixture({
+				key: `zst-${String(idx)}`,
+				format: 'markdown',
+				payload: `Document number ${String(idx)} reports audited segment index ${String(idx * 13)} with distinct operational commentary token${String(idx * 29)} and balanced inventory metrics.`,
+			}),
+		)
+		const base = { release: 'v1', inputs: rows, seal, compress: true }
+		const cache = {
+			directory: join(tmp.path, 'bucket-cache'),
+			key: 'zst-bucket',
+			sourceDigest: 'c'.repeat(64),
+		}
+		const single = await new LakePipeline({ workers: 1, dedup: 'memory' }).ingest({
+			...base,
+			root: join(tmp.path, 'zst-1w'),
+			cache,
+		})
+		const double = await new LakePipeline({ workers: 2, dedup: 'memory' }).ingest({
+			...base,
+			root: join(tmp.path, 'zst-2w'),
+		})
+		// Unread inputs prove the warm run is served from the cache alone.
+		const warm = await new LakePipeline({ workers: 2, dedup: 'memory' }).ingest({
+			...base,
+			inputs: [],
+			root: join(tmp.path, 'zst-warm'),
+			cache,
+		})
+
+		const digests = single.sovereign?.shards.map((shard) => shard.digest) ?? []
+		expect(digests.length).toBeGreaterThan(0)
+		expect(digests.every((digest) => digest.compressed !== undefined)).toBe(true)
+		expect(double.sovereign?.shards.map((shard) => shard.digest)).toStrictEqual(digests)
+		expect(warm.sovereign?.shards.map((shard) => shard.digest)).toStrictEqual(digests)
+	}, 30_000)
+
+	it('scrubs repeated metadata on every row and separates tabular from prose modality', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-meta-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		// One dotted quad serves as both the prose name and the tabular locator.
+		const quad = '10.20.30.40'
+		const dirty = Array.from({ length: 3 }, (_, idx) =>
+			buildRawLakeInputFixture({
+				key: `dirty-${String(idx)}`,
+				sourceName: quad,
+				locator: quad,
+				attribution: 'Maintained by ops@example.org',
+				payload: `Document number ${String(idx)} reports audited segment index ${String(idx * 13)} with distinct operational commentary token${String(idx * 29)} and balanced inventory metrics.`,
+			}),
+		)
+		const clean = Array.from({ length: 3 }, (_, idx) =>
+			buildRawLakeInputFixture({
+				key: `clean-${String(idx)}`,
+				payload: `Regional freight ledger ${String(idx)} lists harbor tonnage ${String(idx * 17)} beside seasonal rainfall marker${String(idx * 31)} and orchard yields.`,
+			}),
+		)
+		const root = join(tmp.path, 'lake')
+		const res = await new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+			release: 'v1',
+			root,
+			inputs: [...dirty, ...clean],
+			seal,
+			compress: false,
+		})
+		expect(res.counts.sovereign).toBe(6)
+		// Each dirty row counts its name and attribution, including rows served from the cache.
+		expect(res.counts.pii).toBe(6)
+
+		const catalog = new CatalogStore({
+			zone: 'sovereign',
+			path: join(root, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+			readonly: true,
+		})
+		disposers.push(() => catalog.close())
+		catalog.open()
+		const sources = catalog.sources()
+		expect(sources).toHaveLength(2)
+		expect(sources.find((source) => source.locator === quad)).toMatchObject({
+			name: '[IP]',
+			locator: quad,
+			attribution: 'Maintained by [EMAIL]',
+		})
+		expect(sources.find((source) => source.locator !== quad)).toMatchObject({
+			name: 'unit-source',
+			locator: 'https://example.org/corpus',
+			attribution: 'Orkestrel Corpus Contributors',
+		})
+	})
+
+	it('matches 1W and 2W releases under a default guard and fails closed on mid-ingest vault drift', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-epoch-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const driftPath = join(tmp.path, 'drift.txt')
+		writeFileSync(
+			driftPath,
+			'Replacement evaluation sentinel paragraph covering another group of consecutive tokens.',
+		)
+		const database = join(tmp.path, 'seal.sqlite')
+		const seal = createSealGuard({ database })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const rows = Array.from({ length: 72 }, (_, idx) =>
+			buildRawLakeInputFixture({
+				key: `epoch-${String(idx)}`,
+				format: 'markdown',
+				payload: `Document number ${String(idx)} reports audited segment index ${String(idx * 13)} with distinct operational commentary token${String(idx * 29)} and balanced inventory metrics from desk${String(idx)}@example.org.`,
+			}),
+		)
+		const single = await new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'epoch-1w'),
+			inputs: rows,
+			seal,
+			compress: false,
+		})
+		const double = await new LakePipeline({ workers: 2, shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'epoch-2w'),
+			inputs: rows,
+			seal,
+			compress: false,
+		})
+		expect(single.counts.sovereign).toBe(72)
+		expect(single.counts.pii).toBe(72)
+		expect(double.counts).toStrictEqual(single.counts)
+		expect(double.sovereign?.totals).toStrictEqual(single.sovereign?.totals)
+		// The catalog file embeds run timestamps, so parity digests every row the catalogs hold without them.
+		const catalogDigests: string[] = []
+		for (const name of ['epoch-1w', 'epoch-2w']) {
+			const catalog = new CatalogStore({
+				zone: 'sovereign',
+				path: join(tmp.path, name, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+				readonly: true,
+			})
+			disposers.push(() => catalog.close())
+			catalog.open()
+			const records = [...catalog.scan()]
+			expect(records).toHaveLength(72)
+			catalogDigests.push(
+				await computeCanonicalDigest({
+					records,
+					sources: catalog.sources(),
+					shards: catalog
+						.shards()
+						.map((shard) => ({ id: shard.id, rows: shard.rows, digest: shard.digest })),
+				}),
+			)
+		}
+		expect(catalogDigests[1]).toBe(catalogDigests[0])
+		expect(double.sovereign?.shards.map((shard) => shard.digest.raw)).toStrictEqual(
+			single.sovereign?.shards.map((shard) => shard.digest.raw),
+		)
+
+		const driftRoot = join(tmp.path, 'epoch-drift')
+		const rebuilder = createSealGuard({ database })
+		disposers.push(() => rebuilder.close())
+		const drift = { rebuilt: false }
+		await expect(
+			new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+				release: 'v1',
+				root: driftRoot,
+				inputs: {
+					async *[Symbol.asyncIterator]() {
+						for (const row of rows) {
+							yield row
+							if (drift.rebuilt) continue
+							rebuilder.build({ sealed: [driftPath], ledgers: [] })
+							drift.rebuilt = true
+						}
+					},
+				},
+				seal,
+				compress: false,
+			}),
+		).rejects.toMatchObject({ code: 'SEAL' })
+		expect(drift.rebuilt).toBe(true)
+		expect(existsSync(join(driftRoot, 'sovereign-lake', 'v1'))).toBe(false)
+	}, 30_000)
+
+	it('preserves custom SealGuard patterns and wrapper scan overrides on the 1W path', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-custom-seal-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const database = join(tmp.path, 'seal.sqlite')
+		const customSeal = createSealGuard({
+			database,
+			patterns: [/forbidden-custom-domain/iu],
+		})
+		disposers.push(() => customSeal.close())
+		customSeal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const patternRes = await new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'custom-patterns'),
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'blocked-locator',
+					locator: join(tmp.path, 'forbidden-custom-domain.txt'),
+					payload:
+						'Document reporting audited quarterly freight statistics across three regional ports with balanced inventory.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'clean-locator',
+					locator: 'https://allowed-domain.example/doc',
+					payload:
+						'Independent maritime ledger documenting seasonal harbor tonnage alongside verified dockside storage schedules.',
+				}),
+			],
+			seal: customSeal,
+			compress: false,
+		})
+		expect(patternRes.counts.seal).toBe(1)
+		expect(patternRes.counts.quarantined).toBe(0)
+		expect(patternRes.counts.sovereign).toBe(1)
+
+		const baseSeal = createSealGuard({ database })
+		disposers.push(() => baseSeal.close())
+		const wrappedSeal = wrapSealWithBlockedToken(baseSeal, 'custom-wrapper-blocked-token')
+
+		const wrapperRes = await new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'custom-wrapper'),
+			inputs: [
+				buildRawLakeInputFixture({
+					key: 'wrapper-blocked',
+					payload:
+						'Operational summary carrying custom-wrapper-blocked-token beside ordinary financial reporting notes.',
+				}),
+				buildRawLakeInputFixture({
+					key: 'wrapper-clean',
+					payload:
+						'Ordinary financial reporting note detailing municipal bridge inspections and annual maintenance budgets.',
+				}),
+			],
+			seal: wrappedSeal,
+			compress: false,
+		})
+		expect(wrapperRes.counts.seal).toBe(1)
+		expect(wrapperRes.counts.sovereign).toBe(1)
 	})
 })

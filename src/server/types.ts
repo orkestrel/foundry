@@ -3,8 +3,11 @@ import type { Digest, TokenizerInterface } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type {
 	FoundryHygieneProfile,
+	FoundryOrigin,
 	FoundryRevocation,
 	FoundryScorerOptions,
+	FoundryTier,
+	FoundryVerifierClass,
 	FoundryZone,
 	LakeDensityClass,
 	LakeDocument,
@@ -14,12 +17,51 @@ import type {
 	LakeReleaseManifest,
 	LakeShard,
 	LakeShardRow,
+	LakeSignalMode,
 	LakeSource,
 	LakeSourceFormat,
 	LakeStructure,
 	LakeTokenBucket,
 	LakeTokenCount,
 } from '@src/core'
+import type { FOUNDRY_DEDUP_MODES } from './constants.js'
+
+/** Names the deduplication index backend selected for an ingestion run. */
+export type LakeDedupMode = (typeof FOUNDRY_DEDUP_MODES)[number]
+
+/** Locates a serialized tokenizer by path and digest so each worker thread can load its own copy. */
+export interface LakeTokenizerDescriptor {
+	readonly path: string
+	readonly digest: Digest
+}
+
+/** Configures the resumable clean-result cache bound to one source digest. */
+export interface LakeCleanCacheOptions {
+	readonly directory: string
+	readonly key: string
+	readonly sourceDigest: Digest
+}
+
+/** Configures capacity, similarity, and LSH banding limits for `MemoryDedupIndex`. */
+export interface MemoryDedupIndexOptions {
+	readonly capacity?: number
+	readonly threshold?: number
+	readonly bandWidth?: number
+	readonly maxBucketEntries?: number
+}
+
+/** Describes one record or artifact screened before it leaves the workstation in a sovereign release. */
+export interface SovereignOutboundCandidate {
+	readonly zone: FoundryZone
+	readonly origin: FoundryOrigin
+	readonly eligible: boolean
+	readonly revoked: boolean
+	readonly depth?: number
+	readonly licence: string
+	readonly evidence: string
+	readonly attribution?: string
+	readonly path?: string
+}
 
 /** Configures optional version, digest, coverage, and length limit metadata for `InterpretScorer`. */
 export interface FoundryInterpretScorerOptions extends FoundryScorerOptions {
@@ -65,6 +107,10 @@ export interface CatalogQuery {
 	readonly licence?: string
 	readonly bucket?: LakeTokenBucket
 	readonly density?: LakeDensityClass
+	readonly origin?: FoundryOrigin
+	readonly verifier?: FoundryVerifierClass
+	readonly generator?: string
+	readonly tier?: FoundryTier
 	readonly ceiling?: number
 	readonly revoked?: boolean
 	readonly limit?: number
@@ -144,7 +190,8 @@ export interface CatalogRecordSummary {
 	readonly modality: LakeModality
 	readonly structure: LakeStructure
 	readonly format: LakeSourceFormat
-	readonly origin: 'human' | 'symbolic'
+	readonly origin: FoundryOrigin
+	readonly verifier?: FoundryVerifierClass
 	readonly generator: string
 	readonly content: Digest
 	readonly parent: Digest
@@ -409,6 +456,30 @@ export interface ShardWriterInterface {
 	abort(): Promise<void>
 }
 
+/** Configures level, frame size, parallelism, and cancellation for independent-frame zstd output. */
+export interface ZstdFrameOptions {
+	readonly level?: number
+	readonly block?: number
+	readonly concurrency?: number
+	readonly signal?: AbortSignal
+}
+
+/** Reports the compressed byte count and SHA-256 digest of a finished zstd frame file. */
+export interface ZstdFrameResult {
+	readonly bytes: number
+	readonly digest: Digest
+}
+
+/** Compresses a byte stream into one file of concatenated, independently decodable zstd frames. */
+export interface ZstdFrameWriterInterface {
+	/** Accepts the next bytes or UTF-8 text, resolving when the writer can take more. */
+	write(chunk: Uint8Array | string): Promise<void>
+	/** Flushes every remaining frame, closes the file, and returns its byte count and digest. */
+	finish(): Promise<ZstdFrameResult>
+	/** Stops compression, waits for in-flight frames to settle, and removes the output file. */
+	abort(): Promise<void>
+}
+
 /** Describes one raw record submitted to `LakePipeline.ingest`. */
 export interface LakeRawInput {
 	readonly key: string
@@ -424,7 +495,8 @@ export interface LakeRawInput {
 	readonly subdomain?: string
 	readonly language?: string
 	readonly structure?: LakeStructure
-	readonly origin?: 'human' | 'symbolic'
+	readonly origin?: FoundryOrigin
+	readonly verifier?: FoundryVerifierClass
 	readonly generator?: string
 	readonly canonical?: boolean
 	readonly parent?: Digest
@@ -452,6 +524,8 @@ export interface LakePipelineOptions {
 	readonly workers?: number
 	readonly shards?: ShardStoreOptions
 	readonly parquet?: LakeParquetFunction
+	readonly dedup?: LakeDedupMode
+	readonly signals?: LakeSignalMode
 }
 
 /** Configures an end-to-end streaming ingestion run writing isolated zone SQLite DBs and shards. */
@@ -461,7 +535,14 @@ export interface LakeIngestInput {
 	readonly inputs: AsyncIterable<LakeRawInput> | Iterable<LakeRawInput>
 	readonly seal: SealGuardInterface
 	readonly version?: number
-	readonly tokenizer?: { readonly instance: TokenizerInterface; readonly digest: Digest }
+	readonly tokenizer?:
+		| {
+				readonly instance: TokenizerInterface
+				readonly digest: Digest
+				readonly path?: string
+		  }
+		| LakeTokenizerDescriptor
+	readonly cache?: LakeCleanCacheOptions
 	readonly compress?: boolean
 	readonly ledgers?: readonly string[]
 }
@@ -492,6 +573,8 @@ export interface LakeRecleanerOptions {
 	readonly batch?: number
 	readonly shards?: ShardStoreOptions
 	readonly workers?: number
+	readonly dedup?: LakeDedupMode
+	readonly signals?: LakeSignalMode
 }
 
 /** Configures an immutable versioned re-clean pass from an existing release/catalog into `v(N+1)`. */
@@ -500,7 +583,13 @@ export interface LakeRecleanInput {
 	readonly release: string
 	readonly root: string
 	readonly seal: SealGuardInterface
-	readonly tokenizer?: { readonly instance: TokenizerInterface; readonly digest: Digest }
+	readonly tokenizer?:
+		| {
+				readonly instance: TokenizerInterface
+				readonly digest: Digest
+				readonly path?: string
+		  }
+		| LakeTokenizerDescriptor
 	readonly compress?: boolean
 	readonly ledgers?: readonly string[]
 }
@@ -748,6 +837,7 @@ export interface StreamingDedupIndexInterface {
 		contentDigestHex: string,
 		text: string,
 		signature?: Uint32Array,
+		threshold?: number,
 	): {
 		readonly duplicate: boolean
 		readonly cause?: 'exact' | 'near'
@@ -1028,6 +1118,7 @@ export interface LakeCleanerOptions {
 	readonly now: string
 	readonly intake?: IntakeInterface
 	readonly tokenizer?: { readonly instance: TokenizerInterface; readonly digest: Digest }
+	readonly signals?: LakeSignalMode
 }
 
 /** Cleans, scrubs, chunks, and hashes individual raw lake inputs against an active `SealGuard`. */
@@ -1044,6 +1135,8 @@ export interface LakeWorkerPoolOptions {
 	readonly digest: Digest
 	readonly now: string
 	readonly recheck?: number
+	readonly tokenizer?: LakeTokenizerDescriptor
+	readonly signals?: LakeSignalMode
 }
 
 /** Executes batches of raw lake inputs across worker threads in deterministic input order. */

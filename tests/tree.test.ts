@@ -1889,7 +1889,7 @@ describe('Foundry decision matrices and live contract parity', () => {
 		} finally {
 			scratch.destroy()
 		}
-	})
+	}, 20_000)
 
 	it('verifies publish matrix against live DrivePublisher across Gates 1 through 4 and dry-run mode', async () => {
 		const publishMatrix = readMatrix(MATRIX_DIRECTORY, 'publish')

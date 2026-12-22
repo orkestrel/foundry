@@ -18,22 +18,11 @@ import {
 	resolveOptions,
 } from '@orkestrel/contract'
 import { UTF8_ENCODER } from '@orkestrel/infer'
-import { createHash } from 'node:crypto'
-import {
-	createReadStream,
-	createWriteStream,
-	existsSync,
-	mkdirSync,
-	renameSync,
-	rmSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
-import { Transform } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
-import { constants as zlibConstants, createZstdCompress } from 'node:zlib'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryZone } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
-import { assertNoSymlinkPath } from '../helpers.js'
+import { assertNoSymlinkPath, compressZstdFrames } from '../helpers.js'
 import { isSafeReleaseName, isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardSegment } from './ShardSegment.js'
 
@@ -377,28 +366,16 @@ export class ShardWriter implements ShardWriterInterface {
 		tmpZstPath: string,
 		controller: AbortController,
 	): Promise<LakeShard> {
-		const compressedHash = createHash('sha256')
-		const sizeState = { bytes: 0 }
-		const hasher = new Transform({
-			transform(chunk, _encoding, callback) {
-				const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-				compressedHash.update(piece)
-				sizeState.bytes += piece.byteLength
-				callback(null, piece)
-			},
-		})
 		try {
 			this.#assertShardPathSafe(tmpZstPath)
 			this.#assertShardPathSafe(zstPath)
-			await pipeline(
-				createReadStream(stagingPath, { highWaterMark: 256 * 1024 }),
-				createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: this.#level } }),
-				hasher,
-				createWriteStream(tmpZstPath, { highWaterMark: 256 * 1024 }),
-				{ signal: controller.signal },
+			// The frame writer refuses an existing target, such as one left by an interrupted run.
+			rmSync(tmpZstPath, { force: true })
+			const { bytes: compressedBytes, digest: compressedDigest } = await compressZstdFrames(
+				stagingPath,
+				tmpZstPath,
+				{ level: this.#level, signal: controller.signal },
 			)
-			const compressedDigest = compressedHash.digest('hex')
-			const compressedBytes = sizeState.bytes
 			if (this.#aborted || controller.signal.aborted) {
 				throw new FoundryError('Shard compression aborted.', { code: 'ARCHIVE' })
 			}

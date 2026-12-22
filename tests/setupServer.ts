@@ -291,6 +291,19 @@ export function buildRawLakeInputFixture(overrides?: {
 	})
 }
 
+/** Builds a deterministic 64-word `Uint32Array` MinHash signature for parity and scaling tests. */
+export function makeDeterministicSignature(index: number): Uint32Array {
+	const sig = new Uint32Array(64)
+	let state = Math.imul(index + 1, 0x9e3779b1) >>> 0
+	for (let slot = 0; slot < 64; slot += 1) {
+		state ^= state << 13
+		state ^= state >>> 17
+		state ^= state << 5
+		sig[slot] = state >>> 0
+	}
+	return sig
+}
+
 /** Writes a standards-compliant ZIP archive with IEEE CRC-32 and optional ZIP64 extended headers. */
 export function writeSyntheticZip(
 	filePath: string,
@@ -1088,3 +1101,34 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		],
 	},
 ])
+
+/** Wraps a `SealGuardInterface` so `scan()` rejects text containing `blockedToken`. */
+export function wrapSealWithBlockedToken(
+	baseSeal: SealGuardInterface,
+	blockedToken: string,
+): SealGuardInterface {
+	return {
+		get database() {
+			return baseSeal.database
+		},
+		get key() {
+			return baseSeal.key
+		},
+		get digest() {
+			return baseSeal.digest
+		},
+		build: (input) => baseSeal.build(input),
+		snapshot: () => baseSeal.snapshot(),
+		guard: (target) => baseSeal.guard(target),
+		scan: (candidate) =>
+			candidate.includes(blockedToken)
+				? Object.freeze({
+						clean: false,
+						match: 'entity_hmac' as const,
+						detail: 'custom wrapper hit',
+					})
+				: baseSeal.scan(candidate),
+		ledgers: (paths, expected) => baseSeal.ledgers(paths, expected),
+		close: () => baseSeal.close(),
+	}
+}

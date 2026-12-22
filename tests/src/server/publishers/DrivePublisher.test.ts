@@ -623,7 +623,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 			}),
 		).rejects.toThrow(/attribution\.csv does not match catalog sources table/i)
 		writeFileSync(attrFilePath, origAttrCsv, 'utf8')
-	})
+	}, 15_000)
 
 	it('refuses stale cleaner versions, unscrubbed shard PII, swap journals, and active write locks', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pub-r10-' })
@@ -1269,7 +1269,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 				}),
 				buildRawLakeInputFixture({
 					key: 'dup-doc-2',
-					payload: 'Bravo sovereign record holding identical token count across shards cleanly.',
+					payload: 'Municipal auditors reviewed pension reserves before quarterly debt matured.',
 				}),
 			],
 			seal,

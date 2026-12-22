@@ -12,10 +12,12 @@ import type {
 	FOUNDRY_ORIGINS,
 	FOUNDRY_REVOCATIONS,
 	FOUNDRY_SCOPES,
+	FOUNDRY_SIGNAL_MODES,
 	FOUNDRY_SOURCE_FORMATS,
 	FOUNDRY_TIERS,
 	FOUNDRY_TOKEN_BUCKETS,
 	FOUNDRY_TRACKS,
+	FOUNDRY_VERIFIER_CLASSES,
 	FOUNDRY_ZONES,
 	LAKE_MODALITIES,
 	LAKE_STRUCTURES,
@@ -41,6 +43,9 @@ export type FoundryScope = (typeof FOUNDRY_SCOPES)[number]
 
 /** Names the provenance origin of a curated training record. */
 export type FoundryOrigin = (typeof FOUNDRY_ORIGINS)[number]
+
+/** Names the deterministic verifier class backing a record's correctness claim. */
+export type FoundryVerifierClass = (typeof FOUNDRY_VERIFIER_CLASSES)[number]
 
 /** Names the curation operation that produced a Foundry record. */
 export type FoundryOperation = (typeof FOUNDRY_OPERATIONS)[number]
@@ -86,6 +91,9 @@ export type LakeSourceFormat = (typeof FOUNDRY_SOURCE_FORMATS)[number]
 
 /** Names one structural density classification assigned during curation. */
 export type LakeDensityClass = (typeof FOUNDRY_DENSITY_CLASSES)[number]
+
+/** Names the signal extraction mode applied while cleaning lake chunks. */
+export type LakeSignalMode = (typeof FOUNDRY_SIGNAL_MODES)[number]
 
 /** Names one token-length bucket used for curriculum balance. */
 export type LakeTokenBucket = (typeof FOUNDRY_TOKEN_BUCKETS)[number]
@@ -514,7 +522,8 @@ export interface LakeDocument {
 		readonly modality: LakeModality
 		readonly structure: LakeStructure
 		readonly format: LakeSourceFormat
-		readonly origin: 'human' | 'symbolic'
+		readonly origin: FoundryOrigin
+		readonly verifier?: FoundryVerifierClass
 		readonly generator: string
 	}
 	readonly hygiene: {
@@ -585,7 +594,8 @@ export interface LakeShardRow {
 	readonly modality: LakeModality
 	readonly structure: LakeStructure
 	readonly format: LakeSourceFormat
-	readonly origin: 'human' | 'symbolic'
+	readonly origin: FoundryOrigin
+	readonly verifier?: FoundryVerifierClass
 	readonly generator: string
 	readonly date: string
 	readonly licence: string

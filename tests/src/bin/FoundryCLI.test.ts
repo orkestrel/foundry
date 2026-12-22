@@ -128,6 +128,7 @@ describe('FoundryCLI', () => {
 				format: 'markdown',
 				domain: 'finance',
 				language: 'en',
+				origin: 'human',
 				payload:
 					'Operating margin improved by 145 basis points in Q4 across core enterprise accounts.',
 				licence: {
@@ -143,6 +144,7 @@ describe('FoundryCLI', () => {
 				format: 'markdown',
 				domain: 'finance',
 				language: 'en',
+				origin: 'human',
 				payload:
 					'Long-term debt remained zero while cash flow reached 310 million dollars in 2026.',
 				licence: {

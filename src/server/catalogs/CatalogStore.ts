@@ -59,6 +59,7 @@ import {
 import {
 	parseFoundryOriginValue,
 	parseFoundryRevocationValue,
+	parseFoundryVerifierClass,
 	parseFoundryZoneValue,
 	parseLakeModalityValue,
 	parseLakeSourceFormatValue,
@@ -109,7 +110,6 @@ export class CatalogStore implements CatalogStoreInterface {
 					readonly findSource: SQLiteStatementInterface
 					readonly insertSource: SQLiteStatementInterface
 					readonly upsertShard: SQLiteStatementInterface
-					readonly findRecord: SQLiteStatementInterface
 					readonly insertRecord: SQLiteStatementInterface
 					readonly insertTokenCount: SQLiteStatementInterface
 					readonly insertQuarantine: SQLiteStatementInterface
@@ -288,7 +288,14 @@ export class CatalogStore implements CatalogStoreInterface {
 				context: { zone: this.zone, path: this.path },
 			})
 		}
-		session.database.execute('VACUUM;')
+		const freelist = readSQLiteNumber(
+			session.database.prepare('PRAGMA freelist_count').get(),
+			'freelist_count',
+			1,
+		)
+		if (freelist > 0) {
+			session.database.execute('VACUUM;')
+		}
 		session.database.execute('ANALYZE;')
 		this.#prepareStatements(session.database)
 	}
@@ -381,6 +388,11 @@ export class CatalogStore implements CatalogStoreInterface {
 		for (const row of rows) {
 			const attribution = readSQLiteOptionalString(row, 'attribution')
 			const tokenizer = readSQLiteOptionalString(row, 'tokenizer')
+			const rawVerifier = row['verifier']
+			const verifier =
+				rawVerifier === undefined || rawVerifier === null
+					? undefined
+					: requireCatalogField(parseFoundryVerifierClass(rawVerifier), 'verifier', rawVerifier)
 			yield Object.freeze({
 				id: readSQLiteString(row, 'id'),
 				source: readSQLiteString(row, 'source'),
@@ -417,6 +429,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					'origin',
 					row['origin'],
 				),
+				...(verifier === undefined || verifier === 'none' ? {} : { verifier }),
 				generator: readSQLiteString(row, 'generator'),
 				content: readSQLiteString(row, 'content_sha256'),
 				parent: readSQLiteString(row, 'parent_sha256'),
@@ -515,11 +528,7 @@ export class CatalogStore implements CatalogStoreInterface {
 						{ code: 'CATALOG', context: { zone: this.zone, documentZone: document.zone } },
 					)
 				}
-				if (writable.findRecord.get([document.id, document.digests.content]) !== undefined) {
-					skipped += 1
-					continue
-				}
-				writable.insertRecord.execute([
+				const res = writable.insertRecord.execute([
 					document.id,
 					document.parent ?? null,
 					document.source,
@@ -544,6 +553,7 @@ export class CatalogStore implements CatalogStoreInterface {
 					document.taxonomy.structure,
 					document.taxonomy.format,
 					document.taxonomy.origin,
+					document.taxonomy.verifier ?? 'none',
 					document.taxonomy.generator,
 					document.hygiene.status,
 					document.hygiene.total,
@@ -576,8 +586,10 @@ export class CatalogStore implements CatalogStoreInterface {
 					document.tokens.bucket,
 					document.sample,
 				])
-				insertedIds.add(document.id)
-				inserted += 1
+				const added = res.changes > 0
+				if (added) insertedIds.add(document.id)
+				inserted += added ? 1 : 0
+				skipped += added ? 0 : 1
 			}
 			for (const entry of batch.counts ?? []) {
 				if (!insertedIds.has(entry.record)) continue
@@ -763,7 +775,7 @@ export class CatalogStore implements CatalogStoreInterface {
 			}),
 		})
 		const scanColumns =
-			'id, source, key, cluster, licence, evidence, attribution, zone, eligible, revoked, seal_digest, category, domain, subdomain, language, modality, structure, format, origin, generator, content_sha256, parent_sha256, table_signature, shard, line_number, byte_offset, byte_length, char_count, chunk_index, chunk_count, token_count, tokenizer, table_count, pii_replacements'
+			'id, source, key, cluster, licence, evidence, attribution, zone, eligible, revoked, seal_digest, category, domain, subdomain, language, modality, structure, format, origin, verifier, generator, content_sha256, parent_sha256, table_signature, shard, line_number, byte_offset, byte_length, char_count, chunk_index, chunk_count, token_count, tokenizer, table_count, pii_replacements'
 		const writable = this.#readonly
 			? undefined
 			: Object.freeze({
@@ -777,9 +789,8 @@ export class CatalogStore implements CatalogStoreInterface {
 					upsertShard: db.prepare(
 						'INSERT INTO shards (id, release, zone, path, compression, rows, bytes_raw, bytes_compressed, sha256_raw, sha256_compressed, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET release = excluded.release, zone = excluded.zone, path = excluded.path, compression = excluded.compression, rows = excluded.rows, bytes_raw = excluded.bytes_raw, bytes_compressed = excluded.bytes_compressed, sha256_raw = excluded.sha256_raw, sha256_compressed = excluded.sha256_compressed, created = excluded.created',
 					),
-					findRecord: db.prepare('SELECT 1 AS hit FROM records WHERE id = ? OR content_sha256 = ?'),
 					insertRecord: db.prepare(
-						'INSERT INTO records (id, parent, source, key, cluster, licence, evidence, proof, attribution, zone, eligible, tier, revoked, seal_verified, seal_digest, seal_date, category, domain, subdomain, language, modality, structure, format, origin, generator, hygiene_status, hygiene_total, quality_score, pii_scrubbed, pii_replacements, decl_count, table_count, grouped_count, unreadable_count, foreign_count, interpret_coverage, signal_numeric, signal_threshold, signal_worked, density, content_sha256, parent_sha256, table_signature, shard, line_number, byte_offset, byte_length, char_count, chunk_index, chunk_count, token_count, token_mode, tokenizer, token_bucket, sample_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+						'INSERT INTO records (id, parent, source, key, cluster, licence, evidence, proof, attribution, zone, eligible, tier, revoked, seal_verified, seal_digest, seal_date, category, domain, subdomain, language, modality, structure, format, origin, verifier, generator, hygiene_status, hygiene_total, quality_score, pii_scrubbed, pii_replacements, decl_count, table_count, grouped_count, unreadable_count, foreign_count, interpret_coverage, signal_numeric, signal_threshold, signal_worked, density, content_sha256, parent_sha256, table_signature, shard, line_number, byte_offset, byte_length, char_count, chunk_index, chunk_count, token_count, token_mode, tokenizer, token_bucket, sample_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
 					),
 					insertTokenCount: db.prepare(
 						'INSERT OR REPLACE INTO record_token_counts (record, tokenizer, tokens, date) VALUES (?, ?, ?, ?)',
@@ -823,7 +834,6 @@ export class CatalogStore implements CatalogStoreInterface {
 			readonly findSource: SQLiteStatementInterface
 			readonly insertSource: SQLiteStatementInterface
 			readonly upsertShard: SQLiteStatementInterface
-			readonly findRecord: SQLiteStatementInterface
 			readonly insertRecord: SQLiteStatementInterface
 			readonly insertTokenCount: SQLiteStatementInterface
 			readonly insertQuarantine: SQLiteStatementInterface
@@ -845,7 +855,6 @@ export class CatalogStore implements CatalogStoreInterface {
 			readonly findSource: SQLiteStatementInterface
 			readonly insertSource: SQLiteStatementInterface
 			readonly upsertShard: SQLiteStatementInterface
-			readonly findRecord: SQLiteStatementInterface
 			readonly insertRecord: SQLiteStatementInterface
 			readonly insertTokenCount: SQLiteStatementInterface
 			readonly insertQuarantine: SQLiteStatementInterface

@@ -1,7 +1,7 @@
 import type { Digest } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type { StreamingDedupIndexInterface } from '../types.js'
-import { isString } from '@orkestrel/contract'
+import { isFiniteNumber, isString } from '@orkestrel/contract'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeMinHashSignature } from '@orkestrel/train'
 import { FOUNDRY_DIGEST_PATTERN, FoundryError, measureMinHashSimilarity } from '@src/core'
@@ -114,12 +114,19 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 		contentDigestHex: string,
 		text: string,
 		signature?: Uint32Array,
+		threshold?: number,
 	): {
 		readonly duplicate: boolean
 		readonly cause?: 'exact' | 'near'
 		readonly detail?: string
 	} {
 		this.#assertOpen()
+		if (threshold !== undefined && (!isFiniteNumber(threshold) || threshold < 0 || threshold > 1)) {
+			throw new FoundryError('MinHash threshold must be a finite number in [0, 1].', {
+				code: 'ARGUMENT',
+			})
+		}
+		const effectiveThreshold = threshold ?? DEFAULT_MINHASH_THRESHOLD
 		const digestBlob = this.#encodeDigest(contentDigestHex)
 		const hit = this.#stmtHasExact.get([digestBlob])
 		if (hit !== undefined) {
@@ -155,7 +162,7 @@ export class StreamingDedupIndex implements StreamingDedupIndexInterface {
 						aligned.byteOffset,
 						Math.floor(aligned.byteLength / 4),
 					)
-					if (measureMinHashSimilarity(sig, prevWords) >= DEFAULT_MINHASH_THRESHOLD) {
+					if (measureMinHashSimilarity(sig, prevWords) >= effectiveThreshold) {
 						return { duplicate: true, cause: 'near', detail: `row=${String(candidateId)}` }
 					}
 				}

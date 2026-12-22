@@ -27,6 +27,7 @@ import {
 	filterAdmitted,
 	formatFoundryRecordText,
 	FOUNDRY_CODE_SPACING_PATTERN,
+	FOUNDRY_EMAIL_PII_PATTERN,
 	FOUNDRY_EMPTY_FINDINGS,
 	FOUNDRY_HYGIENE,
 	FOUNDRY_HYGIENE_CONFIG,
@@ -34,6 +35,11 @@ import {
 	FOUNDRY_HYGIENE_RULES,
 	FOUNDRY_HYGIENE_TABULAR_VERSION,
 	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_LABELED_PHONE_PII_PATTERN,
+	FOUNDRY_PROSE_IP_PII_PATTERN,
+	FOUNDRY_PROSE_PHONE_PII_PATTERN,
+	FOUNDRY_SECRET_PII_PATTERN,
+	FOUNDRY_SSN_PII_PATTERN,
 	FOUNDRY_TABULAR_SPACING_PATTERN,
 	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FOUNDRY_ZERO_DIGEST,
@@ -1036,14 +1042,11 @@ describe('foundry core helpers', () => {
 		expect(FoundryError).toBeTypeOf('function')
 	})
 
-	it('decodes nested entities per pass and preserves form-feed, vertical-tab, and u2028', () => {
-		const ampOnce = normalizeFoundryText('&amp;amp;')
-		expect(ampOnce).toBe('&amp;')
-		expect(normalizeFoundryText(ampOnce)).toBe('&')
-
-		const nbspOnce = normalizeFoundryText('a&amp;nbsp;b')
-		expect(nbspOnce).toBe('a&nbsp;b')
-		expect(normalizeFoundryText(nbspOnce)).toBe('a b')
+	it('decodes nested entities to a bounded fixed point and preserves form-feed, vertical-tab, and u2028', () => {
+		expect(normalizeFoundryText('&amp;amp;')).toBe('&')
+		expect(normalizeFoundryText('a&amp;nbsp;b')).toBe('a b')
+		expect(normalizeFoundryText('a&amp;amp;nbsp;b')).toBe('a b')
+		expect(normalizeFoundryText('&amp;amp;amp;amp;')).toBe('&amp;')
 
 		expect(normalizeFoundryText('\fhello\f')).toBe('\fhello\f')
 		expect(normalizeFoundryText('\vhello\v')).toBe('\vhello\v')
@@ -1161,5 +1164,148 @@ describe('foundry core helpers', () => {
 
 		const excessChain = Array.from({ length: 18 }, () => '+12.3456.789012.34').join('')
 		expect(() => scrubFoundryPII(excessChain)).toThrow(/failed to converge within 16 passes/i)
+	})
+
+	it('scrubs every secret prefix family and keeps case or prefix near misses intact', () => {
+		const body = 'a1B2'.repeat(9)
+		for (const secret of [
+			`sk-${body}`,
+			`sk_live_${body}`,
+			`sk_test_${body}`,
+			...['gho_', 'ghp_', 'ghr_', 'ghs_', 'ghu_'].map((prefix) => `${prefix}${body}`),
+			`github_pat_${body}`,
+			`glpat-${body}`,
+			...['xoxb-', 'xoxa-', 'xoxp-', 'xoxr-', 'xoxs-'].map((prefix) => `${prefix}${body}`),
+			`npm_${body}`,
+			`hf_${body}`,
+			`AKIA${'A1B2'.repeat(4)}`,
+			`AIza${body}`,
+			`-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`,
+			`-----BEGIN PRIVATE KEY-----\n${body}`,
+			`-----BEGIN RSA PRIVATE KEY-----\n${body}\n-----END RSA PRIVATE KEY-----`,
+			`-----BEGIN PGP PRIVATE KEY BLOCK-----\n${body}\n-----END PGP PRIVATE KEY BLOCK-----`,
+			`${body}\n-----END PRIVATE KEY-----`,
+			'-----END PRIVATE KEY-----',
+			'-----END PGP PRIVATE KEY BLOCK-----',
+		]) {
+			expect(scrubFoundryPII(secret)).toStrictEqual({
+				text: '[SECRET]',
+				replacements: 1,
+				emails: 0,
+				ssns: 0,
+				phones: 0,
+				ips: 0,
+				secrets: 1,
+			})
+		}
+
+		for (const clean of [
+			'Operating margin widened across regulated segments.',
+			`SK-${body}`,
+			`SK_LIVE_${body}`,
+			`sk_prod_${body}`,
+			`GHP_${body}`,
+			`gha_${body}`,
+			`GITHUB_PAT_${body}`,
+			`GLPAT-${body}`,
+			`XOXB-${body}`,
+			`xoxz-${body}`,
+			`NPM_${body}`,
+			`HF_${body}`,
+			`akia${'A1B2'.repeat(4)}`,
+			`aiza${body}`,
+			'sk-short',
+			'AKIA1234',
+			'-----',
+			'-----begin private key-----',
+			'-----BEGIN PUBLIC KEY-----',
+			'-----END PUBLIC KEY-----',
+		]) {
+			expect(scrubFoundryPII(clean)).toStrictEqual({
+				text: clean,
+				replacements: 0,
+				emails: 0,
+				ssns: 0,
+				phones: 0,
+				ips: 0,
+				secrets: 0,
+			})
+		}
+	})
+
+	it('scrubs line PII exactly at each digit, dot, hyphen, and at-sign boundary', () => {
+		for (const [input, expected] of [
+			['Host 1.2.3.4 replied', 'Host [IP] replied'],
+			['Section 1.2.3. follows', 'Section 1.2.3. follows'],
+			['Build v1.2.3.4 shipped', 'Build v1.2.3.4 shipped'],
+			['Desk tel: +44 12345', 'Desk [PHONE]'],
+			['Desk tel: +44 1234', 'Desk tel: +44 1234'],
+			['Dial +12345678 today', 'Dial [PHONE] today'],
+			['Dial +1234567 today', 'Dial +1234567 today'],
+			['Case 123-45-6789 filed', 'Case [SSN] filed'],
+			['Case 123-45-678 filed', 'Case 123-45-678 filed'],
+			['Case 123456789 filed', 'Case 123456789 filed'],
+			['Write to ops@example.org now', 'Write to [EMAIL] now'],
+			['Write to ops at example.org now', 'Write to ops at example.org now'],
+			['Write to ops@localhost now', 'Write to ops@localhost now'],
+		] as const) {
+			const out = scrubFoundryPII(input)
+			expect(out.text).toBe(expected)
+			expect(out.replacements).toBe(input === expected ? 0 : 1)
+		}
+
+		const mixed = 'Mail ops@example.org, 123-45-6789, tel: 415-555-2671, host 10.0.0.7'
+		expect(scrubFoundryPII(mixed)).toStrictEqual({
+			text: 'Mail [EMAIL], [SSN], [PHONE], host [IP]',
+			replacements: 4,
+			emails: 1,
+			ssns: 1,
+			phones: 1,
+			ips: 1,
+			secrets: 0,
+		})
+		expect(scrubFoundryPII(mixed, { modality: 'tabular' })).toStrictEqual({
+			text: 'Mail [EMAIL], [SSN], [PHONE], host 10.0.0.7',
+			replacements: 3,
+			emails: 1,
+			ssns: 1,
+			phones: 1,
+			ips: 0,
+			secrets: 0,
+		})
+	})
+
+	it('leaks no regex position between repeated scrubFoundryPII calls', () => {
+		const trailing = `Padding prose first, then ops@example.org 123-45-6789 tel: 415-555-2671 +12345678 10.0.0.7 sk-${'a1B2'.repeat(9)}`
+		const leading = [
+			'ops@example.org',
+			'123-45-6789',
+			'tel: 415-555-2671',
+			'+12345678',
+			'10.0.0.7',
+			`sk-${'a1B2'.repeat(9)}`,
+		]
+		const expectedTrailing = 'Padding prose first, then [EMAIL] [SSN] [PHONE] [PHONE] [IP] [SECRET]'
+		for (let round = 0; round < 3; round += 1) {
+			expect(scrubFoundryPII(trailing).text).toBe(expectedTrailing)
+			expect(leading.map((entry) => scrubFoundryPII(entry).text)).toStrictEqual([
+				'[EMAIL]',
+				'[SSN]',
+				'[PHONE]',
+				'[PHONE]',
+				'[IP]',
+				'[SECRET]',
+			])
+		}
+		for (const pattern of [
+			FOUNDRY_SECRET_PII_PATTERN,
+			FOUNDRY_EMAIL_PII_PATTERN,
+			FOUNDRY_SSN_PII_PATTERN,
+			FOUNDRY_LABELED_PHONE_PII_PATTERN,
+			FOUNDRY_PROSE_PHONE_PII_PATTERN,
+			FOUNDRY_PROSE_IP_PII_PATTERN,
+		]) {
+			expect(pattern.lastIndex).toBe(0)
+		}
 	})
 })

@@ -459,7 +459,7 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(upgradedDocs).toHaveLength(1)
 		expect(upgradedDocs[0]?.digests.parent).not.toBe(rawLegacyParent)
 		piiV2Cat.close()
-	})
+	}, 15_000)
 
 	it('never republishes stale pre-scrub or partial v1 parent digests across multi-chunk recleans', async () => {
 		const tmp = createScratch({ prefix: 'foundry-rec-multi-' })

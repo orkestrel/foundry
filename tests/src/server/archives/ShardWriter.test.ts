@@ -1,9 +1,13 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createShardWriter, ShardStore, ShardWriter } from '@src/server'
+import { createShardWriter, DEFAULT_ZSTD_FRAME_BYTES, ShardStore, ShardWriter } from '@src/server'
 import { buildLakeShardRowFixture } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -263,5 +267,65 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 		const afterAbort = await writer.finish()
 		expect(afterAbort.shards).toHaveLength(0)
 		expect(afterAbort.locations).toHaveLength(0)
+	})
+
+	it('decodes multi-frame zstd shards bit-identically and never enables zstd worker threads', async () => {
+		const tmp = createScratch({ prefix: 'foundry-sw-frames-' })
+		disposers.push(() => tmp.destroy())
+
+		const rows = Array.from({ length: 1200 }, (_unused, idx) => {
+			const salt = createHash('sha512')
+				.update(`frame-row-${String(idx)}`)
+				.digest('hex')
+			return buildLakeShardRowFixture(
+				createHash('sha256').update(String(idx)).digest('hex'),
+				`Row ${String(idx)} café ${salt} ${`${salt.slice(0, 24)} repeated ledger prose. `.repeat(80)}`,
+			)
+		})
+		const raw = Buffer.from(rows.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8')
+		expect(raw.byteLength).toBeGreaterThan(4 * DEFAULT_ZSTD_FRAME_BYTES)
+
+		const writer = createShardWriter({
+			directory: tmp.path,
+			release: 'v9',
+			zone: 'sovereign',
+			prefix: 'sov',
+			compress: true,
+			level: 3,
+		})
+		for (const row of rows) {
+			await writer.write(row)
+		}
+		const { shards } = await writer.finish()
+		expect(shards).toHaveLength(1)
+		const file = readFileSync(join(tmp.path, 'sov-00000.jsonl.zst'))
+		expect(shards[0]?.bytes).toStrictEqual({ raw: raw.byteLength, compressed: file.byteLength })
+		expect(shards[0]?.digest).toStrictEqual({
+			raw: createHash('sha256').update(raw).digest('hex'),
+			compressed: createHash('sha256').update(file).digest('hex'),
+		})
+		// Every frame opens with the RFC 8878 magic number.
+		const frames = file.toString('latin1').split('(µ/ý').length - 1
+		expect(frames).toBeGreaterThanOrEqual(Math.ceil(raw.byteLength / DEFAULT_ZSTD_FRAME_BYTES))
+
+		expect(zstdDecompressSync(file).equals(raw)).toBe(true)
+		const step = 17 * 1024
+		const pieces = Array.from({ length: Math.ceil(file.byteLength / step) }, (_unused, idx) =>
+			file.subarray(idx * step, (idx + 1) * step),
+		)
+		const decoded = await collect(Readable.from(pieces).pipe(createZstdDecompress()))
+		expect(Buffer.concat(decoded).equals(raw)).toBe(true)
+
+		// Worker threads in Node's zstd binding lose bytes (nodejs/node#67988).
+		const sourceRoot = fileURLToPath(new URL('../../../../src/', import.meta.url))
+		const sources = readdirSync(sourceRoot, { recursive: true, encoding: 'utf8' }).filter((name) =>
+			name.endsWith('.ts'),
+		)
+		expect(sources).toContain(join('server', 'helpers.ts'))
+		expect(
+			sources.filter((name) =>
+				readFileSync(join(sourceRoot, name), 'utf8').includes('ZSTD_c_nbWorkers'),
+			),
+		).toStrictEqual([])
 	})
 })

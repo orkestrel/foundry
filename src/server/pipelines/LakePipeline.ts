@@ -1,30 +1,37 @@
 import type { Digest } from '@orkestrel/infer'
+import type { IntakeInterface } from '@orkestrel/intake'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type {
 	FoundryZone,
 	LakeReleaseManifest,
 	LakeShard,
 	LakeShardRow,
+	LakeSignalMode,
 	LakeSource,
 	LakeTokenCount,
 } from '@src/core'
 import type {
 	AsyncRowChannelInterface,
 	CatalogQuarantine,
+	LakeCleanCacheOptions,
 	LakeCleanResult,
+	LakeDedupMode,
 	LakeIngestInput,
 	LakeIngestResult,
 	LakeParquetFunction,
 	LakePipelineInterface,
 	LakePipelineOptions,
 	LakeRawInput,
+	LakeTokenizerDescriptor,
 	LakeWorkerPoolInterface,
+	SealGuardInterface,
 	SourceAccumulatorInterface,
 	StreamingDedupIndexInterface,
 } from '../types.js'
 import {
 	attempt,
 	defaultOption,
+	isArray,
 	isBoolean,
 	isRecord,
 	isSafeInteger,
@@ -32,19 +39,41 @@ import {
 	optionalOption,
 	optionFaultToError,
 	resolveOptions,
+	settle,
 } from '@orkestrel/contract'
+import { createTokenizer, tokenizerToMetadata } from '@orkestrel/infer'
+import { createNDJSONParser } from '@orkestrel/ndjson'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, rmSync } from 'node:fs'
+import {
+	closeSync,
+	cpSync,
+	createReadStream,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from 'node:fs'
+import { totalmem } from 'node:os'
 import { basename, dirname, resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { createZstdDecompress } from 'node:zlib'
 import {
 	computeSampleKey,
 	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_NORMALIZER_VERSION,
 	FOUNDRY_PII_VERSION,
 	FoundryError,
 	isFoundryDateString,
 	isFoundryDigestString,
 	isFoundryError,
+	isLakeSignalMode,
 	parseFoundryValue,
 } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
@@ -52,15 +81,21 @@ import { CatalogStore } from '../catalogs/CatalogStore.js'
 import {
 	DEFAULT_CATALOG_BATCH,
 	DEFAULT_CHANNEL_HIGH_WATER,
+	DEFAULT_MEMORY_DEDUP_MIN_RAM_BYTES,
+	DEFAULT_MINHASH_CODE_THRESHOLD,
+	DEFAULT_MINHASH_PROSE_THRESHOLD,
 	DEFAULT_PIPELINE_WORKER_BATCH,
 	DEFAULT_PIPELINE_WORKER_BYTES,
 	DEFAULT_PIPELINE_WORKERS,
+	DEFAULT_SPOOL_BUFFER_BYTES,
 	FOUNDRY_SCRATCH_CACHE_KB,
 } from '../constants.js'
 import {
 	createAsyncRowChannel,
 	createLakeCleaner,
 	createLakeWorkerPool,
+	createMemoryDedupIndex,
+	createSealGuard,
 	createSourceAccumulator,
 	createStreamingDedupIndex,
 } from '../factories.js'
@@ -72,21 +107,25 @@ import {
 	commitLakeZoneSwap,
 	computeCanonicalDigestSync,
 	computeFileDigestSync,
+	decodeStrictUTF8,
 	iterateExpandedRawInputs,
 	iterateLocationBatches,
 	iterateSpoolBatches,
 	matchesZoneReleaseShardName,
+	openZstdFrameWriter,
 	readSQLiteNumber,
 	readSQLiteString,
 	recoverLakeZoneSwapJournal,
 	requireCatalogField,
 	resolveZonePaths,
 	takeIteratorBatch,
-	writeJSONLineSync,
+	writeAllSync,
 	writeReleaseArtifacts,
 } from '../helpers.js'
+import { SealGuard } from '../seals/SealGuard.js'
 import {
 	parseFoundryOriginValue,
+	parseFoundryVerifierClass,
 	parseFoundryZoneValue,
 	parseLakeModalityValue,
 	parseLakeSourceFormatValue,
@@ -94,11 +133,18 @@ import {
 } from '../parsers.js'
 import {
 	isCatalogBatchSize,
+	isLakeCleanCacheOptions,
+	isLakeCleanResultRecord,
+	isLakeDedupMode,
 	isLakeParquetFunction,
+	isLakeTokenizerDescriptor,
+	isNonEmptyInputString,
 	isPipelineWorkerCount,
 	isSafeReleaseName,
 	isSealGuardInterface,
+	isSealWindowWidth,
 	isShardStoreOptions,
+	isTokenizerBinding,
 } from '../validators.js'
 
 /**
@@ -116,8 +162,10 @@ export class LakePipeline implements LakePipelineInterface {
 	readonly #workers: number
 	readonly #shards: ShardStore
 	readonly #parquet: LakeParquetFunction | undefined
+	readonly #dedup: LakeDedupMode
+	readonly #signals: LakeSignalMode
 
-	/** Creates a streaming ingestion pipeline configured with batch size, worker count, shard, and Parquet options. */
+	/** Creates a streaming ingestion pipeline configured with batch, worker, shard, Parquet, dedup, and signal options. */
 	constructor(options?: LakePipelineOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
@@ -126,6 +174,8 @@ export class LakePipeline implements LakePipelineInterface {
 				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
 				shards: defaultOption(isShardStoreOptions, {}),
 				parquet: optionalOption(isLakeParquetFunction),
+				dedup: defaultOption(isLakeDedupMode, 'auto'),
+				signals: defaultOption(isLakeSignalMode, 'full'),
 			},
 			{
 				door: 'LakePipeline',
@@ -140,6 +190,8 @@ export class LakePipeline implements LakePipelineInterface {
 		this.#workers = resolved.workers
 		this.#shards = new ShardStore(resolved.shards)
 		this.#parquet = resolved.parquet
+		this.#dedup = resolved.dedup
+		this.#signals = resolved.signals
 	}
 
 	/** Ingests raw records into isolated zone catalogs and writes an immutable release atomically. */
@@ -182,6 +234,29 @@ export class LakePipeline implements LakePipelineInterface {
 				{ code: 'ARGUMENT' },
 			)
 		}
+		if (
+			input.tokenizer !== undefined &&
+			!isTokenizerBinding(input.tokenizer) &&
+			!isLakeTokenizerDescriptor(input.tokenizer)
+		) {
+			throw new FoundryError(
+				'LakePipeline.ingest tokenizer must bind an instance and digest, or a path and digest.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+		const tokenizerPath = input.tokenizer?.path
+		if (tokenizerPath !== undefined && !isNonEmptyInputString(tokenizerPath)) {
+			throw new FoundryError('LakePipeline.ingest tokenizer path must be a non-empty string.', {
+				code: 'ARGUMENT',
+			})
+		}
+		if (input.cache !== undefined && !isLakeCleanCacheOptions(input.cache)) {
+			throw new FoundryError(
+				'LakePipeline.ingest cache requires a directory, a key, and a source digest.',
+				{ code: 'ARGUMENT' },
+			)
+		}
+		const tokenizerDigest = input.tokenizer?.digest
 		const releaseVersion = input.version ?? 1
 		const rootDir = resolve(input.root)
 		assertNoSymlinkPath(rootDir)
@@ -302,6 +377,13 @@ export class LakePipeline implements LakePipelineInterface {
 				closers.push(() => {
 					if (openFds.delete(canonicalSpoolFd)) closeSync(canonicalSpoolFd)
 				})
+				const sovSpool = this.#openSpoolWriter(sovSpoolFd, DEFAULT_SPOOL_BUFFER_BYTES)
+				const adpSpool = this.#openSpoolWriter(adpSpoolFd, DEFAULT_SPOOL_BUFFER_BYTES)
+				const strSpool = this.#openSpoolWriter(strSpoolFd, DEFAULT_SPOOL_BUFFER_BYTES)
+				const sovLocSpool = this.#openSpoolWriter(sovLocFd, DEFAULT_SPOOL_BUFFER_BYTES)
+				const adpLocSpool = this.#openSpoolWriter(adpLocFd, DEFAULT_SPOOL_BUFFER_BYTES)
+				const strLocSpool = this.#openSpoolWriter(strLocFd, DEFAULT_SPOOL_BUFFER_BYTES)
+				const canonicalSpool = this.#openSpoolWriter(canonicalSpoolFd, DEFAULT_SPOOL_BUFFER_BYTES)
 
 				const writeOptsBase = {
 					release: input.release,
@@ -312,7 +394,7 @@ export class LakePipeline implements LakePipelineInterface {
 						...writeOptsBase,
 						zone: 'sovereign',
 						prefix: `sovereign-${input.release}`,
-						locate: (loc) => writeJSONLineSync(sovLocFd, loc),
+						locate: (loc) => sovLocSpool.write(loc),
 					})
 					.catch((error: unknown) => {
 						sovChannel.fail(error)
@@ -323,7 +405,7 @@ export class LakePipeline implements LakePipelineInterface {
 						...writeOptsBase,
 						zone: 'adapter',
 						prefix: `adapter-${input.release}`,
-						locate: (loc) => writeJSONLineSync(adpLocFd, loc),
+						locate: (loc) => adpLocSpool.write(loc),
 					})
 					.catch((error: unknown) => {
 						adpChannel.fail(error)
@@ -334,7 +416,7 @@ export class LakePipeline implements LakePipelineInterface {
 						...writeOptsBase,
 						zone: 'stress',
 						prefix: `stress-${input.release}`,
-						locate: (loc) => writeJSONLineSync(strLocFd, loc),
+						locate: (loc) => strLocSpool.write(loc),
 					})
 					.catch((error: unknown) => {
 						strChannel.fail(error)
@@ -407,7 +489,7 @@ export class LakePipeline implements LakePipelineInterface {
 					metricsDB,
 					metrics,
 					nowIso,
-					tokenizer: input.tokenizer,
+					tokenizerDigest,
 					existingAdpCatalog,
 					existingStrCatalog,
 					dedupMap,
@@ -419,10 +501,10 @@ export class LakePipeline implements LakePipelineInterface {
 					sovChannel,
 					adpChannel,
 					strChannel,
-					sovSpoolFd,
-					adpSpoolFd,
-					strSpoolFd,
-					canonicalSpoolFd,
+					sovSpool,
+					adpSpool,
+					strSpool,
+					canonicalSpool,
 					stmtStageQuarantine,
 					stmtInsertGroup,
 					stmtInsertClaimed,
@@ -431,76 +513,36 @@ export class LakePipeline implements LakePipelineInterface {
 					groupOrder,
 					seenSourceIds,
 				}
-				const useWorkerPool = this.#workers > 1 && input.tokenizer === undefined
-				if (!useWorkerPool) {
-					const cleaner = createLakeCleaner({
-						seal: input.seal,
-						digest: sealDigest,
-						now: nowIso,
-						intake,
-						...(input.tokenizer === undefined ? {} : { tokenizer: input.tokenizer }),
-					})
-					const singleBatch: LakeCleanResult[] = []
-					for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
-						singleBatch.push(await cleaner.clean(raw))
-						if (singleBatch.length >= 64) {
-							await this.#commitCleanedBatch(
-								singleBatch.splice(0, singleBatch.length),
-								commitContext,
-							)
-						}
+				const cachePlan =
+					input.cache === undefined
+						? undefined
+						: this.#resolveCleanCache(input.cache, sealDigest, tokenizerDigest)
+				const cachedPlan =
+					cachePlan !== undefined && this.#matchesCleanCache(cachePlan) ? cachePlan : undefined
+				const recorder =
+					cachePlan === undefined || cachedPlan !== undefined
+						? undefined
+						: this.#openCleanCacheWriter(cachePlan)
+				const cleanedBatches =
+					cachedPlan === undefined
+						? this.#cleanInputs(input, sealDigest, nowIso, intake)
+						: this.#readCleanCache(cachedPlan.file)
+				try {
+					for await (const cleanedBatch of cleanedBatches) {
+						await recorder?.write(cleanedBatch)
+						await this.#commitCleanedBatch(cleanedBatch, commitContext)
 					}
-					if (singleBatch.length > 0) {
-						await this.#commitCleanedBatch(singleBatch.splice(0, singleBatch.length), commitContext)
+					if (recorder !== undefined) {
+						if (input.seal.digest !== sealDigest) {
+							throw new FoundryError('Seal digest changed while ingest was in flight.', {
+								code: 'SEAL',
+							})
+						}
+						await recorder.commit()
 					}
-				} else {
-					const pool: LakeWorkerPoolInterface = createLakeWorkerPool({
-						workers: this.#workers,
-						database: input.seal.database,
-						...(input.seal.key.length > 0 ? { key: input.seal.key } : {}),
-						digest: sealDigest,
-						now: nowIso,
-					})
-					const inFlight: Array<Promise<readonly LakeCleanResult[]>> = []
-					try {
-						const pendingBatch: LakeRawInput[] = []
-						const batchBytesState = { bytes: 0 }
-						for await (const raw of iterateExpandedRawInputs(input.inputs, this.#parquet)) {
-							pendingBatch.push(raw)
-							batchBytesState.bytes +=
-								typeof raw.payload === 'string'
-									? Buffer.byteLength(raw.payload, 'utf8')
-									: raw.payload.byteLength
-							if (
-								pendingBatch.length >= DEFAULT_PIPELINE_WORKER_BATCH ||
-								batchBytesState.bytes >= DEFAULT_PIPELINE_WORKER_BYTES
-							) {
-								const dispatched = pendingBatch.splice(0, pendingBatch.length)
-								batchBytesState.bytes = 0
-								inFlight.push(pool.clean(dispatched))
-								if (inFlight.length >= this.#workers * 2) {
-									const headPromise = inFlight.shift()
-									if (headPromise !== undefined) {
-										const headResults = await headPromise
-										await this.#commitCleanedBatch(headResults, commitContext)
-									}
-								}
-							}
-						}
-						if (pendingBatch.length > 0) {
-							inFlight.push(pool.clean(pendingBatch.splice(0, pendingBatch.length)))
-						}
-						while (inFlight.length > 0) {
-							const nextPromise = inFlight.shift()
-							if (nextPromise !== undefined) {
-								const nextResults = await nextPromise
-								await this.#commitCleanedBatch(nextResults, commitContext)
-							}
-						}
-					} finally {
-						for (const pending of inFlight) void pending.catch(() => undefined)
-						await pool.close()
-					}
+				} catch (error) {
+					await recorder?.abort()
+					throw error
 				}
 
 				for (const dedup of dedupMap.values()) {
@@ -516,6 +558,7 @@ export class LakePipeline implements LakePipelineInterface {
 				}
 				createdDedupPaths.clear()
 
+				canonicalSpool.flush()
 				if (openFds.delete(canonicalSpoolFd)) closeSync(canonicalSpoolFd)
 				const hasCanonicalSpooled =
 					metricsDB.prepare('SELECT 1 AS hit FROM canonical_chunks LIMIT 1').get() !== undefined
@@ -525,7 +568,7 @@ export class LakePipeline implements LakePipelineInterface {
 						metrics,
 						canonicalSpoolPath,
 						channels: { sovereign: sovChannel, adapter: adpChannel, stress: strChannel },
-						spoolFds: { sovereign: sovSpoolFd, adapter: adpSpoolFd, stress: strSpoolFd },
+						spools: { sovereign: sovSpool, adapter: adpSpool, stress: strSpool },
 						getSourceAcc: (zone) =>
 							this.#ensureZoneSourceAcc(zone, sourceAccMap, sourceAccPaths, closers),
 						existingCatalogs: { adapter: existingAdpCatalog, stress: existingStrCatalog },
@@ -538,6 +581,7 @@ export class LakePipeline implements LakePipelineInterface {
 				existingAdpCatalog?.close()
 				existingStrCatalog?.close()
 
+				for (const spool of [sovSpool, adpSpool, strSpool]) spool.flush()
 				for (const fd of [sovSpoolFd, adpSpoolFd, strSpoolFd]) {
 					if (openFds.delete(fd)) closeSync(fd)
 				}
@@ -553,6 +597,7 @@ export class LakePipeline implements LakePipelineInterface {
 				])
 				shardPromises.length = 0
 
+				for (const spool of [sovLocSpool, adpLocSpool, strLocSpool]) spool.flush()
 				for (const fd of [sovLocFd, adpLocFd, strLocFd]) {
 					if (openFds.delete(fd)) closeSync(fd)
 				}
@@ -735,6 +780,412 @@ export class LakePipeline implements LakePipelineInterface {
 			}
 		} finally {
 			releaseLock()
+		}
+	}
+
+	// Coalesces JSON lines into one buffer; the caller flushes before it closes the descriptor.
+	#openSpoolWriter(
+		fd: number,
+		limit: number,
+	): { readonly write: (payload: unknown) => void; readonly flush: () => void } {
+		const buffer = Buffer.allocUnsafe(limit)
+		const state = { used: 0 }
+		return {
+			write: (payload) => {
+				const line = `${JSON.stringify(payload)}\n`
+				const size = Buffer.byteLength(line, 'utf8')
+				if (state.used > 0 && state.used + size > limit) {
+					writeAllSync(fd, buffer.subarray(0, state.used))
+					state.used = 0
+				}
+				if (size > limit) {
+					writeAllSync(fd, line)
+					return
+				}
+				state.used += buffer.write(line, state.used, 'utf8')
+			},
+			flush: () => {
+				if (state.used === 0) return
+				writeAllSync(fd, buffer.subarray(0, state.used))
+				state.used = 0
+			},
+		}
+	}
+
+	#loadTokenizer(descriptor: LakeTokenizerDescriptor): {
+		readonly instance: ReturnType<typeof createTokenizer>
+		readonly digest: Digest
+	} {
+		const bytes = readFileSync(descriptor.path)
+		if (createHash('sha256').update(bytes).digest('hex') !== descriptor.digest) {
+			throw new FoundryError(`Tokenizer SHA-256 mismatch for "${descriptor.path}".`, {
+				code: 'DIGEST',
+				context: { path: descriptor.path },
+			})
+		}
+		const text = decodeStrictUTF8(bytes)
+		if (text === undefined) {
+			throw new FoundryError(`Tokenizer "${descriptor.path}" is not valid UTF-8.`, {
+				code: 'ARGUMENT',
+				context: { path: descriptor.path },
+			})
+		}
+		return { instance: createTokenizer(tokenizerToMetadata(text)), digest: descriptor.digest }
+	}
+
+	// Opens the throttled guard the worker threads use, so an in-process clean skips a vault stat per scan.
+	// `ingest` still brackets the run with unthrottled `digest` and `ledgers` checks on the caller's guard.
+	#openThrottledCleanerSeal(
+		seal: SealGuardInterface,
+		expectedDigest: Digest,
+	): { readonly seal: SealGuardInterface; readonly close: () => void } {
+		if (!(seal instanceof SealGuard)) {
+			return { seal, close: () => undefined }
+		}
+		if (Reflect.get(seal, Symbol.for('@orkestrel/foundry:sealCustomPatterns')) === true) {
+			return { seal, close: () => undefined }
+		}
+		if (!isString(seal.database) || seal.database.length === 0 || !existsSync(seal.database)) {
+			return { seal, close: () => undefined }
+		}
+		const windowsProbe = attempt(() => {
+			const probeDb = createSQLiteDatabase({ path: seal.database, readonly: true })
+			try {
+				probeDb.connect()
+				const row = probeDb.prepare('SELECT windows_json FROM seal_snapshot WHERE id = 1').get()
+				const rawWindows = row !== undefined ? row['windows_json'] : undefined
+				const parsed = parseFoundryValue(rawWindows, isArray)
+				return parsed !== undefined && parsed.length > 0 && parsed.every(isSealWindowWidth)
+					? parsed
+					: undefined
+			} finally {
+				attempt(() => probeDb.close())
+			}
+		})
+		const windows = windowsProbe.success ? windowsProbe.value : undefined
+		const configuredWindows: unknown = Reflect.get(
+			seal,
+			Symbol.for('@orkestrel/foundry:sealWindows'),
+		)
+		if (
+			isArray(configuredWindows) &&
+			windows !== undefined &&
+			(configuredWindows.length !== windows.length ||
+				configuredWindows.some((width, idx) => width !== windows[idx]))
+		) {
+			return { seal, close: () => undefined }
+		}
+		const openOutcome = attempt(() =>
+			createSealGuard({
+				database: seal.database,
+				...(seal.key.length > 0 ? { key: seal.key } : {}),
+				...(windows === undefined ? {} : { windows }),
+				recheck: 5_000,
+			}),
+		)
+		if (!openOutcome.success) return { seal, close: () => undefined }
+		const throttled = openOutcome.value
+		const snapOutcome = attempt(() => throttled.snapshot())
+		if (!snapOutcome.success) {
+			attempt(() => throttled.close())
+			return { seal, close: () => undefined }
+		}
+		if (snapOutcome.value.digest !== expectedDigest) {
+			attempt(() => throttled.close())
+			throw new FoundryError('Seal snapshot digest drifted from pipeline digest.', {
+				code: 'SEAL',
+			})
+		}
+		return {
+			seal: throttled,
+			close: () => {
+				attempt(() => throttled.close())
+			},
+		}
+	}
+
+	// Yields cleaned batches in input order, spawning workers only once the input outgrows a small probe.
+	async *#cleanInputs(
+		input: LakeIngestInput,
+		sealDigest: Digest,
+		nowIso: string,
+		intake: IntakeInterface,
+	): AsyncGenerator<readonly LakeCleanResult[]> {
+		const tokenizer = input.tokenizer
+		const descriptor: LakeTokenizerDescriptor | undefined =
+			tokenizer?.path === undefined
+				? undefined
+				: { path: resolve(tokenizer.path), digest: tokenizer.digest }
+		const canUseWorkerPool =
+			this.#workers > 1 && (tokenizer === undefined || descriptor !== undefined)
+		const pending: LakeRawInput[] = []
+		const inFlight: Array<Promise<readonly LakeCleanResult[]>> = []
+		const state: { bytes: number; pool: LakeWorkerPoolInterface | undefined } = {
+			bytes: 0,
+			pool: undefined,
+		}
+		const cleanup: { closeSeal: (() => void) | undefined } = { closeSeal: undefined }
+		const inputs = iterateExpandedRawInputs(input.inputs, this.#parquet)
+		try {
+			if (canUseWorkerPool) {
+				for await (const raw of inputs) {
+					const rowBytes =
+						typeof raw.payload === 'string'
+							? Buffer.byteLength(raw.payload, 'utf8')
+							: raw.payload instanceof Uint8Array
+								? raw.payload.byteLength
+								: 0
+					if (
+						state.pool !== undefined &&
+						pending.length > 0 &&
+						state.bytes + rowBytes > DEFAULT_PIPELINE_WORKER_BYTES
+					) {
+						inFlight.push(this.#dispatchBatch(state.pool, pending.splice(0, pending.length)))
+						state.bytes = 0
+						if (inFlight.length >= this.#workers * 4) {
+							const head = inFlight.shift()
+							if (head !== undefined) yield await head
+						}
+					}
+					pending.push(raw)
+					state.bytes += rowBytes
+					if (state.pool === undefined && pending.length <= 64 && state.bytes <= 524_288) continue
+					const pool =
+						state.pool ??
+						createLakeWorkerPool({
+							workers: this.#workers,
+							database: input.seal.database,
+							...(input.seal.key.length > 0 ? { key: input.seal.key } : {}),
+							digest: sealDigest,
+							now: nowIso,
+							signals: this.#signals,
+							...(descriptor === undefined ? {} : { tokenizer: descriptor }),
+						})
+					state.pool = pool
+					if (
+						pending.length < DEFAULT_PIPELINE_WORKER_BATCH &&
+						state.bytes < DEFAULT_PIPELINE_WORKER_BYTES
+					) {
+						continue
+					}
+					inFlight.push(this.#dispatchBatch(pool, pending.splice(0, pending.length)))
+					state.bytes = 0
+					if (inFlight.length >= this.#workers * 4) {
+						const head = inFlight.shift()
+						if (head !== undefined) yield await head
+					}
+				}
+				if (state.pool !== undefined) {
+					if (pending.length > 0) {
+						inFlight.push(this.#dispatchBatch(state.pool, pending.splice(0, pending.length)))
+					}
+					for (const cleaning of inFlight) yield await cleaning
+					return
+				}
+				if (pending.length === 0) return
+			}
+
+			const binding =
+				tokenizer !== undefined && 'instance' in tokenizer
+					? { instance: tokenizer.instance, digest: tokenizer.digest }
+					: descriptor === undefined
+						? undefined
+						: this.#loadTokenizer(descriptor)
+			const cleanerSeal = this.#openThrottledCleanerSeal(input.seal, sealDigest)
+			cleanup.closeSeal = cleanerSeal.close
+			const cleaner = createLakeCleaner({
+				seal: cleanerSeal.seal,
+				digest: sealDigest,
+				now: nowIso,
+				intake,
+				signals: this.#signals,
+				...(binding === undefined ? {} : { tokenizer: binding }),
+			})
+			const results: LakeCleanResult[] = []
+			for await (const raw of canUseWorkerPool ? pending : inputs) {
+				results.push(await cleaner.clean(raw))
+				if (results.length >= 64) yield results.splice(0, results.length)
+			}
+			if (results.length > 0) yield results
+		} finally {
+			cleanup.closeSeal?.()
+			await state.pool?.close()
+		}
+	}
+
+	// Marks a failed batch as handled, because the ordered consumer awaits it only after earlier batches.
+	#dispatchBatch(
+		pool: LakeWorkerPoolInterface,
+		batch: readonly LakeRawInput[],
+	): Promise<readonly LakeCleanResult[]> {
+		const cleaning = pool.clean(batch)
+		void cleaning.catch(() => undefined)
+		return cleaning
+	}
+
+	#resolveCleanCache(
+		cache: LakeCleanCacheOptions,
+		sealDigest: Digest,
+		tokenizerDigest: Digest | undefined,
+	): {
+		readonly file: string
+		readonly metadata: string
+		readonly stem: string
+		readonly identity: Readonly<Record<string, string | number | null>>
+	} {
+		const directory = resolve(cache.directory)
+		assertNoSymlinkPath(directory)
+		mkdirSync(directory, { recursive: true })
+		const slug = cache.key
+			.replace(/[^a-zA-Z0-9_-]+/gu, '-')
+			.slice(0, 64)
+			.replace(/^-+|-+$/gu, '')
+		const keyDigest = createHash('sha256').update(cache.key, 'utf8').digest('hex').slice(0, 16)
+		const stem = resolve(directory, `${slug.length === 0 ? 'bucket' : slug}-${keyDigest}`)
+		const file = `${stem}.cache.jsonl.zst`
+		const metadata = `${stem}.cache.meta.json`
+		assertNoSymlinkPath(file)
+		assertNoSymlinkPath(metadata)
+		return {
+			file,
+			metadata,
+			stem,
+			identity: {
+				version: 1,
+				key: cache.key,
+				sourceDigest: cache.sourceDigest,
+				sealDigest,
+				piiVersion: FOUNDRY_PII_VERSION,
+				hygieneVersion: FOUNDRY_HYGIENE_VERSION,
+				normalizerVersion: FOUNDRY_NORMALIZER_VERSION,
+				signals: this.#signals,
+				tokenizerDigest: tokenizerDigest ?? null,
+			},
+		}
+	}
+
+	#matchesCleanCache(plan: {
+		readonly file: string
+		readonly metadata: string
+		readonly identity: Readonly<Record<string, string | number | null>>
+	}): boolean {
+		const outcome = attempt(() => {
+			if (!statSync(plan.file).isFile() || !statSync(plan.metadata).isFile()) return false
+			const stored = parseFoundryValue(readFileSync(plan.metadata, 'utf8'), isRecord)
+			if (stored === undefined) return false
+			const fields = Object.entries(plan.identity)
+			return (
+				Object.keys(stored).length === fields.length + 1 &&
+				fields.every(([field, value]) => stored[field] === value) &&
+				isFoundryDigestString(stored['dataDigest']) &&
+				computeFileDigestSync(plan.file) === stored['dataDigest']
+			)
+		})
+		return outcome.success && outcome.value
+	}
+
+	#openCleanCacheWriter(plan: {
+		readonly file: string
+		readonly metadata: string
+		readonly stem: string
+		readonly identity: Readonly<Record<string, string | number | null>>
+	}): {
+		readonly write: (results: readonly LakeCleanResult[]) => Promise<void>
+		readonly commit: () => Promise<void>
+		readonly abort: () => Promise<void>
+	} {
+		const nonce = randomUUID().slice(0, 8)
+		const stagedFile = `${plan.stem}.tmp-${nonce}.cache.jsonl.zst`
+		const stagedMetadata = `${plan.stem}.tmp-${nonce}.cache.meta.json`
+		const controller = new AbortController()
+		const writer = openZstdFrameWriter(stagedFile, { level: 3, signal: controller.signal })
+		return {
+			write: async (results) => {
+				if (results.length === 0) return
+				await writer.write(results.map((result) => this.#renderCachedResult(result)).join(''))
+			},
+			commit: async () => {
+				const { digest } = await writer.finish()
+				writeFileSync(
+					stagedMetadata,
+					`${JSON.stringify({ ...plan.identity, dataDigest: digest })}\n`,
+					{ encoding: 'utf8', flag: 'wx' },
+				)
+				renameSync(stagedFile, plan.file)
+				renameSync(stagedMetadata, plan.metadata)
+			},
+			abort: async () => {
+				controller.abort()
+				await writer.abort()
+				for (const staged of [stagedFile, stagedMetadata]) {
+					attempt(() => {
+						rmSync(staged, { force: true })
+					})
+				}
+			},
+		}
+	}
+
+	#renderCachedResult(result: LakeCleanResult): string {
+		const chunks = result.chunks.map(({ signature, ...chunk }) => ({
+			...chunk,
+			minHashB64: Buffer.from(
+				signature.buffer,
+				signature.byteOffset,
+				signature.byteLength,
+			).toString('base64'),
+		}))
+		return `${JSON.stringify({ ...result, chunks })}\n`
+	}
+
+	#hydrateCachedResult(entry: unknown, file: string): LakeCleanResult {
+		const chunks = isRecord(entry) ? entry['chunks'] : undefined
+		const candidate: unknown =
+			isRecord(entry) && isArray(chunks)
+				? {
+						...entry,
+						chunks: chunks.map((chunk) => {
+							if (!isRecord(chunk) || !isString(chunk['minHashB64'])) return undefined
+							const { minHashB64, ...fields } = chunk
+							const bytes = Buffer.from(String(minHashB64), 'base64')
+							if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) return undefined
+							const signature = new Uint32Array(bytes.byteLength / 4)
+							new Uint8Array(signature.buffer).set(bytes)
+							return { ...fields, signature }
+						}),
+					}
+				: undefined
+		if (!isLakeCleanResultRecord(candidate)) {
+			throw new FoundryError(`Malformed clean cache entry in "${file}".`, { code: 'ARCHIVE' })
+		}
+		return candidate
+	}
+
+	async *#readCleanCache(file: string): AsyncGenerator<readonly LakeCleanResult[]> {
+		const source = createReadStream(file, { highWaterMark: DEFAULT_SPOOL_BUFFER_BYTES })
+		const lines = new PassThrough({ encoding: 'utf8' })
+		const controller = new AbortController()
+		const piping = settle(() =>
+			pipeline(source, createZstdDecompress(), lines, { signal: controller.signal }),
+		)
+		const parser = createNDJSONParser({ strict: true })
+		const results: LakeCleanResult[] = []
+		try {
+			for await (const piece of lines) {
+				for (const entry of parser.parse(String(piece))) {
+					results.push(this.#hydrateCachedResult(entry, file))
+					if (results.length >= 64) yield results.splice(0, results.length)
+				}
+			}
+			for (const entry of parser.flush()) {
+				results.push(this.#hydrateCachedResult(entry, file))
+			}
+			const outcome = await piping
+			if (!outcome.success) throw outcome.error
+			if (results.length > 0) yield results
+		} finally {
+			controller.abort()
+			await piping
 		}
 	}
 
@@ -1023,11 +1474,7 @@ export class LakePipeline implements LakePipelineInterface {
 			readonly adapter: AsyncRowChannelInterface<LakeShardRow>
 			readonly stress: AsyncRowChannelInterface<LakeShardRow>
 		}
-		readonly spoolFds: {
-			readonly sovereign: number
-			readonly adapter: number
-			readonly stress: number
-		}
+		readonly spools: Readonly<Record<FoundryZone, { readonly write: (payload: unknown) => void }>>
 		readonly getSourceAcc: (zone: FoundryZone) => SourceAccumulatorInterface
 		readonly existingCatalogs: {
 			readonly adapter: CatalogStore | undefined
@@ -1098,6 +1545,8 @@ export class LakePipeline implements LakePipelineInterface {
 					: undefined
 				const format = isRecord(taxRaw) ? parseLakeSourceFormatValue(taxRaw['format']) : undefined
 				const origin = isRecord(taxRaw) ? parseFoundryOriginValue(taxRaw['origin']) : undefined
+				const verifierRaw = isRecord(taxRaw) ? taxRaw['verifier'] : undefined
+				const verifier = parseFoundryVerifierClass(verifierRaw)
 				const key = isRecord(docRaw) ? docRaw['key'] : undefined
 				const domain = isRecord(taxRaw) ? taxRaw['domain'] : undefined
 				const category = isRecord(taxRaw) ? taxRaw['category'] : undefined
@@ -1137,6 +1586,7 @@ export class LakePipeline implements LakePipelineInterface {
 					structure === undefined ||
 					format === undefined ||
 					origin === undefined ||
+					(verifierRaw !== undefined && verifier === undefined) ||
 					!isString(generator) ||
 					generator.length === 0 ||
 					!isString(licence) ||
@@ -1183,6 +1633,7 @@ export class LakePipeline implements LakePipelineInterface {
 					structure,
 					format,
 					origin,
+					...(verifier === undefined ? {} : { verifier }),
 					generator,
 					date,
 					licence,
@@ -1220,16 +1671,16 @@ export class LakePipeline implements LakePipelineInterface {
 					.record(sourceTemplate, updatedShardRow.key, updatedShardRow.content)
 				if (zone === 'sovereign') {
 					await params.channels.sovereign.push(updatedShardRow)
-					writeJSONLineSync(params.spoolFds.sovereign, updatedSpoolPayload)
+					params.spools.sovereign.write(updatedSpoolPayload)
 					params.metrics.sovereign += 1
 					params.metrics.sovereignTokens += updatedShardRow.tokens
 				} else if (zone === 'adapter') {
 					await params.channels.adapter.push(updatedShardRow)
-					writeJSONLineSync(params.spoolFds.adapter, updatedSpoolPayload)
+					params.spools.adapter.write(updatedSpoolPayload)
 					params.metrics.adapter += 1
 				} else {
 					await params.channels.stress.push(updatedShardRow)
-					writeJSONLineSync(params.spoolFds.stress, updatedSpoolPayload)
+					params.spools.stress.write(updatedSpoolPayload)
 					params.metrics.stress += 1
 				}
 			}
@@ -1308,7 +1759,7 @@ export class LakePipeline implements LakePipelineInterface {
 				pii: number
 			}
 			readonly nowIso: string
-			readonly tokenizer: LakeIngestInput['tokenizer']
+			readonly tokenizerDigest: Digest | undefined
 			readonly existingAdpCatalog: CatalogStore | undefined
 			readonly existingStrCatalog: CatalogStore | undefined
 			readonly dedupMap: Map<FoundryZone, StreamingDedupIndexInterface>
@@ -1320,10 +1771,10 @@ export class LakePipeline implements LakePipelineInterface {
 			readonly sovChannel: AsyncRowChannelInterface<LakeShardRow>
 			readonly adpChannel: AsyncRowChannelInterface<LakeShardRow>
 			readonly strChannel: AsyncRowChannelInterface<LakeShardRow>
-			readonly sovSpoolFd: number
-			readonly adpSpoolFd: number
-			readonly strSpoolFd: number
-			readonly canonicalSpoolFd: number
+			readonly sovSpool: { readonly write: (payload: unknown) => void }
+			readonly adpSpool: { readonly write: (payload: unknown) => void }
+			readonly strSpool: { readonly write: (payload: unknown) => void }
+			readonly canonicalSpool: { readonly write: (payload: unknown) => void }
 			readonly stmtStageQuarantine: SQLiteStatementInterface
 			readonly stmtInsertGroup: SQLiteStatementInterface
 			readonly stmtInsertClaimed: SQLiteStatementInterface
@@ -1380,16 +1831,16 @@ export class LakePipeline implements LakePipelineInterface {
 			).record(item.source, item.key, item.digest)
 			if (item.zone === 'sovereign') {
 				await ctx.sovChannel.push(item.row)
-				writeJSONLineSync(ctx.sovSpoolFd, item.spoolPayload)
+				ctx.sovSpool.write(item.spoolPayload)
 				ctx.metrics.sovereign += 1
 				ctx.metrics.sovereignTokens += item.tokens
 			} else if (item.zone === 'adapter') {
 				await ctx.adpChannel.push(item.row)
-				writeJSONLineSync(ctx.adpSpoolFd, item.spoolPayload)
+				ctx.adpSpool.write(item.spoolPayload)
 				ctx.metrics.adapter += 1
 			} else {
 				await ctx.strChannel.push(item.row)
-				writeJSONLineSync(ctx.strSpoolFd, item.spoolPayload)
+				ctx.strSpool.write(item.spoolPayload)
 				ctx.metrics.stress += 1
 			}
 		}
@@ -1407,9 +1858,10 @@ export class LakePipeline implements LakePipelineInterface {
 			shards,
 			documents: [],
 		})
+		const flushBatch = Math.max(this.#batch, 2_000)
 		const sourceIter = sources.iterate()
 		while (true) {
-			const chunk = takeIteratorBatch(sourceIter, this.#batch)
+			const chunk = takeIteratorBatch(sourceIter, flushBatch)
 			if (chunk.length === 0) break
 			catalog.insert({
 				sources: chunk,
@@ -1418,9 +1870,9 @@ export class LakePipeline implements LakePipelineInterface {
 			})
 		}
 
-		const locIter = iterateLocationBatches(locPath, this.#batch)
+		const locIter = iterateLocationBatches(locPath, flushBatch)
 		try {
-			for await (const rawBatch of iterateSpoolBatches(spoolPath, this.#batch)) {
+			for await (const rawBatch of iterateSpoolBatches(spoolPath, flushBatch)) {
 				const locStep = await locIter.next()
 				const locBatch = locStep.done ? undefined : locStep.value
 				if (locBatch === undefined || locBatch.length !== rawBatch.length) {
@@ -1543,9 +1995,12 @@ export class LakePipeline implements LakePipelineInterface {
 		const existing = dedupMap.get(zone)
 		if (existing !== undefined) return existing
 		const dbPath = dedupPaths[zone]
-		const created = createStreamingDedupIndex(dbPath)
+		const inMemory =
+			this.#dedup === 'memory' ||
+			(this.#dedup === 'auto' && totalmem() >= DEFAULT_MEMORY_DEDUP_MIN_RAM_BYTES)
+		const created = inMemory ? createMemoryDedupIndex() : createStreamingDedupIndex(dbPath)
 		dedupMap.set(zone, created)
-		createdDedupPaths.add(dbPath)
+		if (!inMemory) createdDedupPaths.add(dbPath)
 		closers.push(() => created.close())
 		return created
 	}
@@ -1623,14 +2078,14 @@ export class LakePipeline implements LakePipelineInterface {
 				pii: number
 			}
 			readonly nowIso: string
-			readonly tokenizer: LakeIngestInput['tokenizer']
+			readonly tokenizerDigest: Digest | undefined
 			readonly existingAdpCatalog: CatalogStore | undefined
 			readonly existingStrCatalog: CatalogStore | undefined
 			readonly dedupMap: Map<FoundryZone, StreamingDedupIndexInterface>
 			readonly dedupPaths: Readonly<Record<FoundryZone, string>>
 			readonly createdDedupPaths: Set<string>
 			readonly closers: Array<() => void>
-			readonly canonicalSpoolFd: number
+			readonly canonicalSpool: { readonly write: (payload: unknown) => void }
 			readonly stmtStageQuarantine: SQLiteStatementInterface
 			readonly stmtInsertGroup: SQLiteStatementInterface
 			readonly stmtInsertClaimed: SQLiteStatementInterface
@@ -1674,14 +2129,14 @@ export class LakePipeline implements LakePipelineInterface {
 				pii: number
 			}
 			readonly nowIso: string
-			readonly tokenizer: LakeIngestInput['tokenizer']
+			readonly tokenizerDigest: Digest | undefined
 			readonly existingAdpCatalog: CatalogStore | undefined
 			readonly existingStrCatalog: CatalogStore | undefined
 			readonly dedupMap: Map<FoundryZone, StreamingDedupIndexInterface>
 			readonly dedupPaths: Readonly<Record<FoundryZone, string>>
 			readonly createdDedupPaths: Set<string>
 			readonly closers: Array<() => void>
-			readonly canonicalSpoolFd: number
+			readonly canonicalSpool: { readonly write: (payload: unknown) => void }
 			readonly stmtStageQuarantine: SQLiteStatementInterface
 			readonly stmtInsertGroup: SQLiteStatementInterface
 			readonly stmtInsertClaimed: SQLiteStatementInterface
@@ -1733,17 +2188,26 @@ export class LakePipeline implements LakePipelineInterface {
 					ctx.metrics.duplicate += 1
 					continue
 				}
-				const dedupDecision = zoneDedup.classify(chunk.digest, chunk.row.text, chunk.signature)
+				const threshold =
+					chunk.row.modality === 'code' || chunk.row.format === 'code'
+						? DEFAULT_MINHASH_CODE_THRESHOLD
+						: DEFAULT_MINHASH_PROSE_THRESHOLD
+				const dedupDecision = zoneDedup.classify(
+					chunk.digest,
+					chunk.row.text,
+					chunk.signature,
+					threshold,
+				)
 				if (dedupDecision.duplicate) {
 					ctx.metrics.duplicate += 1
 					continue
 				}
 				const tokenEntry: LakeTokenCount | undefined =
-					ctx.tokenizer === undefined
+					ctx.tokenizerDigest === undefined
 						? undefined
 						: Object.freeze({
 								record: chunk.document.id,
-								tokenizer: ctx.tokenizer.digest,
+								tokenizer: ctx.tokenizerDigest,
 								tokens: chunk.tokens,
 								date: ctx.nowIso,
 							})
@@ -1769,7 +2233,7 @@ export class LakePipeline implements LakePipelineInterface {
 						chunk.digest,
 					])
 					const seq = Number(insertChunkRes.rowid)
-					writeJSONLineSync(ctx.canonicalSpoolFd, {
+					ctx.canonicalSpool.write({
 						seq,
 						zone: chunk.zone,
 						groupKey: chunk.group,

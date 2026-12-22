@@ -43,10 +43,12 @@ import {
 	FOUNDRY_ORIGINS,
 	FOUNDRY_REVOCATIONS,
 	FOUNDRY_SCOPES,
+	FOUNDRY_SIGNAL_MODES,
 	FOUNDRY_SOURCE_FORMATS,
 	FOUNDRY_TIERS,
 	FOUNDRY_TOKEN_BUCKETS,
 	FOUNDRY_TRACKS,
+	FOUNDRY_VERIFIER_CLASSES,
 	FOUNDRY_ZONES,
 	LAKE_MODALITIES,
 	LAKE_STRUCTURES,
@@ -137,6 +139,12 @@ export const isFoundryZone = literalOf(FOUNDRY_ZONES)
 
 /** Checks whether a value is a declared `FoundryOrigin` literal. */
 export const isFoundryOrigin = literalOf(FOUNDRY_ORIGINS)
+
+/** Checks whether a value is a declared `FoundryVerifierClass` literal. */
+export const isFoundryVerifierClass = literalOf(FOUNDRY_VERIFIER_CLASSES)
+
+/** Checks whether a value is a declared `LakeSignalMode` literal. */
+export const isLakeSignalMode = literalOf(FOUNDRY_SIGNAL_MODES)
 
 /** Checks whether a value is a declared `FoundryOperation` literal. */
 export const isFoundryOperation = literalOf(FOUNDRY_OPERATIONS)

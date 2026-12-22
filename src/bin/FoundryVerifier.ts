@@ -414,6 +414,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 					format: 'markdown',
 					domain: 'finance',
 					language: 'en',
+					origin: 'human',
 					payload:
 						'The operating margin expanded by 120 basis points during fiscal year 2026 across all divisions.',
 					licence: {
@@ -429,6 +430,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 					format: 'markdown',
 					domain: 'finance',
 					language: 'en',
+					origin: 'human',
 					payload:
 						'Free cash flow reached 420 million dollars with zero net leverage on the balance sheet.',
 					licence: {
@@ -445,6 +447,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 					format: 'markdown',
 					domain: 'finance',
 					language: 'en',
+					origin: 'human',
 					payload: `Embedded contamination: ${sealedText} inside sovereign training candidate.`,
 					licence: {
 						identifier: 'CC0-1.0',

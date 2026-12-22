@@ -20,11 +20,12 @@ import {
 } from '@orkestrel/contract'
 import { resolve } from 'node:path'
 import { Worker as NodeWorker } from 'node:worker_threads'
-import { FoundryError, isFoundryDigestString } from '@src/core'
+import { FoundryError, isFoundryDigestString, isLakeSignalMode } from '@src/core'
 import { DEFAULT_CLEANER_WORKER_SOURCE } from '../constants.js'
 import { resolveWorkerServerModuleURL } from '../helpers.js'
 import {
 	isLakeCleanResultRecord,
+	isLakeTokenizerDescriptor,
 	isNonEmptyInputString,
 	isPipelineWorkerCount,
 } from '../validators.js'
@@ -88,6 +89,8 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 					(value): value is number => isSafeInteger(value) && value >= 0,
 					5_000,
 				),
+				tokenizer: optionalOption(isLakeTokenizerDescriptor),
+				signals: defaultOption(isLakeSignalMode, 'full'),
 			},
 			{
 				door: 'LakeWorkerPool',
@@ -114,6 +117,15 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 					digest: resolved.digest,
 					now: resolved.now,
 					recheck: resolved.recheck,
+					signals: resolved.signals,
+					...(resolved.tokenizer === undefined
+						? {}
+						: {
+								tokenizer: {
+									path: resolve(resolved.tokenizer.path),
+									digest: resolved.tokenizer.digest,
+								},
+							}),
 				},
 			})
 			spawned.push(worker)

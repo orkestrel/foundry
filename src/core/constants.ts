@@ -12,6 +12,32 @@ export const FOUNDRY_ZONES = Object.freeze(['sovereign', 'adapter', 'stress'] as
 /** Lists supported provenance origins (`symbolic`, `human`, `model`). */
 export const FOUNDRY_ORIGINS = Object.freeze(['symbolic', 'human', 'model'] as const)
 
+/** Lists deterministic verifier classes that can back a record's correctness claim. */
+export const FOUNDRY_VERIFIER_CLASSES = Object.freeze([
+	'none',
+	'compiler',
+	'executor',
+	'validator',
+	'replay',
+] as const)
+
+/** Lists supported chunk signal extraction modes (`full` vs `fast`). */
+export const FOUNDRY_SIGNAL_MODES = Object.freeze(['full', 'fast'] as const)
+
+/** Holds the active Foundry text normalizer version. */
+export const FOUNDRY_NORMALIZER_VERSION = '2.0.0'
+
+/** Lists teacher model identifiers approved to generate `model`-origin records. */
+export const FOUNDRY_APPROVED_TEACHERS: readonly string[] = Object.freeze([
+	'google/gemma-4-26b-a4b-it',
+	'google/gemma-4-31b-it',
+	'Qwen/Qwen3-32B',
+	'Qwen/Qwen3-Coder-30B-A3B-Instruct',
+	'Qwen/Qwen2.5-Coder-32B-Instruct',
+	'Qwen/Qwen3-14B',
+	'teacher:ollama-gemma4:26b-a4b-it-q4_K_M',
+])
+
 /** Lists supported curation transform operations (`import`, `clean`, `rewrite`, `paraphrase`). */
 export const FOUNDRY_OPERATIONS = Object.freeze([
 	'import',

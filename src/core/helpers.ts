@@ -1480,18 +1480,23 @@ export function normalizeFoundryText(
 			state.repaired = state.repaired.replace(/[\u00a0\u2000-\u200a\u202f\u205f]/gu, ' ')
 		}
 	}
-	if (normFlags.hasLt && state.repaired.includes('<!--')) {
-		state.repaired = state.repaired.replace(/<!--[\s\S]*?-->/gu, ' ')
-	}
-	if (normFlags.hasAmp && normFlags.hasSemi) {
-		state.repaired = state.repaired
-			.replace(/&(?:nbsp|#160|#x0*a0);/giu, ' ')
-			.replace(/&mdash;/giu, '\u2014')
-			.replace(/&ndash;/giu, '\u2013')
-			.replace(/&(?:rsquo|lsquo|apos|#39|#x0*27);/giu, "'")
-			.replace(/&(?:rdquo|ldquo|quot);/giu, '"')
-			.replace(/&hellip;/giu, '\u2026')
-			.replace(/&amp;/giu, '&')
+	// `&amp;` decodes last, so the next pass resolves any entity it exposes, such as `&amp;nbsp;`.
+	for (let pass = 0; pass < 3; pass += 1) {
+		const previous = state.repaired
+		if (normFlags.hasLt && state.repaired.includes('<!--')) {
+			state.repaired = state.repaired.replace(/<!--[\s\S]*?-->/gu, ' ')
+		}
+		if (normFlags.hasAmp && normFlags.hasSemi) {
+			state.repaired = state.repaired
+				.replace(/&(?:nbsp|#160|#x0*a0);/giu, ' ')
+				.replace(/&mdash;/giu, '\u2014')
+				.replace(/&ndash;/giu, '\u2013')
+				.replace(/&(?:rsquo|lsquo|apos|#39|#x0*27);/giu, "'")
+				.replace(/&(?:rdquo|ldquo|quot);/giu, '"')
+				.replace(/&hellip;/giu, '\u2026')
+				.replace(/&amp;/giu, '&')
+		}
+		if (state.repaired === previous) break
 	}
 	if (normFlags.hasCr) {
 		state.repaired = state.repaired.replace(/\r\n?/gu, '\n')
@@ -1546,22 +1551,58 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		phones: 0,
 		ips: 0,
 	}
-	const secretRegex = new RegExp(
-		FOUNDRY_SECRET_PII_PATTERN.source,
-		FOUNDRY_SECRET_PII_PATTERN.flags,
-	)
-	const secretState = { text, converged: false }
-	for (let pass = 0; pass < 16; pass += 1) {
-		secretRegex.lastIndex = 0
-		const nextSecretText = secretState.text.replace(secretRegex, () => {
-			counts.secrets += 1
-			return '[SECRET]'
-		})
-		if (nextSecretText === secretState.text) {
-			secretState.converged = true
-			break
+	// Private clones keep the exported global patterns free of `lastIndex` state across calls.
+	const slot = Symbol.for('@orkestrel/foundry:piiRegexCache')
+	const existing: unknown = Reflect.get(scrubFoundryPII, slot)
+	const cache: Map<string, RegExp> = existing instanceof Map ? existing : new Map()
+	if (!(existing instanceof Map)) {
+		Reflect.set(scrubFoundryPII, slot, cache)
+	}
+
+	// Every `FOUNDRY_SECRET_PII_PATTERN` branch requires one of these case-sensitive substrings.
+	const hasSecretCandidate =
+		(text.includes('-') &&
+			(text.includes('sk-') ||
+				text.includes('glpat-') ||
+				text.includes('-----BEGIN ') ||
+				text.includes('-----END ') ||
+				(text.includes('xox') &&
+					(text.includes('xoxb-') ||
+						text.includes('xoxa-') ||
+						text.includes('xoxp-') ||
+						text.includes('xoxr-') ||
+						text.includes('xoxs-'))))) ||
+		(text.includes('_') &&
+			(text.includes('sk_') ||
+				text.includes('github_pat_') ||
+				text.includes('npm_') ||
+				text.includes('hf_') ||
+				(text.includes('gh') &&
+					(text.includes('gho_') ||
+						text.includes('ghp_') ||
+						text.includes('ghr_') ||
+						text.includes('ghs_') ||
+						text.includes('ghu_'))))) ||
+		text.includes('AKIA') ||
+		text.includes('AIza')
+	const secretState = { text, converged: !hasSecretCandidate }
+	if (hasSecretCandidate) {
+		const secretRegex =
+			cache.get('secret') ??
+			new RegExp(FOUNDRY_SECRET_PII_PATTERN.source, FOUNDRY_SECRET_PII_PATTERN.flags)
+		cache.set('secret', secretRegex)
+		for (let pass = 0; pass < 16; pass += 1) {
+			secretRegex.lastIndex = 0
+			const nextSecretText = secretState.text.replace(secretRegex, () => {
+				counts.secrets += 1
+				return '[SECRET]'
+			})
+			if (nextSecretText === secretState.text) {
+				secretState.converged = true
+				break
+			}
+			secretState.text = nextSecretText
 		}
-		secretState.text = nextSecretText
 	}
 	if (!secretState.converged) {
 		throw new FoundryError('PII secret scrubbing failed to converge within 16 passes.', {
@@ -1569,20 +1610,9 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		})
 	}
 	const secretScrubbed = secretState.text
-	const lines = secretScrubbed.split(/\r?\n/u)
-	const regexes: {
-		email: RegExp | undefined
-		ssn: RegExp | undefined
-		labeledPhone: RegExp | undefined
-		prosePhone: RegExp | undefined
-		ip: RegExp | undefined
-	} = {
-		email: undefined,
-		ssn: undefined,
-		labeledPhone: undefined,
-		prosePhone: undefined,
-		ip: undefined,
-	}
+	const lines = secretScrubbed.includes('\r')
+		? secretScrubbed.split(/\r?\n/u)
+		: secretScrubbed.split('\n')
 	const lineState: { outLines: string[] | undefined } = {
 		outLines: undefined,
 	}
@@ -1592,71 +1622,93 @@ export function scrubFoundryPII(text: string, options?: PIIScrubOptions): PIIScr
 		const current = { text: line, converged: false }
 		for (let pass = 0; pass < 16; pass += 1) {
 			const beforePass = current.text
-			if (current.text.includes('@')) {
-				if (regexes.email === undefined) {
-					regexes.email = new RegExp(
-						FOUNDRY_EMAIL_PII_PATTERN.source,
-						FOUNDRY_EMAIL_PII_PATTERN.flags,
-					)
+			// Replacements only remove digits, dots, `@`, and `-`, so one scan bounds the whole pass.
+			const scan = { digits: 0, dots: 0, hasAt: false, hasHyphen: false }
+			for (let idx = 0; idx < current.text.length; idx += 1) {
+				const code = current.text.charCodeAt(idx)
+				if (code >= 0x30 && code <= 0x39) {
+					if (scan.digits < 9) scan.digits += 1
+				} else if (code === 0x40) {
+					scan.hasAt = true
+				} else if (code === 0x2d) {
+					scan.hasHyphen = true
+				} else if (code === 0x2e) {
+					if (scan.dots < 3) scan.dots += 1
 				}
-				regexes.email.lastIndex = 0
-				current.text = current.text.replace(regexes.email, () => {
+			}
+			if (!scan.hasAt && scan.digits < 4) {
+				current.converged = true
+				break
+			}
+			if (scan.hasAt) {
+				const emailRegex =
+					cache.get('email') ??
+					new RegExp(FOUNDRY_EMAIL_PII_PATTERN.source, FOUNDRY_EMAIL_PII_PATTERN.flags)
+				cache.set('email', emailRegex)
+				emailRegex.lastIndex = 0
+				current.text = current.text.replace(emailRegex, () => {
 					counts.emails += 1
 					return '[EMAIL]'
 				})
 			}
-			if (current.text.includes('-')) {
-				if (regexes.ssn === undefined) {
-					regexes.ssn = new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
-				}
-				regexes.ssn.lastIndex = 0
-				current.text = current.text.replace(regexes.ssn, () => {
+			if (scan.digits >= 9 && scan.hasHyphen) {
+				const ssnRegex =
+					cache.get('ssn') ??
+					new RegExp(FOUNDRY_SSN_PII_PATTERN.source, FOUNDRY_SSN_PII_PATTERN.flags)
+				cache.set('ssn', ssnRegex)
+				ssnRegex.lastIndex = 0
+				current.text = current.text.replace(ssnRegex, () => {
 					counts.ssns += 1
 					return '[SSN]'
 				})
 			}
-			if (regexes.labeledPhone === undefined) {
-				regexes.labeledPhone = new RegExp(
-					FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
-					FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
-				)
-			}
-			regexes.labeledPhone.lastIndex = 0
-			current.text = current.text.replace(regexes.labeledPhone, (match) => {
-				if (!hasValidPhoneDigitCount(match, true)) return match
-				counts.phones += 1
-				return '[PHONE]'
-			})
-			if (allowUnlabeled && !current.text.trimStart().startsWith('|')) {
-				if (regexes.prosePhone === undefined) {
-					regexes.prosePhone = new RegExp(
-						FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
-						FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
+			if (scan.digits >= 7) {
+				const labeledPhoneRegex =
+					cache.get('labeledPhone') ??
+					new RegExp(
+						FOUNDRY_LABELED_PHONE_PII_PATTERN.source,
+						FOUNDRY_LABELED_PHONE_PII_PATTERN.flags,
 					)
-				}
-				regexes.prosePhone.lastIndex = 0
-				current.text = current.text.replace(regexes.prosePhone, (match) => {
-					if (!hasValidPhoneDigitCount(match, false)) return match
+				cache.set('labeledPhone', labeledPhoneRegex)
+				labeledPhoneRegex.lastIndex = 0
+				current.text = current.text.replace(labeledPhoneRegex, (match) => {
+					if (!hasValidPhoneDigitCount(match, true)) return match
 					counts.phones += 1
 					return '[PHONE]'
 				})
-				if (current.text.includes('.')) {
-					if (regexes.ip === undefined) {
-						regexes.ip = new RegExp(
-							FOUNDRY_PROSE_IP_PII_PATTERN.source,
-							FOUNDRY_PROSE_IP_PII_PATTERN.flags,
+			}
+			if (
+				allowUnlabeled &&
+				(scan.digits >= 8 || (scan.digits >= 4 && scan.dots >= 3)) &&
+				!current.text.trimStart().startsWith('|')
+			) {
+				if (scan.digits >= 8) {
+					const prosePhoneRegex =
+						cache.get('prosePhone') ??
+						new RegExp(
+							FOUNDRY_PROSE_PHONE_PII_PATTERN.source,
+							FOUNDRY_PROSE_PHONE_PII_PATTERN.flags,
 						)
-					}
-					regexes.ip.lastIndex = 0
-					current.text = current.text.replace(
-						regexes.ip,
-						(match, offset: number, whole: string) => {
-							const before = whole.slice(Math.max(0, offset - 16), offset)
-							if (FOUNDRY_VERSION_PREFIX_PATTERN.test(before)) return match
-							counts.ips += 1
-							return '[IP]'
-						},
-					)
+					cache.set('prosePhone', prosePhoneRegex)
+					prosePhoneRegex.lastIndex = 0
+					current.text = current.text.replace(prosePhoneRegex, (match) => {
+						if (!hasValidPhoneDigitCount(match, false)) return match
+						counts.phones += 1
+						return '[PHONE]'
+					})
+				}
+				if (scan.digits >= 4 && scan.dots >= 3) {
+					const ipRegex =
+						cache.get('ip') ??
+						new RegExp(FOUNDRY_PROSE_IP_PII_PATTERN.source, FOUNDRY_PROSE_IP_PII_PATTERN.flags)
+					cache.set('ip', ipRegex)
+					ipRegex.lastIndex = 0
+					current.text = current.text.replace(ipRegex, (match, offset: number, whole: string) => {
+						const before = whole.slice(Math.max(0, offset - 16), offset)
+						if (FOUNDRY_VERSION_PREFIX_PATTERN.test(before)) return match
+						counts.ips += 1
+						return '[IP]'
+					})
 				}
 			}
 			if (current.text === beforePass) {

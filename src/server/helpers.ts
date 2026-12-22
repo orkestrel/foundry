@@ -6,6 +6,7 @@ import type { SQLiteDatabaseInterface, SQLiteRow, SQLiteValue } from '@orkestrel
 import type {
 	FoundryErrorCode,
 	FoundryScore,
+	FoundryTier,
 	FoundryZone,
 	LakeDensityClass,
 	LakeDocument,
@@ -15,6 +16,7 @@ import type {
 	LakeReleaseManifest,
 	LakeShard,
 	LakeShardRow,
+	LakeSignalMode,
 	LakeSource,
 	LakeSourceFormat,
 	LakeStructure,
@@ -45,15 +47,21 @@ import type {
 	SealGuardInterface,
 	ShardRowLocation,
 	ShardStoreInterface,
+	SovereignOutboundCandidate,
 	SymlinkResolution,
 	TarByteQueueInterface,
 	TarEntryHeader,
 	ZipCentralEntry,
 	ZoneWorkspace,
+	ZstdFrameOptions,
+	ZstdFrameResult,
+	ZstdFrameWriterInterface,
 } from './types.js'
 import {
 	attempt,
 	canonicalStringify,
+	defaultOption,
+	instanceOf,
 	isArray,
 	isFiniteNumber,
 	isObject,
@@ -61,7 +69,11 @@ import {
 	isSafeInteger,
 	isString,
 	isSuccess,
+	optionFaultToError,
+	optionalOption,
 	parseJSON,
+	resolveOptions,
+	seededRandom,
 	settle,
 } from '@orkestrel/contract'
 import { createCSVWriter } from '@orkestrel/csv'
@@ -87,6 +99,7 @@ import {
 	closeSync,
 	cpSync,
 	createReadStream,
+	createWriteStream,
 	existsSync,
 	fstatSync,
 	fsyncSync,
@@ -117,7 +130,7 @@ import {
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createZstdDecompress } from 'node:zlib'
+import { constants as zlibConstants, createZstdDecompress, zstdCompress } from 'node:zlib'
 import {
 	classifyFoundryLicence,
 	classifyTokenBucket,
@@ -126,6 +139,7 @@ import {
 	FOUNDRY_APPLICATION_IDS,
 	FOUNDRY_CHUNK_CHAR_LIMIT,
 	FOUNDRY_EVALUATION_LICENCES,
+	FOUNDRY_MD_HEADER_DELIM_PATTERN,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
@@ -145,6 +159,7 @@ import {
 	CFB_MAGIC_PREFIX,
 	DEFAULT_CATALOG_BATCH_LIMIT,
 	DEFAULT_DIGEST_CHUNK_BYTES,
+	DEFAULT_FORBIDDEN_EXPORT_PATTERNS,
 	DEFAULT_GROUND_ABSOLUTE_TOLERANCE,
 	DEFAULT_GROUND_CONSTANTS,
 	DEFAULT_GROUND_RELATIVE_TOLERANCE,
@@ -152,6 +167,9 @@ import {
 	DEFAULT_SEAL_BLOOM_BYTES,
 	DEFAULT_SEAL_BLOOM_SEED_LABEL,
 	DEFAULT_SEAL_MAX_ENTITY_WORDS,
+	DEFAULT_ZSTD_FRAME_BYTES,
+	DEFAULT_ZSTD_FRAME_CONCURRENCY,
+	DEFAULT_ZSTD_LEVEL,
 	EMPTY_LAYOUT_DOCUMENT,
 	FOUNDRY_EMPTY_BUFFER,
 	FOUNDRY_TEXT_FORMAT_OPTIONS,
@@ -170,6 +188,7 @@ import {
 import {
 	parseFoundryOriginValue,
 	parseFoundryTierValue,
+	parseFoundryVerifierClass,
 	parseFoundryZoneValue,
 	parseGDriveEntryList,
 	parseHygieneStatusValue,
@@ -187,7 +206,13 @@ import {
 	parseTokenModeValue,
 } from './parsers.js'
 import { TarByteQueue } from './archives/TarByteQueue.js'
-import { isSafeArchiveMember, isSafeReleaseName, isSealGuardInterface } from './validators.js'
+import {
+	isSafeArchiveMember,
+	isSafeReleaseName,
+	isSealGuardInterface,
+	isShardLimit,
+	isZstdLevel,
+} from './validators.js'
 
 /** Formats string literals into an SQLite `IN (...)` clause list. */
 export function buildSQLStringList(values: readonly string[]): string {
@@ -311,7 +336,8 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 			modality TEXT NOT NULL CHECK (modality IN ('text', 'code', 'tabular', 'symbolic', 'mixed')),
 			structure TEXT NOT NULL CHECK (structure IN ('prose', 'brief', 'list', 'table', 'record', 'dialogue', 'source', 'commit')),
 			format TEXT NOT NULL,
-			origin TEXT NOT NULL CHECK (origin IN ('human', 'symbolic')),
+			origin TEXT NOT NULL CHECK (origin IN ('human', 'symbolic', 'model')),
+			verifier TEXT NOT NULL DEFAULT 'none' CHECK (verifier IN ('none', 'compiler', 'executor', 'validator', 'replay')),
 			generator TEXT NOT NULL,
 			hygiene_status TEXT NOT NULL CHECK (hygiene_status IN ('clean', 'flagged', 'quarantined')),
 			hygiene_total INTEGER NOT NULL CHECK (hygiene_total >= 0),
@@ -395,6 +421,7 @@ export function buildZoneCatalogDDL(zone: FoundryZone): string {
 		CREATE INDEX IF NOT EXISTS idx_records_parent ON records (parent_sha256, chunk_index);
 		CREATE INDEX IF NOT EXISTS idx_records_seal ON records (seal_verified, seal_digest);
 		CREATE INDEX IF NOT EXISTS idx_sources_name_id ON sources (name, id);
+		CREATE INDEX IF NOT EXISTS idx_records_provenance ON records (origin, verifier, generator, tier);
 
 		CREATE VIEW IF NOT EXISTS trainable AS
 		SELECT r.*
@@ -555,6 +582,11 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 	const attribution = readSQLiteOptionalString(row, 'attribution')
 	const coverage = readSQLiteOptionalNumber(row, 'interpret_coverage')
 	const tokenizer = readSQLiteOptionalString(row, 'tokenizer')
+	const rawVerifier = row['verifier']
+	const verifier =
+		rawVerifier === undefined || rawVerifier === null
+			? undefined
+			: requireCatalogField(parseFoundryVerifierClass(rawVerifier), 'verifier', rawVerifier)
 	return Object.freeze({
 		id: readSQLiteString(row, 'id'),
 		...(parent === undefined ? {} : { parent }),
@@ -595,6 +627,7 @@ export function rowToLakeDocument(row: SQLiteRow): LakeDocument {
 				row['format'],
 			),
 			origin: requireCatalogField(parseFoundryOriginValue(row['origin']), 'origin', row['origin']),
+			...(verifier === undefined || verifier === 'none' ? {} : { verifier }),
 			generator: readSQLiteString(row, 'generator'),
 		}),
 		hygiene: Object.freeze({
@@ -703,6 +736,10 @@ export function buildCatalogWhereClause(
 		['licence = ?', filter.licence],
 		['token_bucket = ?', filter.bucket],
 		['density = ?', filter.density],
+		['origin = ?', filter.origin],
+		['verifier = ?', filter.verifier],
+		['generator = ?', filter.generator],
+		['tier = ?', filter.tier],
 		['sample_key <= ?', filter.ceiling],
 	]
 	const clauses: readonly string[] = [
@@ -749,6 +786,225 @@ export function buildExportProjectionSQL(filter: CatalogQuery): {
 		sql: `SELECT id, shard, sample_key, token_count, content_sha256, licence FROM trainable ${parts.where} ORDER BY sample_key ASC, id ASC ${parts.limit} ${parts.offset}`.trim(),
 		params: parts.params,
 	}
+}
+
+/**
+ * Asserts that one outbound candidate satisfies every sovereign release condition, failing closed.
+ *
+ * @remarks
+ * Requires the `sovereign` zone, an eligible and unrevoked record, a `human` or `symbolic` origin,
+ * zero model-derivation `depth` (absent counts as zero), and a licence that classifies as sovereign.
+ * A supplied `path` must also match no forbidden export pattern and pass `seal.guard` when `seal` is given.
+ *
+ * @param candidate - Provenance, licence, and optional path of the outbound record or artifact
+ * @param seal - Optional seal guard applied to `candidate.path`
+ * @throws `FoundryError` with code `SEAL` when any condition fails
+ *
+ * @example
+ * ```ts
+ * import { assertSovereignOutboundAllowlist } from '@orkestrel/foundry/server'
+ *
+ * assertSovereignOutboundAllowlist({
+ * 	zone: 'sovereign',
+ * 	origin: 'human',
+ * 	eligible: true,
+ * 	revoked: false,
+ * 	licence: 'CC0-1.0',
+ * 	evidence: 'LICENSE file',
+ * }) // returns without throwing
+ * ```
+ */
+export function assertSovereignOutboundAllowlist(
+	candidate: SovereignOutboundCandidate,
+	seal?: SealGuardInterface,
+): void {
+	const conditions: ReadonlyArray<readonly [string, boolean]> = [
+		['zone', candidate.zone === 'sovereign'],
+		['eligible', candidate.eligible === true],
+		['revoked', candidate.revoked === false],
+		['origin', candidate.origin === 'human' || candidate.origin === 'symbolic'],
+		['depth', (candidate.depth ?? 0) === 0],
+	]
+	const failed = conditions.find(([, satisfied]) => !satisfied)
+	if (failed !== undefined) {
+		throw new FoundryError(`Refused outbound candidate failing the "${failed[0]}" condition.`, {
+			code: 'SEAL',
+			context: { condition: failed[0] },
+		})
+	}
+	const classification = classifyFoundryLicence({
+		identifier: candidate.licence,
+		evidence: candidate.evidence,
+		...(candidate.attribution === undefined ? {} : { attribution: candidate.attribution }),
+		verified: true,
+	})
+	if (classification.zone !== 'sovereign') {
+		throw new FoundryError(
+			`Refused outbound candidate with non-sovereign licence "${candidate.licence}".`,
+			{ code: 'SEAL', context: { condition: 'licence', reason: classification.reason } },
+		)
+	}
+	const candidatePath = candidate.path
+	if (candidatePath === undefined) return
+	const normalizedPath = candidatePath.replaceAll('\\', '/')
+	const forbiddenPatterns: readonly RegExp[] = [
+		/(?:^|[\\/_.-])adapter(?:[-_./\\]|$)/iu,
+		/(?:^|[\\/_.-])rephrase(?:[-_./\\]|$)/iu,
+		...DEFAULT_FORBIDDEN_EXPORT_PATTERNS,
+	]
+	if (
+		forbiddenPatterns.some((pattern) => pattern.test(candidatePath) || pattern.test(normalizedPath))
+	) {
+		throw new FoundryError(`Refused outbound candidate at forbidden path "${candidatePath}".`, {
+			code: 'SEAL',
+			context: { condition: 'path' },
+		})
+	}
+	seal?.guard(candidatePath)
+}
+
+/**
+ * Extracts normalized words through `extractNormalizedWords`, reusing the results of the eight latest texts.
+ *
+ * @remarks
+ * Sealing and MinHash hashing read the same chunk text back to back, so an eight-entry memo keyed by the
+ * exact text avoids tokenizing it twice. `isAscii` reports whether `text` holds only printable ASCII,
+ * tabs, and line breaks.
+ *
+ * @param text - Source text to tokenize
+ * @returns The normalized words in source order and the ASCII flag
+ *
+ * @example
+ * ```ts
+ * import { extractCachedNormalizedWords } from '@orkestrel/foundry/server'
+ *
+ * extractCachedNormalizedWords('Revenue grew 12%') // { words: ['revenue', 'grew', '12'], isAscii: true }
+ * ```
+ */
+export function extractCachedNormalizedWords(text: string): {
+	readonly words: readonly string[]
+	readonly isAscii: boolean
+} {
+	const slot = Symbol.for('@orkestrel/foundry:normalizedWords')
+	const existing: unknown = Reflect.get(extractCachedNormalizedWords, slot)
+	const recent: Map<string, { readonly words: readonly string[]; readonly isAscii: boolean }> =
+		existing instanceof Map ? existing : new Map()
+	if (!(existing instanceof Map)) {
+		Reflect.set(extractCachedNormalizedWords, slot, recent)
+	}
+	const cached = recent.get(text)
+	if (cached !== undefined) return cached
+	const entry = Object.freeze({
+		words: extractNormalizedWords(text),
+		isAscii: !/[^ -~\r\n\t]/u.test(text),
+	})
+	if (recent.size >= 8) {
+		for (const oldest of recent.keys()) {
+			recent.delete(oldest)
+			break
+		}
+	}
+	recent.set(text, entry)
+	return entry
+}
+
+/**
+ * Computes the default MinHash signature from already normalized words.
+ *
+ * @remarks
+ * Returns the same 64 values as `computeMinHashSignature(text)` with its default shingle width (`5`),
+ * permutation count (`64`), and seed (`0`), and derives the permutation salts once per process.
+ *
+ * @param words - Words returned by `extractCachedNormalizedWords`
+ * @param isAscii - If `true`, every word holds only ASCII characters; if `false`, words are hashed as UTF-8
+ * @returns The 64-value signature, filled with `0xffffffff` when `words` is empty
+ *
+ * @example
+ * ```ts
+ * import {
+ * 	computeFastMinHashFromWords,
+ * 	extractCachedNormalizedWords,
+ * } from '@orkestrel/foundry/server'
+ *
+ * const { words, isAscii } = extractCachedNormalizedWords('Gross margin rose to twelve percent.')
+ * computeFastMinHashFromWords(words, isAscii).length // 64
+ * ```
+ */
+export function computeFastMinHashFromWords(
+	words: readonly string[],
+	isAscii: boolean,
+): Uint32Array {
+	const permutations = 64
+	const shingle = 5
+	const signature = new Uint32Array(permutations)
+	if (words.length === 0) return signature.fill(0xffffffff)
+
+	const slot = Symbol.for('@orkestrel/foundry:minHashSalts')
+	const existing: unknown = Reflect.get(computeFastMinHashFromWords, slot)
+	const salts = existing instanceof Uint32Array ? existing : new Uint32Array(permutations * 4)
+	if (!(existing instanceof Uint32Array)) {
+		const random = seededRandom(0)
+		for (let index = 0; index < salts.length; index += 1) {
+			salts[index] = (Math.floor(random() * 4_294_967_296) | 1) >>> 0
+		}
+		Reflect.set(computeFastMinHashFromWords, slot, salts)
+	}
+
+	const joined = words.join(' ')
+	const bytes = isAscii ? Buffer.from(joined, 'latin1') : UTF8_ENCODER.encode(joined)
+	const starts = new Int32Array(words.length)
+	const ends = new Int32Array(words.length)
+	let wordIndex = 0
+	for (let pos = 0; pos < bytes.length; pos += 1) {
+		if (bytes[pos] === 0x20) {
+			ends[wordIndex] = pos
+			wordIndex += 1
+			starts[wordIndex] = pos + 1
+		}
+	}
+	ends[wordIndex] = bytes.length
+
+	// Texts of five words or fewer form one shingle over every word.
+	const shingleCount = Math.max(1, words.length - shingle + 1)
+	const hashes = new Uint32Array(shingleCount * 2)
+	let filled = 0
+	for (let start = 0; start < shingleCount; start += 1) {
+		const from = starts[start] ?? 0
+		const until = ends[Math.min(start + shingle, words.length) - 1] ?? bytes.length
+		let first = 0x811c9dc5
+		let second = 0x9e3779b1
+		for (let pos = from; pos < until; pos += 1) {
+			const byte = bytes[pos] ?? 0
+			first = Math.imul(first ^ byte, 0x01000193) >>> 0
+			second = Math.imul(second ^ byte, 0x85ebca6b) >>> 0
+		}
+		if (filled === 0 || hashes[filled - 2] !== first || hashes[filled - 1] !== second) {
+			hashes[filled] = first
+			hashes[filled + 1] = second
+			filled += 2
+		}
+	}
+
+	for (let permutation = 0; permutation < permutations; permutation += 1) {
+		const base = permutation * 4
+		const firstSalt = salts[base] ?? 1
+		const secondSalt = salts[base + 1] ?? 1
+		const thirdSalt = salts[base + 2] ?? 1
+		const fourthSalt = salts[base + 3] ?? 1
+		let minimum = 0xffffffff
+		for (let pair = 0; pair < filled; pair += 2) {
+			const combined =
+				(Math.imul((hashes[pair] ?? 0) ^ firstSalt, secondSalt) +
+					Math.imul((hashes[pair + 1] ?? 0) ^ thirdSalt, fourthSalt)) >>>
+				0
+			const firstMix = Math.imul(combined ^ (combined >>> 16), 0x7feb352d) >>> 0
+			const secondMix = Math.imul(firstMix ^ (firstMix >>> 15), 0x846ca68b) >>> 0
+			const mixed = (secondMix ^ (secondMix >>> 16)) >>> 0
+			if (mixed < minimum) minimum = mixed
+		}
+		signature[permutation] = minimum
+	}
+	return signature
 }
 
 /** Computes a keyed HMAC-SHA256 hex digest over UTF-8 text using the local workstation seal key. */
@@ -2618,12 +2874,27 @@ export function chunkFoundryTextSync(
 	)
 }
 
-/** Measures interpret metrics, table density, unreadable counts, and structural signals for a chunk. */
+/**
+ * Measures interpret metrics, table density, unreadable counts, and structural signals for a chunk.
+ *
+ * @remarks
+ * Parses the layout only when `layout` is `undefined` and the chunk needs one; code without a `|` in its
+ * first 8,192 characters counts as holding no table. In `fast` mode, a chunk that is not a tabular
+ * candidate skips the layout, number, and declaration scans and reports zero metrics.
+ *
+ * @param raw - Raw input supplying origin, structure, and domain hints
+ * @param format - Admitted source format of the chunk
+ * @param chunkText - Cleaned chunk text
+ * @param layout - Parsed layout of the chunk, or `undefined` to parse it on demand
+ * @param signalsMode - Signal extraction mode. Default: `full`
+ * @returns The modality, structure, metrics, signals, and table signature of the chunk
+ */
 export function evaluateChunkSignals(
 	raw: LakeRawInput,
 	format: LakeSourceFormat,
 	chunkText: string,
-	layout: LayoutDocument,
+	layout: LayoutDocument | undefined,
+	signalsMode: LakeSignalMode = 'full',
 ): {
 	readonly modality: LakeModality
 	readonly structure: LakeStructure
@@ -2643,10 +2914,55 @@ export function evaluateChunkSignals(
 	}
 	readonly tableSignature: string
 } {
-	const tables = collectLayoutTables(layout.children)
+	const isCode = format === 'code'
+	const layoutText = isCode ? chunkText.slice(0, 8192) : chunkText
+	const hasWorked =
+		raw.origin === 'symbolic' ||
+		/\b(?:proof|lemma|therefore|equation|step\s+\d+)\b/iu.test(chunkText)
+
+	if (signalsMode === 'fast') {
+		const isTabularCandidate =
+			format === 'csv' ||
+			format === 'tsv' ||
+			/table|finqa|edgar|xbrl|gittable/iu.test(raw.domain ?? raw.source.name) ||
+			(layoutText.includes('|') &&
+				layoutText
+					.split('\n')
+					.some(
+						(line, index, lines) =>
+							index > 0 &&
+							line.includes('-') &&
+							(lines[index - 1] ?? '').includes('|') &&
+							FOUNDRY_MD_HEADER_DELIM_PATTERN.test(line),
+					))
+		if (!isTabularCandidate) {
+			return {
+				modality: isCode ? 'code' : raw.origin === 'symbolic' ? 'symbolic' : 'text',
+				structure:
+					raw.structure ??
+					(isCode ? 'source' : format === 'msg' || format === 'eml' ? 'brief' : 'prose'),
+				metrics: Object.freeze({
+					declarations: 0,
+					tables: 0,
+					grouped: 0,
+					unreadable: 0,
+					foreign: 0,
+				}),
+				signals: Object.freeze({
+					numeric: false,
+					threshold: false,
+					worked: hasWorked,
+					density: hasWorked ? 'worked-math' : 'prose-clean',
+				}),
+				tableSignature: computeTableSignature([]),
+			}
+		}
+	}
+
+	const activeLayout = layout ?? parseLayout(layoutText)
+	const tables = collectLayoutTables(activeLayout.children)
 	const tableCount = tables.length
 	const groupedCount = tables.filter((t) => t.header.length >= 2).length
-	const isCode = format === 'code'
 
 	const numbers =
 		!isCode && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
@@ -2654,7 +2970,7 @@ export function evaluateChunkSignals(
 			: []
 	const declarations: readonly DocumentDeclaration[] =
 		!isCode && numbers.length > 0 && chunkText.length <= FOUNDRY_CHUNK_CHAR_LIMIT
-			? scanDeclarations(layout, { signed: true, interrupted: true })
+			? scanDeclarations(activeLayout, { signed: true, interrupted: true })
 			: []
 	const declSpans = new Set<number>()
 	for (let i = 0; i < declarations.length; i += 1) {
@@ -2690,9 +3006,6 @@ export function evaluateChunkSignals(
 			d.label,
 		),
 	)
-	const hasWorked =
-		raw.origin === 'symbolic' ||
-		/\b(?:proof|lemma|therefore|equation|step\s+\d+)\b/iu.test(chunkText)
 
 	const density: LakeDensityClass = hasNumeric
 		? 'dense-table'
@@ -2947,6 +3260,230 @@ export function writeAllSync(fd: number, data: Uint8Array | string, offset = 0):
 	}
 }
 
+/**
+ * Opens a writer that compresses its input into concatenated, independent RFC 8878 zstd frames.
+ *
+ * @remarks
+ * Input is split on exact `options.block` boundaries before compression, so the output bytes depend only
+ * on the input bytes, `level`, and `block`, never on write sizes or `concurrency`. Up to
+ * `options.concurrency` frames compress at once through single-threaded `zstdCompress` calls and are
+ * written in input order. An empty input produces one empty frame. Refuses an existing `targetPath`, and
+ * removes the file it created when compression fails or is aborted.
+ *
+ * @param targetPath - Path of the zstd file to create
+ * @param options - Default: `level` 6, `block` 1 MiB, `concurrency` 4, and no `signal`
+ * @returns The open frame writer
+ *
+ * @example
+ * ```ts
+ * import { openZstdFrameWriter } from '@orkestrel/foundry/server'
+ *
+ * const writer = openZstdFrameWriter('/tmp/rows.jsonl.zst', { level: 3 })
+ * await writer.write('{"row":1}\n')
+ * const { bytes, digest } = await writer.finish()
+ * ```
+ */
+export function openZstdFrameWriter(
+	targetPath: string,
+	options?: ZstdFrameOptions,
+): ZstdFrameWriterInterface {
+	if (!isString(targetPath) || targetPath.trim().length === 0 || /\p{Cc}/u.test(targetPath)) {
+		throw new FoundryError('Zstd frame writer requires a non-empty target path.', {
+			code: 'ARCHIVE',
+		})
+	}
+	const { level, block, concurrency, signal } = resolveOptions(
+		options ?? {},
+		{
+			level: defaultOption(isZstdLevel, DEFAULT_ZSTD_LEVEL),
+			block: defaultOption(isShardLimit, DEFAULT_ZSTD_FRAME_BYTES),
+			concurrency: defaultOption(
+				(value): value is number => isSafeInteger(value) && value >= 1 && value <= 32,
+				DEFAULT_ZSTD_FRAME_CONCURRENCY,
+			),
+			signal: optionalOption(instanceOf(AbortSignal)),
+		},
+		{
+			door: 'openZstdFrameWriter',
+			refuse: (fault) =>
+				new FoundryError(optionFaultToError(fault).message, {
+					code: 'ARCHIVE',
+					context: { key: fault.key, reason: fault.reason },
+				}),
+		},
+	)
+	const full = resolve(targetPath)
+	const controller = new AbortController()
+	const stop =
+		signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
+	const hash = createHash('sha256')
+	const state = { blocks: 0, bytes: 0, created: false }
+	const frames: Array<Promise<Buffer>> = []
+	const source = new PassThrough({ highWaterMark: block })
+	const sink = createWriteStream(full, { flags: 'wx', highWaterMark: 256 * 1024 })
+	sink.once('open', () => {
+		state.created = true
+	})
+	const settled = settle(() =>
+		pipeline(
+			source,
+			async function* (chunks: AsyncIterable<Buffer>) {
+				const held = new TarByteQueue()
+				for await (const chunk of chunks) {
+					held.push(chunk)
+					while (held.length >= block) {
+						state.blocks += 1
+						yield held.take(block) ?? FOUNDRY_EMPTY_BUFFER
+					}
+				}
+				if (held.length > 0 || state.blocks === 0) {
+					yield held.take(held.length) ?? FOUNDRY_EMPTY_BUFFER
+				}
+			},
+			async function* (blocks: AsyncIterable<Buffer>) {
+				for await (const input of blocks) {
+					stop.throwIfAborted()
+					const frame = new Promise<Buffer>((resolveFrame, rejectFrame) => {
+						zstdCompress(
+							input,
+							{ params: { [zlibConstants.ZSTD_c_compressionLevel]: level } },
+							(error, output) => {
+								if (error === null) resolveFrame(output)
+								else rejectFrame(error)
+							},
+						)
+					})
+					// A later frame can reject while an earlier one is still awaited.
+					frame.catch(() => undefined)
+					frames.push(frame)
+					if (frames.length < concurrency) continue
+					const oldest = await frames[0]
+					frames.shift()
+					if (oldest !== undefined) yield oldest
+				}
+				for (const frame of frames) yield await frame
+			},
+			async function* (outputs: AsyncIterable<Buffer>) {
+				for await (const output of outputs) {
+					hash.update(output)
+					state.bytes += output.byteLength
+					yield output
+				}
+			},
+			sink,
+			{ signal: stop },
+		),
+	).then(async (outcome) => {
+		if (outcome.success) {
+			return {
+				success: true as const,
+				value: Object.freeze({ bytes: state.bytes, digest: hash.digest('hex') }),
+			}
+		}
+		controller.abort()
+		source.destroy()
+		sink.destroy()
+		await Promise.allSettled(frames)
+		if (!sink.closed) {
+			await new Promise<void>((resolveClose) => {
+				sink.once('close', () => resolveClose())
+			})
+		}
+		// A refused open leaves the file that already existed at the path in place.
+		if (state.created) {
+			attempt(() => {
+				rmSync(full, { force: true })
+			})
+		}
+		return outcome
+	})
+	// Ends a pending write when the pipeline drops its callback, and reports the pipeline's own error.
+	const failed = settled.then((outcome): never => {
+		if (!outcome.success) throw outcome.error
+		throw new FoundryError('Zstd frame writer is already finished.', { code: 'ARCHIVE' })
+	})
+	failed.catch(() => undefined)
+	return {
+		write: async (chunk) => {
+			if (source.writableEnded || source.destroyed) return failed
+			// Copies the input, because the caller can reuse its buffer after this call resolves.
+			const bytes = isString(chunk) ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk)
+			if (bytes.byteLength === 0) return
+			await Promise.race([
+				new Promise<void>((resolveWrite) => {
+					source.write(bytes, (error) => {
+						if (error === undefined || error === null) resolveWrite()
+					})
+				}),
+				failed,
+			])
+		},
+		finish: async () => {
+			if (!source.writableEnded) source.end()
+			const outcome = await settled
+			if (!outcome.success) throw outcome.error
+			return outcome.value
+		},
+		abort: async () => {
+			controller.abort()
+			await settled
+			if (state.created) {
+				attempt(() => {
+					rmSync(full, { force: true })
+				})
+			}
+		},
+	}
+}
+
+/**
+ * Compresses one file into concatenated, independent RFC 8878 zstd frames.
+ *
+ * @remarks Leaves no target file behind when reading, compressing, or writing fails or is aborted.
+ *
+ * @param sourcePath - Path of the uncompressed file to read
+ * @param targetPath - Path of the zstd file to create
+ * @param options - Default: `level` 6, `block` 1 MiB, `concurrency` 4, and no `signal`
+ * @returns The compressed byte count and SHA-256 digest of the written file
+ *
+ * @example
+ * ```ts
+ * import { compressZstdFrames } from '@orkestrel/foundry/server'
+ *
+ * const { bytes, digest } = await compressZstdFrames('/tmp/rows.jsonl', '/tmp/rows.jsonl.zst')
+ * ```
+ */
+export async function compressZstdFrames(
+	sourcePath: string,
+	targetPath: string,
+	options?: ZstdFrameOptions,
+): Promise<ZstdFrameResult> {
+	if (!isString(sourcePath) || sourcePath.trim().length === 0 || /\p{Cc}/u.test(sourcePath)) {
+		throw new FoundryError('Zstd frame compression requires a non-empty source path.', {
+			code: 'ARCHIVE',
+		})
+	}
+	const writer = openZstdFrameWriter(targetPath, options)
+	const reader = createReadStream(resolve(sourcePath), {
+		highWaterMark: options?.block ?? DEFAULT_ZSTD_FRAME_BYTES,
+	})
+	try {
+		for await (const chunk of reader) await writer.write(chunk)
+		return await writer.finish()
+	} catch (error) {
+		await writer.abort()
+		throw error
+	} finally {
+		reader.destroy()
+		// Windows keeps a removed file listed until its last handle closes.
+		if (!reader.closed) {
+			await new Promise<void>((resolveClose) => {
+				reader.once('close', () => resolveClose())
+			})
+		}
+	}
+}
+
 /** Streams `attribution.csv`, `SHA256SUMS`, and `manifest.json` strictly last inside a release root. */
 export function writeReleaseArtifacts(
 	releaseDir: string,
@@ -3150,7 +3687,21 @@ export async function assembleChunkRecords(params: {
 	const domain = params.raw.domain ?? params.sourceRecord.name
 	const category = params.signals.signals.density
 	const language = params.raw.language ?? 'en'
-	const origin = params.raw.origin ?? 'human'
+	const origin = params.raw.origin
+	if (origin === undefined) {
+		throw new FoundryError('Missing provenance origin; refusing silent default.', {
+			code: 'ARGUMENT',
+		})
+	}
+	const verifier = params.raw.verifier ?? 'none'
+	const tier: FoundryTier =
+		origin === 'symbolic'
+			? 'verified'
+			: origin === 'model'
+				? verifier !== 'none'
+					? 'verified'
+					: 'synthetic'
+				: 'audited'
 	const generator = params.raw.generator ?? 'foundry-pipeline'
 	const date = params.raw.source.date ?? params.nowIso.slice(0, 10)
 	const proof = requireCatalogField(
@@ -3173,6 +3724,7 @@ export async function assembleChunkRecords(params: {
 		structure: params.signals.structure,
 		format: params.format,
 		origin,
+		...(verifier === 'none' ? {} : { verifier }),
 		generator,
 		date,
 		licence: params.raw.licence.identifier.trim(),
@@ -3202,7 +3754,7 @@ export async function assembleChunkRecords(params: {
 			: { attribution: params.raw.licence.attribution }),
 		zone: params.zone,
 		eligible: params.eligible,
-		tier: origin === 'symbolic' ? 'verified' : 'audited',
+		tier,
 		revoked: false,
 		seal: Object.freeze({
 			verified: params.zone === 'sovereign',
@@ -3218,6 +3770,7 @@ export async function assembleChunkRecords(params: {
 			structure: params.signals.structure,
 			format: params.format,
 			origin,
+			...(verifier === 'none' ? {} : { verifier }),
 			generator,
 		}),
 		hygiene: Object.freeze({
@@ -3922,6 +4475,11 @@ export function attachSpoolEntryLocation(
 	const subdomain = taxObj['subdomain']
 	const language = taxObj['language']
 	const generator = taxObj['generator']
+	const verifierRaw = taxObj['verifier']
+	const verifier =
+		verifierRaw === undefined
+			? undefined
+			: requireCatalogField(parseFoundryVerifierClass(verifierRaw), 'verifier', verifierRaw)
 	if (
 		!isString(category) ||
 		!isString(domain) ||
@@ -3985,6 +4543,7 @@ export function attachSpoolEntryLocation(
 				'origin',
 				taxObj['origin'],
 			),
+			...(verifier === undefined ? {} : { verifier }),
 			generator,
 		}),
 		hygiene: Object.freeze({
@@ -4147,6 +4706,7 @@ export async function* iterateReleaseInputs(params: {
 				language: row.language,
 				structure: row.structure,
 				origin: row.origin,
+				...(row.verifier === undefined ? {} : { verifier: row.verifier }),
 				generator: row.generator,
 				canonical: true,
 				parent: row.parent,

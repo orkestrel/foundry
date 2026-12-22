@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { gzipSync } from 'node:zlib'
+import { gzipSync, zstdDecompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
 import type { LakeReleaseManifest } from '@src/core'
@@ -23,7 +23,7 @@ import { FoundryError, recordToRow } from '@src/core'
 import { parseCSV } from '@orkestrel/csv'
 import { parseLayout, parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
-import { extractNormalizedWords } from '@orkestrel/train'
+import { computeMinHashSignature, extractNormalizedWords } from '@orkestrel/train'
 import type { SealBuildInput } from '@src/server'
 import {
 	ArchiveReader,
@@ -31,6 +31,7 @@ import {
 	assembleChunkRecords,
 	assertLakeWorkspaceStable,
 	assertNoSymlinkPath,
+	assertSovereignOutboundAllowlist,
 	attachSpoolEntryLocation,
 	auditFoundryFeed,
 	auditFoundryNumericSample,
@@ -47,7 +48,9 @@ import {
 	collectSealedFileGroups,
 	collectSealedFileTexts,
 	commitLakeZoneSwap,
+	compressZstdFrames,
 	computeCanonicalDigestSync,
+	computeFastMinHashFromWords,
 	drainByteQueueLines,
 	computeFileDigestSync,
 	createAsyncRowChannel,
@@ -58,6 +61,7 @@ import {
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
 	executeExternalCommand,
+	extractCachedNormalizedWords,
 	extractRawInputContent,
 	extractSealedRecordStrings,
 	extractSealEntityCandidates,
@@ -70,6 +74,7 @@ import {
 	matchesZoneReleaseShardName,
 	measureExportTokens,
 	normalizeSealEntity,
+	openZstdFrameWriter,
 	readReleaseManifestFile,
 	readZip64ExtraField,
 	recoverLakeZoneSwapJournal,
@@ -2318,5 +2323,182 @@ describe('server helper utilities', () => {
 		expect(driftState.rebuilt).toBe(true)
 		expect(auditError).toBeInstanceOf(FoundryError)
 		expect(auditError).toMatchObject({ code: 'SEAL' })
+	})
+
+	it('matches computeFastMinHashFromWords bit-for-bit against computeMinHashSignature', () => {
+		const samples = [
+			'',
+			'   \t\n  ',
+			'one two three',
+			'alpha beta gamma delta epsilon',
+			'Operating income rose by fourteen percent during fiscal quarter three across regulated segments.',
+			'Café naïve résumé 日本語 テスト 한국어 12345 — dash’s quote!',
+			'export function add(left: number, right: number): number { return left + right }',
+		]
+		for (const sample of samples) {
+			const cached = extractCachedNormalizedWords(sample)
+			expect(computeFastMinHashFromWords(cached.words, cached.isAscii)).toStrictEqual(
+				computeMinHashSignature(sample),
+			)
+		}
+		// Repeat lookup hits the 8-slot cache and stays identical.
+		const again = extractCachedNormalizedWords(samples[4] ?? '')
+		expect(computeFastMinHashFromWords(again.words, again.isAscii)).toStrictEqual(
+			computeMinHashSignature(samples[4] ?? ''),
+		)
+	})
+
+	it('writes identical zstd frames for any write size or concurrency and removes aborted output', async () => {
+		const tmp = createScratch({ prefix: 'foundry-helpers-zstd-' })
+		disposers.push(() => tmp.destroy())
+		const raw = Buffer.from(
+			Array.from({ length: 4000 }, (_, idx) => `${String(idx)} é ${String(idx * 31)}\n`).join(''),
+		)
+		const sourcePath = join(tmp.path, 'raw.jsonl')
+		writeFileSync(sourcePath, raw)
+		const whole = await compressZstdFrames(sourcePath, join(tmp.path, 'whole.zst'), {
+			block: 4096,
+			concurrency: 1,
+		})
+
+		const splitPath = join(tmp.path, 'split.zst')
+		const split = openZstdFrameWriter(splitPath, { block: 4096, concurrency: 8 })
+		// Refilling one buffer proves that the writer keeps its own copy.
+		const scratch = Buffer.alloc(777)
+		for (let offset = 0; offset < raw.byteLength; offset += scratch.byteLength) {
+			const copied = raw.copy(scratch, 0, offset)
+			await split.write(scratch.subarray(0, copied))
+		}
+		expect(await split.finish()).toStrictEqual(whole)
+		await expect(split.write('late')).rejects.toThrow(/already finished/i)
+		const written = readFileSync(splitPath)
+		expect(whole.bytes).toBe(written.byteLength)
+		expect(whole.digest).toBe(createHash('sha256').update(written).digest('hex'))
+		expect(zstdDecompressSync(written).equals(raw)).toBe(true)
+
+		const emptyPath = join(tmp.path, 'empty.zst')
+		const empty = await openZstdFrameWriter(emptyPath).finish()
+		expect(empty.bytes).toBeGreaterThan(0)
+		expect(zstdDecompressSync(readFileSync(emptyPath)).byteLength).toBe(0)
+
+		const abortedPath = join(tmp.path, 'aborted.zst')
+		const aborted = openZstdFrameWriter(abortedPath, { block: 4096 })
+		await aborted.write(raw)
+		await aborted.abort()
+		expect(existsSync(abortedPath)).toBe(false)
+		await expect(aborted.finish()).rejects.toThrow(/abort/i)
+		await expect(
+			compressZstdFrames(sourcePath, abortedPath, { signal: AbortSignal.abort() }),
+		).rejects.toThrow(/abort/i)
+		await expect(compressZstdFrames(join(tmp.path, 'none'), abortedPath)).rejects.toThrow(/ENOENT/)
+		expect(existsSync(abortedPath)).toBe(false)
+
+		// An existing file is refused and left in place.
+		await expect(compressZstdFrames(sourcePath, splitPath)).rejects.toThrow(/EEXIST/)
+		expect(readFileSync(splitPath).equals(written)).toBe(true)
+		for (const options of [{ level: 23 }, { block: 0 }, { concurrency: 0 }, { concurrency: 33 }]) {
+			expect(() => openZstdFrameWriter(abortedPath, options)).toThrow(FoundryError)
+		}
+		expect(() => openZstdFrameWriter(' ')).toThrow(FoundryError)
+	})
+
+	it('enforces assertSovereignOutboundAllowlist and assembleChunkRecords origin/verifier/tier rules', async () => {
+		const validBase = {
+			zone: 'sovereign' as const,
+			origin: 'human' as const,
+			eligible: true,
+			revoked: false,
+			depth: 0,
+			licence: 'MIT',
+			evidence: 'Repository LICENSE',
+			attribution: 'Orkestrel',
+			path: 'sovereign-lake/v7/shards/part-00000.jsonl.zst',
+		}
+		expect(() => assertSovereignOutboundAllowlist(validBase)).not.toThrow()
+		expect(() =>
+			assertSovereignOutboundAllowlist({ ...validBase, origin: 'symbolic' }),
+		).not.toThrow()
+		expect(() => assertSovereignOutboundAllowlist({ ...validBase, origin: 'model' })).toThrow(
+			FoundryError,
+		)
+		expect(() => assertSovereignOutboundAllowlist({ ...validBase, depth: 1 })).toThrow(FoundryError)
+		expect(() => assertSovereignOutboundAllowlist({ ...validBase, zone: 'adapter' })).toThrow(
+			FoundryError,
+		)
+		expect(() => assertSovereignOutboundAllowlist({ ...validBase, eligible: false })).toThrow(
+			FoundryError,
+		)
+		expect(() => assertSovereignOutboundAllowlist({ ...validBase, revoked: true })).toThrow(
+			FoundryError,
+		)
+		expect(() =>
+			assertSovereignOutboundAllowlist({ ...validBase, licence: 'CC-BY-SA-4.0' }),
+		).toThrow(FoundryError)
+		expect(() =>
+			assertSovereignOutboundAllowlist({ ...validBase, path: 'qwen35-4b-adapter-v9a-train.jsonl' }),
+		).toThrow(FoundryError)
+		expect(() =>
+			assertSovereignOutboundAllowlist({ ...validBase, path: 'rephrase/v2/manifest.json' }),
+		).toThrow(FoundryError)
+
+		const sourceRecord = {
+			id: '1'.repeat(64),
+			name: 'unit-source',
+			locator: 'https://example.org/corpus',
+			digest: '2'.repeat(64),
+			date: '2026-12-21',
+			publisher: 'Orkestrel',
+			licence: 'MIT',
+			evidence: 'Repository LICENSE',
+			attribution: 'Orkestrel',
+			verified: true,
+		}
+		const baseRaw = buildRawLakeInputFixture({ key: 'tier-test' })
+		const missingOriginRaw = {
+			key: baseRaw.key,
+			source: baseRaw.source,
+			domain: 'finance',
+			language: 'en',
+			payload: baseRaw.payload,
+			licence: baseRaw.licence,
+		}
+		const commonParams = {
+			sourceRecord,
+			format: 'markdown' as const,
+			zone: 'sovereign' as const,
+			eligible: true,
+			sealedDigest: '3'.repeat(64),
+			cleanedText: 'Verified text payload.',
+			chunkIndex: 0,
+			chunkCount: 1,
+			chunkDigest: '4'.repeat(64),
+			parentDigest: '5'.repeat(64),
+			piiReplacements: 0,
+			hygiene: { status: 'clean' as const, total: 0, score: 1 },
+			signals: evaluateChunkSignals(baseRaw, 'markdown', 'Verified text payload.', undefined),
+			tokenCount: 4,
+			tokenMode: 'estimated' as const,
+			nowIso: '2026-12-21T00:00:00.000Z',
+		}
+		await expect(assembleChunkRecords({ ...commonParams, raw: missingOriginRaw })).rejects.toThrow(
+			/origin/i,
+		)
+		const unverifiedModel = await assembleChunkRecords({
+			...commonParams,
+			raw: { ...baseRaw, origin: 'model' },
+		})
+		expect(unverifiedModel.document.tier).toBe('synthetic')
+		expect(unverifiedModel.document.taxonomy.origin).toBe('model')
+		expect(unverifiedModel.document.taxonomy.verifier).toBeUndefined()
+
+		for (const verifier of ['compiler', 'executor', 'validator', 'replay'] as const) {
+			const verifiedModel = await assembleChunkRecords({
+				...commonParams,
+				raw: { ...baseRaw, origin: 'model', verifier },
+			})
+			expect(verifiedModel.document.tier).toBe('verified')
+			expect(verifiedModel.document.taxonomy.verifier).toBe(verifier)
+			expect(verifiedModel.shardRow.verifier).toBe(verifier)
+		}
 	})
 })

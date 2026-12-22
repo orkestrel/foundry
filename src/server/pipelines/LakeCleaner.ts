@@ -1,6 +1,6 @@
 import type { Digest, TokenizerInterface } from '@orkestrel/infer'
 import type { IntakeInterface } from '@orkestrel/intake'
-import type { LakeSource } from '@src/core'
+import type { LakeSignalMode, LakeSource, PIIScrubResult } from '@src/core'
 import type {
 	CatalogQuarantine,
 	LakeCleanChunk,
@@ -13,14 +13,14 @@ import type {
 } from '../types.js'
 import {
 	attempt,
+	defaultOption,
 	isString,
 	optionalOption,
 	optionFaultToError,
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { parseLayout } from '@orkestrel/markdown'
-import { checkRowProvenance, computeMinHashSignature } from '@orkestrel/train'
+import { checkRowProvenance } from '@orkestrel/train'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import {
@@ -30,7 +30,8 @@ import {
 	isFoundryDateString,
 	isFoundryDigestString,
 	isFoundryError,
-	normalizeFoundryText,
+	isFoundryOrigin,
+	isLakeSignalMode,
 	normalizeUSGovEvidence,
 	scrubFoundryPII,
 } from '@src/core'
@@ -41,8 +42,10 @@ import {
 	buildQuarantineRecord,
 	chunkFoundryTextSync,
 	computeCanonicalDigestSync,
+	computeFastMinHashFromWords,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
+	extractCachedNormalizedWords,
 	extractRawInputContent,
 } from '../helpers.js'
 import {
@@ -71,8 +74,11 @@ export class LakeCleaner implements LakeCleanerInterface {
 	readonly #tokenizer:
 		| { readonly instance: TokenizerInterface; readonly digest: Digest }
 		| undefined
+	readonly #signals: LakeSignalMode
 	readonly #sourceCache = new Map<string, Digest>()
 	readonly #locatorCache = new Map<string, boolean>()
+	readonly #metaSealCache = new Map<string, SealCheckResult>()
+	readonly #metaPIICache = new Map<string, PIIScrubResult>()
 
 	/** Creates a reusable single-record cleaner bound to a vault snapshot digest and intake router. */
 	constructor(options: LakeCleanerOptions) {
@@ -84,6 +90,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 				now: requiredOption(isNonEmptyInputString),
 				intake: optionalOption(isIntakeObject),
 				tokenizer: optionalOption(isTokenizerBinding),
+				signals: defaultOption(isLakeSignalMode, 'full'),
 			},
 			{
 				door: 'LakeCleaner',
@@ -99,6 +106,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 		this.#now = resolved.now
 		this.#intake = resolved.intake ?? buildFoundryIntake()
 		this.#tokenizer = resolved.tokenizer
+		this.#signals = resolved.signals
 	}
 
 	/** Executes all licence, seal, extraction, PII, hygiene, layout, and signature gates on one raw input. */
@@ -158,6 +166,23 @@ export class LakeCleaner implements LakeCleanerInterface {
 						raw,
 						'taxonomy',
 						'invalid_empty_language',
+						this.#now,
+						undefined,
+						raw.format,
+					),
+				],
+				seal: 0,
+				pii: 0,
+			})
+		}
+		if (!isFoundryOrigin(raw.origin)) {
+			return Object.freeze({
+				chunks: [],
+				quarantines: [
+					buildQuarantineRecord(
+						raw,
+						'provenance',
+						raw.origin === undefined ? 'missing_origin' : 'invalid_origin',
 						this.#now,
 						undefined,
 						raw.format,
@@ -292,7 +317,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 			})
 		}
 
-		const initialNormalized = normalizeFoundryText(extracted.text, { format: extracted.format })
+		const initialNormalized = extracted.text
 		if (initialNormalized.length === 0) {
 			return Object.freeze({
 				chunks: [],
@@ -484,10 +509,13 @@ export class LakeCleaner implements LakeCleanerInterface {
 			const tokenCount = exactTokens ?? Math.max(1, Math.ceil(chunk.text.length / 4))
 			const tokenMode = exactTokens !== undefined ? 'exact' : 'estimated'
 
-			const chunkLayout = parseLayout(
-				extracted.format === 'code' ? chunk.text.slice(0, 8192) : chunk.text,
+			const signals = evaluateChunkSignals(
+				scrubbedRaw,
+				extracted.format,
+				chunk.text,
+				undefined,
+				this.#signals,
 			)
-			const signals = evaluateChunkSignals(scrubbedRaw, extracted.format, chunk.text, chunkLayout)
 			const assembled = await assembleChunkRecords({
 				raw: scrubbedRaw,
 				sourceRecord: sourceTemplate,
@@ -528,6 +556,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 				continue
 			}
 
+			const { words, isAscii } = extractCachedNormalizedWords(chunk.text)
 			kept.push(
 				Object.freeze({
 					zone: targetZone,
@@ -539,7 +568,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 					origin: originChunkIndex,
 					subchunk: chunk.index,
 					digest: chunk.digest,
-					signature: computeMinHashSignature(chunk.text),
+					signature: computeFastMinHashFromWords(words, isAscii),
 					tokens: tokenCount,
 					row: assembled.shardRow,
 					document: assembled.document,
@@ -584,19 +613,28 @@ export class LakeCleaner implements LakeCleanerInterface {
 			keyPII.replacements > 0
 				? `${keyPII.text}#${createHash('sha256').update(scrubbedBodyText, 'utf8').digest('hex').slice(0, 12)}`
 				: keyPII.text
-		const namePII = scrubFoundryPII(raw.source.name)
-		const locatorPII = scrubFoundryPII(raw.source.locator, { modality: 'tabular' })
+		const namePII = this.#scrubMetaValue(raw.source.name, false)
+		const locatorPII = this.#scrubMetaValue(raw.source.locator, true)
 		const publisherPII =
-			raw.source.publisher === undefined ? undefined : scrubFoundryPII(raw.source.publisher)
-		const evidencePII = scrubFoundryPII(normalizedEvidence, { modality: 'tabular' })
+			raw.source.publisher === undefined
+				? undefined
+				: this.#scrubMetaValue(raw.source.publisher, false)
+		const evidencePII = this.#scrubMetaValue(normalizedEvidence, true)
 		const attributionPII =
-			raw.licence.attribution === undefined ? undefined : scrubFoundryPII(raw.licence.attribution)
+			raw.licence.attribution === undefined
+				? undefined
+				: this.#scrubMetaValue(raw.licence.attribution, false)
 		const compilationPII =
-			raw.licence.compilation === undefined ? undefined : scrubFoundryPII(raw.licence.compilation)
-		const domainPII = raw.domain === undefined ? undefined : scrubFoundryPII(raw.domain)
-		const subdomainPII = raw.subdomain === undefined ? undefined : scrubFoundryPII(raw.subdomain)
-		const languagePII = raw.language === undefined ? undefined : scrubFoundryPII(raw.language)
-		const generatorPII = raw.generator === undefined ? undefined : scrubFoundryPII(raw.generator)
+			raw.licence.compilation === undefined
+				? undefined
+				: this.#scrubMetaValue(raw.licence.compilation, false)
+		const domainPII = raw.domain === undefined ? undefined : this.#scrubMetaValue(raw.domain, false)
+		const subdomainPII =
+			raw.subdomain === undefined ? undefined : this.#scrubMetaValue(raw.subdomain, false)
+		const languagePII =
+			raw.language === undefined ? undefined : this.#scrubMetaValue(raw.language, false)
+		const generatorPII =
+			raw.generator === undefined ? undefined : this.#scrubMetaValue(raw.generator, false)
 		const replacements =
 			keyPII.replacements +
 			namePII.replacements +
@@ -634,12 +672,28 @@ export class LakeCleaner implements LakeCleanerInterface {
 		})
 	}
 
+	// Keys on modality because tabular scrubbing keeps unlabeled phones and dotted quads that prose removes.
+	#scrubMetaValue(value: string, tabular: boolean): PIIScrubResult {
+		const cacheKey = `${tabular ? 'tabular' : 'prose'}\0${value}`
+		const cached = this.#metaPIICache.get(cacheKey)
+		if (cached !== undefined) return cached
+		const result = tabular
+			? scrubFoundryPII(value, { modality: 'tabular' })
+			: scrubFoundryPII(value)
+		if (this.#metaPIICache.size >= 4_096) this.#metaPIICache.clear()
+		this.#metaPIICache.set(cacheKey, result)
+		return result
+	}
+
 	#findMetadataSealMatch(raw: LakeRawInput): SealCheckResult | undefined {
+		if (isString(raw.key) && raw.key.length > 0) {
+			const keyScan = this.#seal.scan(raw.key)
+			if (!keyScan.clean) return keyScan
+		}
 		for (const value of [
 			raw.source.name,
 			raw.source.locator,
 			raw.source.publisher,
-			raw.key,
 			raw.domain,
 			raw.subdomain,
 			raw.language,
@@ -649,7 +703,14 @@ export class LakeCleaner implements LakeCleanerInterface {
 			raw.licence.compilation,
 		]) {
 			if (isString(value) && value.length > 0) {
+				const cached = this.#metaSealCache.get(value)
+				if (cached !== undefined) {
+					if (!cached.clean) return cached
+					continue
+				}
 				const scan = this.#seal.scan(value)
+				if (this.#metaSealCache.size >= 4_096) this.#metaSealCache.clear()
+				this.#metaSealCache.set(value, scan)
 				if (!scan.clean) return scan
 			}
 		}

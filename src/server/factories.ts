@@ -22,6 +22,7 @@ import type {
 	LakeRecleanerOptions,
 	LakeWorkerPoolInterface,
 	LakeWorkerPoolOptions,
+	MemoryDedupIndexOptions,
 	PublishSeenIndexInterface,
 	RecleanScratchIndexInterface,
 	SealGuardInterface,
@@ -49,6 +50,7 @@ import { TarByteQueue } from './archives/TarByteQueue.js'
 import { ZipArchiveStream } from './archives/ZipArchiveStream.js'
 import { CatalogStore } from './catalogs/CatalogStore.js'
 import { ExportScratchIndex } from './indexes/ExportScratchIndex.js'
+import { MemoryDedupIndex } from './indexes/MemoryDedupIndex.js'
 import { PublishSeenIndex } from './indexes/PublishSeenIndex.js'
 import { RecleanScratchIndex } from './indexes/RecleanScratchIndex.js'
 import { SourceAccumulator } from './indexes/SourceAccumulator.js'
@@ -141,6 +143,13 @@ export function createAsyncRowChannel<T>(
 /** Creates an out-of-core SQLite scratch index for exact, LSH near-duplicate, and record-ID tracking. */
 export function createStreamingDedupIndex(scratchDBPath: string): StreamingDedupIndexInterface {
 	return new StreamingDedupIndex(scratchDBPath)
+}
+
+/** Creates an in-memory index for exact, LSH near-duplicate, and record-ID tracking. */
+export function createMemoryDedupIndex(
+	options?: MemoryDedupIndexOptions,
+): StreamingDedupIndexInterface {
+	return new MemoryDedupIndex(options)
 }
 
 /** Creates an out-of-core SQLite accumulator tracking per-source metadata and rolling SHA-256 digests. */

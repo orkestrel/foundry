@@ -2690,7 +2690,7 @@ describe('server helper utilities', () => {
 			{ version: FOUNDRY_SIGNALS_VERSION, digest: computeCanonicalDigestSync(readings) },
 			'A signal reading moved: raise the revision before the "+" in FOUNDRY_SIGNALS_VERSION, then record the digest of the moved readings beside it.',
 		).toStrictEqual({
-			version: '1.0.0+interpret.0.0.53.markdown.0.0.40',
+			version: '1.0.0+interpret.0.0.54.markdown.0.0.41',
 			digest: '0343b31ffbb0bf998fb9b61404f3ab3d99939794088cb56f0a512800a2d93264',
 		})
 	})

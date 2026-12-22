@@ -16,6 +16,7 @@ import type {
 	FoundryMetricHandler,
 	FoundryMetricName,
 	FoundryReading,
+	LakeCleanPrior,
 	LakeRawInput,
 	SealGuardInterface,
 } from '@src/server'
@@ -290,6 +291,35 @@ export function buildRawLakeInputFixture(overrides?: {
 			...(proof === undefined ? {} : { proof }),
 			...(attribution === undefined ? {} : { attribution }),
 			verified: overrides?.verified ?? true,
+		}),
+	})
+}
+
+/** Builds a well-formed `LakeCleanPrior` for one human `text` input with the `prose` hint, whose hygiene score and every signal differ from any value the evaluators compute, so a carried value shows. */
+export function buildLakeCleanPriorFixture(text: string): Required<LakeCleanPrior> {
+	return Object.freeze({
+		content: createHash('sha256').update(text, 'utf8').digest('hex'),
+		format: 'text',
+		origin: 'human',
+		structure: 'prose',
+		hygiene: Object.freeze({ status: 'clean', total: 0, score: 0.123 }),
+		signals: Object.freeze({
+			modality: 'symbolic',
+			metrics: Object.freeze({
+				declarations: 900_001,
+				tables: 900_002,
+				grouped: 900_003,
+				unreadable: 900_004,
+				foreign: 900_005,
+				coverage: 0.123,
+			}),
+			signals: Object.freeze({
+				numeric: true,
+				threshold: true,
+				worked: true,
+				density: 'worked-math',
+			}),
+			signature: 'f'.repeat(64),
 		}),
 	})
 }

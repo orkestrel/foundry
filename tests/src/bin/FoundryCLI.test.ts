@@ -3,7 +3,7 @@ import { parseJSON } from '@orkestrel/contract'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { createSealGuard } from '@src/server'
+import { createCatalogStore, createSealGuard } from '@src/server'
 import {
 	FOUNDRY_EXIT_CLEAN,
 	FOUNDRY_EXIT_REFUSAL,
@@ -806,4 +806,99 @@ describe('FoundryCLI', () => {
 			scratch.destroy()
 		}
 	})
+
+	it('carries stored readings through reclean, and computes them again under --no-reuse', async () => {
+		const scratch = createScratch({ prefix: 'foundry-cli-reuse-' })
+		try {
+			writeFileSync(
+				join(scratch.path, 'sealed.txt'),
+				'Alpha proprietary benchmark question spanning eight normalized tokens.',
+				'utf8',
+			)
+			writeFileSync(
+				join(scratch.path, 'valid.ndjson'),
+				`${JSON.stringify({
+					key: 'reuse-cli-1',
+					source: { name: 'cli-src', locator: 'local://cli-reuse-1', date: '2026-12-17' },
+					format: 'text',
+					origin: 'human',
+					licence: {
+						identifier: 'CC0-1.0',
+						evidence: 'Public domain dedication',
+						proof: 'repository_file',
+						verified: true,
+					},
+					payload: 'Audited operating margin reached twenty percent in fiscal 2025.',
+				})}\n`,
+				'utf8',
+			)
+			const out: string[] = []
+			const diag: string[] = []
+			const cli = new FoundryCLI({
+				cwd: scratch.path,
+				output: (line) => out.push(line),
+				diagnostic: (line) => diag.push(line),
+			})
+			const sealed = ['--database', 'seal/seal.sqlite', '--key', 'seal/seal.key']
+			expect(await cli.execute(['seal', ...sealed, '--sealed', 'sealed.txt'])).toBe(
+				FOUNDRY_EXIT_CLEAN,
+			)
+			expect(
+				await cli.execute([
+					'ingest',
+					'--root',
+					'lake',
+					'--release',
+					'v1',
+					...sealed,
+					'--inputs',
+					'valid.ndjson',
+					'--no-compress',
+				]),
+			).toBe(FOUNDRY_EXIT_CLEAN)
+
+			// A stored value no evaluator computes shows which side decided each target value.
+			const stored = join(scratch.path, 'lake', 'sovereign-lake', 'v1')
+			executeRawSQLite(
+				join(stored, 'catalog', 'sovereign-lake.sqlite'),
+				'UPDATE records SET decl_count = decl_count + 1000',
+			)
+			resignReleaseFixtures(stored)
+
+			const reclean = ['reclean', '--root', 'lake', '--source', 'v1', ...sealed, '--no-compress']
+			expect(await cli.execute([...reclean, '--release', 'v2'])).toBe(FOUNDRY_EXIT_CLEAN)
+			expect(await cli.execute([...reclean, '--release', 'v3', '--no-reuse'])).toBe(
+				FOUNDRY_EXIT_CLEAN,
+			)
+			expect(await cli.execute([...reclean, '--release', 'v4', '--reuse'])).toBe(FOUNDRY_EXIT_CLEAN)
+
+			const catalogs = ['v2', 'v3', 'v4'].map((release) =>
+				createCatalogStore({
+					zone: 'sovereign',
+					path: join(
+						scratch.path,
+						'lake',
+						'sovereign-lake',
+						release,
+						'catalog',
+						'sovereign-lake.sqlite',
+					),
+					readonly: true,
+				}),
+			)
+			try {
+				for (const catalog of catalogs) catalog.open()
+				const [carried, computed, granted] = catalogs.map((catalog) =>
+					catalog.query({}).map((document) => document.metrics.declarations),
+				)
+				expect(computed).toHaveLength(1)
+				expect(carried).toStrictEqual(computed?.map((count) => count + 1000))
+				expect(granted).toStrictEqual(carried)
+			} finally {
+				for (const catalog of catalogs) catalog.close()
+			}
+		} finally {
+			scratch.destroy()
+		}
+	}, 120_000)
 })

@@ -46,6 +46,7 @@ import {
 	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_LOOK_LIMIT,
 	FOUNDRY_ORIGINS,
+	FOUNDRY_SIGNAL_MODES,
 	FOUNDRY_SOURCE_FORMATS,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FOUNDRY_TIERS,
@@ -60,6 +61,7 @@ import {
 import {
 	createCatalogStore,
 	createDrivePublisher,
+	createLakeCleaner,
 	createLakePipeline,
 	createLakeRecleaner,
 	createSealGuard,
@@ -74,7 +76,14 @@ import {
 	buildFoundryRecordFixture,
 	buildFoundryTombstoneFixture,
 } from './setup.js'
-import { createStubDriveClient, executeRawSQLite, TLA_CASES } from './setupServer.js'
+import {
+	buildLakeCleanPriorFixture,
+	buildRawLakeInputFixture,
+	createStubDriveClient,
+	executeRawSQLite,
+	resignReleaseFixtures,
+	TLA_CASES,
+} from './setupServer.js'
 
 const MATRIX_DIRECTORY = join(import.meta.dirname, 'fixtures', 'matrices')
 const TLA_DIRECTORY = join(import.meta.dirname, 'fixtures', 'tla')
@@ -111,10 +120,21 @@ const SPOKEN_RULES: Readonly<
 	reclean: [
 		[/target release/i, ['targetExists']],
 		[/revoked/i, ['revoked']],
-		[/format/i, ['format']],
+		[/format/i, ['format', 'formatMatch']],
 		[/seal/i, ['sealHit']],
 		[/duplicate/i, ['duplicate']],
-		[/hygiene/i, ['hygiene']],
+		[/hygiene/i, ['hygiene', 'hygieneMatch', 'hygienePart']],
+		[/reuse grant/i, ['reuse']],
+		[/catalog/i, ['catalogMatch']],
+		[/signals version/i, ['signalsMatch']],
+		[/stored fast mode/i, ['storedMode']],
+		[/active fast mode|in (?:fast|full) mode/i, ['activeMode']],
+		[/absent prior|malformed prior|valid prior/i, ['prior']],
+		[/signals part/i, ['signalsPart']],
+		[/content digest/i, ['contentMatch']],
+		[/chunk text/i, ['textMatch']],
+		[/another origin|format, origin/i, ['originMatch']],
+		[/structure/i, ['structureMatch']],
 	],
 	publish: [
 		[/release/i, ['release']],
@@ -1201,7 +1221,12 @@ describe('Foundry decision matrices and live contract parity', () => {
 	})
 
 	it('verifies reclean matrix against live LakeRecleaner across all 11 source formats and diff buckets', async () => {
-		const recleanMatrix = readMatrix(MATRIX_DIRECTORY, 'reclean')
+		const matrix = readMatrix(MATRIX_DIRECTORY, 'reclean')
+		const recleanMatrix = {
+			...matrix,
+			rows: matrix.rows.filter((row) => row.section === 'Reclean rules'),
+		}
+		expect(recleanMatrix.rows).toHaveLength(8)
 		const subjects = buildMatrixSubjects({
 			targetExists: [true, false],
 			revoked: [true, false],
@@ -1891,6 +1916,197 @@ describe('Foundry decision matrices and live contract parity', () => {
 			scratch.destroy()
 		}
 	}, 20_000)
+
+	it('verifies the release reuse rules against live LakeRecleaner over every subject', async () => {
+		const matrix = readMatrix(MATRIX_DIRECTORY, 'reclean')
+		const rules = {
+			...matrix,
+			rows: matrix.rows.filter((row) => row.section === 'Release reuse rules'),
+		}
+		const subjects = buildMatrixSubjects({
+			reuse: [true, false],
+			catalogMatch: [true, false],
+			hygieneMatch: [true, false],
+			signalsMatch: [true, false],
+			storedMode: [...FOUNDRY_SIGNAL_MODES],
+			activeMode: [...FOUNDRY_SIGNAL_MODES],
+		})
+		expect(scanMatrixIdle(rules, subjects)).toEqual([])
+		expect(scanMatrixSilent(rules, subjects, 'hygieneOffer')).toEqual([])
+		expect(scanMatrixSilent(rules, subjects, 'signalsOffer')).toEqual([])
+
+		const scratch = createScratch({ prefix: 'foundry-tree-reuse-' })
+		const sealedPath = join(scratch.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.', 'utf8')
+		const seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+		try {
+			seal.build({ sealed: [sealedPath], ledgers: [] })
+			const intact = join(scratch.path, 'intact')
+			const revoked = join(scratch.path, 'revoked')
+			await createLakePipeline({ workers: 1 }).ingest({
+				release: 'v1',
+				root: intact,
+				inputs: ['Harbor tonnage reached 42 units.', 'Orchard yields fell by 7 percent.'].map(
+					(payload, index) => buildRawLakeInputFixture({ key: `row-${String(index)}`, payload }),
+				),
+				seal,
+				compress: false,
+			})
+			// The marks hold values no evaluator computes, so a target value shows whether its row was offered one.
+			executeRawSQLite(
+				resolveZonePaths(intact, 'v1').sovereign.catalog,
+				'UPDATE records SET decl_count = 1000, quality_score = 0.5',
+			)
+			resignReleaseFixtures(resolveZonePaths(intact, 'v1').sovereign.directory)
+			cpSync(intact, revoked, { recursive: true })
+			executeRawSQLite(
+				resolveZonePaths(revoked, 'v1').sovereign.catalog,
+				"UPDATE records SET revoked = 1 WHERE key = 'row-1'",
+			)
+			const manifest = readReleaseManifestFile(resolveZonePaths(intact, 'v1').sovereign.directory)
+
+			const cases: MatrixCase[] = []
+			for (const [index, subject] of subjects.entries()) {
+				const root = subject.catalogMatch === true ? intact : revoked
+				const release = `r-${String(index)}`
+				writeFileSync(
+					join(resolveZonePaths(root, 'v1').sovereign.directory, 'manifest.json'),
+					JSON.stringify({
+						...manifest,
+						versions: {
+							...manifest.versions,
+							...(subject.hygieneMatch === true ? {} : { hygiene: '0.0.1' }),
+							...(subject.signalsMatch === true ? {} : { signals: '0.0.1' }),
+						},
+						signals: subject.storedMode,
+					}),
+					'utf8',
+				)
+				await createLakeRecleaner({
+					workers: 1,
+					reuse: subject.reuse === true,
+					signals: subject.activeMode === 'fast' ? 'fast' : 'full',
+				}).reclean({ root, source: 'v1', release, seal, compress: false })
+				const target = createCatalogStore({
+					zone: 'sovereign',
+					path: resolveZonePaths(root, release).sovereign.catalog,
+					readonly: true,
+				})
+				target.open()
+				const document = target.query({}).find(({ key }) => key === 'row-0')
+				target.close()
+				cases.push({
+					label: JSON.stringify(subject),
+					subject,
+					observed: {
+						hygieneOffer: document?.hygiene.score === 0.5 ? 'offered' : 'withheld',
+						signalsOffer: document?.metrics.declarations === 1000 ? 'offered' : 'withheld',
+					},
+				})
+			}
+			expect(cases).toHaveLength(64)
+			expect(scanMatrixCases(rules, cases)).toEqual([])
+			// Control: one flipped outcome is reported.
+			expect(
+				scanMatrixCases(replaceMatrixOutcome(rules, 'reclean-14', 'signalsOffer', 'offered'), cases)
+					.length,
+			).toBeGreaterThan(0)
+		} finally {
+			seal.close()
+			scratch.destroy()
+		}
+	}, 120_000)
+
+	it('verifies the chunk reuse rules against live LakeCleaner over every subject', async () => {
+		const matrix = readMatrix(MATRIX_DIRECTORY, 'reclean')
+		const rules = {
+			...matrix,
+			rows: matrix.rows.filter((row) => row.section === 'Chunk reuse rules'),
+		}
+		const subjects = buildMatrixSubjects({
+			reuse: [true, false],
+			prior: ['absent', 'malformed', 'valid'],
+			contentMatch: [true, false],
+			textMatch: [true, false],
+			formatMatch: [true, false],
+			hygienePart: [true, false],
+			signalsPart: [true, false],
+			originMatch: [true, false],
+			structureMatch: [true, false],
+			activeMode: [...FOUNDRY_SIGNAL_MODES],
+		})
+		expect(scanMatrixIdle(rules, subjects)).toEqual([])
+		expect(scanMatrixSilent(rules, subjects, 'hygieneValue')).toEqual([])
+		expect(scanMatrixSilent(rules, subjects, 'signalsValue')).toEqual([])
+
+		const scratch = createScratch({ prefix: 'foundry-tree-chunk-' })
+		const sealedPath = join(scratch.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.', 'utf8')
+		const seal = createSealGuard({ database: join(scratch.path, 'seal.sqlite') })
+		try {
+			const { digest } = seal.build({ sealed: [sealedPath], ledgers: [] })
+			const text = 'Orchard revenue reached 42 million dollars while harbor tonnage held.'
+			const { hygiene, signals, ...key } = buildLakeCleanPriorFixture(text)
+			const cases: MatrixCase[] = []
+			for (const subject of subjects) {
+				const prior = {
+					...key,
+					...(subject.contentMatch === true ? {} : { content: 'a'.repeat(64) }),
+					...(subject.formatMatch === true ? {} : { format: 'markdown' as const }),
+					...(subject.originMatch === true ? {} : { origin: 'model' as const }),
+					...(subject.structureMatch === true ? {} : { structure: 'dialogue' as const }),
+					...(subject.hygienePart === true ? { hygiene } : {}),
+					...(subject.signalsPart === true ? { signals } : {}),
+					...(subject.prior === 'malformed' ? { content: 'malformed' } : {}),
+				}
+				const cleaned = await settle(() =>
+					createLakeCleaner({
+						seal,
+						digest,
+						now: '2026-12-17T00:00:00.000Z',
+						reuse: subject.reuse === true,
+						signals: subject.activeMode === 'fast' ? 'fast' : 'full',
+					}).clean({
+						...buildRawLakeInputFixture({
+							payload: subject.textMatch === true ? text : `${text}\r\n\r\n`,
+							format: 'text',
+						}),
+						structure: 'prose',
+						...(subject.prior === 'absent' ? {} : { prior }),
+					}),
+				)
+				const document = cleaned.success ? cleaned.value.chunks[0]?.document : undefined
+				cases.push({
+					label: JSON.stringify(subject),
+					subject,
+					observed: {
+						hygieneValue:
+							document === undefined
+								? 'refused'
+								: document.hygiene.score === hygiene.score
+									? 'carried'
+									: 'computed',
+						signalsValue:
+							document === undefined
+								? 'refused'
+								: document.metrics.declarations === signals.metrics.declarations
+									? 'carried'
+									: 'computed',
+					},
+				})
+			}
+			expect(cases).toHaveLength(1536)
+			expect(scanMatrixCases(rules, cases)).toEqual([])
+			// Control: one flipped outcome is reported.
+			expect(
+				scanMatrixCases(replaceMatrixOutcome(rules, 'reclean-26', 'signalsValue', 'carried'), cases)
+					.length,
+			).toBeGreaterThan(0)
+		} finally {
+			seal.close()
+			scratch.destroy()
+		}
+	}, 120_000)
 
 	it('verifies publish matrix against live DrivePublisher across Gates 1 through 4 and dry-run mode', async () => {
 		const publishMatrix = readMatrix(MATRIX_DIRECTORY, 'publish')

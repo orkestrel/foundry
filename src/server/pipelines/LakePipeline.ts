@@ -174,8 +174,9 @@ export class LakePipeline implements LakePipelineInterface {
 	readonly #parquet: LakeParquetFunction | undefined
 	readonly #dedup: LakeDedupMode
 	readonly #signals: LakeSignalMode
+	readonly #reuse: boolean
 
-	/** Creates a streaming ingestion pipeline configured with batch, worker, shard, Parquet, dedup, and signal options. */
+	/** Creates a streaming ingestion pipeline configured with batch, worker, shard, Parquet, dedup, signal, and reuse options. */
 	constructor(options?: LakePipelineOptions) {
 		const resolved = resolveOptions(
 			options ?? {},
@@ -188,6 +189,7 @@ export class LakePipeline implements LakePipelineInterface {
 				parquet: optionalOption(isLakeParquetFunction),
 				dedup: defaultOption(isLakeDedupMode, 'auto'),
 				signals: defaultOption(isLakeSignalMode, 'full'),
+				reuse: defaultOption(isBoolean, false),
 			},
 			{
 				door: 'LakePipeline',
@@ -204,6 +206,7 @@ export class LakePipeline implements LakePipelineInterface {
 		this.#parquet = resolved.parquet
 		this.#dedup = resolved.dedup
 		this.#signals = resolved.signals
+		this.#reuse = resolved.reuse
 	}
 
 	/** Ingests raw records into isolated zone catalogs and writes an immutable release atomically. */
@@ -286,6 +289,13 @@ export class LakePipeline implements LakePipelineInterface {
 				'LakePipeline.ingest cache requires a directory, a key, and a source digest.',
 				{ code: 'ARGUMENT' },
 			)
+		}
+		// The cache identity names no carried reading, so a replay could not tell one from a computed one.
+		if (input.cache !== undefined && this.#reuse) {
+			throw new FoundryError('LakePipeline.ingest refuses a cache together with reuse.', {
+				code: 'ARGUMENT',
+				context: { key: 'cache' },
+			})
 		}
 		const tokenizerDigest = input.tokenizer?.digest
 		const releaseVersion = input.version ?? 1
@@ -1027,6 +1037,7 @@ export class LakePipeline implements LakePipelineInterface {
 							digest: sealDigest,
 							now: nowIso,
 							signals: this.#signals,
+							reuse: this.#reuse,
 							...(descriptor === undefined ? {} : { tokenizer: descriptor }),
 							...(metric === undefined ? {} : { metric }),
 						})
@@ -1071,6 +1082,7 @@ export class LakePipeline implements LakePipelineInterface {
 				now: nowIso,
 				intake,
 				signals: this.#signals,
+				reuse: this.#reuse,
 				...(binding === undefined ? {} : { tokenizer: binding }),
 			})
 			if (stopwatch !== undefined) {

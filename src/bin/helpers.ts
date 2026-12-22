@@ -467,6 +467,7 @@ export function validateRecleanVerbArgs(
 	readonly key?: string
 	readonly ledger: readonly string[]
 	readonly compress?: boolean
+	readonly reuse?: boolean
 	readonly workers?: number
 	readonly signals?: LakeSignalMode
 	readonly dedup?: LakeDedupMode
@@ -487,6 +488,7 @@ export function validateRecleanVerbArgs(
 		...pickDefined({
 			key: validateOptionalStringFlag(values.key, 'key'),
 			compress: validateBooleanFlag(values.compress, 'compress'),
+			reuse: validateBooleanFlag(values.reuse, 'reuse'),
 			workers: validateOptionalIntegerFlag(values.workers, 'workers', { min: 1, max: 64 }),
 			signals: validateSignalsFlag(values.signals),
 			dedup: validateDedupFlag(values.dedup),

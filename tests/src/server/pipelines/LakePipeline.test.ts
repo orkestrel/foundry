@@ -33,6 +33,7 @@ import {
 	ShardStore,
 } from '@src/server'
 import {
+	buildLakeCleanPriorFixture,
 	buildRawLakeInputFixture,
 	collectMetricReadings,
 	createStubDriveClient,
@@ -512,6 +513,56 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 				{ release: 'v2', root: join(tmp.path, 'lake'), inputs: [], seal, metric: null },
 			]),
 		).rejects.toMatchObject({ code: 'ARGUMENT' })
+	}, 120_000)
+
+	it('refuses a cache together with reuse before it writes a release', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-reuse-cache-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const root = join(tmp.path, 'lake')
+		const cache = {
+			directory: join(tmp.path, 'cache'),
+			key: 'bucket',
+			sourceDigest: 'a'.repeat(64),
+		}
+		const inputs = [buildRawLakeInputFixture({ key: 'row-0' })]
+		await expect(
+			new LakePipeline({ workers: 1, reuse: true }).ingest({
+				release: 'v1',
+				root,
+				inputs,
+				seal,
+				cache,
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { key: 'cache' } })
+		expect(existsSync(root)).toBe(false)
+		expect(existsSync(cache.directory)).toBe(false)
+
+		// Control: either option alone ingests the same row.
+		const cached = await new LakePipeline({ workers: 1 }).ingest({
+			release: 'v1',
+			root,
+			inputs,
+			seal,
+			cache,
+		})
+		const reusing = await new LakePipeline({ workers: 1, reuse: true }).ingest({
+			release: 'v2',
+			root,
+			inputs,
+			seal,
+		})
+		expect(cached.counts.sovereign).toBe(1)
+		expect(reusing.counts).toStrictEqual(cached.counts)
 	}, 120_000)
 
 	it('reports the measured stages of an ingest that throws and survives a throwing handler', async () => {
@@ -2579,6 +2630,76 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 			}),
 		).rejects.toThrow(/SHA-256 mismatch/i)
 	}, 120_000)
+
+	it.each<{
+		readonly label: string
+		readonly options: { readonly reuse?: boolean }
+		readonly workers: number
+		readonly carried: boolean
+	}>([
+		{ label: 'absent', options: {}, workers: 1, carried: false },
+		{ label: 'absent', options: {}, workers: 2, carried: false },
+		{ label: 'false', options: { reuse: false }, workers: 1, carried: false },
+		{ label: 'true', options: { reuse: true }, workers: 1, carried: true },
+		{ label: 'true', options: { reuse: true }, workers: 2, carried: true },
+	])(
+		'carries input priors at $workers workers only when reuse is true: $label',
+		async ({ options, workers, carried }) => {
+			const tmp = createScratch({ prefix: 'foundry-pipe-reuse-' })
+			disposers.push(() => tmp.destroy())
+			const sealedPath = join(tmp.path, 'sealed.txt')
+			writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+			const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+			disposers.push(() => seal.close())
+			seal.build({ sealed: [sealedPath], ledgers: [] })
+			expect(() => Reflect.construct(LakePipeline, [{ reuse: 'yes' }])).toThrow(FoundryError)
+
+			const created = createRecorder<readonly [event: unknown, channel: string | symbol]>()
+			subscribe('worker_threads', created.handler)
+			disposers.push(() => {
+				unsubscribe('worker_threads', created.handler)
+			})
+			const root = join(tmp.path, 'lake')
+			// The 65th row outgrows the probe, so a count above 1 cleans through a pool.
+			const result = await new LakePipeline({
+				workers,
+				shards: { compress: false },
+				...options,
+			}).ingest({
+				release: 'v1',
+				root,
+				inputs: Array.from({ length: 65 }, (_, index) => {
+					const payload = `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`
+					return {
+						...buildRawLakeInputFixture({ key: `row-${String(index)}`, payload, format: 'text' }),
+						structure: 'prose' as const,
+						prior: buildLakeCleanPriorFixture(payload),
+					}
+				}),
+				seal,
+				compress: false,
+			})
+			expect(result.counts.sovereign).toBe(65)
+			expect(created.count).toBe(workers === 1 ? 0 : workers)
+			const catalog = new CatalogStore({
+				zone: 'sovereign',
+				path: join(root, 'sovereign-lake', 'v1', 'catalog', 'sovereign-lake.sqlite'),
+				readonly: true,
+			})
+			disposers.push(() => catalog.close())
+			catalog.open()
+			const documents = catalog.query({})
+			expect(documents).toHaveLength(65)
+			expect(
+				documents.filter(({ metrics, hygiene }) =>
+					carried
+						? metrics.declarations === 900_001 && hygiene.score === 0.123
+						: metrics.declarations < 900_001 && hygiene.score === 1,
+				),
+			).toHaveLength(65)
+		},
+		120_000,
+	)
 
 	it('misses a clean cache entry stored under another signals version and writes it again', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pipe-signals-cache-' })

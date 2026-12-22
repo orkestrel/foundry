@@ -1,11 +1,13 @@
 import type { FoundryMetricHandler } from '@src/server'
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ArchiveReader, CatalogStore } from '@src/server'
+import { ArchiveReader, CatalogStore, isLakeCleanPrior } from '@src/server'
 import {
+	buildLakeCleanPriorFixture,
 	buildLakeDocumentFixture,
 	buildLakeShardFixture,
 	buildLakeShardRowFixture,
@@ -52,6 +54,15 @@ describe('server setup harness and builders', () => {
 		expect(row.record).toBe(mitDoc.id)
 		expect(raw.licence.proof).toBe('repository_file')
 		expect(raw.licence.verified).toBe(true)
+	})
+
+	it('builds a well-formed marked prior whose content digest follows the text', () => {
+		const prior = buildLakeCleanPriorFixture('Marked prose.')
+		expect(isLakeCleanPrior(prior)).toBe(true)
+		expect(prior.content).toBe(createHash('sha256').update('Marked prose.', 'utf8').digest('hex'))
+		expect(buildLakeCleanPriorFixture('Other prose.').content).not.toBe(prior.content)
+		expect(prior.hygiene.score).toBe(0.123)
+		expect(prior.signals.metrics.declarations).toBe(900_001)
 	})
 
 	it('writes CRC-verified synthetic ZIP and checksum-verified TAR.GZ containers', async () => {

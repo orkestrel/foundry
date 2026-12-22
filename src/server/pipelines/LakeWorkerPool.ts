@@ -12,6 +12,7 @@ import {
 	attempt,
 	defaultOption,
 	isArray,
+	isBoolean,
 	isNonNegativeNumber,
 	isRecord,
 	isSafeInteger,
@@ -98,6 +99,7 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 				),
 				tokenizer: optionalOption(isLakeTokenizerDescriptor),
 				signals: defaultOption(isLakeSignalMode, 'full'),
+				reuse: defaultOption(isBoolean, false),
 				metric: optionalOption(isFoundryMetricHandler),
 			},
 			{
@@ -135,6 +137,7 @@ export class LakeWorkerPool implements LakeWorkerPoolInterface {
 					now: resolved.now,
 					recheck: resolved.recheck,
 					signals: resolved.signals,
+					reuse: resolved.reuse,
 					...(resolved.tokenizer === undefined
 						? {}
 						: {

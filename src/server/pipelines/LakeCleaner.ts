@@ -14,6 +14,7 @@ import type {
 import {
 	attempt,
 	defaultOption,
+	isBoolean,
 	isString,
 	optionalOption,
 	optionFaultToError,
@@ -50,6 +51,7 @@ import {
 } from '../helpers.js'
 import {
 	isIntakeObject,
+	isLakeCleanPrior,
 	isLakeLicenceProof,
 	isNonEmptyInputString,
 	isSealGuardInterface,
@@ -75,6 +77,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 		| { readonly instance: TokenizerInterface; readonly digest: Digest }
 		| undefined
 	readonly #signals: LakeSignalMode
+	readonly #reuse: boolean
 	readonly #sourceCache = new Map<string, Digest>()
 	readonly #locatorCache = new Map<string, boolean>()
 	readonly #metaSealCache = new Map<string, SealCheckResult>()
@@ -91,6 +94,7 @@ export class LakeCleaner implements LakeCleanerInterface {
 				intake: optionalOption(isIntakeObject),
 				tokenizer: optionalOption(isTokenizerBinding),
 				signals: defaultOption(isLakeSignalMode, 'full'),
+				reuse: defaultOption(isBoolean, false),
 			},
 			{
 				door: 'LakeCleaner',
@@ -107,10 +111,18 @@ export class LakeCleaner implements LakeCleanerInterface {
 		this.#intake = resolved.intake ?? buildFoundryIntake()
 		this.#tokenizer = resolved.tokenizer
 		this.#signals = resolved.signals
+		this.#reuse = resolved.reuse
 	}
 
 	/** Executes all licence, seal, extraction, PII, hygiene, layout, and signature gates on one raw input. */
 	async clean(raw: LakeRawInput): Promise<LakeCleanResult> {
+		const prior = this.#reuse ? raw.prior : undefined
+		if (prior !== undefined && !isLakeCleanPrior(prior)) {
+			throw new FoundryError('LakeCleaner.clean requires a well-formed LakeCleanPrior.', {
+				code: 'ARGUMENT',
+				context: { key: 'prior' },
+			})
+		}
 		if (!isString(raw.key) || raw.key.trim().length === 0) {
 			return Object.freeze({
 				chunks: [],
@@ -481,7 +493,15 @@ export class LakeCleaner implements LakeCleanerInterface {
 				}
 			}
 
-			const hygiene = evaluateChunkHygiene(chunk.text, extracted.format)
+			// UTF-8 maps every lone surrogate to one character, so an equal digest alone does not prove equal text.
+			const stored =
+				prior !== undefined &&
+				prior.content === chunk.digest &&
+				raw.payload === chunk.text &&
+				prior.format === extracted.format
+					? prior
+					: undefined
+			const hygiene = stored?.hygiene ?? evaluateChunkHygiene(chunk.text, extracted.format)
 			if (licenceClass.zone === 'sovereign' && hygiene.status === 'quarantined') {
 				quarantines.push(
 					buildQuarantineRecord(
@@ -509,13 +529,43 @@ export class LakeCleaner implements LakeCleanerInterface {
 			const tokenCount = exactTokens ?? Math.max(1, Math.ceil(chunk.text.length / 4))
 			const tokenMode = exactTokens !== undefined ? 'exact' : 'estimated'
 
-			const signals = evaluateChunkSignals(
-				scrubbedRaw,
-				extracted.format,
-				chunk.text,
-				undefined,
-				this.#signals,
-			)
+			const readings =
+				stored !== undefined &&
+				this.#signals === 'full' &&
+				stored.origin === scrubbedRaw.origin &&
+				stored.structure === scrubbedRaw.structure
+					? stored.signals
+					: undefined
+			const signals =
+				stored === undefined || readings === undefined
+					? evaluateChunkSignals(
+							scrubbedRaw,
+							extracted.format,
+							chunk.text,
+							undefined,
+							this.#signals,
+						)
+					: {
+							modality: readings.modality,
+							structure: stored.structure,
+							metrics: Object.freeze({
+								declarations: readings.metrics.declarations,
+								tables: readings.metrics.tables,
+								grouped: readings.metrics.grouped,
+								unreadable: readings.metrics.unreadable,
+								foreign: readings.metrics.foreign,
+								...(readings.metrics.coverage === undefined
+									? {}
+									: { coverage: readings.metrics.coverage }),
+							}),
+							signals: Object.freeze({
+								numeric: readings.signals.numeric,
+								threshold: readings.signals.threshold,
+								worked: readings.signals.worked,
+								density: readings.signals.density,
+							}),
+							tableSignature: readings.signature,
+						}
 			const assembled = await assembleChunkRecords({
 				raw: scrubbedRaw,
 				sourceRecord: sourceTemplate,

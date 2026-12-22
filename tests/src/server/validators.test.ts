@@ -24,6 +24,7 @@ import {
 	isGDriveTimeout,
 	isIntakeObject,
 	isLakeCleanChunkRecord,
+	isLakeCleanPrior,
 	isLakeCleanResultRecord,
 	isLakeLicenceProof,
 	isLakeParquetFunction,
@@ -44,10 +45,15 @@ import {
 	isValidInterpretLength,
 	isZstdLevel,
 } from '@src/server'
-import { buildFoundryTokenizer } from '../../setup.js'
-import { buildLakeShardRowFixture, buildRawLakeInputFixture } from '../../setupServer.js'
+import { buildFoundryThrowingProxy, buildFoundryTokenizer } from '../../setup.js'
+import {
+	buildLakeCleanPriorFixture,
+	buildLakeShardRowFixture,
+	buildRawLakeInputFixture,
+} from '../../setupServer.js'
 
 const disposers: Array<() => void> = []
+const PRIOR = buildLakeCleanPriorFixture('Clean prose recorded by a stored release.')
 
 describe('server type guards and option validators', () => {
 	afterEach(() => {
@@ -154,6 +160,119 @@ describe('server type guards and option validators', () => {
 		},
 	])('answers $accepted for $label as worker telemetry', ({ value, accepted }) => {
 		expect(isLakeWorkerTelemetry(value)).toBe(accepted)
+	})
+
+	it.each<{ readonly label: string; readonly value: unknown }>([
+		{ label: 'both parts', value: PRIOR },
+		{ label: 'the key alone', value: { ...PRIOR, hygiene: undefined, signals: undefined } },
+		{
+			label: 'an empty signature and no coverage',
+			value: {
+				...PRIOR,
+				signals: {
+					...PRIOR.signals,
+					signature: '',
+					metrics: { ...PRIOR.signals.metrics, coverage: undefined },
+				},
+			},
+		},
+		{
+			label: 'a structured clone',
+			value: structuredClone(PRIOR),
+		},
+		{
+			label: 'every bound at its edge',
+			value: {
+				...PRIOR,
+				hygiene: { status: 'quarantined', total: 9, score: 0 },
+				signals: { ...PRIOR.signals, metrics: { ...PRIOR.signals.metrics, coverage: 1 } },
+			},
+		},
+	])('accepts a prior holding $label', ({ value }) => {
+		expect(isLakeCleanPrior(value)).toBe(true)
+	})
+
+	it.each<{ readonly label: string; readonly value: unknown }>([
+		{ label: 'an absent value', value: undefined },
+		{ label: 'a null', value: null },
+		{ label: 'an array', value: [PRIOR] },
+		{ label: 'a short content digest', value: { ...PRIOR, content: 'ab' } },
+		{ label: 'an unknown format', value: { ...PRIOR, format: 'docx' } },
+		{ label: 'an unknown origin', value: { ...PRIOR, origin: 'unknown' } },
+		{ label: 'an unknown structure', value: { ...PRIOR, structure: 'poem' } },
+		{ label: 'an absent structure', value: { ...PRIOR, structure: undefined } },
+		{ label: 'a null hygiene', value: { ...PRIOR, hygiene: null } },
+		{
+			label: 'an unknown hygiene status',
+			value: { ...PRIOR, hygiene: { ...PRIOR.hygiene, status: 'spotless' } },
+		},
+		{
+			label: 'a negative hygiene total',
+			value: { ...PRIOR, hygiene: { ...PRIOR.hygiene, total: -1 } },
+		},
+		{
+			label: 'a hygiene score over 1',
+			value: { ...PRIOR, hygiene: { ...PRIOR.hygiene, score: 1.01 } },
+		},
+		{ label: 'a null signals part', value: { ...PRIOR, signals: null } },
+		{
+			label: 'an unknown modality',
+			value: { ...PRIOR, signals: { ...PRIOR.signals, modality: 'audio' } },
+		},
+		{
+			label: 'absent metrics',
+			value: { ...PRIOR, signals: { ...PRIOR.signals, metrics: undefined } },
+		},
+		...['declarations', 'tables', 'grouped', 'unreadable', 'foreign'].flatMap((metric) =>
+			[-1, 0.5, Number.NaN, '1', undefined].map((figure) => ({
+				label: `a ${metric} count of ${String(figure)} (${typeof figure})`,
+				value: {
+					...PRIOR,
+					signals: {
+						...PRIOR.signals,
+						metrics: { ...PRIOR.signals.metrics, [metric]: figure },
+					},
+				},
+			})),
+		),
+		...[-0.1, 1.1, Number.NaN, null].map((coverage) => ({
+			label: `a coverage of ${String(coverage)}`,
+			value: {
+				...PRIOR,
+				signals: { ...PRIOR.signals, metrics: { ...PRIOR.signals.metrics, coverage } },
+			},
+		})),
+		...['numeric', 'threshold', 'worked'].map((flag) => ({
+			label: `a ${flag} flag of 1`,
+			value: {
+				...PRIOR,
+				signals: { ...PRIOR.signals, signals: { ...PRIOR.signals.signals, [flag]: 1 } },
+			},
+		})),
+		{
+			label: 'an unknown density',
+			value: {
+				...PRIOR,
+				signals: { ...PRIOR.signals, signals: { ...PRIOR.signals.signals, density: 'thin' } },
+			},
+		},
+		{ label: 'absent flags', value: { ...PRIOR, signals: { ...PRIOR.signals, signals: null } } },
+		{
+			label: 'a signature that is no digest',
+			value: { ...PRIOR, signals: { ...PRIOR.signals, signature: 'table' } },
+		},
+		{
+			label: 'a throwing accessor',
+			value: {
+				...PRIOR,
+				get signals() {
+					throw new Error('unreadable')
+				},
+			},
+		},
+		{ label: 'a throwing proxy', value: buildFoundryThrowingProxy() },
+	])('refuses a prior holding $label', ({ value }) => {
+		expect(isLakeCleanPrior(value)).toBe(false)
 	})
 
 	it('accepts a live stopwatch and refuses a partial or throwing one', () => {

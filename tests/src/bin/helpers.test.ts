@@ -160,6 +160,30 @@ describe('CLI and verifier helpers', () => {
 			verb: 'ingest',
 			compress: false,
 		})
+		const reclean = ['reclean', '--root', 'lake', '--source', 'v1', '--release', 'v2']
+		const sealed = ['--database', 'seal.sqlite']
+		expect(validateFoundryCLIArgs([...reclean, ...sealed, '--no-reuse'])).toMatchObject({
+			verb: 'reclean',
+			reuse: false,
+		})
+		expect(validateFoundryCLIArgs([...reclean, ...sealed, '--reuse'])).toMatchObject({
+			verb: 'reclean',
+			reuse: true,
+		})
+		expect(validateFoundryCLIArgs([...reclean, ...sealed])).not.toHaveProperty('reuse')
+		expect(() =>
+			validateFoundryCLIArgs([
+				'ingest',
+				'--root',
+				'lake',
+				'--release',
+				'v1',
+				'--inputs',
+				'in.jsonl',
+				...sealed,
+				'--no-reuse',
+			]),
+		).toThrow(UsageError)
 		expect(() =>
 			validateFoundryCLIArgs([
 				'publish',

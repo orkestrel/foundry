@@ -1,3 +1,4 @@
+import type { LakeSignalMode } from '@src/core'
 import type { FoundryMetricHandler } from '@src/server'
 import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createRecorder } from '@orkestrel/test'
@@ -5,6 +6,7 @@ import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	readdirSync,
@@ -15,15 +17,19 @@ import {
 import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { isFoundryOrigin, isLakeSourceFormat, isLakeStructure } from '@src/core'
 import {
 	CatalogStore,
 	computePipelineWorkers,
 	FOUNDRY_SIGNALS_VERSION,
 	LakePipeline,
 	LakeRecleaner,
+	readReleaseManifestFile,
 	SealGuard,
 	ShardStore,
 } from '@src/server'
+import hygieneCorpus from '../../../fixtures/hygiene.json' with { type: 'json' }
+import signalsCorpus from '../../../fixtures/signals.json' with { type: 'json' }
 import {
 	buildRawLakeInputFixture,
 	collectMetricReadings,
@@ -212,6 +218,326 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		})
 		expect(created.count).toBe(hostCount)
 	}, 120_000)
+
+	// A marked catalog row holds a value no evaluator computes, so the target shows which side decided it.
+	it.each<{
+		readonly label: string
+		readonly options: { readonly reuse?: boolean; readonly signals?: LakeSignalMode }
+		readonly workers: number
+		readonly versions: Readonly<Record<string, string>>
+		readonly stored: LakeSignalMode
+		readonly revoked: readonly string[]
+		readonly hygiene: 'marked' | 'truth'
+		readonly signals: 'marked' | 'truth'
+	}>([
+		{
+			label: 'every release input matches',
+			options: {},
+			workers: 1,
+			versions: {},
+			stored: 'full',
+			revoked: [],
+			hygiene: 'marked',
+			signals: 'marked',
+		},
+		{
+			label: 'every release input matches',
+			options: { reuse: true },
+			workers: 2,
+			versions: {},
+			stored: 'full',
+			revoked: [],
+			hygiene: 'marked',
+			signals: 'marked',
+		},
+		{
+			label: 'reuse is false',
+			options: { reuse: false },
+			workers: 1,
+			versions: {},
+			stored: 'full',
+			revoked: [],
+			hygiene: 'truth',
+			signals: 'truth',
+		},
+		{
+			label: 'reuse is false',
+			options: { reuse: false },
+			workers: 2,
+			versions: {},
+			stored: 'full',
+			revoked: [],
+			hygiene: 'truth',
+			signals: 'truth',
+		},
+		{
+			label: 'the stored signals version differs',
+			options: {},
+			workers: 1,
+			versions: { signals: '0.0.1' },
+			stored: 'full',
+			revoked: [],
+			hygiene: 'marked',
+			signals: 'truth',
+		},
+		{
+			label: 'the stored hygiene version differs',
+			options: {},
+			workers: 1,
+			versions: { hygiene: '0.0.1' },
+			stored: 'full',
+			revoked: [],
+			hygiene: 'truth',
+			signals: 'marked',
+		},
+		{
+			label: 'the stored mode is fast',
+			options: {},
+			workers: 1,
+			versions: {},
+			stored: 'fast',
+			revoked: [],
+			hygiene: 'marked',
+			signals: 'truth',
+		},
+		{
+			label: 'the active mode is fast',
+			options: { signals: 'fast' },
+			workers: 1,
+			versions: {},
+			stored: 'full',
+			revoked: [],
+			hygiene: 'marked',
+			signals: 'truth',
+		},
+		{
+			label: 'a revocation moved the catalog digest',
+			options: {},
+			workers: 1,
+			versions: {},
+			stored: 'full',
+			revoked: ['row-7'],
+			hygiene: 'truth',
+			signals: 'truth',
+		},
+	])(
+		'writes $hygiene hygiene and $signals signals at $workers workers when $label',
+		async ({ options, workers, versions, stored, revoked, hygiene, signals }) => {
+			const tmp = createScratch({ prefix: 'foundry-rec-reuse-' })
+			disposers.push(() => tmp.destroy())
+			const sealedPath = join(tmp.path, 'sealed.txt')
+			writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+			const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+			disposers.push(() => seal.close())
+			seal.build({ sealed: [sealedPath], ledgers: [] })
+
+			const root = join(tmp.path, 'lake')
+			// The 65th source row outgrows the probe, so a count above 1 cleans through a pool.
+			const source = await new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+				release: 'v1',
+				root,
+				inputs: Array.from({ length: 66 }, (_, index) =>
+					buildRawLakeInputFixture({
+						key: `row-${String(index)}`,
+						payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+					}),
+				),
+				seal,
+				compress: false,
+			})
+			expect(source.counts.sovereign).toBe(66)
+			// The unmarked source gives the true values under the active mode.
+			await new LakeRecleaner({
+				...options,
+				workers: 1,
+				reuse: false,
+				shards: { compress: false },
+			}).reclean({ root, source: 'v1', release: 'truth', seal, compress: false })
+
+			const directory = join(root, 'sovereign-lake', 'v1')
+			const path = join(directory, 'catalog', 'sovereign-lake.sqlite')
+			executeRawSQLite(
+				path,
+				'UPDATE records SET decl_count = decl_count + 1000, quality_score = 0.5',
+			)
+			const manifest = readReleaseManifestFile(directory)
+			writeFileSync(
+				join(directory, 'manifest.json'),
+				JSON.stringify({
+					...manifest,
+					versions: { ...manifest.versions, ...versions },
+					signals: stored,
+				}),
+				'utf8',
+			)
+			resignReleaseFixtures(directory)
+			// A writable open alone moves the catalog digest, so only a revoking case opens the source.
+			for (const key of revoked) {
+				const catalog = new CatalogStore({ zone: 'sovereign', path })
+				disposers.push(() => catalog.close())
+				catalog.open()
+				const record = catalog.query({}).find((document) => document.key === key)?.id ?? ''
+				expect(
+					catalog.revoke({
+						record,
+						revocation: 'takedown',
+						evidence: 'Notice',
+						date: '2026-12-16',
+					}),
+				).toBe(true)
+				catalog.close()
+			}
+
+			const created = createRecorder<readonly [event: unknown, channel: string | symbol]>()
+			subscribe('worker_threads', created.handler)
+			disposers.push(() => {
+				unsubscribe('worker_threads', created.handler)
+			})
+			await new LakeRecleaner({ ...options, workers, shards: { compress: false } }).reclean({
+				root,
+				source: 'v1',
+				release: 'v2',
+				seal,
+				compress: false,
+			})
+			expect(created.count).toBe(workers === 1 ? 0 : workers)
+
+			const [truths, marks, targets] = ['truth', 'v1', 'v2'].map((release) => {
+				const catalog = new CatalogStore({
+					zone: 'sovereign',
+					path: join(root, 'sovereign-lake', release, 'catalog', 'sovereign-lake.sqlite'),
+					readonly: true,
+				})
+				disposers.push(() => catalog.close())
+				catalog.open()
+				return new Map(catalog.query({}).map((document) => [document.key, document]))
+			})
+			const readings = [...(targets ?? [])].map(([key, document]) => ({
+				key,
+				hygiene: document.hygiene.score,
+				signals: document.metrics.declarations,
+			}))
+			expect(readings).toHaveLength(66 - revoked.length)
+			expect(readings).toStrictEqual(
+				readings.map(({ key }) => ({
+					key,
+					hygiene: { marked: marks, truth: truths }[hygiene]?.get(key)?.hygiene.score,
+					signals: { marked: marks, truth: truths }[signals]?.get(key)?.metrics.declarations,
+				})),
+			)
+			// Control: every mark differs from the true value beside it.
+			expect(
+				readings.filter(
+					({ key }) =>
+						marks?.get(key)?.hygiene.score === 0.5 &&
+						truths?.get(key)?.hygiene.score === 1 &&
+						(marks.get(key)?.metrics.declarations ?? 0) >= 1000 &&
+						(truths.get(key)?.metrics.declarations ?? 1000) < 1000,
+				),
+			).toHaveLength(readings.length)
+		},
+		120_000,
+	)
+
+	it.each([1, 2])(
+		'writes the same shards, sources, and records with and without reuse at %i workers',
+		async (workers) => {
+			const tmp = createScratch({ prefix: 'foundry-rec-equal-' })
+			disposers.push(() => tmp.destroy())
+			const sealedPath = join(tmp.path, 'sealed.txt')
+			writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+			const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+			disposers.push(() => seal.close())
+			seal.build({ sealed: [sealedPath], ledgers: [] })
+
+			const inputs = [
+				...Array.from({ length: 66 }, (_, index) =>
+					buildRawLakeInputFixture({
+						key: `row-${String(index)}`,
+						payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+					}),
+				),
+				...signalsCorpus.cases.map((entry, index) => ({
+					...buildRawLakeInputFixture({
+						key: `signals-${String(index)}`,
+						payload:
+							`${entry.head ?? ''}${entry.body.repeat(entry.repeat ?? 1)}${entry.tail ?? ''}`.slice(
+								0,
+								entry.limit,
+							),
+					}),
+					...(isLakeSourceFormat(entry.format) ? { format: entry.format } : {}),
+					...(isFoundryOrigin(entry.origin) ? { origin: entry.origin } : {}),
+					...(isLakeStructure(entry.structure) ? { structure: entry.structure } : {}),
+				})),
+				...hygieneCorpus.cases.map((entry, index) =>
+					buildRawLakeInputFixture({ key: `hygiene-${String(index)}`, payload: entry.text }),
+				),
+			]
+			const stored = join(tmp.path, 'stored')
+			const source = await new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+				release: 'v1',
+				root: stored,
+				inputs,
+				seal,
+				compress: false,
+			})
+			expect(source.counts.sovereign).toBeGreaterThan(66)
+
+			const arms = [
+				{ name: 'carried', reuse: true, sql: 'UPDATE records SET decl_count = decl_count' },
+				{ name: 'computed', reuse: false, sql: 'UPDATE records SET decl_count = decl_count' },
+				{ name: 'marked', reuse: true, sql: 'UPDATE records SET decl_count = decl_count + 1000' },
+			]
+			const releases = []
+			for (const { name, reuse, sql } of arms) {
+				const root = join(tmp.path, name)
+				cpSync(stored, root, { recursive: true })
+				const directory = join(root, 'sovereign-lake', 'v1')
+				executeRawSQLite(join(directory, 'catalog', 'sovereign-lake.sqlite'), sql)
+				resignReleaseFixtures(directory)
+				const { manifest, diff } = await new LakeRecleaner({
+					workers,
+					reuse,
+					shards: { compress: false },
+				}).reclean({ root, source: 'v1', release: 'v2', seal, compress: false })
+				const catalog = new CatalogStore({
+					zone: 'sovereign',
+					path: join(root, 'sovereign-lake', 'v2', 'catalog', 'sovereign-lake.sqlite'),
+					readonly: true,
+				})
+				disposers.push(() => catalog.close())
+				catalog.open()
+				releases.push({
+					diff,
+					totals: manifest.totals,
+					versions: manifest.versions,
+					signals: manifest.signals,
+					// `created` and `seal.date` are the clock of the reclean that wrote them.
+					shards: manifest.shards.map((shard) => ({ ...shard, created: '' })),
+					sources: catalog.sources(),
+					stats: catalog.stats(),
+					records: catalog
+						.query({})
+						.map((document) => ({ ...document, seal: { ...document.seal, date: '' } })),
+				})
+			}
+			const [carried, computed, marked] = releases
+			expect(carried?.records.length).toBeGreaterThan(66)
+			expect(carried).toStrictEqual(computed)
+			// Control: the planted value reaches every row, so each one was carried and the comparison reads it.
+			expect(marked?.records).toStrictEqual(
+				computed?.records.map((document) => ({
+					...document,
+					metrics: {
+						...document.metrics,
+						declarations: document.metrics.declarations + 1000,
+					},
+				})),
+			)
+		},
+		120_000,
+	)
 
 	it('stamps the signals version and signal mode on a stress catalog that only revocations create', async () => {
 		const tmp = createScratch({ prefix: 'foundry-rec-stress-stamp-' })
@@ -587,6 +913,16 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		writeFileSync(
 			v1Shard,
 			`${updatedV1Lines.map((row) => JSON.stringify(row)).join('\n')}\n`,
+			'utf8',
+		)
+		// The stored verdict still reads clean, so the release must name the earlier screening that gave it.
+		const v1Manifest = readReleaseManifestFile(v1Dir)
+		writeFileSync(
+			join(v1Dir, 'manifest.json'),
+			JSON.stringify({
+				...v1Manifest,
+				versions: { ...v1Manifest.versions, hygiene: '0.0.1' },
+			}),
 			'utf8',
 		)
 		resignReleaseFixtures(v1Dir)

@@ -219,6 +219,7 @@ export class FoundryCLI implements FoundryCLIInterface {
 							workers: command.workers,
 							dedup: command.dedup,
 							signals: command.signals,
+							reuse: command.reuse,
 						}),
 					).reclean({
 						source: command.source,

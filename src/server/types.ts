@@ -616,7 +616,32 @@ export interface ZstdFrameWriterInterface {
 	abort(): Promise<void>
 }
 
-/** Describes one raw record submitted to `LakePipeline.ingest`. */
+/** Carries the hygiene and signals a stored release recorded for one cleaned chunk, with the inputs that decided them.
+ * @remarks `content` is the SHA-256 of the stored chunk text, and `format`, `origin`, and
+ * `structure` are the stored taxonomy values. A cleaner created with `reuse` carries `hygiene`
+ * forward when the chunk it cleaned in this pass has an equal `content` digest, equal text, and an
+ * equal `format`. It carries `signals` forward when, in addition, `origin` equals the input's
+ * `origin`, `structure` equals the input's `structure` hint, and the cleaner runs in `full` signal
+ * mode. An absent `hygiene` or `signals` member was not offered and is computed. The creator of a
+ * prior answers for the release-level inputs: the stored hygiene version, signals version, and
+ * signal mode. A seal verdict and a token count are never carried. */
+export interface LakeCleanPrior {
+	readonly content: Digest
+	readonly format: LakeSourceFormat
+	readonly origin: FoundryOrigin
+	readonly structure: LakeStructure
+	readonly hygiene?: LakeDocument['hygiene']
+	readonly signals?: {
+		readonly modality: LakeModality
+		readonly metrics: LakeDocument['metrics']
+		readonly signals: LakeDocument['signals']
+		readonly signature: string
+	}
+}
+
+/** Describes one raw record submitted to `LakePipeline.ingest`.
+ * @remarks `prior` carries what a stored release recorded for this record's text. A cleaner reads
+ * it only when created with `reuse`; every other cleaner ignores it. */
 export interface LakeRawInput {
 	readonly key: string
 	readonly source: {
@@ -649,12 +674,16 @@ export interface LakeRawInput {
 		readonly compilation?: string
 		readonly verified?: boolean
 	}
+	readonly prior?: LakeCleanPrior
 }
 
 /** Streams parsed records from an external isolated Parquet conversion command. */
 export type LakeParquetFunction = (path: string) => AsyncIterable<LakeRawInput>
 
-/** Configures `LakePipeline` defaults and optional external Parquet stream adapter. */
+/** Configures `LakePipeline` defaults and optional external Parquet stream adapter.
+ * @remarks If `reuse` is `true`, cleaners carry each input's `prior` forward where its key
+ * matches; if `false`, they ignore `prior`. Pass `true` only when every `prior` comes from a
+ * release you verified. Default: `false`. */
 export interface LakePipelineOptions {
 	readonly batch?: number
 	readonly workers?: number
@@ -662,6 +691,7 @@ export interface LakePipelineOptions {
 	readonly parquet?: LakeParquetFunction
 	readonly dedup?: LakeDedupMode
 	readonly signals?: LakeSignalMode
+	readonly reuse?: boolean
 }
 
 /** Configures an end-to-end streaming ingestion run writing isolated zone SQLite DBs and shards.
@@ -706,13 +736,18 @@ export interface LakePipelineInterface {
 	ingest(input: LakeIngestInput): Promise<LakeIngestResult>
 }
 
-/** Configures `LakeRecleaner` batching, shard defaults, and cleaner worker parallelism. */
+/** Configures `LakeRecleaner` batching, shard defaults, and cleaner worker parallelism.
+ * @remarks If `reuse` is `true`, a reclean carries the stored hygiene and signals of a row forward
+ * when the source catalog matches its manifest digest, the stored versions equal the active ones,
+ * and the row's text is unchanged by this pass; if `false`, it computes every value. Both produce
+ * the same release bytes. Default: `true`. */
 export interface LakeRecleanerOptions {
 	readonly batch?: number
 	readonly shards?: ShardStoreOptions
 	readonly workers?: number
 	readonly dedup?: LakeDedupMode
 	readonly signals?: LakeSignalMode
+	readonly reuse?: boolean
 }
 
 /** Configures an immutable versioned re-clean pass from an existing release/catalog into `v(N+1)`.
@@ -1261,7 +1296,10 @@ export interface LakeCleanResult {
 	readonly pii: number
 }
 
-/** Configures a stateful `LakeCleaner` instance for worker-thread or single-process record cleaning. */
+/** Configures a stateful `LakeCleaner` instance for worker-thread or single-process record cleaning.
+ * @remarks If `reuse` is `true`, the cleaner carries a raw input's `prior` forward where the key
+ * `LakeCleanPrior` states matches, and throws an `ARGUMENT` `FoundryError` for a malformed `prior`;
+ * if `false`, it ignores `prior`. Default: `false`. */
 export interface LakeCleanerOptions {
 	readonly seal: SealGuardInterface
 	readonly digest: Digest
@@ -1269,6 +1307,7 @@ export interface LakeCleanerOptions {
 	readonly intake?: IntakeInterface
 	readonly tokenizer?: { readonly instance: TokenizerInterface; readonly digest: Digest }
 	readonly signals?: LakeSignalMode
+	readonly reuse?: boolean
 }
 
 /** Cleans, scrubs, chunks, and hashes individual raw lake inputs against an active `SealGuard`. */
@@ -1283,7 +1322,7 @@ export interface LakeCleanerInterface {
  * thread. A worker reports `spawn` when it becomes ready and `clean` when `close` shuts it down.
  * A worker that received no batch reports no `clean`, and a worker terminated before shutdown
  * (busy at `close`, or after a worker failure) reports no `clean`. A worker that never becomes
- * ready reports nothing. */
+ * ready reports nothing. `reuse` is forwarded to every worker's `LakeCleaner`. Default: `false`. */
 export interface LakeWorkerPoolOptions {
 	readonly workers: number
 	readonly database: string
@@ -1293,6 +1332,7 @@ export interface LakeWorkerPoolOptions {
 	readonly recheck?: number
 	readonly tokenizer?: LakeTokenizerDescriptor
 	readonly signals?: LakeSignalMode
+	readonly reuse?: boolean
 	readonly metric?: FoundryMetricHandler
 }
 

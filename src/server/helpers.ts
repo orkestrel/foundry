@@ -39,6 +39,7 @@ import type {
 	FoundryOperandOrigin,
 	FoundryPercentScale,
 	FoundryReading,
+	LakeCleanPrior,
 	LakeParquetFunction,
 	LakeRawInput,
 	LakeTokenizerFunction,
@@ -147,6 +148,7 @@ import {
 	FOUNDRY_APPLICATION_IDS,
 	FOUNDRY_CHUNK_CHAR_LIMIT,
 	FOUNDRY_EVALUATION_LICENCES,
+	FOUNDRY_HYGIENE_VERSION,
 	FOUNDRY_MD_HEADER_DELIM_PATTERN,
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FOUNDRY_ZERO_DIGEST,
@@ -180,6 +182,7 @@ import {
 	DEFAULT_ZSTD_LEVEL,
 	EMPTY_LAYOUT_DOCUMENT,
 	FOUNDRY_EMPTY_BUFFER,
+	FOUNDRY_SIGNALS_VERSION,
 	FOUNDRY_TEXT_FORMAT_OPTIONS,
 	MINIMUM_ZSTD_NODE_VERSION,
 	PDF_MAGIC_PREFIX,
@@ -4721,14 +4724,82 @@ export async function* iterateLocationBatches(
 	}
 }
 
-/** Streams surviving shard rows as canonical `LakeRawInput` objects while skipping revoked records. */
+/**
+ * Decides which stored parts of a source release a reclean can carry forward.
+ *
+ * @remarks `digest` is the on-disk digest of the source catalog and `signals` the active mode. A
+ * catalog that differs from its manifest offers neither part, a revoked catalog included.
+ * @example
+ * ```ts
+ * resolveRecleanPrior({ manifest, digest: manifest.catalog.digest, signals: 'fast' }).signals // false
+ * ```
+ */
+export function resolveRecleanPrior(params: {
+	readonly manifest: LakeReleaseManifest
+	readonly digest: Digest
+	readonly signals: LakeSignalMode
+}): { readonly hygiene: boolean; readonly signals: boolean } {
+	const { manifest } = params
+	const matched = params.digest === manifest.catalog.digest
+	return Object.freeze({
+		hygiene: matched && manifest.versions.hygiene === FOUNDRY_HYGIENE_VERSION,
+		signals:
+			matched &&
+			manifest.versions.signals === FOUNDRY_SIGNALS_VERSION &&
+			manifest.signals === 'full' &&
+			params.signals === 'full',
+	})
+}
+
+/**
+ * Builds the prior of one stored document from the offered parts, or `undefined` when none is offered.
+ *
+ * @example
+ * ```ts
+ * buildLakeCleanPrior(document, { hygiene: true, signals: false })?.hygiene // document.hygiene
+ * buildLakeCleanPrior(document, { hygiene: false, signals: false }) // undefined
+ * ```
+ */
+export function buildLakeCleanPrior(
+	document: LakeDocument,
+	parts: { readonly hygiene: boolean; readonly signals: boolean },
+): LakeCleanPrior | undefined {
+	if (!parts.hygiene && !parts.signals) return undefined
+	return Object.freeze({
+		content: document.digests.content,
+		format: document.taxonomy.format,
+		origin: document.taxonomy.origin,
+		structure: document.taxonomy.structure,
+		...(parts.hygiene ? { hygiene: document.hygiene } : {}),
+		...(parts.signals
+			? {
+					signals: Object.freeze({
+						modality: document.taxonomy.modality,
+						metrics: document.metrics,
+						signals: document.signals,
+						signature: document.digests.signature,
+					}),
+				}
+			: {}),
+	})
+}
+
+/**
+ * Streams surviving shard rows as canonical `LakeRawInput` objects while skipping revoked records.
+ *
+ * @remarks When `prior` offers a part, each input carries the `LakeCleanPrior` of its stored
+ * document; otherwise no stored document is read.
+ */
 export async function* iterateReleaseInputs(params: {
 	readonly shards: readonly LakeShard[]
 	readonly sourceDir: string
 	readonly shardReader: ShardStoreInterface
 	readonly catalog: CatalogStoreInterface
 	readonly scratch: RecleanScratchIndexInterface
+	readonly prior?: { readonly hygiene: boolean; readonly signals: boolean }
 }): AsyncGenerator<LakeRawInput> {
+	const parts = params.prior
+	const offered = parts !== undefined && (parts.hygiene || parts.signals)
 	const sourceCache = new Map<string, LakeSource | undefined>()
 	for (const shard of params.shards) {
 		const shardFile = resolveContainedReleasePath(params.sourceDir, shard.path)
@@ -4753,6 +4824,11 @@ export async function* iterateReleaseInputs(params: {
 				}
 				sourceCache.set(prev.source, sourceMeta)
 			}
+			const document = offered ? params.catalog.record(row.record) : undefined
+			const prior =
+				document === undefined || parts === undefined
+					? undefined
+					: buildLakeCleanPrior(document, parts)
 			const rawInput: LakeRawInput = Object.freeze({
 				key: row.key,
 				source: Object.freeze({
@@ -4781,6 +4857,7 @@ export async function* iterateReleaseInputs(params: {
 					...(sourceMeta?.compilation === undefined ? {} : { compilation: sourceMeta.compilation }),
 					verified: sourceMeta?.verified ?? false,
 				}),
+				...(prior === undefined ? {} : { prior }),
 			})
 			yield rawInput
 		}

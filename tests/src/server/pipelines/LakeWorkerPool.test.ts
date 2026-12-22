@@ -1,4 +1,4 @@
-import type { FoundryMetricHandler } from '@src/server'
+import type { FoundryMetricHandler, LakeRawInput } from '@src/server'
 import { createRecorder, waitForDelay } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
@@ -14,6 +14,7 @@ import {
 	measurePayloadBytes,
 } from '@src/server'
 import {
+	buildLakeCleanPriorFixture,
 	buildRawLakeInputFixture,
 	collectMetricReadings,
 	LAKE_WORKER_WAIT,
@@ -91,6 +92,65 @@ describe('LakeWorkerPool worker-threads batch cleaner', () => {
 		await pool.close()
 		await expect(pool.clean([firstFixture])).rejects.toThrow(/closed/i)
 	}, 120_000)
+
+	it.each<{
+		readonly label: string
+		readonly options: { readonly reuse?: boolean }
+		readonly carried: boolean
+	}>([
+		{ label: 'absent', options: {}, carried: false },
+		{ label: 'false', options: { reuse: false }, carried: false },
+		{ label: 'true', options: { reuse: true }, carried: true },
+	])(
+		'forwards the reuse grant to every worker thread: $label',
+		async ({ options, carried }) => {
+			const tmp = createScratch({ prefix: 'foundry-pool-reuse-' })
+			disposers.push(() => tmp.destroy())
+			const sealedFile = join(tmp.path, 'sealed.txt')
+			writeFileSync(
+				sealedFile,
+				'Confidential proprietary evaluation sentence spanning more than eight tokens.',
+				'utf8',
+			)
+			const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+			disposers.push(() => seal.close())
+			const { digest } = seal.build({ sealed: [sealedFile], ledgers: [] })
+			const settings = {
+				workers: 2,
+				database: seal.database,
+				key: seal.key,
+				digest,
+				now: '2026-12-17T00:00:00.000Z',
+			}
+			expect(() => Reflect.construct(LakeWorkerPool, [{ ...settings, reuse: 1 }])).toThrow(
+				FoundryError,
+			)
+			const pool = new LakeWorkerPool({ ...settings, ...options })
+			disposers.push(() => pool.close())
+			const batches = ['Harbor tonnage reached 42 units.', 'Orchard yields fell by 7 percent.'].map(
+				(payload): readonly LakeRawInput[] => [
+					{
+						...buildRawLakeInputFixture({ payload, format: 'text' }),
+						structure: 'prose',
+						prior: buildLakeCleanPriorFixture(payload),
+					},
+				],
+			)
+			// Two batches go out at once to two idle workers, so each thread answers one.
+			const results = (await Promise.all(batches.map((batch) => pool.clean(batch)))).flat()
+			const documents = results.flatMap(({ chunks }) => chunks.map(({ document }) => document))
+			expect(documents).toHaveLength(2)
+			expect(documents.map(({ metrics }) => metrics.declarations >= 900_001)).toStrictEqual([
+				carried,
+				carried,
+			])
+			expect(documents.map(({ hygiene }) => hygiene.score === 0.123)).toStrictEqual([
+				carried,
+				carried,
+			])
+		},
+		120_000,
+	)
 
 	it('rejects startup close races and subsequent calls after all workers die without hanging', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pool-race-' })

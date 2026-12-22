@@ -39,6 +39,7 @@ import {
 	readReleaseManifestFile,
 	recoverLakeZoneSwapJournal,
 	resolveContainedReleasePath,
+	resolveRecleanPrior,
 	resolveZonePaths,
 	takeIteratorBatch,
 	verifyReleaseManifestChecksums,
@@ -61,6 +62,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 	readonly #workers: number
 	readonly #dedup: LakeDedupMode
 	readonly #signals: LakeSignalMode
+	readonly #reuse: boolean
 	readonly #shards: ShardStore
 	readonly #pipeline: LakePipeline
 
@@ -76,6 +78,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				),
 				dedup: defaultOption(isLakeDedupMode, 'auto'),
 				signals: defaultOption(isLakeSignalMode, 'full'),
+				reuse: defaultOption(isBoolean, true),
 			},
 			{
 				door: 'LakeRecleaner',
@@ -90,6 +93,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 		this.#workers = resolved.workers
 		this.#dedup = resolved.dedup
 		this.#signals = resolved.signals
+		this.#reuse = resolved.reuse
 		this.#shards = new ShardStore(resolved.shards)
 		this.#pipeline = new LakePipeline({
 			batch: this.#batch,
@@ -97,6 +101,7 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			workers: this.#workers,
 			dedup: this.#dedup,
 			signals: this.#signals,
+			reuse: this.#reuse,
 		})
 	}
 
@@ -461,6 +466,15 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 				shardReader: this.#shards,
 				catalog: sourceCatalog,
 				scratch,
+				...(this.#reuse
+					? {
+							prior: resolveRecleanPrior({
+								manifest: sourceManifest,
+								digest: sourceCatalogDigest,
+								signals: this.#signals,
+							}),
+						}
+					: {}),
 			})
 			return await this.#pipeline.ingest({
 				release: input.release,

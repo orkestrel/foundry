@@ -1,12 +1,14 @@
+import { isRecord } from '@orkestrel/contract'
 import { createRecorder, waitForCondition } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
+import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { MessageChannel } from 'node:worker_threads'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FoundryError } from '@src/core'
 import { createSealGuard, serveLakeCleanWorker } from '@src/server'
-import { buildRawLakeInputFixture } from '../../setupServer.js'
+import { buildLakeCleanPriorFixture, buildRawLakeInputFixture } from '../../setupServer.js'
 
 const disposers: Array<() => void> = []
 
@@ -104,6 +106,118 @@ describe('serveLakeCleanWorker port handler', () => {
 		channel.port2.postMessage({ shutdown: true })
 		await servePromise
 		expect(received.length).toBeGreaterThanOrEqual(3)
+	})
+
+	it.each([
+		{ label: 'absent', setup: {}, tokens: 'estimated', score: 1, declarations: 0 },
+		{ label: 'false', setup: { reuse: false }, tokens: 'estimated', score: 1, declarations: 0 },
+		{
+			label: 'true',
+			setup: { reuse: true },
+			tokens: 'estimated',
+			score: 0.123,
+			declarations: 900_001,
+		},
+		{ label: 'absent', setup: {}, tokens: 'exact', score: 1, declarations: 0 },
+		{ label: 'true', setup: { reuse: true }, tokens: 'exact', score: 0.123, declarations: 900_001 },
+	])('carries a prior beside $tokens tokens only when reuse is true: $label', async (entry) => {
+		const tmp = createScratch({ prefix: 'foundry-handler-reuse-' })
+		disposers.push(() => tmp.destroy())
+		const sealedFile = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedFile,
+			'Confidential proprietary evaluation sentence spanning more than eight tokens.',
+			'utf8',
+		)
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite'), windows: [8] })
+		disposers.push(() => seal.close())
+		const snap = seal.build({ sealed: [sealedFile], ledgers: [] })
+		const channel = new MessageChannel()
+		disposers.push(() => {
+			channel.port1.close()
+			channel.port2.close()
+		})
+		// Minimal byte-level BPE vocabulary: two specials, a newline, and printable ASCII.
+		const symbols = [
+			'<|bos|>',
+			'<|eos|>',
+			'Ċ',
+			'Ġ',
+			...Array.from({ length: 94 }, (_, index) => String.fromCharCode(33 + index)),
+		]
+		const tokenizerText = JSON.stringify({
+			version: '1.0',
+			normalizer: null,
+			post_processor: null,
+			added_tokens: symbols.slice(0, 2).map((content, id) => ({ id, content, special: true })),
+			pre_tokenizer: {
+				type: 'ByteLevel',
+				add_prefix_space: false,
+				trim_offsets: true,
+				use_regex: true,
+			},
+			decoder: { type: 'ByteLevel' },
+			model: {
+				type: 'BPE',
+				vocab: Object.fromEntries(symbols.map((symbol, id) => [symbol, id])),
+				merges: [],
+			},
+		})
+		const path = join(tmp.path, 'tokenizer.json')
+		writeFileSync(path, tokenizerText, 'utf8')
+		const tokenizer = {
+			path,
+			digest: createHash('sha256').update(tokenizerText, 'utf8').digest('hex'),
+		}
+		const worker = {
+			database: seal.database,
+			key: seal.key,
+			digest: snap.digest,
+			now: '2026-12-17T00:00:00.000Z',
+			...(entry.tokens === 'exact' ? { tokenizer } : {}),
+		}
+		await expect(
+			serveLakeCleanWorker(channel.port1, { ...worker, reuse: 'true' }),
+		).rejects.toMatchObject({ code: 'ARGUMENT' })
+
+		const recorder = createRecorder<readonly [message: unknown]>()
+		channel.port2.on('message', recorder.handler)
+		const payload = 'Clean technical record carried across a worker port.'
+		const prior = buildLakeCleanPriorFixture(payload)
+		channel.port2.postMessage({
+			batchId: 1,
+			rows: [
+				{
+					...buildRawLakeInputFixture({ payload, format: 'text' }),
+					structure: 'prose',
+					prior,
+				},
+			],
+		})
+		const serving = serveLakeCleanWorker(channel.port1, { ...worker, ...entry.setup })
+		await waitForCondition('the batch answer', () =>
+			recorder.calls.some(([message]) => isRecord(message) && Object.hasOwn(message, 'results')),
+		)
+		channel.port2.postMessage({ shutdown: true })
+		await serving
+		const answers = recorder.calls
+			.map(([message]) => (isRecord(message) ? message['results'] : undefined))
+			.filter((results) => results !== undefined)
+		expect(answers).toMatchObject([
+			[
+				{
+					chunks: [
+						{
+							document: {
+								hygiene: { score: entry.score },
+								metrics: { declarations: entry.declarations },
+								tokens: { mode: entry.tokens },
+							},
+						},
+					],
+				},
+			],
+		])
 	})
 
 	// A mark one minute old separates a value measured from `spawned` from one measured inside the handler.

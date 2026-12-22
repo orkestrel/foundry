@@ -1,6 +1,6 @@
 import type { MessagePort } from 'node:worker_threads'
 import type { LakeCleanResult } from './types.js'
-import { attempt, isArray, isRecord, isSafeInteger } from '@orkestrel/contract'
+import { attempt, isArray, isBoolean, isRecord, isSafeInteger } from '@orkestrel/contract'
 import { createTokenizer, tokenizerToMetadata } from '@orkestrel/infer'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createHash } from 'node:crypto'
@@ -47,6 +47,7 @@ export async function serveLakeCleanWorker(
 	const now = setup['now']
 	const recheck = setup['recheck']
 	const signals = setup['signals'] === undefined ? 'full' : setup['signals']
+	const reuse = setup['reuse'] === undefined ? false : setup['reuse']
 	const tokenizer = setup['tokenizer']
 	if (
 		!isNonEmptyInputString(database) ||
@@ -54,6 +55,7 @@ export async function serveLakeCleanWorker(
 		!isFoundryDigestString(digest) ||
 		!isNonEmptyInputString(now) ||
 		!isLakeSignalMode(signals) ||
+		!isBoolean(reuse) ||
 		(tokenizer !== undefined && !isLakeTokenizerDescriptor(tokenizer))
 	) {
 		throw new FoundryError('serveLakeCleanWorker received invalid setup configuration.', {
@@ -88,7 +90,7 @@ export async function serveLakeCleanWorker(
 				code: 'SEAL',
 			})
 		}
-		if (tokenizer === undefined) return createLakeCleaner({ seal, digest, now, signals })
+		if (tokenizer === undefined) return createLakeCleaner({ seal, digest, now, signals, reuse })
 		const tokenizerBytes = readFileSync(tokenizer.path)
 		if (createHash('sha256').update(tokenizerBytes).digest('hex') !== tokenizer.digest) {
 			throw new FoundryError(`Tokenizer SHA-256 mismatch for "${tokenizer.path}".`, {
@@ -108,6 +110,7 @@ export async function serveLakeCleanWorker(
 			digest,
 			now,
 			signals,
+			reuse,
 			tokenizer: {
 				instance: createTokenizer(tokenizerToMetadata(tokenizerText)),
 				digest: tokenizer.digest,

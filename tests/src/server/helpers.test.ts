@@ -18,9 +18,10 @@ import { isDeepStrictEqual } from 'node:util'
 import { constants as zlibConstants, gzipSync, zstdDecompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
-import type { LakeReleaseManifest } from '@src/core'
+import type { LakeReleaseManifest, LakeSignalMode } from '@src/core'
 import {
 	FOUNDRY_HYGIENE_VERSION,
+	FOUNDRY_PII_VERSION,
 	FOUNDRY_SIGNAL_MODES,
 	FoundryError,
 	isFoundryOrigin,
@@ -51,6 +52,7 @@ import {
 	buildEmptySealBloom,
 	buildExportProjectionSQL,
 	buildFoundryIntake,
+	buildLakeCleanPrior,
 	buildLakeFeedRow,
 	buildZoneCatalogDDL,
 	checkFoundryGround,
@@ -67,9 +69,12 @@ import {
 	drainByteQueueLines,
 	computeFileDigestSync,
 	createAsyncRowChannel,
+	createCatalogStore,
 	createLakeExporter,
 	createLakePipeline,
+	createRecleanScratchIndex,
 	createSealGuard,
+	createShardStore,
 	deriveSealBloomSeeds,
 	evaluateChunkHygiene,
 	evaluateChunkSignals,
@@ -81,7 +86,9 @@ import {
 	extractSealEntityCandidates,
 	findNearestExistingAncestor,
 	foldSealTypography,
+	isLakeCleanPrior,
 	isPipelineWorkerCount,
+	iterateReleaseInputs,
 	iterateSpoolBatches,
 	matchesSealBloomBit,
 	matchesSealBoilerplateLine,
@@ -98,6 +105,7 @@ import {
 	readZip64ExtraField,
 	recoverLakeZoneSwapJournal,
 	resolveContainedReleasePath,
+	resolveRecleanPrior,
 	resolveSovereignCatalogPath,
 	resolveSymlinkChain,
 	resolveWorkerServerModuleURL,
@@ -122,8 +130,9 @@ import {
 import manifest from '../../../package.json' with { type: 'json' }
 import hygieneCorpus from '../../fixtures/hygiene.json' with { type: 'json' }
 import signalsCorpus from '../../fixtures/signals.json' with { type: 'json' }
-import { buildFoundryRecordFixture } from '../../setup.js'
+import { buildFoundryRecordFixture, buildFoundryReleaseManifestFixture } from '../../setup.js'
 import {
+	buildLakeDocumentFixture,
 	buildLakeShardRowFixture,
 	buildRawLakeInputFixture,
 	buildTarFrame,
@@ -2684,6 +2693,198 @@ describe('server helper utilities', () => {
 			version: '1.0.0+interpret.0.0.53.markdown.0.0.40',
 			digest: '0343b31ffbb0bf998fb9b61404f3ab3d99939794088cb56f0a512800a2d93264',
 		})
+	})
+
+	it.each<{
+		readonly label: string
+		readonly versions: Partial<LakeReleaseManifest['versions']>
+		readonly stored: LakeSignalMode
+		readonly digest: string
+		readonly active: LakeSignalMode
+		readonly hygiene: boolean
+		readonly signals: boolean
+	}>([
+		{
+			label: 'every release input matches',
+			versions: {},
+			stored: 'full',
+			digest: 'd'.repeat(64),
+			active: 'full',
+			hygiene: true,
+			signals: true,
+		},
+		{
+			label: 'the catalog digest differs',
+			versions: {},
+			stored: 'full',
+			digest: 'e'.repeat(64),
+			active: 'full',
+			hygiene: false,
+			signals: false,
+		},
+		{
+			label: 'the stored hygiene version differs',
+			versions: { hygiene: '0.0.1' },
+			stored: 'full',
+			digest: 'd'.repeat(64),
+			active: 'full',
+			hygiene: false,
+			signals: true,
+		},
+		{
+			label: 'the stored signals version differs only in an upstream version',
+			versions: { signals: FOUNDRY_SIGNALS_VERSION.replace(/\d+$/u, '0') },
+			stored: 'full',
+			digest: 'd'.repeat(64),
+			active: 'full',
+			hygiene: true,
+			signals: false,
+		},
+		{
+			label: 'the stored mode is fast',
+			versions: {},
+			stored: 'fast',
+			digest: 'd'.repeat(64),
+			active: 'full',
+			hygiene: true,
+			signals: false,
+		},
+		{
+			label: 'the active mode is fast',
+			versions: {},
+			stored: 'full',
+			digest: 'd'.repeat(64),
+			active: 'fast',
+			hygiene: true,
+			signals: false,
+		},
+		{
+			label: 'both modes are fast',
+			versions: {},
+			stored: 'fast',
+			digest: 'd'.repeat(64),
+			active: 'fast',
+			hygiene: true,
+			signals: false,
+		},
+		{
+			label: 'the stored pii version differs',
+			versions: { pii: '0.0.1' },
+			stored: 'full',
+			digest: 'd'.repeat(64),
+			active: 'full',
+			hygiene: true,
+			signals: true,
+		},
+	])(
+		'offers hygiene $hygiene and signals $signals when $label',
+		({ versions, stored, digest, active, hygiene, signals }) => {
+			const base = buildFoundryReleaseManifestFixture()
+			expect(base.catalog.digest).toBe('d'.repeat(64))
+			expect(
+				resolveRecleanPrior({
+					manifest: {
+						...base,
+						versions: {
+							pii: FOUNDRY_PII_VERSION,
+							hygiene: FOUNDRY_HYGIENE_VERSION,
+							signals: FOUNDRY_SIGNALS_VERSION,
+							...versions,
+						},
+						signals: stored,
+					},
+					digest,
+					signals: active,
+				}),
+			).toStrictEqual({ hygiene, signals })
+		},
+	)
+
+	it('builds a prior from the stored values of the offered parts alone', async () => {
+		const document = await buildLakeDocumentFixture('a'.repeat(64), 'sovereign-00000')
+		const key = {
+			content: document.digests.content,
+			format: document.taxonomy.format,
+			origin: document.taxonomy.origin,
+			structure: document.taxonomy.structure,
+		}
+		const signals = {
+			modality: document.taxonomy.modality,
+			metrics: document.metrics,
+			signals: document.signals,
+			signature: document.digests.signature,
+		}
+		const both = buildLakeCleanPrior(document, { hygiene: true, signals: true })
+		expect(both).toStrictEqual({ ...key, hygiene: document.hygiene, signals })
+		expect(isLakeCleanPrior(both)).toBe(true)
+		expect(buildLakeCleanPrior(document, { hygiene: true, signals: false })).toStrictEqual({
+			...key,
+			hygiene: document.hygiene,
+		})
+		expect(buildLakeCleanPrior(document, { hygiene: false, signals: true })).toStrictEqual({
+			...key,
+			signals,
+		})
+		expect(buildLakeCleanPrior(document, { hygiene: false, signals: false })).toBeUndefined()
+	})
+
+	it('streams the stored prior with each release input only for the offered parts', async () => {
+		const tmp = createScratch({ prefix: 'foundry-hlp-prior-' })
+		disposers.push(() => tmp.destroy())
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+		const seal = createSealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+		const root = join(tmp.path, 'lake')
+		const release = await createLakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+			release: 'v1',
+			root,
+			inputs: ['Harbor tonnage reached 42 units.', 'Orchard yields fell in the north.'].map(
+				(payload, index) => buildRawLakeInputFixture({ key: `row-${String(index)}`, payload }),
+			),
+			seal,
+			compress: false,
+		})
+		const { directory, catalog: path } = resolveZonePaths(root, 'v1').sovereign
+		const catalog = createCatalogStore({ zone: 'sovereign', path, readonly: true })
+		disposers.push(() => catalog.close())
+		catalog.open()
+		const scratch = createRecleanScratchIndex(join(tmp.path, 'scratch.sqlite'))
+		disposers.push(() => scratch.close())
+		const documents = catalog.query({})
+		scratch.add(
+			documents.map((document) => ({
+				id: document.id,
+				source: document.source,
+				proof: document.proof,
+				subdomain: document.taxonomy.subdomain,
+				content: document.digests.content,
+				tables: document.metrics.tables,
+				revoked: document.revoked,
+			})),
+		)
+		const params = {
+			shards: release.sovereign?.shards ?? [],
+			sourceDir: directory,
+			shardReader: createShardStore({ compress: false }),
+			catalog,
+			scratch,
+		}
+		const parts = { hygiene: true, signals: true }
+		const offered = await collect(iterateReleaseInputs({ ...params, prior: parts }))
+		expect(new Map(offered.map((input) => [input.key, input.prior]))).toStrictEqual(
+			new Map(documents.map((document) => [document.key, buildLakeCleanPrior(document, parts)])),
+		)
+		expect(offered).toHaveLength(2)
+		const withheld = [
+			...(await collect(iterateReleaseInputs(params))),
+			...(await collect(
+				iterateReleaseInputs({ ...params, prior: { hygiene: false, signals: false } }),
+			)),
+		]
+		expect(withheld).toHaveLength(4)
+		expect(withheld.filter((input) => Object.hasOwn(input, 'prior'))).toHaveLength(0)
 	})
 
 	it('keeps the pinned hygiene readings across text, code, and csv under the recorded hygiene version', () => {

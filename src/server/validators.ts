@@ -9,6 +9,7 @@ import type {
 	FoundryStopwatchInterface,
 	LakeCleanCacheOptions,
 	LakeCleanChunk,
+	LakeCleanPrior,
 	LakeCleanResult,
 	LakeParquetFunction,
 	LakeRawInput,
@@ -32,7 +33,16 @@ import {
 	isString,
 	literalOf,
 } from '@orkestrel/contract'
-import { isFoundryDigestString, isFoundryTokenizer, isFoundryZone } from '@src/core'
+import {
+	isFoundryDigestString,
+	isFoundryOrigin,
+	isFoundryTokenizer,
+	isFoundryZone,
+	isLakeDensityClass,
+	isLakeModality,
+	isLakeSourceFormat,
+	isLakeStructure,
+} from '@src/core'
 import {
 	DEFAULT_CATALOG_BATCH_LIMIT,
 	FOUNDRY_DEDUP_MODES,
@@ -197,6 +207,67 @@ export function isLakeRawInputRecord(value: unknown): value is LakeRawInput {
 		isRecord(value['source']) &&
 		isRecord(value['licence'])
 	)
+}
+
+/**
+ * Checks whether an unknown value is a well-formed `LakeCleanPrior`.
+ *
+ * @remarks Every count must be a non-negative integer, `hygiene.score` and `metrics.coverage` must
+ * lie in `[0, 1]`, and `signals.signature` must be empty or a 64-hex digest. An absent `hygiene`,
+ * `signals`, or `metrics.coverage` member is well-formed.
+ * @example
+ * ```ts
+ * const content = 'a'.repeat(64)
+ *
+ * isLakeCleanPrior({ content, format: 'text', origin: 'human', structure: 'prose' }) // true
+ * isLakeCleanPrior({ content, format: 'text', origin: 'human' }) // false
+ * ```
+ */
+export function isLakeCleanPrior(value: unknown): value is LakeCleanPrior {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		const { content, format, origin, structure, hygiene, signals } = value
+		if (
+			!isFoundryDigestString(content) ||
+			!isLakeSourceFormat(format) ||
+			!isFoundryOrigin(origin) ||
+			!isLakeStructure(structure)
+		) {
+			return false
+		}
+		if (
+			hygiene !== undefined &&
+			!(
+				isRecord(hygiene) &&
+				(hygiene['status'] === 'clean' ||
+					hygiene['status'] === 'flagged' ||
+					hygiene['status'] === 'quarantined') &&
+				isNonNegativeInteger(hygiene['total']) &&
+				isValidInterpretCoverage(hygiene['score'])
+			)
+		) {
+			return false
+		}
+		if (signals === undefined) return true
+		if (!isRecord(signals)) return false
+		const { modality, metrics, signals: flags, signature } = signals
+		return (
+			isLakeModality(modality) &&
+			isRecord(metrics) &&
+			isNonNegativeInteger(metrics['declarations']) &&
+			isNonNegativeInteger(metrics['tables']) &&
+			isNonNegativeInteger(metrics['grouped']) &&
+			isNonNegativeInteger(metrics['unreadable']) &&
+			isNonNegativeInteger(metrics['foreign']) &&
+			(metrics['coverage'] === undefined || isValidInterpretCoverage(metrics['coverage'])) &&
+			isRecord(flags) &&
+			isBoolean(flags['numeric']) &&
+			isBoolean(flags['threshold']) &&
+			isBoolean(flags['worked']) &&
+			isLakeDensityClass(flags['density']) &&
+			(signature === '' || isFoundryDigestString(signature))
+		)
+	})
 }
 
 /** Checks whether an unknown value conforms to one serialized `LakeCleanChunk` emitted by `LakeCleaner`. */

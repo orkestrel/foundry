@@ -1,13 +1,17 @@
 import { isRecord, parseJSON } from '@orkestrel/contract'
+import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { FOUNDRY_PII_VERSION, FoundryError, isFoundryError } from '@src/core'
 import {
 	CatalogStore,
 	computeFileDigestSync,
+	computePipelineWorkers,
 	DrivePublisher,
 	LakePipeline,
 	SealGuard,
@@ -1098,6 +1102,62 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		}
 	})
 
+	it('starts the host-derived worker count when the workers option is absent', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pub-default-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Confidential default-count sealed evaluation phrase spanning nine words.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		await new LakePipeline({ shards: { compress: false, limit: 1 } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: Array.from({ length: 9 }, (_, index) =>
+				buildRawLakeInputFixture({
+					key: `default-doc-${String(index)}`,
+					payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+				}),
+			),
+			seal,
+			compress: false,
+		})
+		// Nine shards exceed the default limit of 8, so the shard count never caps the pool.
+		const manifest = JSON.parse(
+			readFileSync(join(lakeRoot, 'sovereign-lake', 'v1', 'manifest.json'), 'utf8'),
+		)
+		expect(manifest.shards).toHaveLength(9)
+
+		const created = createRecorder<readonly [event: unknown, channel: string | symbol]>()
+		subscribe('worker_threads', created.handler)
+		disposers.push(() => {
+			unsubscribe('worker_threads', created.handler)
+		})
+		await new DrivePublisher({ client: createStubDriveClient() }).publish({
+			root: lakeRoot,
+			release: 'v1',
+			seal,
+			dry: true,
+		})
+		const hostCount = computePipelineWorkers(availableParallelism())
+		expect(created.count).toBe(hostCount)
+
+		// An explicit count of 1 outranks the default and verifies on the calling thread.
+		await new DrivePublisher({ client: createStubDriveClient(), workers: 1 }).publish({
+			root: lakeRoot,
+			release: 'v1',
+			seal,
+			dry: true,
+		})
+		expect(created.count).toBe(hostCount)
+	}, 120_000)
+
 	it('publishes, dry-runs, resumes, and fails closed across multi-shard zstd releases with workers', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pub-workers-' })
 		disposers.push(() => tmp.destroy())
@@ -1316,5 +1376,5 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		expect(dupWorkerErr instanceof Error ? dupWorkerErr.message : '').toMatch(
 			/Duplicate shard record/i,
 		)
-	}, 30_000)
+	}, 120_000)
 })

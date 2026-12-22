@@ -40,6 +40,7 @@ import {
 	isRecord,
 	isSafeInteger,
 	isString,
+	lazyOption,
 	optionalOption,
 	optionFaultToError,
 	resolveOptions,
@@ -63,7 +64,7 @@ import {
 	statSync,
 	writeFileSync,
 } from 'node:fs'
-import { totalmem } from 'node:os'
+import { availableParallelism, totalmem } from 'node:os'
 import { basename, dirname, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -90,7 +91,6 @@ import {
 	DEFAULT_MINHASH_PROSE_THRESHOLD,
 	DEFAULT_PIPELINE_WORKER_BATCH,
 	DEFAULT_PIPELINE_WORKER_BYTES,
-	DEFAULT_PIPELINE_WORKERS,
 	DEFAULT_SPOOL_BUFFER_BYTES,
 	FOUNDRY_SCRATCH_CACHE_KB,
 } from '../constants.js'
@@ -114,6 +114,7 @@ import {
 	computeCacheCounts,
 	computeCanonicalDigestSync,
 	computeFileDigestSync,
+	computePipelineWorkers,
 	decodeStrictUTF8,
 	iterateExpandedRawInputs,
 	iterateLocationBatches,
@@ -179,7 +180,9 @@ export class LakePipeline implements LakePipelineInterface {
 			options ?? {},
 			{
 				batch: defaultOption(isCatalogBatchSize, DEFAULT_CATALOG_BATCH),
-				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
+				workers: lazyOption(isPipelineWorkerCount, () =>
+					computePipelineWorkers(availableParallelism()),
+				),
 				shards: defaultOption(isShardStoreOptions, {}),
 				parquet: optionalOption(isLakeParquetFunction),
 				dedup: defaultOption(isLakeDedupMode, 'auto'),

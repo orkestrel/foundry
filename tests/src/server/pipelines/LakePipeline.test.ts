@@ -12,6 +12,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -19,6 +20,7 @@ import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest, FoundryError } from '@src/core'
 import {
 	CatalogStore,
+	computePipelineWorkers,
 	createSealGuard,
 	DEFAULT_PIPELINE_WORKER_BYTES,
 	DrivePublisher,
@@ -439,6 +441,36 @@ describe('LakePipeline streaming multi-zone ingestion', () => {
 		const queue = collectMetricReadings(recorder.calls).get('read')?.queue
 		expect(queue?.peak).toBe(8)
 		expect(queue?.wait).toBeGreaterThan(0)
+	}, 120_000)
+
+	it('starts the host-derived worker count when the workers option is absent', async () => {
+		const tmp = createScratch({ prefix: 'foundry-pipe-default-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(
+			sealedPath,
+			'Closed evaluation sentinel sentence spanning more than eight consecutive tokens here.',
+		)
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const created = createRecorder<readonly [event: unknown, channel: string | symbol]>()
+		subscribe('worker_threads', created.handler)
+		disposers.push(() => {
+			unsubscribe('worker_threads', created.handler)
+		})
+		// The 65th row outgrows the probe, so the pool starts.
+		await new LakePipeline({ dedup: 'memory' }).ingest({
+			release: 'v1',
+			root: join(tmp.path, 'lake'),
+			inputs: Array.from({ length: 65 }, (_, index) =>
+				buildRawLakeInputFixture({ key: `row-${String(index)}` }),
+			),
+			seal,
+		})
+		expect(created.count).toBe(computePipelineWorkers(availableParallelism()))
 	}, 120_000)
 
 	it('reads the handler one time and refuses a null one', async () => {

@@ -53,6 +53,7 @@ import {
 	computeCacheCounts,
 	computeCanonicalDigestSync,
 	computeFastMinHashFromWords,
+	computePipelineWorkers,
 	drainByteQueueLines,
 	computeFileDigestSync,
 	createAsyncRowChannel,
@@ -69,6 +70,7 @@ import {
 	extractSealEntityCandidates,
 	findNearestExistingAncestor,
 	foldSealTypography,
+	isPipelineWorkerCount,
 	iterateSpoolBatches,
 	matchesSealBloomBit,
 	matchesSealBoilerplateLine,
@@ -78,6 +80,8 @@ import {
 	measurePayloadBytes,
 	normalizeSealEntity,
 	openZstdFrameWriter,
+	PIPELINE_WORKER_DEFAULT_LIMIT,
+	PIPELINE_WORKER_DEFAULTS,
 	readProcessorTime,
 	readReleaseManifestFile,
 	readZip64ExtraField,
@@ -2568,5 +2572,40 @@ describe('server helper utilities', () => {
 		const before = readProcessorTime()
 		burnProcessorTime(1)
 		expect(readProcessorTime()).toBeGreaterThan(before)
+	})
+
+	it.each([
+		[1, 2],
+		[2, 2],
+		[3, 2],
+		[4, 3],
+	])('takes the table entry for processor count %i', (parallelism, expected) => {
+		expect(computePipelineWorkers(parallelism)).toBe(expected)
+	})
+
+	it.each([5, 8, 9, 64])('takes the limit of 8 for processor count %i', (parallelism) => {
+		expect(computePipelineWorkers(parallelism)).toBe(8)
+	})
+
+	it.each([0, -1, Number.NaN, 2.5, Number.POSITIVE_INFINITY])(
+		'takes the entry for 1 processor for the malformed count %s',
+		(parallelism) => {
+			expect(computePipelineWorkers(parallelism)).toBe(2)
+		},
+	)
+
+	// At least 2: a default of 1 would move a pooled run to the calling thread.
+	it.each(PIPELINE_WORKER_DEFAULTS.map((entry, index) => ({ processors: index + 1, entry })))(
+		'admits the entry for processor count $processors as a pooled worker count',
+		({ entry }) => {
+			expect(isPipelineWorkerCount(entry)).toBe(true)
+			expect(entry).toBeGreaterThanOrEqual(2)
+			expect(entry).toBeLessThanOrEqual(PIPELINE_WORKER_DEFAULT_LIMIT)
+		},
+	)
+
+	it('holds four frozen default entries', () => {
+		expect(Object.isFrozen(PIPELINE_WORKER_DEFAULTS)).toBe(true)
+		expect(PIPELINE_WORKER_DEFAULTS).toHaveLength(4)
 	})
 })

@@ -3,6 +3,7 @@ import { isRecord, parseJSON } from '@orkestrel/contract'
 import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { createHash } from 'node:crypto'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import {
 	existsSync,
 	mkdirSync,
@@ -11,9 +12,17 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CatalogStore, LakePipeline, LakeRecleaner, SealGuard, ShardStore } from '@src/server'
+import {
+	CatalogStore,
+	computePipelineWorkers,
+	LakePipeline,
+	LakeRecleaner,
+	SealGuard,
+	ShardStore,
+} from '@src/server'
 import {
 	buildRawLakeInputFixture,
 	collectMetricReadings,
@@ -150,6 +159,58 @@ describe('LakeRecleaner versioned lineage and tombstone propagation', () => {
 		expect(v3Result.manifest.version).toBe(3)
 		expect(v3Result.diff.dropped.revoked).toBe(1)
 	})
+
+	it('starts the host-derived worker count when the workers option is absent', async () => {
+		const tmp = createScratch({ prefix: 'foundry-rec-default-' })
+		disposers.push(() => tmp.destroy())
+
+		const sealedPath = join(tmp.path, 'sealed.txt')
+		writeFileSync(sealedPath, 'Sealed record excluding overlapping prose spans cleanly.')
+		const seal = new SealGuard({ database: join(tmp.path, 'seal.sqlite') })
+		disposers.push(() => seal.close())
+		seal.build({ sealed: [sealedPath], ledgers: [] })
+
+		const lakeRoot = join(tmp.path, 'lake')
+		// The 65th source row outgrows the probe, so the reclean starts a pool.
+		const source = await new LakePipeline({ workers: 1, shards: { compress: false } }).ingest({
+			release: 'v1',
+			root: lakeRoot,
+			inputs: Array.from({ length: 65 }, (_, index) =>
+				buildRawLakeInputFixture({
+					key: `row-${String(index)}`,
+					payload: `Regional freight ledger ${String(index)} lists harbor tonnage ${String(index * 17)} beside rainfall marker${String(index * 31)} and orchard yields.`,
+				}),
+			),
+			seal,
+			compress: false,
+		})
+		expect(source.counts.sovereign).toBe(65)
+
+		const created = createRecorder<readonly [event: unknown, channel: string | symbol]>()
+		subscribe('worker_threads', created.handler)
+		disposers.push(() => {
+			unsubscribe('worker_threads', created.handler)
+		})
+		await new LakeRecleaner({ shards: { compress: false } }).reclean({
+			root: lakeRoot,
+			source: 'v1',
+			release: 'v2',
+			seal,
+			compress: false,
+		})
+		const hostCount = computePipelineWorkers(availableParallelism())
+		expect(created.count).toBe(hostCount)
+
+		// An explicit count of 1 outranks the default and cleans on the calling thread.
+		await new LakeRecleaner({ workers: 1, shards: { compress: false } }).reclean({
+			root: lakeRoot,
+			source: 'v1',
+			release: 'v3',
+			seal,
+			compress: false,
+		})
+		expect(created.count).toBe(hostCount)
+	}, 120_000)
 
 	it('meters a reclean around the ingestion inside it', async () => {
 		const tmp = createScratch({ prefix: 'foundry-rec-meter-' })

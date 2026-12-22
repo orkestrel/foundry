@@ -183,6 +183,8 @@ import {
 	FOUNDRY_TEXT_FORMAT_OPTIONS,
 	MINIMUM_ZSTD_NODE_VERSION,
 	PDF_MAGIC_PREFIX,
+	PIPELINE_WORKER_DEFAULT_LIMIT,
+	PIPELINE_WORKER_DEFAULTS,
 	SEAL_BOILERPLATE_ABSTAIN_REASON_MAP,
 	SEAL_BOILERPLATE_HINT_PATTERN,
 	SEAL_IGNORED_METADATA_KEYS,
@@ -6476,6 +6478,27 @@ export function computeCacheCounts(
 ): NonNullable<FoundryReading['cache']> {
 	const hits = lookups.filter(Boolean).length
 	return Object.freeze({ hits, misses: lookups.length - hits })
+}
+
+/**
+ * Computes the default worker-thread count for a host with the given processor count.
+ *
+ * @remarks
+ * Returns the entry of `PIPELINE_WORKER_DEFAULTS` for 1 through 4 processors and
+ * `PIPELINE_WORKER_DEFAULT_LIMIT` for every larger count. A value that is not a safe integer of at
+ * least 1 counts as 1 processor.
+ *
+ * @param parallelism - Processor count available to the process, as `availableParallelism()` from `node:os` reports it
+ * @returns The default worker count, which `isPipelineWorkerCount` accepts
+ *
+ * @example
+ * ```ts
+ * computePipelineWorkers(64) // 8
+ * ```
+ */
+export function computePipelineWorkers(parallelism: number): number {
+	const index = isSafeInteger(parallelism) && parallelism >= 1 ? parallelism - 1 : 0
+	return PIPELINE_WORKER_DEFAULTS[index] ?? PIPELINE_WORKER_DEFAULT_LIMIT
 }
 
 /** Resolves the worker server entrypoint module file URL from built dist artifacts or live bundle. */

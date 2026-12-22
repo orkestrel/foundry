@@ -882,8 +882,10 @@ describe('Foundry end-to-end curation and K-1 parity integration', () => {
 			const seal = createSealGuard({ database: dbPath, key: keyPath })
 			try {
 				seal.build({ sealed: [sealedPath], ledgers: [ledgerPath] })
+				// The heap ceilings bound an in-flight window that grows with the worker count, so it is fixed.
 				const pipeline = createLakePipeline({
 					batch: 50,
+					workers: 8,
 					shards: { limit: 4 * 1024 * 1024, compress: true },
 				})
 				await pipeline.ingest({

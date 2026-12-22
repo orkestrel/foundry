@@ -99,8 +99,11 @@ export const ZSTD_PROBE_TEXTS: readonly string[] = Object.freeze(['{"frame":1}\n
 /** Holds the default SQLite busy timeout in milliseconds. */
 export const DEFAULT_CATALOG_TIMEOUT = 5_000
 
-/** Holds the default number of cleaner worker threads spawned by `LakePipeline`. */
-export const DEFAULT_PIPELINE_WORKERS = 8
+/** Holds the largest worker count the host-derived default takes, which every host without a reading at its processor count resolves to; the `workers` option itself admits `1..64`. */
+export const PIPELINE_WORKER_DEFAULT_LIMIT = 8
+
+/** Holds the default worker count for hosts with 1 through 4 processors, indexed by processor count minus 1, with no entry under 2. */
+export const PIPELINE_WORKER_DEFAULTS: readonly number[] = Object.freeze([2, 2, 2, 3])
 
 /** Holds the default batch row ceiling dispatched per worker-pool cleaning request. */
 export const DEFAULT_PIPELINE_WORKER_BATCH = 64

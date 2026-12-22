@@ -15,22 +15,25 @@ import {
 	defaultOption,
 	isBoolean,
 	isString,
+	lazyOption,
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { FoundryError, isFoundryError, isLakeSignalMode } from '@src/core'
 import { ShardStore } from '../archives/ShardStore.js'
 import { CatalogStore } from '../catalogs/CatalogStore.js'
-import { DEFAULT_CATALOG_BATCH, DEFAULT_PIPELINE_WORKERS } from '../constants.js'
+import { DEFAULT_CATALOG_BATCH } from '../constants.js'
 import { createFoundryStopwatch, createRecleanScratchIndex } from '../factories.js'
 import {
 	acquireLakeWriteLock,
 	assertNoSymlinkPath,
 	buildLakeRecleanDiff,
 	commitLakeZoneSwap,
+	computePipelineWorkers,
 	iterateReleaseInputs,
 	matchesZoneReleaseShardName,
 	readReleaseManifestFile,
@@ -68,7 +71,9 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 			{
 				batch: defaultOption(isCatalogBatchSize, DEFAULT_CATALOG_BATCH),
 				shards: defaultOption(isShardStoreOptions, {}),
-				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
+				workers: lazyOption(isPipelineWorkerCount, () =>
+					computePipelineWorkers(availableParallelism()),
+				),
 				dedup: defaultOption(isLakeDedupMode, 'auto'),
 				signals: defaultOption(isLakeSignalMode, 'full'),
 			},

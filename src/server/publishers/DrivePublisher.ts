@@ -13,7 +13,6 @@ import type {
 } from '../types.js'
 import {
 	attempt,
-	defaultOption,
 	isArray,
 	isBoolean,
 	isRecord,
@@ -28,7 +27,7 @@ import { createCSVWriter } from '@orkestrel/csv'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { availableParallelism, tmpdir } from 'node:os'
 import { basename, resolve } from 'node:path'
 import { Worker as NodeWorker } from 'node:worker_threads'
 import {
@@ -49,7 +48,6 @@ import { CatalogStore } from '../catalogs/CatalogStore.js'
 import {
 	DEFAULT_CATALOG_TIMEOUT,
 	DEFAULT_DRIVE_RELEASE_PREFIX,
-	DEFAULT_PIPELINE_WORKERS,
 	DEFAULT_PUBLISH_WORKER_SOURCE,
 	FOUNDRY_CATALOG_CACHE_KB,
 } from '../constants.js'
@@ -58,6 +56,7 @@ import {
 	assertLakeWorkspaceStable,
 	assertNoSymlinkPath,
 	computeFileDigestSync,
+	computePipelineWorkers,
 	readSQLiteNumber,
 	readSQLiteString,
 	resolveContainedReleasePath,
@@ -91,7 +90,9 @@ export class DrivePublisher implements DrivePublisherInterface {
 			options ?? {},
 			{
 				client: lazyOption(isDriveClientInterface, () => new GDriveClient()),
-				workers: defaultOption(isPipelineWorkerCount, DEFAULT_PIPELINE_WORKERS),
+				workers: lazyOption(isPipelineWorkerCount, () =>
+					computePipelineWorkers(availableParallelism()),
+				),
 			},
 			{
 				door: 'DrivePublisher',

@@ -22,7 +22,12 @@ import { pipeline } from 'node:stream/promises'
 import { createZstdDecompress } from 'node:zlib'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL, FOUNDRY_EMPTY_BUFFER } from '../constants.js'
-import { assertNoSymlinkPath, drainByteQueueLines, requireShardRow } from '../helpers.js'
+import {
+	assertNoSymlinkPath,
+	assertZstdFrames,
+	drainByteQueueLines,
+	requireShardRow,
+} from '../helpers.js'
 import { isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardWriter } from './ShardWriter.js'
 import { TarByteQueue } from './TarByteQueue.js'
@@ -113,6 +118,7 @@ export class ShardStore implements ShardStoreInterface {
 			)
 		}
 		const isCompressed = full.toLowerCase().endsWith('.zst')
+		if (isCompressed) assertZstdFrames('ShardStore.read')
 		const rawStream = createReadStream(full)
 		const decompress = isCompressed ? createZstdDecompress() : undefined
 		const pass = isCompressed ? new PassThrough() : undefined

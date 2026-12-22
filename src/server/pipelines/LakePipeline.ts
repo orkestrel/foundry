@@ -102,6 +102,7 @@ import {
 import {
 	acquireLakeWriteLock,
 	assertNoSymlinkPath,
+	assertZstdFrames,
 	attachSpoolEntryLocation,
 	buildFoundryIntake,
 	commitLakeZoneSwap,
@@ -1162,6 +1163,7 @@ export class LakePipeline implements LakePipelineInterface {
 	}
 
 	async *#readCleanCache(file: string): AsyncGenerator<readonly LakeCleanResult[]> {
+		assertZstdFrames('LakePipeline.ingest')
 		const source = createReadStream(file, { highWaterMark: DEFAULT_SPOOL_BUFFER_BYTES })
 		const lines = new PassThrough({ encoding: 'utf8' })
 		const controller = new AbortController()

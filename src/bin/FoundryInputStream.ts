@@ -14,6 +14,7 @@ import { createZstdDecompress } from 'node:zlib'
 import { FoundryError, isFoundryError, parseFoundryValue } from '@src/core'
 import {
 	assertNoSymlinkPath,
+	assertZstdFrames,
 	createArchiveReader,
 	drainByteQueueLines,
 	FOUNDRY_EMPTY_BUFFER,
@@ -199,6 +200,7 @@ export class FoundryInputStream implements FoundryInputStreamInterface {
 			)
 		}
 
+		if (compressed) assertZstdFrames('FoundryInputStream.iterate')
 		const fileStream = createReadStream(this.#fullPath, { highWaterMark: this.#chunk })
 		const zstdStream = compressed ? createZstdDecompress() : undefined
 		if (zstdStream !== undefined) {

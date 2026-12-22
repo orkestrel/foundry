@@ -456,6 +456,9 @@ export interface ShardWriterInterface {
 	abort(): Promise<void>
 }
 
+/** Decodes one buffer of concatenated zstd frames into its raw bytes, throwing on malformed input. */
+export type ZstdDecodeFunction = (data: Uint8Array) => Uint8Array
+
 /** Configures level, frame size, parallelism, and cancellation for independent-frame zstd output. */
 export interface ZstdFrameOptions {
 	readonly level?: number

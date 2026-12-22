@@ -49,6 +49,19 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 		).toThrow(/limit/i)
 	})
 
+	it.each([{ compress: true }, { compress: false }])(
+		'constructs and creates an empty directory when compress is $compress',
+		async ({ compress }) => {
+			const tmp = createScratch({ prefix: 'foundry-sw-construct-' })
+			disposers.push(() => tmp.destroy())
+
+			const directory = join(tmp.path, 'shards')
+			const writer = new ShardWriter({ directory, release: 'v1', zone: 'sovereign', compress })
+			expect(readdirSync(directory)).toStrictEqual([])
+			expect((await writer.finish()).shards).toStrictEqual([])
+		},
+	)
+
 	it('rotates compressed and uncompressed shards and cleans up temp files on abort', async () => {
 		const tmp = createScratch({ prefix: 'foundry-sw-rot-' })
 		disposers.push(() => tmp.destroy())

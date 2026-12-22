@@ -53,6 +53,7 @@ import type {
 	TarEntryHeader,
 	ZipCentralEntry,
 	ZoneWorkspace,
+	ZstdDecodeFunction,
 	ZstdFrameOptions,
 	ZstdFrameResult,
 	ZstdFrameWriterInterface,
@@ -130,7 +131,13 @@ import {
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { constants as zlibConstants, createZstdDecompress, zstdCompress } from 'node:zlib'
+import {
+	constants as zlibConstants,
+	createZstdDecompress,
+	zstdCompress,
+	zstdCompressSync,
+	zstdDecompressSync,
+} from 'node:zlib'
 import {
 	classifyFoundryLicence,
 	classifyTokenBucket,
@@ -173,6 +180,7 @@ import {
 	EMPTY_LAYOUT_DOCUMENT,
 	FOUNDRY_EMPTY_BUFFER,
 	FOUNDRY_TEXT_FORMAT_OPTIONS,
+	MINIMUM_ZSTD_NODE_VERSION,
 	PDF_MAGIC_PREFIX,
 	SEAL_BOILERPLATE_ABSTAIN_REASON_MAP,
 	SEAL_BOILERPLATE_HINT_PATTERN,
@@ -184,6 +192,7 @@ import {
 	ZIP64_EOCD_LOCATOR_SIGNATURE,
 	ZIP64_EOCD_SIGNATURE,
 	ZIP64_EXTRA_ID,
+	ZSTD_PROBE_TEXTS,
 } from './constants.js'
 import {
 	parseFoundryOriginValue,
@@ -3261,6 +3270,51 @@ export function writeAllSync(fd: number, data: Uint8Array | string, offset = 0):
 }
 
 /**
+ * Checks whether a zstd decoder reads every concatenated frame and refuses a truncated frame.
+ *
+ * @param decode - Default: `zstdDecompressSync` from `node:zlib`
+ * @returns True if the decoder passes both checks; false on any other outcome, including a throw
+ *
+ * @example
+ * ```ts
+ * import { supportsZstdFrames } from '@orkestrel/foundry/server'
+ *
+ * supportsZstdFrames() // true on Node 24.22.0 or later
+ * ```
+ */
+export function supportsZstdFrames(decode: ZstdDecodeFunction = zstdDecompressSync): boolean {
+	const outcome = attempt(() => {
+		const frames = Buffer.concat(ZSTD_PROBE_TEXTS.map((text) => zstdCompressSync(text)))
+		if (Buffer.from(decode(frames)).toString('utf8') !== ZSTD_PROBE_TEXTS.join('')) return false
+		return !attempt(() => decode(frames.subarray(0, -1))).success
+	})
+	return outcome.success && outcome.value
+}
+
+/**
+ * Verifies that the runtime reads concatenated zstd frames before `door` opens a zstd stream.
+ *
+ * @param door - Name of the operation that needs the frames, reported in the refusal
+ * @param decode - Default: `zstdDecompressSync` from `node:zlib`
+ * @throws Thrown when `supportsZstdFrames` returns false, as a `FoundryError` with code `ARCHIVE`
+ *
+ * @example
+ * ```ts
+ * import { assertZstdFrames } from '@orkestrel/foundry/server'
+ *
+ * assertZstdFrames('ShardStore.read') // returns without throwing on Node 24.22.0 or later
+ * ```
+ */
+export function assertZstdFrames(door: string, decode?: ZstdDecodeFunction): void {
+	if (supportsZstdFrames(decode)) return
+	const node = process.versions.node
+	throw new FoundryError(
+		`${door} refused Node ${node}, because its zstd decoder does not read every concatenated frame or does not refuse a truncated one. Run on Node ${MINIMUM_ZSTD_NODE_VERSION} or later.`,
+		{ code: 'ARCHIVE', context: { door, node } },
+	)
+}
+
+/**
  * Opens a writer that compresses its input into concatenated, independent RFC 8878 zstd frames.
  *
  * @remarks
@@ -3268,7 +3322,8 @@ export function writeAllSync(fd: number, data: Uint8Array | string, offset = 0):
  * on the input bytes, `level`, and `block`, never on write sizes or `concurrency`. Up to
  * `options.concurrency` frames compress at once through single-threaded `zstdCompress` calls and are
  * written in input order. An empty input produces one empty frame. Refuses an existing `targetPath`, and
- * removes the file it created when compression fails or is aborted.
+ * removes the file it created when compression fails or is aborted. Refuses a runtime that fails
+ * `assertZstdFrames` before it creates the file.
  *
  * @param targetPath - Path of the zstd file to create
  * @param options - Default: `level` 6, `block` 1 MiB, `concurrency` 4, and no `signal`
@@ -3312,6 +3367,7 @@ export function openZstdFrameWriter(
 				}),
 		},
 	)
+	assertZstdFrames('openZstdFrameWriter')
 	const full = resolve(targetPath)
 	const controller = new AbortController()
 	const stop =
@@ -6987,6 +7043,7 @@ export async function* streamPublishShardWithRawDigest(
 		)
 	}
 	const isCompressed = full.toLowerCase().endsWith('.zst')
+	if (isCompressed) assertZstdFrames('streamPublishShardWithRawDigest')
 	const rawStream = createReadStream(full)
 	const decompress = isCompressed ? createZstdDecompress() : undefined
 	const pass = isCompressed ? new PassThrough() : undefined

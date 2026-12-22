@@ -90,6 +90,12 @@ export const DEFAULT_ZSTD_FRAME_BYTES = 1_048_576
 /** Holds the default number of zstd frames compressed at once, matching the default libuv thread pool. */
 export const DEFAULT_ZSTD_FRAME_CONCURRENCY = 4
 
+/** Holds the oldest Node version this package supports for concatenated zstd frames. */
+export const MINIMUM_ZSTD_NODE_VERSION = '24.22.0'
+
+/** Holds the short texts that `supportsZstdFrames` compresses into one zstd frame each. */
+export const ZSTD_PROBE_TEXTS: readonly string[] = Object.freeze(['{"frame":1}\n', '{"frame":2}\n'])
+
 /** Holds the default SQLite busy timeout in milliseconds. */
 export const DEFAULT_CATALOG_TIMEOUT = 5_000
 

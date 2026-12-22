@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { gzipSync, zstdDecompressSync } from 'node:zlib'
+import { constants as zlibConstants, gzipSync, zstdDecompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { attempt } from '@orkestrel/contract'
 import type { LakeReleaseManifest } from '@src/core'
@@ -24,7 +24,7 @@ import { parseCSV } from '@orkestrel/csv'
 import { parseLayout, parseLayoutProvenance } from '@orkestrel/markdown'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeMinHashSignature, extractNormalizedWords } from '@orkestrel/train'
-import type { SealBuildInput } from '@src/server'
+import type { SealBuildInput, ZstdDecodeFunction } from '@src/server'
 import {
 	ArchiveReader,
 	acquireLakeWriteLock,
@@ -32,6 +32,7 @@ import {
 	assertLakeWorkspaceStable,
 	assertNoSymlinkPath,
 	assertSovereignOutboundAllowlist,
+	assertZstdFrames,
 	attachSpoolEntryLocation,
 	auditFoundryFeed,
 	auditFoundryNumericSample,
@@ -92,6 +93,7 @@ import {
 	streamSealScanFile,
 	stripAuditControlTags,
 	stripSealBoilerplate,
+	supportsZstdFrames,
 	takeIteratorBatch,
 	TarByteQueue,
 	verifyReleaseSumsLedger,
@@ -2400,6 +2402,47 @@ describe('server helper utilities', () => {
 			expect(() => openZstdFrameWriter(abortedPath, options)).toThrow(FoundryError)
 		}
 		expect(() => openZstdFrameWriter(' ')).toThrow(FoundryError)
+	})
+
+	it('accepts the runtime zstd decoder because it reads every frame and refuses truncation', () => {
+		expect(supportsZstdFrames()).toBe(true)
+		expect(() => assertZstdFrames('ShardStore.read')).not.toThrow()
+	})
+
+	it.each<{ readonly decoder: string; readonly decode: ZstdDecodeFunction }>([
+		{
+			decoder: 'first-frame-only',
+			// Cuts the input where the second frame opens with the RFC 8878 magic number.
+			decode: (data) =>
+				zstdDecompressSync(
+					data.subarray(0, Buffer.from(data).indexOf(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), 4)),
+				),
+		},
+		{
+			decoder: 'output-dropping',
+			// Refuses truncation, so only the content comparison can refuse this decoder.
+			decode: (data) => zstdDecompressSync(data).subarray(0, 12),
+		},
+		{
+			decoder: 'truncation-tolerant',
+			decode: (data) => zstdDecompressSync(data, { finishFlush: zlibConstants.ZSTD_e_flush }),
+		},
+		{
+			decoder: 'always-throwing',
+			decode: (data) => zstdDecompressSync(data.subarray(1)),
+		},
+	])('refuses the $decoder zstd decoder with the door and runtime in context', ({ decode }) => {
+		expect(supportsZstdFrames(decode)).toBe(false)
+		const outcome = attempt(() => assertZstdFrames('ShardStore.read', decode))
+		const error = outcome.success ? undefined : outcome.error
+		expect(error).toBeInstanceOf(FoundryError)
+		expect(error).toMatchObject({
+			code: 'ARCHIVE',
+			context: { door: 'ShardStore.read', node: process.versions.node },
+		})
+		expect(String(error)).toContain('ShardStore.read')
+		expect(String(error)).toContain(process.versions.node)
+		expect(String(error)).toContain('Run on Node 24.22.0 or later')
 	})
 
 	it('enforces assertSovereignOutboundAllowlist and assembleChunkRecords origin/verifier/tier rules', async () => {

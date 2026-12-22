@@ -1,10 +1,11 @@
 import { collect } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
+import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { isFoundryError } from '@src/core'
-import { ShardStore } from '@src/server'
+import { DEFAULT_ZSTD_FRAME_BYTES, ShardStore } from '@src/server'
 import { buildLakeShardRowFixture } from '../../../setupServer.js'
 
 const disposers: Array<() => void> = []
@@ -52,6 +53,36 @@ describe('ShardStore rotated NDJSON and Zstandard storage', () => {
 			'3'.repeat(64),
 		])
 		expect(roundTrip[0]?.text).toBe(separatorText)
+	})
+
+	it('reads back every row of a compressed shard that spans several zstd frames', async () => {
+		const tmp = createScratch({ prefix: 'foundry-shard-frames-' })
+		disposers.push(() => tmp.destroy())
+
+		const rows = Array.from({ length: 800 }, (_unused, idx) =>
+			buildLakeShardRowFixture(
+				createHash('sha256').update(String(idx)).digest('hex'),
+				`Row ${String(idx)} café ${'deterministic ledger prose. '.repeat(160)}`,
+			),
+		)
+		const store = new ShardStore({ compress: true, level: 3 })
+		const { shards } = await store.write(tmp.path, rows, {
+			release: 'v1',
+			zone: 'sovereign',
+			prefix: 'sov',
+		})
+		expect(shards).toHaveLength(1)
+		expect(shards[0]?.compression).toBe('zstd')
+		expect(shards[0]?.rows).toBe(rows.length)
+		expect(shards[0]?.bytes.raw).toBeGreaterThan(3 * DEFAULT_ZSTD_FRAME_BYTES)
+
+		const readBack = await collect(store.read(join(tmp.path, 'sov-00000.jsonl.zst')))
+		const lines = readBack.map((row) => Buffer.from(`${JSON.stringify(row)}\n`, 'utf8'))
+		expect(readBack).toHaveLength(rows.length)
+		expect(lines.reduce((sum, line) => sum + line.byteLength, 0)).toBe(shards[0]?.bytes.raw)
+		expect(createHash('sha256').update(Buffer.concat(lines)).digest('hex')).toBe(
+			shards[0]?.digest.raw,
+		)
 	})
 
 	it('refuses malformed shard JSONL lines instead of silently skipping', async () => {

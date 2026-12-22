@@ -22,12 +22,16 @@ import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { FOUNDRY_SHARD_RAW_BYTES, FoundryError, isFoundryZone } from '@src/core'
 import { DEFAULT_ZSTD_LEVEL } from '../constants.js'
-import { assertNoSymlinkPath, compressZstdFrames } from '../helpers.js'
+import { assertNoSymlinkPath, assertZstdFrames, compressZstdFrames } from '../helpers.js'
 import { isSafeReleaseName, isShardLimit, isZstdLevel } from '../validators.js'
 import { ShardSegment } from './ShardSegment.js'
 
 /**
  * Manages per-call streaming shard rotation, Zstandard compression, and location spool state.
+ *
+ * @remarks
+ * When `compress` is `true`, construction refuses a runtime that fails `assertZstdFrames` before it
+ * creates the target directory or any file.
  *
  * @example
  * ```ts
@@ -102,6 +106,7 @@ export class ShardWriter implements ShardWriterInterface {
 					}),
 			},
 		)
+		if (resolved.compress) assertZstdFrames('ShardWriter')
 		const targetDir = resolve(resolved.directory)
 		const symOutcome = attempt(() => assertNoSymlinkPath(targetDir))
 		if (!symOutcome.success) {

@@ -253,7 +253,9 @@ export class LakeRecleaner implements LakeRecleanerInterface {
 						stressCatalog.stamp({
 							seal: ingestResult.sovereign.seal,
 							versions: ingestResult.sovereign.versions,
-							signals: ingestResult.sovereign.signals,
+							...(ingestResult.sovereign.signals === undefined
+								? {}
+								: { signals: ingestResult.sovereign.signals }),
 						})
 						stressCatalog.compact()
 					} finally {

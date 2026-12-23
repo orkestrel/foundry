@@ -691,6 +691,7 @@ export class FoundryVerifier implements FoundryVerifierInterface {
 					seal: meta?.seal === manifest.seal,
 					'versions.pii': meta?.versions.pii === manifest.versions.pii,
 					'versions.hygiene': meta?.versions.hygiene === manifest.versions.hygiene,
+					// Legacy manifests omit both signals fields; both-absent compares undefined === undefined as equal.
 					'versions.signals': meta?.versions.signals === manifest.versions.signals,
 					signals: meta?.signals === manifest.signals,
 				}

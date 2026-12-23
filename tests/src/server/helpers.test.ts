@@ -2800,6 +2800,24 @@ describe('server helper utilities', () => {
 		},
 	)
 
+	it('offers hygiene only and refuses signals prior for a legacy manifest without signals fields', () => {
+		const { signals: _mode, ...modeless } = buildFoundryReleaseManifestFixture()
+		const legacy: LakeReleaseManifest = {
+			...modeless,
+			versions: {
+				pii: FOUNDRY_PII_VERSION,
+				hygiene: FOUNDRY_HYGIENE_VERSION,
+			},
+		}
+		expect(
+			resolveRecleanPrior({
+				manifest: legacy,
+				digest: legacy.catalog.digest,
+				signals: 'full',
+			}),
+		).toStrictEqual({ hygiene: true, signals: false })
+	})
+
 	it('builds a prior from the stored values of the offered parts alone', async () => {
 		const document = await buildLakeDocumentFixture('a'.repeat(64), 'sovereign-00000')
 		const key = {

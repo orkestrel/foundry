@@ -629,8 +629,10 @@ export interface LakeFeedRow {
 
 /** Records an immutable `v1`+ sovereign release manifest stored on disk and Drive.
  * @remarks `versions` names the cleaner code that produced the release: `pii` holds
- * `FOUNDRY_PII_VERSION`, `hygiene` holds `FOUNDRY_HYGIENE_VERSION`, and `signals` holds the server
- * `FOUNDRY_SIGNALS_VERSION`. `signals` is the signal mode every row of the release was cleaned in. */
+ * `FOUNDRY_PII_VERSION`, `hygiene` holds `FOUNDRY_HYGIENE_VERSION`, and `versions.signals` holds
+ * the server `FOUNDRY_SIGNALS_VERSION`. `signals` is the signal mode every row of the release was
+ * cleaned in. `versions.signals` and `signals` form an optional matched pair: current releases
+ * emit both, pre-`signals` legacy `v1` manifests omit both, and half-stamped manifests are refused. */
 export interface LakeReleaseManifest {
 	readonly version: number
 	readonly release: string
@@ -640,9 +642,9 @@ export interface LakeReleaseManifest {
 	readonly versions: {
 		readonly pii: string
 		readonly hygiene: string
-		readonly signals: string
+		readonly signals?: string
 	}
-	readonly signals: LakeSignalMode
+	readonly signals?: LakeSignalMode
 	readonly created: string
 	readonly totals: {
 		readonly rows: number

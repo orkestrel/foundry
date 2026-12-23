@@ -9,6 +9,7 @@ import {
 	optionalShape,
 	recordShape,
 	stringShape,
+	unionShape,
 } from '@orkestrel/contract'
 import {
 	FOUNDRY_FORMATS,
@@ -130,35 +131,62 @@ export const FOUNDRY_SHARD_CONTRACT = createContract(lakeShardShape)
 /** Validates persisted `LakeSource` entries. */
 export const FOUNDRY_SOURCE_CONTRACT = createContract(lakeSourceShape)
 
-/** Validates immutable `LakeReleaseManifest` release payloads. */
+/** Validates immutable `LakeReleaseManifest` release payloads with matched-pair `signals`. */
 export const FOUNDRY_RELEASE_MANIFEST_CONTRACT = createContract(
-	objectShape({
-		version: integerShape({ min: 1 }),
-		release: foundryNonEmptyTextShape,
-		zone: literalShape(FOUNDRY_ZONES),
-		eligible: booleanShape(),
-		seal: foundryDigestShape,
-		versions: objectShape({
-			pii: foundryNonEmptyTextShape,
-			hygiene: foundryNonEmptyTextShape,
-			signals: foundryNonEmptyTextShape,
+	unionShape(
+		objectShape({
+			version: integerShape({ min: 1 }),
+			release: foundryNonEmptyTextShape,
+			zone: literalShape(FOUNDRY_ZONES),
+			eligible: booleanShape(),
+			seal: foundryDigestShape,
+			versions: objectShape({
+				pii: foundryNonEmptyTextShape,
+				hygiene: foundryNonEmptyTextShape,
+				signals: foundryNonEmptyTextShape,
+			}),
+			signals: literalShape(FOUNDRY_SIGNAL_MODES),
+			created: foundryNonEmptyTextShape,
+			totals: objectShape({
+				rows: integerShape({ min: 0 }),
+				tokens: integerShape({ min: 0 }),
+				raw: integerShape({ min: 0 }),
+				compressed: integerShape({ min: 0 }),
+			}),
+			shards: arrayShape(lakeShardShape),
+			catalog: objectShape({
+				path: foundryManifestPathShape,
+				digest: foundryDigestShape,
+			}),
+			sums: foundryManifestPathShape,
+			attribution: foundryManifestPathShape,
 		}),
-		signals: literalShape(FOUNDRY_SIGNAL_MODES),
-		created: foundryNonEmptyTextShape,
-		totals: objectShape({
-			rows: integerShape({ min: 0 }),
-			tokens: integerShape({ min: 0 }),
-			raw: integerShape({ min: 0 }),
-			compressed: integerShape({ min: 0 }),
+		objectShape({
+			version: integerShape({ min: 1 }),
+			release: foundryNonEmptyTextShape,
+			zone: literalShape(FOUNDRY_ZONES),
+			eligible: booleanShape(),
+			seal: foundryDigestShape,
+			versions: objectShape({
+				pii: foundryNonEmptyTextShape,
+				hygiene: foundryNonEmptyTextShape,
+			}),
+			created: foundryNonEmptyTextShape,
+			totals: objectShape({
+				rows: integerShape({ min: 0 }),
+				tokens: integerShape({ min: 0 }),
+				raw: integerShape({ min: 0 }),
+				compressed: integerShape({ min: 0 }),
+			}),
+			shards: arrayShape(lakeShardShape),
+			catalog: objectShape({
+				path: foundryManifestPathShape,
+				digest: foundryDigestShape,
+			}),
+			sums: foundryManifestPathShape,
+			attribution: foundryManifestPathShape,
 		}),
-		shards: arrayShape(lakeShardShape),
-		catalog: objectShape({
-			path: foundryManifestPathShape,
-			digest: foundryDigestShape,
-		}),
-		sums: foundryManifestPathShape,
-		attribution: foundryManifestPathShape,
-	}),
+	),
 )
 
 /** Groups all schema contracts for Foundry data structures. */

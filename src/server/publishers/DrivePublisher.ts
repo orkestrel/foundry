@@ -304,7 +304,7 @@ export class DrivePublisher implements DrivePublisherInterface {
 						? 'no catalog metadata row'
 						: `catalog pii=${catalogMeta.versions.pii}, hygiene=${catalogMeta.versions.hygiene}, versions.signals=${catalogMeta.versions.signals}, signals=${catalogMeta.signals}`
 				throw new FoundryError(
-					`Stale catalog cleaner versions or signal mode on release "${input.release}" (${found}; expected pii=${FOUNDRY_PII_VERSION}, hygiene=${FOUNDRY_HYGIENE_VERSION}, versions.signals=${manifest.versions.signals}, signals=${manifest.signals}). Re-clean release before publishing.`,
+					`Stale catalog cleaner versions or signal mode on release "${input.release}" (${found}; expected pii=${FOUNDRY_PII_VERSION}, hygiene=${FOUNDRY_HYGIENE_VERSION}, versions.signals=${manifest.versions.signals ?? 'absent'}, signals=${manifest.signals ?? 'absent'}). Re-clean release before publishing.`,
 					{ code: 'PUBLISH', context: { gate: 'provenance' } },
 				)
 			}

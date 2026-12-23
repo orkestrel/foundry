@@ -209,6 +209,12 @@ describe('foundry core validators', () => {
 				}),
 			),
 		).toBe(false)
+
+		const { signals: _mode, ...modeless } = validManifest
+		const { signals: _version, ...legacyVersions } = validManifest.versions
+		expect(isLakeReleaseManifest({ ...modeless, versions: legacyVersions })).toBe(true)
+		expect(isLakeReleaseManifest(modeless)).toBe(false)
+		expect(isLakeReleaseManifest({ ...validManifest, versions: legacyVersions })).toBe(false)
 	})
 
 	it('validates entity guards for record, observation, tombstone, policy, chunk, receipt, source, feed row, and admission', async () => {

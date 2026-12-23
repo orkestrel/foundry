@@ -7311,37 +7311,51 @@ describe('configuration helpers', () => {
 		> = ['src/core', 'src/browser', 'src/server', 'app/core', 'app/browser', 'app/server']
 		const owner = environments.find((environment) => existsSync(resolve(POLICY_ROOT, environment)))
 		if (owner === undefined) throw new Error('The workspace carries no environment plugin target')
+		// The helpers take the workspace root from their own location, so a copy under `tmp/` makes the
+		// scratch directory the workspace, and the real environments, whose file times a concurrent
+		// build freshness check reads, gain no entry.
+		mkdirSync(resolve(POLICY_ROOT, 'tmp'), { recursive: true })
 		const scratch = createPolicyScratch({
-			parent: resolve(POLICY_ROOT, owner),
+			parent: resolve(POLICY_ROOT, 'tmp'),
 			prefix: 'config-build-',
 		})
-		const workspace = scratch.path
 		try {
-			const source = resolve(workspace, 'index.ts')
-			writeFileSync(source, 'export const control = true\n', 'utf8')
-			await expect(
-				build({
-					root: POLICY_ROOT,
-					configFile: false,
-					logLevel: 'silent',
-					publicDir: false,
-					plugins: [
-						configHelpers.outputBoundary('dist/config-control'),
-						configHelpers.environmentBoundary(owner),
-					],
-					build: {
-						write: false,
-						outDir: 'dist/config-control',
-						lib: {
-							entry: source,
-							formats: ['es'],
-							fileName: () => 'index.js',
-						},
-						rolldownOptions: { external: [/^node:/u, /^@orkestrel\//u] },
+			scratch.write('package.json', '{"type":"module"}')
+			scratch.write(
+				'configs/helpers.ts',
+				readFileSync(resolve(POLICY_ROOT, 'configs/helpers.ts'), 'utf8'),
+			)
+			scratch.write(
+				'vite.config.ts',
+				`import { environmentBoundary, outputBoundary } from './configs/helpers.js'\nexport default { plugins: [outputBoundary('dist/config-control'), environmentBoundary('${owner}')] }\n`,
+			)
+			scratch.write(`${owner}/index.ts`, 'export const control = true\n')
+			scratch.write(`${owner}/refused.ts`, "import 'data:text/javascript,0'\n")
+			const options = ['index.ts', 'refused.ts'].map((entry): InlineConfig => ({
+				root: scratch.path,
+				configFile: join(scratch.path, 'vite.config.ts'),
+				logLevel: 'silent',
+				publicDir: false,
+				build: {
+					write: false,
+					outDir: 'dist/config-control',
+					lib: {
+						entry: resolve(scratch.path, owner, entry),
+						formats: ['es'],
+						fileName: () => 'index.js',
 					},
-				}),
-			).resolves.toBeDefined()
+					rolldownOptions: { external: [/^node:/u, /^@orkestrel\//u] },
+				},
+			}))
+			const [admitted, refused] = options
+			await expect(build(admitted)).resolves.toBeDefined()
+			// The control: the copied boundary classifies the scratch environment, or this import passes.
+			await expect(build(refused)).rejects.toThrow(
+				'Environment modules cannot import non-Node URL schemes',
+			)
 
+			// The hook reads its importer as a path alone, so the path names no file.
+			const source = resolve(configHelpers.WORKSPACE_ROOT, owner, 'config-build/index.ts')
 			const boundary = configHelpers.environmentBoundary('src/browser')
 			const hook = boundary.resolveId
 			if (typeof hook !== 'function') {

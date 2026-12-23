@@ -1089,16 +1089,22 @@ live-service proofs follow as `npm run` steps, in the order `blueprintToGate` li
 matches byte for byte the former chain, which calls each script `blueprintToGate` lists through
 `npm run` and joins the calls with `&&`. A publishing `test` chain also joins when it matches that
 former chain with the generated `test:app`, `test:journey`, and framework journey invocations
-inserted after `test:src`. `repair` and `overwrite` write the planned chain in place of either.
-When the `test`, `test:src`, `check:src`, `build:src`, or `build:app` chain is a generated
+inserted after `test:src`. That longer publishing chain joins by byte match only, so another order or
+spacing of it stays with the package. `repair` and `overwrite` write the planned chain in place of
+either. When the `test`, `test:src`, `check:src`, `build:src`, or `build:app` chain is a generated
 predecessor, which runs fewer steps or names fewer `--project` values than the planned chain (for
 `test`, than the planned or the former chain) and runs only planned steps and projects in the
 planned order, that chain joins the region and `repair` and `overwrite` write the planned chain in
-its place. That write lands only when every step the expected chain adds runs a Vitest command or
-a script the manifest declares or the region writes. An absent aggregate is never written, and
-`test:src` and `test:app` sit outside the region. A former `test` chain that adds a `test:src` or
-`test:app` step the manifest lacks stays with the package, and the `projects` question keeps its
-remedy.
+its place. A `test` chain that opens with the first script `blueprintToGate` lists, or with
+`test:setup` directly before that script, and runs each script it names once, joins whatever order
+and `&&` spacing its former steps take. A former `test` chain joins only when every script it calls
+that the planned chain no longer runs through `npm run` holds its generated command after the same
+write, or is not declared. A chain that calls such a script with another command stays with the
+package, because the planned chain would stop running that command. That write lands only when
+every step the expected chain adds runs a Vitest command or a script the manifest declares or the
+region writes. An absent aggregate is never written, and `test:src` and `test:app` sit outside the
+region. A former `test` chain that adds a `test:src` or `test:app` step the manifest lacks stays
+with the package, and the `projects` question keeps its remedy.
 `audit` reports this `test` chain write only through the `projects` question, so a planned step that
 registers no Vitest project, such as `npm run test:guides`, lands on the next `repair` without an
 earlier advisory. `audit` reports no `build:app` chain write, so `repair` rewrites a predecessor
@@ -1110,11 +1116,11 @@ or `build:src` chain that omits an entry's step stays with the package, and the 
 reports each of `check:src:bin` and `build:src:bin`
 that no chain from `check` or `build` reaches. A package-owned `test:src` that omits an entry's
 project raises the `projects` question, which names `test:src` and the missing `--project` value.
-A chain the region lists running any other step or order stays maintainer-owned, as do the
-`check`, `build`, `dev`, `serve`, `format`, `lint`, `clean`, and `copy` gate chains. A
-declared value is overwritten only when it is already the value being written or is a recognized
-generated predecessor. The overwrite happens in place,
-so every byte outside the replaced ranges survives. A target's descriptions, keywords, extra
+A chain the region lists running any other step or order, such as a `test` chain that runs
+`test:policy` before `test:src`, stays maintainer-owned, as do the `check`, `build`, `dev`, `serve`,
+`format`, `lint`, `clean`, and `copy` gate chains. A declared value is overwritten only when it
+is already the value being written or is a recognized generated predecessor. The overwrite happens in
+place, so every byte outside the replaced ranges survives. A target's descriptions, keywords, extra
 scripts, and manifest key order survive byte-for-byte. A script the manifest does not declare is
 appended after the last declared script of its own key family, copying that section's indentation:
 `test:setup` follows the last declared `test:` key rather than the lifecycle scripts that close the
@@ -2438,7 +2444,7 @@ row entering or leaving the manifest moves a test rather than passing unnoticed.
 of `STYLES_DEV_DEPENDENCIES`, is a seed as well: it carries the `^1.105.1` range the
 `@orkestrel/veneer` checkout declared on 2026-09-30, and that test names it in the seeded set.
 
-`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.30`, the version the committed
+`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.32`, the version the committed
 catalog lists, which exports the
 `buildCaptureWrapper` factory the seeded journey wrapper calls, only when the blueprint plans a
 journey: the `journey` axis with the base entry or an app-side browser face. The constants proof
@@ -2824,7 +2830,15 @@ Nothing is fixed except the manifest.
   `--hide-scrollbars` default argument so classic scrollbars can take layout space in every case.
   An empty or unset value preserves the launch defaults; any other value throws an `Error`.
   Pairing `classic` with `PLAYWRIGHT_WS_ENDPOINT` throws an `Error`, even with an executable
-  override, because the server owns the launch. Every resolved managed path names the full Chromium
+  override, because the server owns the launch. Set `PLAYWRIGHT_ADAPTER=software` only for a run on
+  a host with no WebGPU adapter, never for a standing gate that must read a hardware adapter. Every
+  Chromium launch in that run adds the `--enable-unsafe-webgpu` and
+  `--use-webgpu-adapter=swiftshader` arguments. The arguments select a software adapter, so the run
+  proves nothing about a hardware adapter. An empty or unset value preserves the launch defaults;
+  any other value throws an `Error`. Pairing `software` with `PLAYWRIGHT_WS_ENDPOINT` throws an
+  `Error`, even with an executable override, because the server owns the launch. On a Linux x64 host
+  with no GPU, Chromium 159.0.8154.6 returned no adapter without the arguments and a SwiftShader
+  fallback adapter with them (read on 2026-12-22). Every resolved managed path names the full Chromium
   executable so headless launches retain browser permissions. A pinned revision that is not installed
   falls through to a `chromium` alias or a sibling `chromium-*` revision under the same browsers
   directory, because a managed container ships one usable build for many Playwright versions.

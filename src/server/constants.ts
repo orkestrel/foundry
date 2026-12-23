@@ -26,7 +26,7 @@ export const FOUNDRY_INTERPRET_CONFIG =
  * `CatalogMeta.versions.signals`. Compare by string equality, never by precedence. Raise the
  * revision before the `+` when a change in this package moves a signal reading, and rewrite the
  * `interpret` and `markdown` versions when `package.json` moves either dependency. */
-export const FOUNDRY_SIGNALS_VERSION = '1.0.0+interpret.0.0.54.markdown.0.0.41'
+export const FOUNDRY_SIGNALS_VERSION = '1.0.0+interpret.0.0.55.markdown.0.0.42'
 
 /** Holds the current SQLite catalog schema version. */
 export const DEFAULT_CATALOG_SCHEMA_VERSION = 3

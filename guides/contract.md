@@ -1544,7 +1544,7 @@ isTicket({ id: 'T-1' }) // true — a compiled artifact carries its own plan
 isTicket({ id: '' }) // false — an empty id fails the min:1 refinement
 ```
 
-`createContract` is written the same way, so a contract it returns holds its own values and no route back to the compiler that built them. Part of the declaration travels with those values: the `audit` and `explain` functions close over the owned leaf and array nodes whose bounds they report, and an array node carries the subgraph under its `items` field.
+`createContract` is written the same way, so a contract it returns holds its own values and, after it has compiled, no route back to the compiler that built them. A contract for a builder-made declaration of more than one node compiles at the first call to any of its functions, so until then it holds the compiler it has pending. A contract for a one-node declaration, or for a declaration no builder sealed, compiles at creation and never holds one. Part of the declaration travels with those values: the `audit` and `explain` functions close over the owned leaf and array nodes whose bounds they report, and an array node carries the subgraph under its `items` field.
 
 ### From an existing API/DB to an MCP tool
 

@@ -1028,6 +1028,11 @@
 					},
 					{
 						"type": "command",
+						"command": "if [ \"${CLAUDE_CODE_REMOTE:-}\" = \"true\" ]; then \"$CLAUDE_PROJECT_DIR\"/scripts/antigravity.sh; fi",
+						"timeout": 300
+					},
+					{
+						"type": "command",
 						"command": "cd \"$CLAUDE_PROJECT_DIR\" && [ -f .agents/skills/orkestrel-dispatch/scripts/sweep.ts ] && node .agents/skills/orkestrel-dispatch/scripts/sweep.ts --report || true",
 						"timeout": 30
 					}

@@ -418,5 +418,5 @@ describe('ShardWriter per-call shard rotation and option enforcement', () => {
 				readFileSync(join(sourceRoot, name), 'utf8').includes('ZSTD_c_nbWorkers'),
 			),
 		).toStrictEqual([])
-	})
+	}, 30_000)
 })

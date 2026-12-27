@@ -611,8 +611,8 @@ export const POLICY_LAZY_CASES: readonly PolicyLazyCase[] = Object.freeze([
 		],
 	),
 	...createPolicyLazyCases(
-		'inspectPolicyWiring rules',
-		(list: string[]) => inspectPolicyWiring({}, list, []),
+		'inspectPolicyCoverage rules',
+		(list: string[]) => inspectPolicyCoverage({}, list, []),
 		{
 			valid: () => 'a',
 			refusal: () => Object.getOwnPropertyDescriptor(POLICY_REFUSALS, 'symbol')?.value,
@@ -641,8 +641,8 @@ export const POLICY_LAZY_CASES: readonly PolicyLazyCase[] = Object.freeze([
 		],
 	),
 	...createPolicyLazyCases(
-		'inspectPolicyWiring populations',
-		(list: Array<readonly string[]>) => inspectPolicyWiring({}, [], list),
+		'inspectPolicyCoverage populations',
+		(list: Array<readonly string[]>) => inspectPolicyCoverage({}, [], list),
 		{
 			valid: () => ['a'],
 			refusal: () => Object.getOwnPropertyDescriptor(POLICY_REFUSALS, 'number')?.value,
@@ -663,8 +663,8 @@ export const POLICY_LAZY_CASES: readonly PolicyLazyCase[] = Object.freeze([
 		],
 	),
 	...createPolicyLazyCases(
-		'inspectPolicyWiring overrides',
-		(list: unknown[]) => inspectPolicyWiring({ overrides: list }, [], []),
+		'inspectPolicyCoverage overrides',
+		(list: unknown[]) => inspectPolicyCoverage({ overrides: list }, [], []),
 		{ valid: () => ({ files: ['a'] }), refusal: createPolicyRevoked },
 		[
 			[POLICY_LAZY_SHAPES.empty, 'return []', []],
@@ -682,7 +682,7 @@ export const POLICY_LAZY_CASES: readonly PolicyLazyCase[] = Object.freeze([
 		'inspectPolicyConfiguration overrides',
 		(list: unknown[]) =>
 			inspectPolicyConfiguration({
-				rules: POLICY_WIRING_SETTINGS,
+				rules: POLICY_REQUIRED_SETTINGS,
 				overrides: list,
 			}),
 		{ valid: () => ({}), refusal: createPolicyRevoked },
@@ -702,7 +702,7 @@ export const POLICY_LAZY_CASES: readonly PolicyLazyCase[] = Object.freeze([
 		'inspectPolicyConfiguration ignorePatterns',
 		(list: unknown[]) =>
 			inspectPolicyConfiguration({
-				rules: POLICY_WIRING_SETTINGS,
+				rules: POLICY_REQUIRED_SETTINGS,
 				ignorePatterns: list,
 			}),
 		// The reader skips every entry that is not a string, so no entry refuses it and no row uses the
@@ -1042,7 +1042,7 @@ export const POLICY_TEXT_GLOB: readonly string[] = Object.freeze([
  * A setting carries its options as well as its severity, so a rule listed at `error` with an option
  * that switches its check off differs from the value declared here.
  */
-export const POLICY_WIRING_SETTINGS: Readonly<Record<string, unknown>> = Object.freeze({
+export const POLICY_REQUIRED_SETTINGS: Readonly<Record<string, unknown>> = Object.freeze({
 	'policy/no-mocking': 'error',
 	'policy/no-keyword-privacy': 'error',
 	'policy/no-let': 'error',
@@ -1060,12 +1060,12 @@ export const POLICY_WIRING_SETTINGS: Readonly<Record<string, unknown>> = Object.
 })
 
 /** Lists the rules whose workspace-wide lint wiring must not be weakened by configuration. */
-export const POLICY_WIRING_RULES: readonly string[] = Object.freeze(
-	Object.keys(POLICY_WIRING_SETTINGS),
+export const POLICY_REQUIRED_RULES: readonly string[] = Object.freeze(
+	Object.keys(POLICY_REQUIRED_SETTINGS),
 )
 
 /** Lists the linted workspace roots that ignore patterns must not reach. */
-export const POLICY_WIRING_ROOTS: readonly string[] = Object.freeze([
+export const POLICY_GUARDED_ROOTS: readonly string[] = Object.freeze([
 	'src',
 	'app',
 	'tests',
@@ -1296,9 +1296,9 @@ export function readPolicyJSON(path: string): unknown {
  * @returns Each line after the heading and before the next line starting with `## `, in order.
  */
 export function extractPolicySection(lines: readonly string[], heading: number): readonly string[] {
-	const following = lines.slice(heading + 1)
-	const end = following.findIndex((line) => line.startsWith('## '))
-	return end === -1 ? following : following.slice(0, end)
+	const after = lines.slice(heading + 1)
+	const end = after.findIndex((line) => line.startsWith('## '))
+	return end === -1 ? after : after.slice(0, end)
 }
 
 /**
@@ -1703,12 +1703,14 @@ export function collectPolicyOverrideSegments(overrides: unknown): readonly stri
  * @param overrides - The parsed `overrides` value of the same configuration.
  * @returns Whether the pattern can silence a guarded file.
  */
-export function isPolicyIgnoreReaching(pattern: string, overrides: unknown): boolean {
+export function matchesPolicyGuardedRoot(pattern: string, overrides: unknown): boolean {
 	if (pattern.startsWith('!')) return false
 	const normalized = normalizePolicyPath(pattern)
 	const [first = ''] = normalized.replace(/^\.\//u, '').replace(/^\//u, '').split('/')
 	if (
-		POLICY_WIRING_ROOTS.some((root) => first === root || (first !== '' && matchesGlob(root, first)))
+		POLICY_GUARDED_ROOTS.some(
+			(root) => first === root || (first !== '' && matchesGlob(root, first)),
+		)
 	) {
 		return true
 	}
@@ -1735,7 +1737,7 @@ export function inspectPolicyConfiguration(configuration: unknown): readonly str
 	)?.value
 	const overrides: unknown = Object.getOwnPropertyDescriptor(configuration, 'overrides')?.value
 	return [
-		...Object.entries(POLICY_WIRING_SETTINGS).flatMap(([rule, declared]) => {
+		...Object.entries(POLICY_REQUIRED_SETTINGS).flatMap(([rule, declared]) => {
 			const setting = isRecord(rules)
 				? Object.getOwnPropertyDescriptor(rules, rule)?.value
 				: undefined
@@ -1748,7 +1750,7 @@ export function inspectPolicyConfiguration(configuration: unknown): readonly str
 			: // The mapper runs on each pattern as the iterator yields it, as the loop it replaced did.
 				Iterator.from(Array.isArray(ignorePatterns) ? ignorePatterns : [])
 					.flatMap((pattern) =>
-						typeof pattern === 'string' && isPolicyIgnoreReaching(pattern, overrides)
+						typeof pattern === 'string' && matchesPolicyGuardedRoot(pattern, overrides)
 							? [`ignorePatterns must not reach ${pattern}`]
 							: [],
 					)
@@ -1762,7 +1764,7 @@ export function inspectPolicyConfiguration(configuration: unknown): readonly str
 						if (!isRecord(override)) return ['override entries must be records']
 						const overrideRules: unknown = Object.getOwnPropertyDescriptor(override, 'rules')?.value
 						return isRecord(overrideRules)
-							? POLICY_WIRING_RULES.flatMap((rule) =>
+							? POLICY_REQUIRED_RULES.flatMap((rule) =>
 									Object.getOwnPropertyDescriptor(overrideRules, rule) === undefined
 										? []
 										: [`overrides must not configure ${rule}`],
@@ -1781,7 +1783,7 @@ export function inspectPolicyConfiguration(configuration: unknown): readonly str
  * @param populations - Every glob population some override's files list must declare exactly.
  * @returns One violation line per unenabled rule, then one per undeclared population.
  */
-export function inspectPolicyWiring(
+export function inspectPolicyCoverage(
 	configuration: unknown,
 	rules: readonly string[],
 	populations: ReadonlyArray<readonly string[]>,
@@ -3547,9 +3549,9 @@ export function readPolicyProseExclusions(root: string): PolicyProseExclusions {
 export function readPolicyProse(root: string): readonly string[] {
 	const exclusions = readPolicyProseExclusions(root)
 	const paths: string[] = []
-	const pending: string[] = ['']
-	while (pending.length > 0) {
-		const relative = pending.pop() ?? ''
+	const stack: string[] = ['']
+	while (stack.length > 0) {
+		const relative = stack.pop() ?? ''
 		for (const entry of readdirSync(join(root, relative), { withFileTypes: true })) {
 			const path = normalizePolicyPath(relative === '' ? entry.name : `${relative}/${entry.name}`)
 			if (entry.isDirectory()) {
@@ -3560,7 +3562,7 @@ export function readPolicyProse(root: string): readonly string[] {
 					!POLICY_PROSE_EXCLUSION_PATHS.includes(path) &&
 					(underProtected || (!exclusions.names.has(entry.name) && !exclusions.paths.has(path)))
 				) {
-					pending.push(path)
+					stack.push(path)
 				}
 				continue
 			}
@@ -4390,7 +4392,7 @@ export function inspectPolicySurface(root: string): readonly PolicyViolation[] {
 			),
 		]
 	}
-	const missing = [...names].flatMap((name) =>
+	const absent = [...names].flatMap((name) =>
 		isPolicyFile(host, `guides/${name}.md`)
 			? []
 			: [
@@ -4465,7 +4467,7 @@ export function inspectPolicySurface(root: string): readonly PolicyViolation[] {
 		})),
 	)
 	const violations = [
-		...missing,
+		...absent,
 		...guides.flatMap(({ violation }) => (violation === undefined ? [] : [violation])),
 		...population.violations,
 		...setups.flatMap((read) => (read.violation === undefined ? [] : [read.violation])),
@@ -4654,7 +4656,7 @@ export function inspectPolicyWorkspace(root: string): readonly PolicyViolation[]
 		...inspectPolicyProse(root),
 		...inspectPolicySurface(root),
 		...inspectPolicyContracts(root),
-		...inspectPolicyCeilings(root),
+		...inspectPolicyCaps(root),
 		...inspectPolicyDirectives(root),
 	]
 }
@@ -7260,14 +7262,14 @@ export function collectStudies(directory: string): readonly string[] {
 	const held = readdirSync(tests, { withFileTypes: true })
 	if (!held.some((entry) => entry.name === 'studies' && entry.isDirectory())) return []
 	const studies: string[] = []
-	const pending = ['tests/studies']
-	while (pending.length > 0) {
-		const current = pending.pop() ?? ''
+	const stack = ['tests/studies']
+	while (stack.length > 0) {
+		const current = stack.pop() ?? ''
 		for (const entry of readdirSync(resolve(directory, current), { withFileTypes: true })) {
 			const path = `${current}/${entry.name}`
 			// Vitest's default exclude collects nothing beneath these directories.
 			if (entry.isDirectory()) {
-				if (entry.name !== 'node_modules' && entry.name !== '.git') pending.push(path)
+				if (entry.name !== 'node_modules' && entry.name !== '.git') stack.push(path)
 			} else if (
 				entry.isFile() &&
 				entry.name.endsWith('.test.ts') &&
@@ -7298,20 +7300,20 @@ export function collectServices(directory: string): readonly string[] {
 	// on a host that folds case, and its type excludes a link without following it.
 	const held = readdirSync(tests, { withFileTypes: true })
 	if (!held.some((entry) => entry.name === 'services' && entry.isDirectory())) return []
-	const pending = readdirSync(resolve(tests, 'services'), { withFileTypes: true })
+	const stack = readdirSync(resolve(tests, 'services'), { withFileTypes: true })
 		.filter(
 			(entry) => entry.isDirectory() && entry.name !== 'node_modules' && entry.name !== '.git',
 		)
 		.map((entry) => ({ service: entry.name, path: `tests/services/${entry.name}` }))
 	const found: string[] = []
-	while (pending.length > 0) {
-		const current = pending.pop()
+	while (stack.length > 0) {
+		const current = stack.pop()
 		if (current === undefined) break
 		for (const entry of readdirSync(resolve(directory, current.path), { withFileTypes: true })) {
 			const path = `${current.path}/${entry.name}`
 			if (entry.isDirectory()) {
 				if (entry.name !== 'node_modules' && entry.name !== '.git')
-					pending.push({ service: current.service, path })
+					stack.push({ service: current.service, path })
 			} else if (
 				entry.isFile() &&
 				entry.name.endsWith('.test.ts') &&
@@ -8060,7 +8062,7 @@ export function readImportDiagnostics(
 				throw new Error(
 					'Missing diagnostic location: ' +
 						JSON.stringify({
-							offending: value,
+							invalid: value,
 							invalidDiagnostics: diagnostics.filter((candidate: unknown) => {
 								const candidateRecord = readConfigRecord(candidate)
 								return (
@@ -8156,7 +8158,7 @@ export const POLICY_PUBLISHES: boolean = ['core', 'browser', 'server'].some((env
 export const POLICY_EXTRACTOR: string | undefined = resolvePolicyPackage('@microsoft/api-extractor')
 
 /** Names an instruction-file tier carrying a byte ceiling. */
-export type PolicyCeilingTier =
+export type PolicyCapTier =
 	| 'agents'
 	| 'orchestration'
 	| 'subpage'
@@ -8166,13 +8168,13 @@ export type PolicyCeilingTier =
 	| 'reference'
 
 /** Describes hard and target byte ceilings for one instruction-file tier. */
-export interface PolicyCeiling {
+export interface PolicyCap {
 	readonly hard: number
 	readonly target: number
 }
 
 /** Maps each instruction-file tier to its hard and target UTF-8 byte ceilings, frozen. */
-export const POLICY_CEILINGS: Readonly<Record<PolicyCeilingTier, PolicyCeiling>> = Object.freeze({
+export const POLICY_CAPS: Readonly<Record<PolicyCapTier, PolicyCap>> = Object.freeze({
 	agents: Object.freeze({ hard: 12_000, target: 10_500 }),
 	orchestration: Object.freeze({ hard: 12_000, target: 10_500 }),
 	subpage: Object.freeze({ hard: 8_000, target: 6_500 }),
@@ -8191,18 +8193,18 @@ export const POLICY_MAX_BULLET_LENGTH = 240
  * @param root - The workspace root directory to inspect.
  * @returns One policy violation per file that exceeds its hard ceiling.
  */
-export function inspectPolicyCeilings(root: string): readonly PolicyViolation[] {
+export function inspectPolicyCaps(root: string): readonly PolicyViolation[] {
 	const hasCanon = isPolicyFile(root, '.agents/orchestration.md')
 	const directorySpecs: ReadonlyArray<{
 		readonly directory: string
-		readonly tier: PolicyCeilingTier
+		readonly tier: PolicyCapTier
 	}> = hasCanon
 		? [
 				{ directory: '.agents/orchestration', tier: 'subpage' },
 				{ directory: POLICY_RULE_ROOT, tier: 'rule' },
 				{ directory: '.claude/agents', tier: 'agent' },
 				...readSkillFamily(root).map(
-					(skill): { readonly directory: string; readonly tier: PolicyCeilingTier } => ({
+					(skill): { readonly directory: string; readonly tier: PolicyCapTier } => ({
 						directory: `${SKILL_FAMILY_ROOT}/${skill}/references`,
 						tier: 'reference',
 					}),
@@ -8211,7 +8213,7 @@ export function inspectPolicyCeilings(root: string): readonly PolicyViolation[] 
 		: []
 	const fixedCandidates: ReadonlyArray<{
 		readonly path: string
-		readonly tier: PolicyCeilingTier
+		readonly tier: PolicyCapTier
 	}> = [
 		{ path: 'AGENTS.md', tier: 'agents' },
 		{ path: POLICY_CATALOG_FILE, tier: 'agent' },
@@ -8220,11 +8222,11 @@ export function inspectPolicyCeilings(root: string): readonly PolicyViolation[] 
 	const fixedTargets = fixedCandidates.filter(({ path }) =>
 		path === '.agents/orchestration.md' ? hasCanon : isPolicyFile(root, path),
 	)
-	const discovered: ReadonlyArray<{ readonly path: string; readonly tier: PolicyCeilingTier }> = [
+	const discovered: ReadonlyArray<{ readonly path: string; readonly tier: PolicyCapTier }> = [
 		...fixedTargets,
 		...(hasCanon
 			? readSkillFamily(root).flatMap(
-					(skill): ReadonlyArray<{ readonly path: string; readonly tier: PolicyCeilingTier }> => {
+					(skill): ReadonlyArray<{ readonly path: string; readonly tier: PolicyCapTier }> => {
 						const path = `${SKILL_FAMILY_ROOT}/${skill}/SKILL.md`
 						return isPolicyFile(root, path) ? [{ path, tier: 'skill' }] : []
 					},
@@ -8237,7 +8239,7 @@ export function inspectPolicyCeilings(root: string): readonly PolicyViolation[] 
 				.filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
 				.map((entry) => `${directory}/${entry.name}`)
 				.sort()
-				.map((path): { readonly path: string; readonly tier: PolicyCeilingTier } => ({
+				.map((path): { readonly path: string; readonly tier: PolicyCapTier } => ({
 					path,
 					tier,
 				}))
@@ -8248,13 +8250,13 @@ export function inspectPolicyCeilings(root: string): readonly PolicyViolation[] 
 	)
 	return targets.flatMap(({ path, tier }) => {
 		const bytes = Buffer.byteLength(readFileSync(join(root, path), 'utf8'), 'utf8')
-		const ceiling = POLICY_CEILINGS[tier]
-		return bytes > ceiling.hard
+		const cap = POLICY_CAPS[tier]
+		return bytes > cap.hard
 			? [
 					createPolicyViolation(
 						'rules',
 						path,
-						`instruction file (${tier}) exceeds hard ceiling: ${String(bytes)} B > ${String(ceiling.hard)} B (target ${String(ceiling.target)} B)`,
+						`instruction file (${tier}) exceeds hard ceiling: ${String(bytes)} B > ${String(cap.hard)} B (target ${String(cap.target)} B)`,
 					),
 				]
 			: []

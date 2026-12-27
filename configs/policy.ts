@@ -319,7 +319,7 @@ export const POLICY_PLACEMENT_GLOBS: readonly string[] = Object.freeze([
  * Matches the lint population the line-ending rule runs over, as the Oxlint configuration declares
  * it.
  */
-export const POLICY_ENDING_GLOBS: readonly string[] = Object.freeze([
+export const POLICY_EOL_GLOBS: readonly string[] = Object.freeze([
 	'app/**/*.ts',
 	'configs/**/*.ts',
 	'src/**/*.ts',
@@ -741,19 +741,19 @@ export function computePolicyTarget(
 	const parts = path.replace(/\/$/u, '').split('/')
 	const first = parts.findIndex((part) => part !== '.' && part !== '..')
 	const boundary = first === -1 ? parts.length : first
-	const leading = parts.slice(0, boundary)
-	const parents = leading.filter((part) => part === '..').length
-	const remaining = parts.slice(boundary)
+	const prefix = parts.slice(0, boundary)
+	const parents = prefix.filter((part) => part === '..').length
+	const rest = parts.slice(boundary)
 	const directory = pathToPolicyFolder(relative).split('/')
 	if (
-		(parents === 0 && leading.length !== 1) ||
-		(parents !== 0 && parents !== leading.length) ||
+		(parents === 0 && prefix.length !== 1) ||
+		(parents !== 0 && parents !== prefix.length) ||
 		parents > directory.length ||
-		remaining.some((part) => part === '' || part === '.' || part === '..')
+		rest.some((part) => part === '' || part === '.' || part === '..')
 	) {
 		return undefined
 	}
-	return [...directory.slice(0, directory.length - parents), ...remaining].join('/')
+	return [...directory.slice(0, directory.length - parents), ...rest].join('/')
 }
 
 /** Reports a literal relative import or re-export whose actual destination leaves its Vue boundary. */
@@ -1421,7 +1421,7 @@ export function reportAlias(context: PolicyContext, node: PolicyExpression): voi
  * @param node - The identifier a reference names, or a link of the chain above it.
  * @returns True if the chain's last link is a call of an `extend` member; false otherwise.
  */
-export function isPolicyExtending(node: PolicyExpression): boolean {
+export function matchesPolicyExtend(node: PolicyExpression): boolean {
 	const parent = node.parent
 	if (
 		parent !== undefined &&
@@ -1430,7 +1430,7 @@ export function isPolicyExtending(node: PolicyExpression): boolean {
 			(parent.type === 'CallExpression' && parent.callee === node) ||
 			(parent.type === 'TaggedTemplateExpression' && parent.tag === node))
 	) {
-		return isPolicyExtending(parent)
+		return matchesPolicyExtend(parent)
 	}
 	const callee = node.callee
 	return (
@@ -1459,7 +1459,7 @@ export function reportAliasImport(context: PolicyContext, node: PolicyExpression
 			context.sourceCode
 				.getDeclaredVariables(specifier)
 				.flatMap(filterPolicyUses)
-				.every((reference) => isPolicyExtending(reference.identifier))
+				.every((reference) => matchesPolicyExtend(reference.identifier))
 		) {
 			continue
 		}
@@ -1592,7 +1592,7 @@ export function reportNested(context: PolicyContext, node: PolicyExpression): vo
 }
 
 /** Reports banned calls on the named Vitest and Jest framework objects. */
-export function reportMocking(context: PolicyContext, node: PolicyExpression): void {
+export function reportMock(context: PolicyContext, node: PolicyExpression): void {
 	const callee = node.callee
 	if (
 		callee === undefined ||
@@ -1969,7 +1969,7 @@ export function reportConstant(context: PolicyContext, node: PolicyExpression): 
 	for (const declarator of node.declarations ?? []) {
 		const name = identifierToPolicyName(declarator.id)
 		if (name === undefined || !POLICY_CONSTANT_PATTERN.test(name)) {
-			context.report({ node: declarator, messageId: 'naming' })
+			context.report({ node: declarator, messageId: 'name' })
 		}
 		const init = declarator.init
 		if (init?.type === 'ArrayExpression' || init?.type === 'ObjectExpression') {
@@ -2054,14 +2054,14 @@ export function reportDomain(context: PolicyContext, node: PolicyExpression): vo
 }
 
 /** Reports source that reads the host line ending or splits arrived text before trimming it. */
-export function reportEnding(context: PolicyContext, node: PolicyExpression): void {
+export function reportEOL(context: PolicyContext, node: PolicyExpression): void {
 	if (isPolicyAmbient(context.filename)) return
 	if (isPolicySplit(node)) context.report({ node, messageId: 'split' })
 	if (isPolicyTerminator(node)) context.report({ node, messageId: 'terminator' })
 }
 
 /** Reports an import that takes the host line ending from the operating-system module. */
-export function reportEndingImport(context: PolicyContext, node: PolicyExpression): void {
+export function reportEOLImport(context: PolicyContext, node: PolicyExpression): void {
 	if (isPolicyAmbient(context.filename)) return
 	if (importsPolicyTerminator(node)) context.report({ node, messageId: 'terminator' })
 }
@@ -2147,7 +2147,7 @@ export const NESTED_RULE: PolicyRuleInterface = {
 }
 
 /** Bans framework mocking, spying, fake clocks, and global or environment stubs. */
-export const MOCKING_RULE: PolicyRuleInterface = {
+export const MOCK_RULE: PolicyRuleInterface = {
 	meta: {
 		type: 'problem',
 		docs: {
@@ -2164,7 +2164,7 @@ export const MOCKING_RULE: PolicyRuleInterface = {
 	},
 	create(context) {
 		return {
-			CallExpression: (node) => reportMocking(context, node),
+			CallExpression: (node) => reportMock(context, node),
 		}
 	},
 }
@@ -2351,7 +2351,7 @@ export const CONSTANT_RULE: PolicyRuleInterface = {
 		},
 		messages: {
 			mutable: 'Declare every constants.ts binding with const.',
-			naming: 'Name every constants.ts declaration in UPPER_SNAKE_CASE.',
+			name: 'Name every constants.ts declaration in UPPER_SNAKE_CASE.',
 			collection: 'Freeze this collection through a call; constants.ts holds no bare literal.',
 		},
 	},
@@ -2477,7 +2477,7 @@ export const VUE_IMPORT_RULE: PolicyRuleInterface = {
 }
 
 /** Bans host-specific line-ending handling. */
-export const ENDING_RULE: PolicyRuleInterface = {
+export const EOL_RULE: PolicyRuleInterface = {
 	meta: {
 		type: 'problem',
 		docs: {
@@ -2491,9 +2491,9 @@ export const ENDING_RULE: PolicyRuleInterface = {
 	},
 	create(context) {
 		return {
-			CallExpression: (node) => reportEnding(context, node),
-			MemberExpression: (node) => reportEnding(context, node),
-			ImportDeclaration: (node) => reportEndingImport(context, node),
+			CallExpression: (node) => reportEOL(context, node),
+			MemberExpression: (node) => reportEOL(context, node),
+			ImportDeclaration: (node) => reportEOLImport(context, node),
 		}
 	},
 }
@@ -2688,7 +2688,7 @@ export const COLLECTION_RULE: PolicyRuleInterface = {
 export default {
 	meta: { name: 'policy' },
 	rules: {
-		'no-mocking': MOCKING_RULE,
+		'no-mocking': MOCK_RULE,
 		'no-keyword-privacy': PRIVACY_RULE,
 		'no-let': LET_RULE,
 		'no-nested-functions': NESTED_RULE,
@@ -2704,7 +2704,7 @@ export default {
 		'no-misnamed-plugin': PLUGIN_RULE,
 		'no-malformed-domain': DOMAIN_RULE,
 		'no-cross-vue-face': VUE_IMPORT_RULE,
-		'no-host-line-endings': ENDING_RULE,
+		'no-host-line-endings': EOL_RULE,
 		'no-malformed-summary': VOICE_RULE,
 		'no-malformed-title': TITLE_RULE,
 		'no-banned-term': TERM_RULE,

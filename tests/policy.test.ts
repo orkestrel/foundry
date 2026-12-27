@@ -16,7 +16,7 @@ import {
 	createSkillMetadata,
 	DIST_POLICY_CONTROLS,
 	DIST_POLICY_MESSAGE,
-	inspectPolicyCeilings,
+	inspectPolicyCaps,
 	inspectPolicyControl,
 	inspectPolicyDirectives,
 	inspectPolicyDist,
@@ -29,7 +29,7 @@ import {
 	inspectPolicySettings,
 	inspectPolicyShells,
 	inspectPolicyText,
-	inspectPolicyWiring,
+	inspectPolicyCoverage,
 	inspectPolicyWorkspace,
 	inspectSkillFamily,
 	inspectSkillBridges,
@@ -40,7 +40,7 @@ import {
 	parsePolicyProseExclusions,
 	parseSkillFrontmatter,
 	POLICY_CATALOG_FILE,
-	POLICY_CEILINGS,
+	POLICY_CAPS,
 	POLICY_MAX_BULLET_LENGTH,
 	POLICY_PROSE_PROTECTED,
 	POLICY_RULE_ROOT,
@@ -1254,14 +1254,14 @@ describe('repository policy', () => {
 describe('policy configuration wiring', () => {
 	it('reports a rule no top-level or override rules record enables', () => {
 		const configuration = { rules: {}, overrides: [{ files: ['*.ts'], rules: {} }] }
-		expect(inspectPolicyWiring(configuration, ['policy/no-mocking'], [])).toEqual([
+		expect(inspectPolicyCoverage(configuration, ['policy/no-mocking'], [])).toEqual([
 			'policy/no-mocking is enabled by no top-level or override rules record',
 		])
 	})
 
 	it('reports a population no override files list declares exactly', () => {
 		const configuration = { rules: {}, overrides: [{ files: ['app/**/*.ts'], rules: {} }] }
-		expect(inspectPolicyWiring(configuration, [], [['src/**/*.ts', 'app/**/*.ts']])).toEqual([
+		expect(inspectPolicyCoverage(configuration, [], [['src/**/*.ts', 'app/**/*.ts']])).toEqual([
 			'no override files list declares the population exactly: src/**/*.ts app/**/*.ts',
 		])
 	})
@@ -1277,7 +1277,7 @@ describe('policy configuration wiring', () => {
 			],
 		}
 		expect(
-			inspectPolicyWiring(
+			inspectPolicyCoverage(
 				configuration,
 				['rule/top-off', 'rule/top-warn', 'rule/top-error', 'rule/scoped-off', 'rule/scoped-error'],
 				[],
@@ -1290,7 +1290,7 @@ describe('policy configuration wiring', () => {
 	})
 
 	it('reports a configuration that is not a record', () => {
-		expect(inspectPolicyWiring([], [], [])).toEqual(['Oxlint configuration must be a record'])
+		expect(inspectPolicyCoverage([], [], [])).toEqual(['Oxlint configuration must be a record'])
 	})
 })
 
@@ -1299,7 +1299,7 @@ describe('instruction policy ceilings and directives', () => {
 		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-canon-' })
 		try {
 			expect(POLICY_MAX_BULLET_LENGTH).toBe(240)
-			expect(POLICY_CEILINGS).toEqual({
+			expect(POLICY_CAPS).toEqual({
 				agents: { hard: 12_000, target: 10_500 },
 				orchestration: { hard: 12_000, target: 10_500 },
 				subpage: { hard: 8_000, target: 6_500 },
@@ -1365,7 +1365,7 @@ describe('instruction policy ceilings and directives', () => {
 			)
 			scratch.write('README.md', '# Readme\n\nShipped 2026-01-01 in order to test exclusions.\n')
 			scratch.write('.agents/platforms/windows.md', '# Windows\n\nMeasured 2026-01-01.\n')
-			expect(inspectPolicyCeilings(scratch.path)).toEqual([])
+			expect(inspectPolicyCaps(scratch.path)).toEqual([])
 			expect(inspectPolicyDirectives(scratch.path)).toEqual([])
 		} finally {
 			scratch.destroy()
@@ -1379,20 +1379,20 @@ describe('instruction policy ceilings and directives', () => {
 			scratch.write('.claude/agents/orkestrel.md', '# Orkestrel\n\nCatalog pointer.\n')
 			scratch.write(
 				'.claude/rules/local.md',
-				`# Local\n\n- ${'a'.repeat(POLICY_CEILINGS.rule.hard + 10)}\nMeasured 2026-01-01 in order to check isolation.\n`,
+				`# Local\n\n- ${'a'.repeat(POLICY_CAPS.rule.hard + 10)}\nMeasured 2026-01-01 in order to check isolation.\n`,
 			)
-			expect(inspectPolicyCeilings(scratch.path)).toEqual([])
+			expect(inspectPolicyCaps(scratch.path)).toEqual([])
 			expect(inspectPolicyDirectives(scratch.path)).toEqual([])
 
-			scratch.write('AGENTS.md', 'a'.repeat(POLICY_CEILINGS.agents.hard + 1))
-			expect(inspectPolicyCeilings(scratch.path)).toEqual([
+			scratch.write('AGENTS.md', 'a'.repeat(POLICY_CAPS.agents.hard + 1))
+			expect(inspectPolicyCaps(scratch.path)).toEqual([
 				expect.objectContaining({ rule: 'rules', path: 'AGENTS.md' }),
 			])
 			expect(inspectPolicyDirectives(scratch.path)).toEqual([])
 
 			scratch.write('AGENTS.md', '# AGENTS.md\n')
-			scratch.write('.claude/agents/orkestrel.md', 'b'.repeat(POLICY_CEILINGS.agent.hard + 1))
-			expect(inspectPolicyCeilings(scratch.path)).toEqual([
+			scratch.write('.claude/agents/orkestrel.md', 'b'.repeat(POLICY_CAPS.agent.hard + 1))
+			expect(inspectPolicyCaps(scratch.path)).toEqual([
 				expect.objectContaining({ rule: 'rules', path: '.claude/agents/orkestrel.md' }),
 			])
 		} finally {
@@ -1404,15 +1404,15 @@ describe('instruction policy ceilings and directives', () => {
 		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-ceilings-' })
 		try {
 			scratch.write('.agents/orchestration.md', '# Orchestration\n')
-			scratch.write('.agents/orchestration/sub.md', 's'.repeat(POLICY_CEILINGS.subpage.hard + 1))
-			scratch.write('.claude/rules/wide.md', 'r'.repeat(POLICY_CEILINGS.rule.hard + 1))
-			scratch.write('.agents/skills/sample/SKILL.md', 'k'.repeat(POLICY_CEILINGS.skill.hard + 1))
+			scratch.write('.agents/orchestration/sub.md', 's'.repeat(POLICY_CAPS.subpage.hard + 1))
+			scratch.write('.claude/rules/wide.md', 'r'.repeat(POLICY_CAPS.rule.hard + 1))
+			scratch.write('.agents/skills/sample/SKILL.md', 'k'.repeat(POLICY_CAPS.skill.hard + 1))
 			scratch.write(
 				'.agents/skills/sample/references/ref.md',
-				'f'.repeat(POLICY_CEILINGS.reference.hard + 1),
+				'f'.repeat(POLICY_CAPS.reference.hard + 1),
 			)
 			expect(
-				inspectPolicyCeilings(scratch.path).map((violation) => ({
+				inspectPolicyCaps(scratch.path).map((violation) => ({
 					rule: violation.rule,
 					path: violation.path,
 				})),

@@ -36,7 +36,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 | `@orkestrel/database`   | `0.0.40`  | L2    |
 | `@orkestrel/emitter`    | `0.0.25`  | L1    |
 | `@orkestrel/form`       | `0.0.31`  | L2    |
-| `@orkestrel/foundry`    | `0.0.7`   | L8    |
+| `@orkestrel/foundry`    | `0.0.8`   | L8    |
 | `@orkestrel/guide`      | `0.0.46`  | L4    |
 | `@orkestrel/html`       | `0.0.32`  | L1    |
 | `@orkestrel/image`      | `0.0.8`   | L2    |
@@ -64,7 +64,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 | `@orkestrel/reason`     | `0.0.33`  | L2    |
 | `@orkestrel/relation`   | `0.0.39`  | L3    |
 | `@orkestrel/router`     | `0.0.33`  | L2    |
-| `@orkestrel/scaffold`   | `0.0.177` | L5    |
+| `@orkestrel/scaffold`   | `0.0.178` | L5    |
 | `@orkestrel/sea`        | `0.0.33`  | L3    |
 | `@orkestrel/server`     | `0.0.39`  | L3    |
 | `@orkestrel/sqlite`     | `0.0.27`  | L1    |
@@ -98,7 +98,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 - `@orkestrel/database`: runtime `@orkestrel/sqlite` `^0.0.27`, `@orkestrel/emitter` `^0.0.25`, `@orkestrel/contract` `^0.0.33`, `@orkestrel/indexeddb` `^0.0.28`
 - `@orkestrel/emitter`: runtime `@orkestrel/contract` `^0.0.33`
 - `@orkestrel/form`: runtime `@orkestrel/emitter` `^0.0.25`, `@orkestrel/contract` `^0.0.33`
-- `@orkestrel/foundry`: runtime `@orkestrel/csv` `^0.0.26`, `@orkestrel/msg` `^0.0.31`, `@orkestrel/pdf` `^0.0.17`, `@orkestrel/html` `^0.0.30`, `@orkestrel/infer` `^0.0.25`, `@orkestrel/train` `^0.0.17`, `@orkestrel/intake` `^0.0.5`, `@orkestrel/ndjson` `^0.0.28`, `@orkestrel/sqlite` `^0.0.27`, `@orkestrel/process` `^0.0.29`, `@orkestrel/contract` `^0.0.33`, `@orkestrel/markdown` `^0.0.43`, `@orkestrel/interpret` `^0.0.56`
+- `@orkestrel/foundry`: runtime `@orkestrel/csv` `^0.0.26`, `@orkestrel/msg` `^0.0.32`, `@orkestrel/pdf` `^0.0.18`, `@orkestrel/html` `^0.0.32`, `@orkestrel/infer` `^0.0.27`, `@orkestrel/train` `^0.0.18`, `@orkestrel/intake` `^0.0.5`, `@orkestrel/ndjson` `^0.0.28`, `@orkestrel/sqlite` `^0.0.27`, `@orkestrel/process` `^0.0.29`, `@orkestrel/contract` `^0.0.33`, `@orkestrel/markdown` `^0.0.46`, `@orkestrel/interpret` `^0.0.58`
 - `@orkestrel/guide`: runtime `@orkestrel/contract` `^0.0.33`, `@orkestrel/markdown` `^0.0.46`
 - `@orkestrel/html`: runtime `@orkestrel/contract` `^0.0.33`
 - `@orkestrel/image`: runtime `@orkestrel/codec` `^0.0.21`, `@orkestrel/contract` `^0.0.33`
@@ -126,7 +126,7 @@ Use the catalog strictly for release layer order (`.agents/skills/orkestrel-publ
 - `@orkestrel/reason`: runtime `@orkestrel/emitter` `^0.0.25`, `@orkestrel/contract` `^0.0.33`
 - `@orkestrel/relation`: runtime `@orkestrel/emitter` `^0.0.25`, `@orkestrel/contract` `^0.0.33`, `@orkestrel/database` `^0.0.40`
 - `@orkestrel/router`: runtime `@orkestrel/abort` `^0.0.26`, `@orkestrel/emitter` `^0.0.25`, `@orkestrel/contract` `^0.0.33`
-- `@orkestrel/scaffold`: runtime `@orkestrel/console` `^0.0.30`, `@orkestrel/emitter` `^0.0.25`, `@orkestrel/process` `^0.0.29`, `@orkestrel/contract` `^0.0.33`, `@orkestrel/markdown` `^0.0.43`, `@orkestrel/template` `^0.0.28`
+- `@orkestrel/scaffold`: runtime `@orkestrel/console` `^0.0.30`, `@orkestrel/emitter` `^0.0.25`, `@orkestrel/process` `^0.0.29`, `@orkestrel/contract` `^0.0.33`, `@orkestrel/markdown` `^0.0.46`, `@orkestrel/template` `^0.0.30`
 - `@orkestrel/sea`: runtime `@orkestrel/emitter` `^0.0.25`, `@orkestrel/process` `^0.0.29`, `@orkestrel/contract` `^0.0.33`
 - `@orkestrel/server`: runtime `@orkestrel/abort` `^0.0.26`, `@orkestrel/codec` `^0.0.21`, `@orkestrel/router` `^0.0.33`, `@orkestrel/emitter` `^0.0.25`, `@orkestrel/timeout` `^0.0.26`, `@orkestrel/contract` `^0.0.33`
 - `@orkestrel/sqlite`: runtime `@orkestrel/contract` `^0.0.33`

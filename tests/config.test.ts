@@ -35,21 +35,21 @@ import policyPlugin, {
 	DATA_RULE,
 	DATA_SOURCE_FILES,
 	DOMAIN_RULE,
-	ENDING_RULE,
+	EOL_RULE,
 	FACTORY_RULE,
 	FUNCTION_RULE,
 	FUNCTION_SOURCE_FILES,
 	HIDDEN_RULE,
 	LET_RULE,
 	METHOD_RULE,
-	MOCKING_RULE,
+	MOCK_RULE,
 	MUTABLE_RULE,
 	HELPER_RULE,
 	NESTED_RULE,
 	PARSER_RULE,
 	PLUGIN_RULE,
 	POLICY_BANNED_TERMS,
-	POLICY_ENDING_GLOBS,
+	POLICY_EOL_GLOBS,
 	POLICY_JUDGED_TERMS,
 	POLICY_NESTED_GLOBS,
 	POLICY_TEST_GLOBS,
@@ -108,7 +108,7 @@ import {
 	createPolicySparse,
 	inspectPolicyBindings,
 	inspectPolicyConfiguration,
-	inspectPolicyWiring,
+	inspectPolicyCoverage,
 	normalizePolicyFilename,
 	POLICY_EXTRACTOR,
 	POLICY_IMPORT_CASES,
@@ -116,7 +116,7 @@ import {
 	POLICY_NAME_CASES,
 	POLICY_PUBLISHES,
 	POLICY_ROOT,
-	POLICY_WIRING_SETTINGS,
+	POLICY_REQUIRED_SETTINGS,
 	POLICY_VUE_COMPOSABLE_SOURCE,
 	POLICY_VUE_RELATIVE_SOURCES,
 	POLICY_VUE_TARGET_CASES,
@@ -1255,17 +1255,17 @@ describe('root configuration', () => {
 				.map((value) => ({ value, reason })),
 		})
 		for (const label of required.applicable) {
-			const missingSetup = new Map(configured)
-			missingSetup.delete(label)
-			expect(() => expect(missingSetup.get(label)).toStrictEqual(expected.get(label))).toThrow(
+			const absentSetup = new Map(configured)
+			absentSetup.delete(label)
+			expect(() => expect(absentSetup.get(label)).toStrictEqual(expected.get(label))).toThrow(
 				'expected',
 			)
 		}
 
-		const missing = new Map(configured)
-		expect(missing.delete('probe')).toBe(true)
+		const absent = new Map(configured)
+		expect(absent.delete('probe')).toBe(true)
 		expect(() => {
-			for (const [label, project] of expected) expect(missing.get(label)).toStrictEqual(project)
+			for (const [label, project] of expected) expect(absent.get(label)).toStrictEqual(project)
 		}).toThrow(/strictly equal/u)
 
 		const misconfigured = new Map(configured)
@@ -1516,7 +1516,7 @@ describe('root configuration', () => {
 		expect(required).not.toContain(extra)
 		try {
 			// Each required wrapper is a Vite wrapper, the journey wrapper among them, or a TypeScript scope.
-			const readings = targets.map(({ wrapper, directory }) => ({
+			const reads = targets.map(({ wrapper, directory }) => ({
 				wrapper,
 				directory,
 				vite: /^configs\/(src|app)\/vite\.(core|browser|server|bin|showcase|journey)\.config\.ts$/u.exec(
@@ -1524,26 +1524,24 @@ describe('root configuration', () => {
 				),
 				scope: /^configs\/(src|app)\/tsconfig\.(core|browser|server|bin|vue)\.json$/u.exec(wrapper),
 			}))
-			for (const { wrapper } of readings) expect(controlled).toContain(wrapper)
-			const stray = readings.find(({ vite, scope }) => vite === null && scope === null)
+			for (const { wrapper } of reads) expect(controlled).toContain(wrapper)
+			const stray = reads.find(({ vite, scope }) => vite === null && scope === null)
 			if (stray !== undefined) throw new Error(`${stray.wrapper} is not a required target wrapper`)
 			// The manifest's scripts, and the exemption for a wrapper the compiler keeps with no script,
 			// declare each workspace wrapper's category. The planted journey wrapper is the fixture's own
 			// declaration.
 			const declaration = readPolicyWrapperDeclaration(POLICY_ROOT, required)
 			const declared = {
-				journey: readings.filter(
-					(reading) =>
-						reading.directory === planted.path ||
-						(reading.directory === POLICY_ROOT && declaration.journey.includes(reading.wrapper)),
+				journey: reads.filter(
+					(read) =>
+						read.directory === planted.path ||
+						(read.directory === POLICY_ROOT && declaration.journey.includes(read.wrapper)),
 				),
-				build: readings.filter(
-					(reading) =>
-						reading.directory === POLICY_ROOT && declaration.build.includes(reading.wrapper),
+				build: reads.filter(
+					(read) => read.directory === POLICY_ROOT && declaration.build.includes(read.wrapper),
 				),
-				scope: readings.filter(
-					(reading) =>
-						reading.directory === POLICY_ROOT && declaration.scope.includes(reading.wrapper),
+				scope: reads.filter(
+					(read) => read.directory === POLICY_ROOT && declaration.scope.includes(read.wrapper),
 				),
 			}
 			const exempt = {
@@ -1552,36 +1550,36 @@ describe('root configuration', () => {
 				scope: 'no type-check script names the scope',
 			}
 			const journeyTargets = readPolicyApplicability(
-				readings,
-				(reading) => reading.vite?.[2] === 'journey',
+				reads,
+				(read) => read.vite?.[2] === 'journey',
 				exempt.journey,
 			)
 			const buildTargets = readPolicyApplicability(
-				readings,
-				(reading) => reading.vite !== null && reading.vite[2] !== 'journey',
+				reads,
+				(read) => read.vite !== null && read.vite[2] !== 'journey',
 				exempt.build,
 			)
 			const scopeTargets = readPolicyApplicability(
-				readings,
-				(reading) => reading.scope !== null,
+				reads,
+				(read) => read.scope !== null,
 				exempt.scope,
 			)
 			expect(journeyTargets).toStrictEqual({
 				applicable: declared.journey,
-				inapplicable: readings
-					.filter((reading) => !declared.journey.includes(reading))
+				inapplicable: reads
+					.filter((read) => !declared.journey.includes(read))
 					.map((value) => ({ value, reason: exempt.journey })),
 			})
 			expect(buildTargets).toStrictEqual({
 				applicable: declared.build,
-				inapplicable: readings
-					.filter((reading) => !declared.build.includes(reading))
+				inapplicable: reads
+					.filter((read) => !declared.build.includes(read))
 					.map((value) => ({ value, reason: exempt.build })),
 			})
 			expect(scopeTargets).toStrictEqual({
 				applicable: declared.scope,
-				inapplicable: readings
-					.filter((reading) => !declared.scope.includes(reading))
+				inapplicable: reads
+					.filter((read) => !declared.scope.includes(read))
 					.map((value) => ({ value, reason: exempt.scope })),
 			})
 			for (const { wrapper, directory } of journeyTargets.applicable) {
@@ -1867,13 +1865,13 @@ describe('root configuration', () => {
 				'{ "name": "barrel-peer", "version": "1.0.0", "type": "module", "main": "index.js" }\n',
 			)
 			scratch.write('node_modules/barrel-peer/index.js', "export const peer = 'peer'\n")
-			const readings: Array<{
+			const reads: Array<{
 				readonly variant: string
 				readonly kept: boolean
 				readonly bare: boolean
 				readonly digest: string
 			}> = []
-			for (const variant of ['declared', 'repeated', 'inlined', 'emptying']) {
+			for (const variant of ['declared', 'repeated', 'inlined', 'cleared']) {
 				out.write('main.cjs', 'main\n')
 				const loaded = await loadConfigFromFile(
 					{ command: 'build', mode: 'production', isSsrBuild: false, isPreview: false },
@@ -1900,7 +1898,7 @@ describe('root configuration', () => {
 					build: {
 						...loaded.config.build,
 						outDir: out.path,
-						...(variant === 'emptying' ? { emptyOutDir: true } : {}),
+						...(variant === 'cleared' ? { emptyOutDir: true } : {}),
 						lib: {
 							entry: resolve(scratch.path, 'index.ts'),
 							formats: ['es'],
@@ -1913,19 +1911,19 @@ describe('root configuration', () => {
 					},
 				})
 				const text = readFileSync(resolve(out.path, 'index.js'), 'utf8')
-				readings.push({
+				reads.push({
 					variant,
 					kept: existsSync(resolve(out.path, 'main.cjs')),
 					bare: /from ["']barrel-peer["']/u.test(text),
 					digest: createHash('sha256').update(text).digest('hex'),
 				})
 			}
-			const [declared, repeated, inlined, emptying] = readings
+			const [declared, repeated, inlined, cleared] = reads
 			expect(declared).toMatchObject({ kept: true, bare: true })
 			expect(repeated?.digest).toBe(declared?.digest)
 			expect(inlined).toMatchObject({ kept: true, bare: false })
 			expect(inlined?.digest).not.toBe(declared?.digest)
-			expect(emptying).toMatchObject({ kept: false, bare: true })
+			expect(cleared).toMatchObject({ kept: false, bare: true })
 		} finally {
 			out.destroy()
 			scratch.destroy()
@@ -2449,7 +2447,7 @@ describe('root configuration', () => {
 					rules: { ...rules, [rule]: setting },
 				}),
 			).toEqual([
-				`${rule} must have the top-level setting ${JSON.stringify(POLICY_WIRING_SETTINGS[rule])}`,
+				`${rule} must have the top-level setting ${JSON.stringify(POLICY_REQUIRED_SETTINGS[rule])}`,
 			])
 		}
 	})
@@ -2494,7 +2492,7 @@ describe('policy plugin', () => {
 			})),
 	})
 
-	tester.run('no-mocking', MOCKING_RULE, {
+	tester.run('no-mocking', MOCK_RULE, {
 		valid: [
 			{ name: 'accepts recorders', code: 'createRecorder()' },
 			{ name: 'accepts non-framework members', code: "registry.mock('./x')" },
@@ -3244,7 +3242,7 @@ createSomething({
 				name: 'rejects a lower-case constant [membership: declarations in constants.ts outside UPPER_SNAKE_CASE]',
 				filename: 'src/worker/constants.ts',
 				code: 'export const count = 1',
-				errors: [{ messageId: 'naming' }],
+				errors: [{ messageId: 'name' }],
 			},
 			{
 				name: 'rejects a bare collection constant [membership: declarations in constants.ts with a direct array or object literal]',
@@ -3524,7 +3522,7 @@ createSomething({
 		],
 	})
 
-	tester.run('no-host-line-endings', ENDING_RULE, {
+	tester.run('no-host-line-endings', EOL_RULE, {
 		valid: [
 			{
 				name: 'accepts a split on the line-ending pattern',
@@ -5895,7 +5893,7 @@ createSomething({
 			['policy/no-test-helper', POLICY_TEST_GLOBS, []],
 			['policy/no-malformed-script', POLICY_SCRIPT_GLOBS, []],
 			['policy/no-nested-functions', POLICY_NESTED_GLOBS, []],
-			['policy/no-host-line-endings', POLICY_ENDING_GLOBS, []],
+			['policy/no-host-line-endings', POLICY_EOL_GLOBS, []],
 			['policy/no-misplaced-type', POLICY_PLACEMENT_GLOBS, []],
 			['policy/no-mutable-property', POLICY_PLACEMENT_GLOBS, []],
 			['policy/no-misnamed-method', POLICY_PLACEMENT_GLOBS, []],
@@ -5920,9 +5918,9 @@ createSomething({
 					: record
 			}),
 		}
-		expect(inspectPolicyWiring(moved, ['policy/no-malformed-title'], [POLICY_TITLE_GLOBS])).toEqual(
-			[],
-		)
+		expect(
+			inspectPolicyCoverage(moved, ['policy/no-malformed-title'], [POLICY_TITLE_GLOBS]),
+		).toEqual([])
 		expect(inspectPolicyBindings(moved, bindings)).toEqual(
 			[
 				'policy/no-malformed-title',
@@ -5985,12 +5983,12 @@ createSomething({
 		expect(declared).toContain('no-branched-case')
 		expect(declared).toContain('no-collection-await')
 		expect(
-			inspectPolicyWiring(
+			inspectPolicyCoverage(
 				parsed,
 				declared.map((name) => `policy/${name}`),
 				[
 					POLICY_PLACEMENT_GLOBS,
-					POLICY_ENDING_GLOBS,
+					POLICY_EOL_GLOBS,
 					POLICY_SCRIPT_GLOBS,
 					POLICY_NESTED_GLOBS,
 					POLICY_TEST_GLOBS,
@@ -6016,12 +6014,12 @@ createSomething({
 				}),
 			}
 			expect(
-				inspectPolicyWiring(
+				inspectPolicyCoverage(
 					trimmed,
 					[],
 					[
 						POLICY_PLACEMENT_GLOBS,
-						POLICY_ENDING_GLOBS,
+						POLICY_EOL_GLOBS,
 						POLICY_SCRIPT_GLOBS,
 						POLICY_NESTED_GLOBS,
 						POLICY_TEST_GLOBS,
@@ -6045,7 +6043,7 @@ createSomething({
 			}),
 		}
 		expect(
-			inspectPolicyWiring(disabled, ['policy/no-malformed-script'], [POLICY_SCRIPT_GLOBS]),
+			inspectPolicyCoverage(disabled, ['policy/no-malformed-script'], [POLICY_SCRIPT_GLOBS]),
 		).toEqual(['policy/no-malformed-script is enabled by no top-level or override rules record'])
 	})
 
@@ -7120,7 +7118,7 @@ describe('configuration helpers', () => {
 		const scratch = createPolicyScratch({ prefix: 'orkestrel-config-state-' })
 		try {
 			const fresh = new configHelpers.BuildState()
-			expect(fresh.building).toBe(false)
+			expect(fresh.build).toBe(false)
 			expect(fresh.output).toBe(configHelpers.WORKSPACE_ROOT)
 			expect(fresh.root).toBe(configHelpers.WORKSPACE_ROOT)
 			expect(fresh.entries).toStrictEqual({})
@@ -7135,7 +7133,7 @@ describe('configuration helpers', () => {
 			}
 			const buildState = new configHelpers.BuildState()
 			buildState.resolve(await resolveConfig(inline, 'build'))
-			expect(buildState.building).toBe(true)
+			expect(buildState.build).toBe(true)
 			expect(buildState.output).toBe(resolve(scratch.path, 'out'))
 			expect(buildState.root).toBe(realpathSync.native(scratch.path))
 			expect(buildState.entries).toStrictEqual({ index: entry })
@@ -7164,7 +7162,7 @@ describe('configuration helpers', () => {
 			// The control: a serve command is not a build, and a config with no library entry has no source.
 			const serveState = new configHelpers.BuildState()
 			serveState.resolve(await resolveConfig({ ...inline, build: { outDir: 'out' } }, 'serve'))
-			expect(serveState.building).toBe(false)
+			expect(serveState.build).toBe(false)
 			expect(serveState.entries).toStrictEqual({})
 		} finally {
 			scratch.destroy()
@@ -7197,7 +7195,7 @@ describe('configuration helpers', () => {
 			expect(new configHelpers.BuildState().locate(inside)).toBeUndefined()
 			// The admitted roots are never returned, so the class publishes no member that lists them.
 			expect(Object.getOwnPropertyNames(configHelpers.BuildState.prototype).sort()).toEqual([
-				'building',
+				'build',
 				'constructor',
 				'entries',
 				'locate',

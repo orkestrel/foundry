@@ -2407,7 +2407,7 @@ extras pass through unchanged except for the selected showcase pair. Extras foll
 `ORKESTREL_RANGE_PATTERN`; foreign peers follow `FLOOR_RANGE_PATTERN`.
 
 A browser application with `showcase: true`, including its Vue face, selects exact
-`vite-plugin-singlefile: 2.3.3`, Vite `^8.4.5` from scaffold's manifest, and the npm override
+`vite-plugin-singlefile: 2.3.3`, Vite `^8.4.6` from scaffold's manifest, and the npm override
 `"vite-plugin-singlefile@2.3.3": { "micromatch": "npm:picomatch@2.3.2" }`. This policy applies
 after extras. Online resolution excludes this pair from ordinary foreign-major updates; other
 dependencies retain their usual resolution. Repair preserves each package's runtime or development
@@ -2444,7 +2444,7 @@ row entering or leaving the manifest moves a test rather than passing unnoticed.
 of `STYLES_DEV_DEPENDENCIES`, is a seed as well: it carries the `^1.105.1` range the
 `@orkestrel/veneer` checkout declared on 2026-09-30, and that test names it in the seeded set.
 
-`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.32`, the version the committed
+`CAPTURE_DEV_DEPENDENCIES` seeds `@orkestrel/capture` at `^0.0.33`, the version the committed
 catalog lists, which exports the
 `buildCaptureWrapper` factory the seeded journey wrapper calls, only when the blueprint plans a
 journey: the `journey` axis with the base entry or an app-side browser face. The constants proof
@@ -2492,7 +2492,7 @@ The dependency tables select these floors:
 | `oxfmt`                      | `^0.84.0`  | Every workspace                                                                                            |
 | `@microsoft/api-extractor`   | `^7.61.2`  | Declaration builds; uses its bundled TypeScript 6.0.3 engine                                               |
 | `playwright`                 | `^1.65.1`  | Browser tooling                                                                                            |
-| Vite                         | `^8.4.5`   | Every workspace                                                                                            |
+| Vite                         | `^8.4.6`   | Every workspace                                                                                            |
 | `@types/node`                | `^24.19.5` | Every workspace; generated workspaces support Node `>=22.18.0`                                             |
 
 Node 26 types admit APIs that the supported runtime lacks. Inside the declared major the verbs

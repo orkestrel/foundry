@@ -10,9 +10,10 @@ verdict's one-line summary of the conditions it was reached under, and it exists
 claim proved itself.
 
 The type stage runs the workspace's own compiler over a mirror of the tree, and the lint and runtime
-stages hold resident Oxlint and Vitest engines. Source: [`src/core`](../src/core),
-[`src/server`](../src/server), [`src/bin`](../src/bin). Published through `@orkestrel/probe` and
-`@orkestrel/probe/server`.
+stages hold resident Oxlint and Vitest engines. The browser surface runs TypeScript `6.x` inside a
+classic Web Worker over an isolated `es2022` virtual workspace. Source: [`src/core`](../src/core),
+[`src/browser`](../src/browser), [`src/server`](../src/server), [`src/bin`](../src/bin). Published
+through `@orkestrel/probe`, `@orkestrel/probe/browser`, and `@orkestrel/probe/server`.
 
 **An agent is the caller this exists for.** Deciding whether an edit compiles by reasoning about it
 costs more than asking, and the answer is a guess.
@@ -264,6 +265,88 @@ Coercers over the text a tool wrote, from [`parsers.ts`](../src/server/parsers.t
 | `parseProjectConfig` | function | `(text: string) => ProjectConfig \| undefined` | Parses the configuration one compiler run printed for a TypeScript project. |
 | `parseRevisionOwner` | function | `(revision: string) => number \| undefined`    | Parses the process id one revision identity names.                          |
 
+### Browser contracts
+
+The browser-side data shapes, from [`types.ts`](../src/browser/types.ts).
+
+| Name                       | Kind      | Signature                                                                                                                                                                                                                                                         | Summary                                                                                          |
+| -------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `BrowserStage`             | type      | `(typeof BROWSER_PROBE_STAGES)[number]`                                                                                                                                                                                                                           | Names an inspection a browser claim passes through, derived from `BROWSER_PROBE_STAGES`.         |
+| `BrowserToolchain`         | interface | `{ typescript }`                                                                                                                                                                                                                                                  | Names the resolved compiler version a browser verdict was produced with.                         |
+| `BrowserCase`              | interface | `{ files }`                                                                                                                                                                                                                                                       | Carries the candidate drafts a browser claim asserts about.                                      |
+| `BrowserControl`           | interface | `{ stage, reason }`                                                                                                                                                                                                                                               | Extends a browser case with the stage it must fail at and the reason it must fail there.         |
+| `BrowserClaim`             | interface | `{ case, control }`                                                                                                                                                                                                                                               | Carries the case and negative control a browser probe judges to produce one verdict.             |
+| `BrowserVerdict`           | interface | `{ id, digest, toolchain, project, reason?, case, control, elapsed, receipt? }`                                                                                                                                                                                   | Carries the complete outcome of one browser claim across its case and negative control.          |
+| `BrowserCompilerOptions`   | interface | `{ url?, source? }`                                                                                                                                                                                                                                               | Configures how the classic Web Worker loads the JavaScript TypeScript compiler bundle.           |
+| `BrowserLibraryOptions`    | interface | `{ url?, files?, roots? }`                                                                                                                                                                                                                                        | Configures the virtual TypeScript standard library `.d.ts` bundle loaded into the worker.        |
+| `BrowserProjectOptions`    | interface | `{ path?, strict?, exact?, indexed?, verbatim?, unused? }`                                                                                                                                                                                                        | Configures the logical project identity and compiler strictness flags for the virtual workspace. |
+| `BrowserInspectionOptions` | interface | `{ signal? }`                                                                                                                                                                                                                                                     | Carries per-call abort control for one browser inspection or proof.                              |
+| `BrowserProbeEventMap`     | type      | `{ readonly arm: readonly [toolchain: BrowserToolchain]; readonly inspect: readonly [result: StageResult]; readonly prove: readonly [verdict: BrowserVerdict]; readonly expire: readonly [files: readonly Draft[]]; readonly error: readonly [error: unknown]; }` | Reports lifecycle, inspection, proof, deadline expiry, and fault events from a browser probe.    |
+| `BrowserProbeOptions`      | interface | `{ on?, error?, compiler, library, files?, project?, worker?, deadline?, warm? }`                                                                                                                                                                                 | Configures a browser probe instance.                                                             |
+| `BrowserProbeInterface`    | interface | `{ emitter, toolchain, project, start(), inspect(), prove(), destroy() }`                                                                                                                                                                                         | Answers single-pass type inspections and falsifiable type claims inside a dedicated Web Worker.  |
+
+### Browser constants
+
+From [`constants.ts`](../src/browser/constants.ts).
+
+| Name                          | Kind  | Signature                      | Summary                                                                                          |
+| ----------------------------- | ----- | ------------------------------ | ------------------------------------------------------------------------------------------------ |
+| `BROWSER_PROBE_STAGES`        | const | `readonly ['type']`            | Lists the stages a browser claim passes through: `['type']`.                                     |
+| `BROWSER_RECEIPT_PREFIX`      | const | `"probe-browser"`              | Names the leading token every browser receipt carries, `'probe-browser'`.                        |
+| `BROWSER_PROBE_LIBS`          | const | `readonly ['lib.es2022.d.ts']` | Lists the default root `.d.ts` libraries loaded into the browser worker: `['lib.es2022.d.ts']`.  |
+| `BROWSER_PROJECT_PATH`        | const | `"es2022"`                     | Names the default logical project label recorded in browser verdicts and receipts.               |
+| `BROWSER_PROBE_DEADLINE`      | const | `10000`                        | Holds the default millisecond budget for one active browser worker inspection.                   |
+| `BROWSER_PROBE_WARM`          | const | `30000`                        | Holds the default millisecond budget for worker startup, library cache setup, and boot controls. |
+| `BROWSER_PROGRAM_GENERATIONS` | const | `64`                           | Holds the maximum consecutive checks that reuse `oldProgram` before the worker clears it.        |
+| `BROWSER_WORKER_SOURCE`       | const | `string`                       | Holds the self-contained classic Web Worker script that hosts the TypeScript `6.x` compiler.     |
+
+### Browser shapes
+
+Wire shapes for browser claims, from [`shapers.ts`](../src/browser/shapers.ts).
+
+| Name                    | Kind  | Signature                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Summary                                                                                    |
+| ----------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `BROWSER_CASE_SHAPE`    | const | `import("@orkestrel/contract").ObjectShape<{ files: import("@orkestrel/contract").ArrayShape<import("@orkestrel/contract").ObjectShape<{ path: import("@orkestrel/contract").StringShape; text: import("@orkestrel/contract").StringShape; }, false>>; }, false>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Describes the candidate drafts a browser claim asserts about.                              |
+| `BROWSER_CONTROL_SHAPE` | const | `import("@orkestrel/contract").ObjectShape<{ files: import("@orkestrel/contract").ArrayShape<import("@orkestrel/contract").ObjectShape<{ path: import("@orkestrel/contract").StringShape; text: import("@orkestrel/contract").StringShape; }, false>>; stage: import("@orkestrel/contract").LiteralShape<readonly ["type"]>; reason: import("@orkestrel/contract").StringShape; }, false>`                                                                                                                                                                                                                                                                                                                                        | Describes a browser negative control: candidate drafts plus where and why they must break. |
+| `BROWSER_CLAIM_SHAPE`   | const | `import("@orkestrel/contract").ObjectShape<{ case: import("@orkestrel/contract").ObjectShape<{ files: import("@orkestrel/contract").ArrayShape<import("@orkestrel/contract").ObjectShape<{ path: import("@orkestrel/contract").StringShape; text: import("@orkestrel/contract").StringShape; }, false>>; }, false>; control: import("@orkestrel/contract").ObjectShape<{ files: import("@orkestrel/contract").ArrayShape<import("@orkestrel/contract").ObjectShape<{ path: import("@orkestrel/contract").StringShape; text: import("@orkestrel/contract").StringShape; }, false>>; stage: import("@orkestrel/contract").LiteralShape<readonly ["type"]>; reason: import("@orkestrel/contract").StringShape; }, false>; }, false>` | Describes one browser claim: the candidate case and the negative control that must break.  |
+
+### Browser validators
+
+Total browser guards, from [`validators.ts`](../src/browser/validators.ts).
+
+| Name                 | Kind  | Signature                 | Summary                                                                       |
+| -------------------- | ----- | ------------------------- | ----------------------------------------------------------------------------- |
+| `isBrowserStage`     | const | `Guard<BrowserStage>`     | Checks whether a value names a browser stage.                                 |
+| `isBrowserToolchain` | const | `Guard<BrowserToolchain>` | Checks whether a value names the browser compiler toolchain.                  |
+| `isBrowserCase`      | const | `Guard<BrowserCase>`      | Checks whether a value carries a browser case's candidate drafts.             |
+| `isBrowserControl`   | const | `Guard<BrowserControl>`   | Checks whether a value carries a browser control's drafts, stage, and reason. |
+| `isBrowserClaim`     | const | `Guard<BrowserClaim>`     | Checks whether a value carries a browser claim's case and control.            |
+| `isBrowserVerdict`   | const | `Guard<BrowserVerdict>`   | Checks whether a value carries a complete browser verdict.                    |
+
+### Browser formatters and helpers
+
+Pure browser leaves, from [`helpers.ts`](../src/browser/helpers.ts).
+
+| Name                    | Kind     | Signature                                                                                                  | Summary                                                                                                |
+| ----------------------- | -------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `normalizeBrowserPath`  | function | `(path: string) => string`                                                                                 | Normalizes a workspace-relative draft path to forward slashes without redundant `.` or `..` segments.  |
+| `normalizeBrowserValue` | function | `(value: unknown) => unknown`                                                                              | Returns a canonical value whose plain-object keys are sorted lexicographically for stable hashing.     |
+| `computeBrowserDigest`  | function | `(value: unknown) => Promise<string>`                                                                      | Computes the 32-character lowercase SHA-256 hex digest of a canonicalized JSON value using Web Crypto. |
+| `collectLibraryClosure` | function | `(files: Readonly<Record<string, string>>, roots?: readonly string[]) => Readonly<Record<string, string>>` | Collects the transitive `/// <reference lib="..." />` closure reachable from `roots`.                  |
+| `computeBrowserReceipt` | function | `(verdict: BrowserVerdict, stage: BrowserStage) => string \| undefined`                                    | Computes the `probe-browser:` proof token a browser verdict carries, or `undefined` when unproven.     |
+| `formatBrowserProof`    | function | `(verdict: BrowserVerdict) => string`                                                                      | Renders the closing receipt line of a browser verdict.                                                 |
+| `formatBrowserReceipt`  | function | `(verdict: BrowserVerdict) => string`                                                                      | Renders the compact receipt summary for a browser verdict.                                             |
+| `formatBrowserVerdict`  | function | `(verdict: BrowserVerdict) => string`                                                                      | Renders a complete browser verdict as readable multi-line text.                                        |
+
+### Browser engine
+
+The browser worker coordinator and its factory, from [`BrowserProbe.ts`](../src/browser/BrowserProbe.ts) and [`factories.ts`](../src/browser/factories.ts).
+
+| Name                 | Kind     | Signature                                                     | Summary                                                                                             |
+| -------------------- | -------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `BrowserProbe`       | class    | `new (options: BrowserProbeOptions) => BrowserProbeInterface` | Answers single-pass type inspections and falsifiable type claims in a dedicated classic Web Worker. |
+| `createBrowserProbe` | function | `(options: BrowserProbeOptions) => BrowserProbeInterface`     | Creates a browser probe backed by one dedicated classic Web Worker running TypeScript `6.x`.        |
+
 ## Methods
 
 The public call-signature members of each behavioral interface, one table per interface.
@@ -331,6 +414,15 @@ host. The termination attempt remains best effort if the host utility fails.
 | --------- | --------------- | ------------------------------------------------------------------------- |
 | `start`   | `Promise<void>` | Begins serving and awaits the workspace probe's lint and runtime onset.   |
 | `destroy` | `Promise<void>` | Releases the transport, the process listeners, and the probe behind them. |
+
+#### `BrowserProbeInterface`
+
+| Method    | Returns                   | Summary                                                                                              |
+| --------- | ------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `start`   | `Promise<void>`           | Loads the compiler and reachable `.d.ts` closure in the worker and runs boot controls.               |
+| `inspect` | `Promise<StageResult>`    | Runs one single-pass type inspection over `files` overlaid on any configured baseline drafts.        |
+| `prove`   | `Promise<BrowserVerdict>` | Proves one claim by checking `case` and `control` sequentially and mints a `probe-browser:` receipt. |
+| `destroy` | `Promise<void>`           | Terminates the resident worker, revokes owned `blob:` URLs, and releases all listeners.              |
 
 The server's onset promise settles after lint and runtime warm; type warming and boot controls
 continue before proof, as [Lifecycle](#lifecycle) documents. Call the onset method before serving
@@ -1241,6 +1333,12 @@ server, and the supervising Codex process remained present; no synthetic load wa
   the package declares, what `verdict.digest` covers, and the flagship claim run for its receipt.
 - [`helpers.test.ts`](../tests/src/core/helpers.test.ts) — the formatters, the receipt token's
   conditions, and the generated specification's marker.
+- [`helpers.test.ts`](../tests/src/browser/helpers.test.ts) — the browser path/value normalizers,
+  library closure collector, `probe-browser:` receipt token minting and formatting, guards, and wire
+  shapes.
+- [`BrowserProbe.test.ts`](../tests/src/browser/BrowserProbe.test.ts) — Chromium Web Worker
+  type-checking, relative imports, `es2022` DOM exclusion, `prove` receipt minting, preloaded
+  `compiler.source` + `library.files`, 404 libraries, abort handling, and idempotent teardown.
 - [`validators.test.ts`](../tests/src/core/validators.test.ts) — every guard against malformed shapes,
   including the draft path the advertised schema admits and the guard refuses.
 - [`errors.test.ts`](../tests/src/core/errors.test.ts) — the failure guard against lookalikes and a

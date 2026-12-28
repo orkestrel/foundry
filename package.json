@@ -1,6 +1,6 @@
 {
 	"name": "@orkestrel/foundry",
-	"version": "0.0.8",
+	"version": "0.0.9",
 	"description": "Sovereign corpus curation, isolated multi-zone SQLite lake, and zero-leak release publisher for @orkestrel/train and @orkestrel/kiln.",
 	"keywords": [
 		"corpus",
@@ -99,7 +99,7 @@
 		"@orkestrel/contract": "^0.0.33",
 		"@orkestrel/csv": "^0.0.26",
 		"@orkestrel/html": "^0.0.32",
-		"@orkestrel/infer": "^0.0.27",
+		"@orkestrel/infer": "^0.0.28",
 		"@orkestrel/intake": "^0.0.5",
 		"@orkestrel/interpret": "^0.0.58",
 		"@orkestrel/markdown": "^0.0.46",
@@ -108,7 +108,7 @@
 		"@orkestrel/pdf": "^0.0.18",
 		"@orkestrel/process": "^0.0.29",
 		"@orkestrel/sqlite": "^0.0.27",
-		"@orkestrel/train": "^0.0.18"
+		"@orkestrel/train": "^0.0.19"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.2",

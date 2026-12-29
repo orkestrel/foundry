@@ -1799,6 +1799,10 @@ and a publishing workspace rebuilds every page from `prepublishOnly` after `npm 
 before `npm test`, the base page only when `base` is set. The vendored `.prettierignore` lists `showcase/`, so formatting never rewrites a
 committed page.
 
+The bundler writes the entry script tag again without its `blocking` attribute. The `renderHold`
+plugin of the browser and Vue builds puts `blocking="render"` back when the authored page declares it
+on a module script, so the served build and the showcase hold their first frame for the entry script.
+
 `stampPage` writes one `<meta name="build-id" content="DIGEST" />` line before the line that closes
 the head, where `DIGEST` is what `computeStamp` returns for the page without that line: its SHA-256
 digest in lowercase hexadecimal. Stamping a stamped page returns it unchanged. `stampPage` refuses a

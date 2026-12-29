@@ -147,6 +147,53 @@ export function stampPage(html: string): string {
 	return `${text.slice(0, close.index)}\t\t<meta name="build-id" content="${computeStamp(text)}" />\n${text.slice(close.index)}`
 }
 
+/**
+ * Carries the `blocking="render"` attribute of an authored entry script to the built page.
+ * @param source - The authored page.
+ * @param page - The built page, whose entry script the bundler wrote again.
+ * @returns The built page with the attribute on its first module script when the authored page
+ * declares it, and the built page unchanged otherwise.
+ * @example
+ * ```ts
+ * applyRenderHold(
+ * 	'<script type="module" blocking="render" src="/main.ts"></script>',
+ * 	'<script type="module" crossorigin src="/main.js"></script>',
+ * ) // '<script type="module" blocking="render" crossorigin src="/main.js"></script>'
+ * ```
+ */
+export function applyRenderHold(source: string, page: string): string {
+	const authored = source.replace(/<!--[\s\S]*?-->/gu, '').match(/<script\b[^>]*>/giu) ?? []
+	const declared = authored.some(
+		(tag) => /\stype=["']?module\b/iu.test(tag) && /\sblocking=["']?render\b/iu.test(tag),
+	)
+	if (!declared) return page
+	return page.replace(/<script\b[^>]*\stype="module"[^>]*>/iu, (tag) =>
+		/\sblocking=/iu.test(tag)
+			? tag
+			: tag.replace('type="module"', 'type="module" blocking="render"'),
+	)
+}
+
+/**
+ * Creates the build plugin that keeps the render blocking of an authored entry script.
+ * @returns A build-only plugin that applies {@link applyRenderHold} after the bundler writes
+ * its entry tags.
+ * @example
+ * ```ts
+ * renderHold().name // 'orkestrel-render-hold'
+ * ```
+ */
+export function renderHold(): Plugin {
+	return {
+		name: 'orkestrel-render-hold',
+		apply: 'build',
+		transformIndexHtml: {
+			order: 'post',
+			handler: (page, { filename }) => applyRenderHold(readFileSync(filename, 'utf8'), page),
+		},
+	}
+}
+
 export interface ShowcaseHTMLAttribute {
 	readonly name: string
 	readonly value: string

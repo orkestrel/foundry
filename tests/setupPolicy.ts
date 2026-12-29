@@ -2575,11 +2575,36 @@ export function readSkillDeclarations(
 }
 
 /**
- * Inspects named Orkestrel imports in every Markdown fence against installed declaration exports.
+ * Reads exported symbol names from a mirrored package guide's `## Surface` table when present.
  *
- * @param root - The workspace whose installed packages supply the declarations.
+ * @param root - The workspace root searched under `guides/` and `POLICY_SURFACE_HOST/guides/`.
+ * @param packageName - Scoped `@orkestrel/<name>` package identity.
+ * @returns Exported names read from the guide `## Surface` section, or `undefined` when absent.
+ */
+export function readSkillGuideExports(
+	root: string,
+	packageName: string,
+): SkillDeclarationResult | undefined {
+	const shortName = packageName.slice('@orkestrel/'.length)
+	if (shortName.length === 0 || shortName.includes('/')) return undefined
+	const candidate = [
+		`guides/${shortName}.md`,
+		`${POLICY_SURFACE_HOST}/guides/${shortName}.md`,
+	].find((rel) => isPolicyFile(root, rel))
+	if (candidate === undefined) return undefined
+	const guide = createGuide(readFileSync(join(root, candidate), 'utf8'))
+	if (!guide.sections().includes('Surface')) return undefined
+	return { outcome: 'read', names: [...new Set(guide.surface().map((symbol) => symbol.name))] }
+}
+
+/**
+ * Inspects named Orkestrel imports in every Markdown fence against installed declaration exports
+ * or mirrored package guide `## Surface` tables when a package sits outside `BASE_DEV_DEPENDENCIES`.
+ *
+ * @param root - The workspace whose installed packages or mirrored guides supply the declarations.
  * @param path - The workspace-relative skill document path reported on a violation.
  * @param content - The raw Markdown text.
+ * @param guideCache - Optional per-run cache keyed by scoped package name for mirrored guide reads.
  * @returns Every unparsed fence, unsupported package, refused declaration, or unexported binding
  * violation.
  * @remarks The guide parser supplies fences, including fences nested in lists and blockquotes.
@@ -2588,18 +2613,26 @@ export function readSkillDeclarations(
  * anywhere, including comments and string literals, because error recovery drops the statements
  * after the failure. A refused fence without that substring stays outside this check, as prose,
  * table cells, indented code, default imports,
- * namespace imports, and imports from other scopes do. A package outside BASE_DEV_DEPENDENCIES
- * reports a violation, and each refused declaration reading reports the cause
- * {@link SKILL_DECLARATION_MESSAGES} names. This check proves exported names, not call signatures
- * or runtime behavior.
+ * namespace imports, and imports from other scopes do. A package outside `BASE_DEV_DEPENDENCIES`
+ * validates against `guides/<name>.md` or `POLICY_SURFACE_HOST/guides/<name>.md` when present, and
+ * reports an unsupported-package violation when absent; each refused declaration reading reports the
+ * cause {@link SKILL_DECLARATION_MESSAGES} names. This check proves exported names, not call
+ * signatures or runtime behavior.
  */
 export function inspectSkillImports(
 	root: string,
 	path: string,
 	content: string,
+	guideCache?: Map<string, SkillDeclarationResult | undefined>,
 ): readonly PolicyViolation[] {
 	const fences = createGuide(content)
 		.fences()
+		.filter(
+			(fence) =>
+				fence.language === undefined ||
+				fence.language === '' ||
+				/^(?:ts|tsx|js|jsx|mts|cts|mjs|cjs|typescript|javascript)$/iu.test(fence.language),
+		)
 		.map((fence) => {
 			const source = parseSync('skill.ts', fence.code)
 			const [failure] = source.errors
@@ -2633,6 +2666,15 @@ export function inspectSkillImports(
 	const entries = new Map(
 		specifiers.map((specifier) => [specifier, readSkillExports(root, specifier)]),
 	)
+	const localGuideCache = guideCache ?? new Map<string, SkillDeclarationResult | undefined>()
+	for (const { imports } of fences) {
+		for (const { specifier } of imports) {
+			const packageName = specifier.split('/').slice(0, 2).join('/')
+			if (!Object.hasOwn(BASE_DEV_DEPENDENCIES, packageName) && !localGuideCache.has(packageName)) {
+				localGuideCache.set(packageName, readSkillGuideExports(root, packageName))
+			}
+		}
+	}
 	return fences.flatMap(({ failure, imports }) => {
 		if (failure !== undefined) {
 			return [
@@ -2641,7 +2683,10 @@ export function inspectSkillImports(
 		}
 		return imports.flatMap(({ specifier, bindings }) => {
 			const packageName = specifier.split('/').slice(0, 2).join('/')
-			if (!Object.hasOwn(BASE_DEV_DEPENDENCIES, packageName)) {
+			const entry = Object.hasOwn(BASE_DEV_DEPENDENCIES, packageName)
+				? (entries.get(specifier) ?? readSkillExports(root, specifier))
+				: localGuideCache.get(packageName)
+			if (entry === undefined) {
 				return [
 					createPolicyViolation(
 						'skill',
@@ -2650,7 +2695,6 @@ export function inspectSkillImports(
 					),
 				]
 			}
-			const entry = entries.get(specifier) ?? readSkillExports(root, specifier)
 			if (entry.outcome !== 'read' && entry.outcome !== 'cycle') {
 				const phrase = SKILL_DECLARATION_MESSAGES[entry.outcome]
 				return [
@@ -2911,6 +2955,7 @@ export function inspectSkill(
 	const content = hasSkill ? readFileSync(join(root, skill), 'utf8') : undefined
 	const frontmatter = content === undefined ? undefined : parseSkillFrontmatter(content)
 	const keys = new Set(frontmatter?.keys)
+	const guideCache = new Map<string, SkillDeclarationResult | undefined>()
 	const documented =
 		content === undefined
 			? [createPolicyViolation('skill', skill, 'skill requires an exact-case regular SKILL.md')]
@@ -2952,7 +2997,7 @@ export function inspectSkill(
 											]),
 							]),
 					...inspectSkillTemplateTODOs('skill', skill, content),
-					...inspectSkillImports(installation, skill, content),
+					...inspectSkillImports(installation, skill, content, guideCache),
 				]
 	const hasMetadata = isPolicyFile(root, metadata)
 	const prompt = hasMetadata
@@ -2998,7 +3043,7 @@ export function inspectSkill(
 		const referenceContent = readFileSync(join(root, path), 'utf8')
 		return [
 			...inspectSkillTemplateTODOs('skill', path, referenceContent),
-			...inspectSkillImports(installation, path, referenceContent),
+			...inspectSkillImports(installation, path, referenceContent, guideCache),
 		]
 	})
 	const unnamed = readSkillReferences(root, name).flatMap((reference) =>
@@ -5540,7 +5585,7 @@ export const SKILL_POLICY_CONTROLS: readonly PolicyControl[] = Object.freeze([
 		files: [
 			{
 				path: '.agents/skills/sample/SKILL.md',
-				content: SKILL_POLICY_TEXT + '\n```ts\nimport { Logger } from "@orkestrel/console"\n```\n',
+				content: SKILL_POLICY_TEXT + '\n```ts\nimport { Logger } from "@orkestrel/absent"\n```\n',
 			},
 			{ path: '.agents/skills/sample/agents/openai.yaml', content: createSkillMetadata('sample') },
 		],
@@ -5549,7 +5594,7 @@ export const SKILL_POLICY_CONTROLS: readonly PolicyControl[] = Object.freeze([
 				rule: 'skill',
 				path: '.agents/skills/sample/SKILL.md',
 				message:
-					'skill fence import @orkestrel/console is outside BASE_DEV_DEPENDENCIES: @orkestrel/console',
+					'skill fence import @orkestrel/absent is outside BASE_DEV_DEPENDENCIES: @orkestrel/absent',
 			},
 		],
 	},

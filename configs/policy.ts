@@ -679,8 +679,14 @@ export const POLICY_LIFECYCLE_SYNONYMS: Readonly<Record<string, string>> = Objec
 /** Matches a method name that opens with `get` or `set` before an upper-case letter. */
 export const POLICY_ACCESSOR_PATTERN = /^(?:get|set)[A-Z]/u
 
-/** Lists the accessor-prefixed method names that mirror the Web Storage API and keep its wording. */
-export const POLICY_MIRRORED_MEMBERS: readonly string[] = Object.freeze(['getItem', 'setItem'])
+/** Lists the accessor-prefixed method names that mirror the Web Storage API and the Bootstrap plugins and keep their wording. */
+export const POLICY_MIRRORED_MEMBERS: readonly string[] = Object.freeze([
+	'getItem',
+	'setItem',
+	'getInstance',
+	'getOrCreateInstance',
+	'setContent',
+])
 
 /** Returns the file name a policy rule keys on, read from either host separator. */
 export function pathToPolicyFile(filename: string): string {
@@ -2283,7 +2289,7 @@ export const METHOD_RULE: PolicyRuleInterface = {
 		type: 'problem',
 		docs: {
 			description:
-				'Disallow a class method named cancel, reset, or run, and a class method named with a get or set prefix outside the mirrored Web Storage names.',
+				'Disallow a class method named cancel, reset, or run, and a class method named with a get or set prefix outside the mirrored Web Storage and Bootstrap names.',
 		},
 		messages: {
 			synonym:

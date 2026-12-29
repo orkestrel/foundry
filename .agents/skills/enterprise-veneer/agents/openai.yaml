@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Enterprise Veneer'
+  short_description: 'Choose and wire Veneer elements, classes, and engines on Bootstrap contracts'
+  default_prompt: 'Use $enterprise-veneer to choose and wire the Veneer parts of this interface.'

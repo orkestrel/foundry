@@ -3880,6 +3880,11 @@ createSomething({
 				code: 'export class Session { getItem(): string { return "" } setItem(): void {} }',
 			},
 			{
+				name: 'accepts the mirrored Bootstrap names',
+				filename: 'src/browser/BootstrapTooltip.ts',
+				code: 'export class BootstrapTooltip { static getInstance(): null { return null } static getOrCreateInstance(): null { return null } setContent(): void {} }',
+			},
+			{
 				name: 'accepts a one-word verb that opens with a lifecycle synonym',
 				filename: 'src/core/Session.ts',
 				code: 'export class Session { settle(): void {} getter(): number { return 1 } }',
@@ -6676,6 +6681,38 @@ describe('configuration helpers', () => {
 		expect(() => configHelpers.stampPage('<meta name="build-id" content="old">\n' + html)).toThrow(
 			'A showcase page must carry at most one well-formed build stamp line.',
 		)
+	})
+
+	it.each([
+		[
+			'the attribute on the entry script',
+			'<script type="module" blocking="render" src="/main.ts"></script>',
+			'<script type="module" blocking="render" crossorigin src="/main.js"></script>',
+		],
+		[
+			'the attribute before the type',
+			"<script blocking='render' type='module' src='/main.ts'></script>",
+			'<script type="module" blocking="render" crossorigin src="/main.js"></script>',
+		],
+		[
+			'no attribute',
+			'<script type="module" src="/main.ts"></script>',
+			'<script type="module" crossorigin src="/main.js"></script>',
+		],
+		[
+			'the attribute on a classic script alone',
+			'<script blocking="render" src="/mode.js"></script><script type="module" src="/main.ts"></script>',
+			'<script type="module" crossorigin src="/main.js"></script>',
+		],
+		[
+			'the attribute in a comment alone',
+			'<!-- <script type="module" blocking="render"></script> --><script type="module" src="/main.ts"></script>',
+			'<script type="module" crossorigin src="/main.js"></script>',
+		],
+	])('carries render blocking from an authored page with %s', (_name, source, expected) => {
+		const page = '<script type="module" crossorigin src="/main.js"></script>'
+		expect(configHelpers.applyRenderHold(source, page)).toBe(expected)
+		expect(configHelpers.applyRenderHold(source, expected)).toBe(expected)
 	})
 
 	it('hashes inline executable scripts and styles into head Content-Security-Policy meta tags idempotently', () => {

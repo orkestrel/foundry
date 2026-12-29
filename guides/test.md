@@ -439,7 +439,7 @@ they name no target either, and neither does `stepFocus`, which takes a limit an
 | `JournalInterface`    | interface | `{ steps, output, start(), stop(), phase(), record() }`                                                                                                                                                                                                                                                                          | Records one scenario: every step it took and everything the page said while it ran.                                                             |
 | `StateOptions`        | interface | `{ absent? }`                                                                                                                                                                                                                                                                                                                    | Configures a bounded wait over the states a control announces.                                                                                  |
 | `SettleOptions`       | interface | `{ pointer? }`                                                                                                                                                                                                                                                                                                                   | Configures one capture settle: the time bounds of `WaitOptions` and whether the pointer parks first.                                            |
-| `AnimationResult`     | interface | `{ finite, endless }`                                                                                                                                                                                                                                                                                                            | Represents the animations running on one element and its subtree, split by whether each one ends.                                               |
+| `AnimationResult`     | interface | `{ finite, endless }`                                                                                                                                                                                                                                                                                                            | Represents the clock-driven animations running on one element and its subtree, split by whether each one ends.                                  |
 | `MediaOptions`        | interface | `{ print?, motion?, forced?, pointer? }`                                                                                                                                                                                                                                                                                         | Configures the tester's print medium, motion preference, forced colours, and pointer precision.                                                 |
 | `StabilityOptions`    | interface | `{ frames? }`                                                                                                                                                                                                                                                                                                                    | Configures how long a reading must hold still: the time bounds of `WaitOptions` and the count of reads it must agree across.                    |
 | `AccessibilityNode`   | interface | `{ role, name, properties }`                                                                                                                                                                                                                                                                                                     | Represents the accessibility node the browser computed for one element.                                                                         |
@@ -464,6 +464,7 @@ they name no target either, and neither does `stepFocus`, which takes a limit an
 | `CAPTURE_LABEL_LIMIT`   | const | `120`                                                                         | Bounds the characters of the region locator a capture refusal names.                                       |
 | `CAPTURE_PANE`          | const | `"data-capture-pane"`                                                         | Names the attribute marking the runner's tester pane, and the rule that sizes it, while a frame is staged. |
 | `CAPTURE_STAGE_LIMIT`   | const | `4`                                                                           | Bounds the restagings one capture takes before it refuses a document whose height never settles.           |
+| `COLLECTION_ROLES`      | const | `readonly string[]`                                                           | Names the roles whose items carry names of their own, so a name read from content leaves their words out.  |
 | `CONTENT_ROLES`         | const | `readonly string[]`                                                           | Names the roles whose accessible name is the text a reader can see inside them.                            |
 | `FIELD_ROLES`           | const | `Readonly<Record<string, string>>`                                            | Names the role each `input` type carries.                                                                  |
 | `FOCUSABLE_SELECTOR`    | const | `"a[href], area[href], button, input, select, summary, textarea, [tabindex]"` | Names what sequential keyboard navigation can reach, before disabled and unrendered elements go.           |
@@ -523,7 +524,7 @@ they name no target either, and neither does `stepFocus`, which takes a limit an
 | `readFocus`                | function | `() => string \| undefined`                                                                                                                                                                         | Reads the rendered text of the element that holds focus.                                                                                                                                                                                                                        |
 | `readControlValue`         | function | `(role: string, name: string) => string`                                                                                                                                                            | Reads the value a resolved control renders.                                                                                                                                                                                                                                     |
 | `readRefusal`              | function | `((name: string) => string \| undefined) & ((role: string, name: string) => string \| undefined)`                                                                                                   | Reads the refusal one named target answers with, or nothing when it resolves.                                                                                                                                                                                                   |
-| `readText`                 | function | `(element: Element) => string`                                                                                                                                                                      | Reads one element's rendered text the way a name computation reads it.                                                                                                                                                                                                          |
+| `readText`                 | function | `(element: Element, omitted?: readonly string[]) => string`                                                                                                                                         | Reads one element's rendered text the way a name computation reads it.                                                                                                                                                                                                          |
 | `readRole`                 | function | `(element: Element) => string \| undefined`                                                                                                                                                         | Reads the role one element carries in the accessibility tree.                                                                                                                                                                                                                   |
 | `readName`                 | function | `(element: Element) => string`                                                                                                                                                                      | Reads the accessible name one element is announced under.                                                                                                                                                                                                                       |
 | `readStates`               | function | `(element: Element) => readonly string[]`                                                                                                                                                           | Reads the states one element is announced in.                                                                                                                                                                                                                                   |
@@ -531,9 +532,9 @@ they name no target either, and neither does `stepFocus`, which takes a limit an
 | `describeFocus`            | function | `(element: Element) => string`                                                                                                                                                                      | Describes the order sequential keyboard navigation visits one element's controls in.                                                                                                                                                                                            |
 | `waitForFrame`             | function | `() => Promise<void>`                                                                                                                                                                               | Waits for one animation frame to settle pending browser paint work.                                                                                                                                                                                                             |
 | `waitForState`             | function | `((name: string, state: string, options?: StateOptions) => Promise<readonly string[]>) & ((role: string, name: string, state: string, options?: StateOptions) => Promise<readonly string[]>)`       | Waits until one named control announces a state, or stops announcing it.                                                                                                                                                                                                        |
-| `waitForAnimations`        | function | `(element: Element, options?: WaitOptions) => Promise<void>`                                                                                                                                        | Waits until every finite animation on one element and its subtree has stopped moving.                                                                                                                                                                                           |
-| `readAnimations`           | function | `(element: Element) => AnimationResult`                                                                                                                                                             | Reads the animations running on one element and its subtree, split by whether each one ends.                                                                                                                                                                                    |
-| `settleCapture`            | function | `(options?: SettleOptions) => Promise<() => void>`                                                                                                                                                  | Settles the page for one capture: parks the pointer, waits out every finite animation, and holds each endless animation at its first frame.                                                                                                                                     |
+| `waitForAnimations`        | function | `(element: Element, options?: WaitOptions) => Promise<void>`                                                                                                                                        | Waits until every finite clock-driven animation on one element and its subtree has stopped moving.                                                                                                                                                                              |
+| `readAnimations`           | function | `(element: Element) => AnimationResult`                                                                                                                                                             | Reads the clock-driven animations running on one element and its subtree, split by whether each one ends.                                                                                                                                                                       |
+| `settleCapture`            | function | `(options?: SettleOptions) => Promise<() => void>`                                                                                                                                                  | Settles the page for one capture: parks the pointer, waits out every finite clock-driven animation, and holds each endless clock-driven animation at its first frame.                                                                                                           |
 | `collectScrollRegions`     | function | `(root: Element, axis?: 'inline' \| 'block') => readonly HTMLElement[]`                                                                                                                             | Collects the rendered boxes a person can scroll.                                                                                                                                                                                                                                |
 | `describeScrollRegions`    | function | `(regions: readonly HTMLElement[]) => string`                                                                                                                                                       | Describes the window's scroll position and each scroll region's offsets and extents.                                                                                                                                                                                            |
 | `build`                    | function | `<K extends keyof HTMLElementTagNameMap>(tag: K, options?: ElementOptions) => HTMLElementTagNameMap[K]`                                                                                             | Builds one unmounted element of a known tag, wearing the classes, text, and attributes asked for.                                                                                                                                                                               |
@@ -2215,16 +2216,18 @@ These hold across `src/core`, `src/browser`, `src/server`, and this guide.
     counts a `produce` throw as an unsatisfied attempt and hands the last one to the exhaustion
     error's `cause`, because a producer that throws is exactly what a retry exists for. A throw from
     `satisfied` propagates unchanged for `waitForCondition`'s reason: the predicate is broken.
-15. **A role map's membership is the contract.** `IMPLICIT_ROLES`, `FIELD_ROLES`, `HEADER_ROLES`, and
-    `CONTENT_ROLES` are each read as a closed list rather than as a cache of an ARIA computation. A
-    tag `IMPLICIT_ROLES` omits carries no implicit role, so `readRole` returns `undefined` for it,
-    `describeTree` writes no line for it, and the walk continues straight into its children at the
-    depth the omitted element sat at; an `input` type `FIELD_ROLES` omits exposes none the same way.
-    `A`, `INPUT`, and `SELECT` are absent from `IMPLICIT_ROLES` deliberately, because each takes its
-    role from an attribute rather than from its tag, and `readRole` answers for them from their own
-    anatomy. Read a description that omits an element as the map's answer rather than as a defect.
-    Widening what a description carries is a change to the map here, not a workaround at the call
-    site.
+15. **A role map's membership is the contract.** `IMPLICIT_ROLES`, `FIELD_ROLES`, `HEADER_ROLES`,
+    `CONTENT_ROLES`, and `COLLECTION_ROLES` are each read as a closed list rather than as a cache of
+    an ARIA computation. A tag `IMPLICIT_ROLES` omits carries no implicit role, so `readRole`
+    returns `undefined` for it, `describeTree` writes no line for it, and the walk continues
+    straight into its children at the depth the omitted element sat at; an `input` type
+    `FIELD_ROLES` omits exposes none the same way. `A`, `INPUT`, and `SELECT` are absent from
+    `IMPLICIT_ROLES` deliberately, because each takes its role from an attribute rather than from
+    its tag, and `readRole` answers for them from their own anatomy. `CONTENT_ROLES` lists the roles
+    `readName` names from content, and `COLLECTION_ROLES` lists the nested collection roles
+    `readName` drops from that content reading. Read a description that omits an element as the
+    map's answer rather than as a defect. Widening what a description carries is a change to the map
+    here, not a workaround at the call site.
 16. **`isRendered` and `isReachable` are the announced half and the clickable half.** `isRendered`
     reads no geometry at all: only the removals a browser honours — `aria-hidden` anywhere above the
     element, the `hidden` attribute, a hidden input, and a `display` or `visibility` that takes it
@@ -2522,14 +2525,16 @@ the helper rather than to the host, and each names what to reach for instead.
   the description. The budget and the abort signal are checked between reads, so a frame that never
   paints is not bounded by either. The `releaseMedia` function with nothing staged waits through it
   for one frame.
-- **`settleCapture` holds endless animations until its resume runs.** It parks the pointer through
-  `parkPointer`, so a held press stays held and only loses its hover and pressed paint; `pointer: false`
-  leaves the pointer, its hover, and that paint where they are. It waits one frame, so a transition
-  the page starts from an animation-frame callback after the act is running, waits out every finite
-  animation in the document, root element included, yields one task so that a listener on an animation's end
-  event, such as `transitionend`, has run, then pauses each endless one at its first frame and
-  resolves to the resume. Call the resume from a `finally` block after the frame is shot. A settle
-  whose wait exhausts throws before it holds anything, so it owes no resume.
+- **`settleCapture` holds endless clock-driven animations until its resume runs.** It parks the
+  pointer through `parkPointer`, so a held press stays held and only loses its hover and pressed
+  paint; `pointer: false` leaves the pointer, its hover, and that paint where they are. It waits one
+  frame, so a transition the page starts from an animation-frame callback after the act is running,
+  waits out every finite clock-driven animation in the document, root element included, yields one
+  task so that a listener on an animation's end event, such as `transitionend`, has run, then pauses
+  each endless clock-driven one at its first frame and resolves to the resume. A scroll-driven or
+  view-driven animation is neither waited on nor paused and stays at the paint its scroll position
+  puts it at. Call the resume from a `finally` block after the frame is shot. A settle whose wait
+  exhausts throws before it holds anything, so it owes no resume.
 - **`readShotPixel` reads a shot at the runner's scale.** The position is a fraction of the shot,
   and a fraction of `1` reads its last row or column. Where the runner scales the tester, the shot's
   edge pixels can blend with what lies beside the element, so read a pixel inside a painted band rather
@@ -2649,12 +2654,19 @@ the helper rather than to the host, and each names what to reach for instead.
   Containment itself does cross a boundary, because the subject's host chain is judged beside the
   subject, so a dialog holding a host holds that host's shadow content too. Read `:modal` or the
   dialog's own root where a native or shadow-declared dialog is the subject.
-- **`waitForAnimations` waits on the animations a browser reports as running.** A finished animation
-  filling its target stays in the list and is already at rest, a paused one is at rest too and
-  nothing here resumes it, and an animation declaring infinite iterations never finishes. Each is
-  left out, so a wait that resolves is a claim about the paint that was moving rather than about the
-  list being empty. Read `element.getAnimations({ subtree: true })` directly where the membership of
-  that list is the subject.
+- **`waitForAnimations` waits on the clock-driven animations a browser reports as running.** A
+  finished animation filling its target stays in the list and is already at rest, a paused one is at
+  rest too and nothing here resumes it, an animation declaring infinite iterations never finishes,
+  and a scroll-driven, view-driven, or timeline-less animation has no numeric `currentTime` on its
+  timeline and does not advance on the clock. Each is left out, so a wait that resolves is a claim
+  about the clock-driven paint that was moving rather than about the list being empty. Read
+  `element.getAnimations({ subtree: true })` directly where the membership of that list is the
+  subject.
+- **`readName` drops nested `COLLECTION_ROLES` subtrees at its content step without reading their
+  labels.** A nested collection with a label of its own adds that label to the browser's name and
+  adds nothing to `readName`. The `aria-labelledby` step and the label step omit that filter and
+  keep their reading. Read `readAccessibilityNode` where the browser's own accessible-name
+  computation is the subject.
 - **`readHit` answers for one point, and a node it returns is no proof of a cover.** An element the
   document does not render measures a zero rectangle at the origin, and a zero-area element measures
   a point on its own edge, so each is hit-tested like any other point and names whatever paints
@@ -5122,15 +5134,18 @@ Each entry names the contracts its file proves. The test names carry the cases.
   carrying the states last read, the resolver's own refusal propagated rather than spent as a
   reading, and a refused bound. `waitForAnimations` takes a descendant transition awaited to its end,
   the exhaustion naming the subject and the animation still running, an infinite-iteration animation
-  excluded while it is still turning, a detached subject refused, and a refused bound; its settled
+  excluded while it is still turning, scroll-driven and view-driven animations left running while a
+  transition beside them is waited out, a detached subject refused, and a refused bound; its settled
   reading is compared against the interpolated one taken mid-transition. `readAnimations` takes a
-  running transition and a running infinite animation split apart, a paused animation and one
-  outside the subject left out, and a detached element read as two empty lists. `settleCapture`
+  running transition and a running infinite animation split apart, a paused animation, scroll-driven,
+  view-driven, and timeline-less animations, and one outside the subject left out, a clock-driven
+  animation in a child frame kept, and a detached element read as two empty lists. `settleCapture`
   takes a hovered control's transition waited out and a spinner held at its first frame until the
   resume sets it running, a held press whose hover and pressed paint `pointer: false` leaves in
   place beside the default park that takes both away, an exhausted wait and an aborted one refused
   with nothing held, a transition the page starts from an animation-frame callback waited out, a
-  transition's end listener run by the time it resolves, and one frame shot
+  transition's end listener run by the time it resolves, a scroll-driven animation left at its
+  scrolled paint before and after resume, and one frame shot
   across repeated settles of a held spinner, a parked hover, and a finalized transition, beside a
   running spinner, a kept hover, and an unfinalized transition that each shoot another.
   `collectScrollRegions` takes a vertical and a horizontal scroller beside a box whose content
@@ -5200,8 +5215,9 @@ Each entry names the contracts its file proves. The test names carry the cases.
   start element immediately before the region that reaches the region's first stop, and
   focus in a foreign frame refused; `readProtocolPoint` takes a padded frame beside a bordered one,
   both hit-tested through the protocol, and a disconnected element refused. The element
-  readers follow: `readText` takes an `aria-hidden` glyph dropped with the runs around it collapsed
-  and an element with no text at all; `readRole` takes exactly the tags `IMPLICIT_ROLES` carries and
+  readers follow: `readText` takes an `aria-hidden` glyph dropped with the runs around it collapsed,
+  an element with no text at all, and nested subtrees under listed omitted roles dropped while the
+  element itself keeps its words; `readRole` takes exactly the tags `IMPLICIT_ROLES` carries and
   one it leaves out, a declared role taken over the implicit one, a section made a region only by
   something naming it, the axis a `th` declares against the column it defaults to, an anchor that is
   a link only while it holds an `href`, a select that becomes a listbox when it offers several rows
@@ -5209,7 +5225,12 @@ Each entry names the contracts its file proves. The test names carry the cases.
   takes an `aria-labelledby` list joined in order past an id nothing answers for, an `aria-hidden`
   glyph dropped from a content role's text, `aria-label` over inner text, a form control's own
   labels, a button input named by its value, an image named by its alternative text over a `title`
-  it also carries, an image carrying no alternative text named by that `title` instead, and the fall
+  it also carries, an image carrying no alternative text named by that `title` instead, the nine ARIA
+  content roles (`checkbox`, `gridcell`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `radio`,
+  `switch`, `tooltip`, `treeitem`) matched against the browser's reading, a `treeitem` omitting an
+  open nested `group`, a `cell` omitting an open `menu` while keeping a `list`, every
+  `COLLECTION_ROLES` member omitted from a content name while `list`, `region`, and `tooltip` stay,
+  `aria-labelledby` and `<label>` keeping nested collection words, and the fall
   through to `title` and then to an empty string; `readStates` takes every declared state in one
   order, a native disclosure and a field read from the platform copies rather than from attributes,
   and a control that declares nothing. `describeTree` takes indentation that follows the roles rather

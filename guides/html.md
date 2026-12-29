@@ -49,6 +49,9 @@ The full node shape and handle contract, from [`types.ts`](../src/core/types.ts)
 | `HTMLInterface`        | interface | `{ document, span(), walk(), find(), filter(), map(), reduce(), fold(), stream(), sanitize(), distill() }` | Represents a parsed HTML document: the typed `HTMLDocument` AST plus the query (`walk` / `find` / `filter` / `reduce`), rewrite (`map`), fold, streaming, and document-shaping (`sanitize` / `distill`) operations over it.                                                                                                                        |
 | `HTMLParseInterface`   | interface | `{ result }`                                                                                               | Represents one completed document parse — the parsed `HTMLDocument` node and its original-input provenance map, exposed through the `result` property.                                                                                                                                                                                             |
 | `HTMLStreamInterface`  | interface | `{ result }`                                                                                               | Represents one shallow, backpressured child-node stream — the pull-based `ReadableStream` instance exposed through the `result` property.                                                                                                                                                                                                          |
+| `HTMLPruneOptions`     | interface | `{ density?, link?, minimum?, roles?, boilerplate?, sanitize? }`                                           | Configures `HTMLPruner` and `pruneHTML` for composite text-density (CETD) boilerplate removal over a parsed `HTMLDocument`.                                                                                                                                                                                                                        |
+| `HTMLPruneResult`      | interface | `{ document, dropped, original, kept, fallback }`                                                          | Reports the pruned `HTMLDocument` alongside character-reduction counts and fallback state.                                                                                                                                                                                                                                                         |
+| `HTMLPrunerInterface`  | interface | `{ density, link, minimum, sanitize, prune() }`                                                            | Prunes navigation chrome, script/style nodes, and low-density boilerplate subtrees from an HTML document while preserving headings, paragraphs, code blocks, lists, and data tables.                                                                                                                                                               |
 
 ### Constants
 
@@ -81,6 +84,12 @@ The element vocabularies, allowlists, entity table, and depth bound every engine
 | `HTML_MAX_ROWSPAN`       | const | `64`                                          | Holds the default maximum vertical span honored by `extractHTMLTableGrid`, `64`.                                                                                                                                               |
 | `NAMED_ENTITIES`         | const | `Readonly<Record<string, string>>`            | Holds the semicolon-terminated named character references from the WHATWG HTML set, keyed by name without the leading `&` or trailing `;`.                                                                                     |
 | `MAX_DEPTH`              | const | `64`                                          | Names the deepest nesting level that keeps an element in the parser, the guards, the renderers, and the sanitize and distill engines, `64`.                                                                                    |
+| `HTML_PRUNE_DENSITY`     | const | `2`                                           | Holds the default minimum composite text density score retained by `HTMLPruner`.                                                                                                                                               |
+| `HTML_PRUNE_LINK`        | const | `0.5`                                         | Holds the default maximum link-character ratio tolerated by `HTMLPruner` before pruning a candidate boilerplate block.                                                                                                         |
+| `HTML_PRUNE_MINIMUM`     | const | `32`                                          | Holds the default minimum non-whitespace character count below which `HTMLPruner` falls back to keeping sanitized content intact on short snippets.                                                                            |
+| `HTML_PRUNE_ROLES`       | const | `readonly string[]`                           | Lists the ARIA landmark `role` names pruned whole by `HTMLPruner`.                                                                                                                                                             |
+| `HTML_PRUNE_ELEMENTS`    | const | `readonly string[]`                           | Lists the default element tag names pruned whole by `HTMLPruner`.                                                                                                                                                              |
+| `HTML_PRUNE_TOKENS`      | const | `readonly string[]`                           | Lists whole-token class and id markers identifying cookie, consent, and modal boilerplate chrome for `HTMLPruner`.                                                                                                             |
 
 ### Validators
 
@@ -160,6 +169,7 @@ Pure leaves from [`helpers.ts`](../src/core/helpers.ts) — the lexical scanners
 | `collapseText`           | function | `(children: readonly HTMLNode[]) => HTMLDerivation<readonly HTMLNode[]>`                                                                                                         | Collapses the whitespace runs inside each direct text child of a sibling list.                                                                                                                                                                                            |
 | `extractRegion`          | function | `(document: HTMLDocument, names: readonly string[]) => HTMLDerivation<HTMLDocument>`                                                                                             | Re-roots a document at the sole occurrence of one of the named region elements.                                                                                                                                                                                           |
 | `pruneDocument`          | function | `(document: HTMLDocument, prune: HTMLPruneHandler) => HTMLDerivation<HTMLDocument>`                                                                                              | Rebuilds a document bottom-up, letting each node become any number of nodes - the one-to-many spine the sanitize and distill engines share.                                                                                                                               |
+| `pruneHTML`              | function | `(input: string \| HTMLDocument, options?: HTMLPruneOptions) => HTMLPruneResult`                                                                                                 | Prunes navigation chrome, script/style nodes, cookie banners, and low-density boilerplate blocks from an HTML string or parsed `HTMLDocument` using composite text density (CETD).                                                                                        |
 
 The scanner and renderer composition leaves can also be called directly:
 
@@ -194,9 +204,10 @@ Declarative `ContractShape` values (from `@orkestrel/contract`) in [`shapers.ts`
 
 From [`factories.ts`](../src/core/factories.ts).
 
-| Name         | Kind     | Signature                                          | Summary                                                                                                                                                                                  |
-| ------------ | -------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `createHTML` | function | `(input: string \| HTMLDocument) => HTMLInterface` | Creates an HTML handle from an HTML string or an already-parsed `HTMLDocument` - the typed AST plus the query, rewrite, fold, streaming, and shaping operations `HTMLInterface` exposes. |
+| Name               | Kind     | Signature                                             | Summary                                                                                                                                                                                  |
+| ------------------ | -------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `createHTML`       | function | `(input: string \| HTMLDocument) => HTMLInterface`    | Creates an HTML handle from an HTML string or an already-parsed `HTMLDocument` - the typed AST plus the query, rewrite, fold, streaming, and shaping operations `HTMLInterface` exposes. |
+| `createHTMLPruner` | function | `(options?: HTMLPruneOptions) => HTMLPrunerInterface` | Creates a reusable `HTMLPruner` configured with CETD boilerplate-pruning thresholds.                                                                                                     |
 
 ### Classes
 
@@ -207,6 +218,7 @@ The classes, from [`HTML.ts`](../src/core/HTML.ts), [`HTMLParse.ts`](../src/core
 | `HTML`       | class | `new (input: string \| HTMLDocument) => HTMLInterface`                 | Represents a parsed document - the typed `HTMLDocument` AST plus the query (`walk` / `find` / `filter` / `reduce`), rewrite (`map`), fold, streaming, and document-shaping (`sanitize` / `distill`) operations `HTMLInterface` declares. |
 | `HTMLParse`  | class | `new (html: string, options?: HTMLParseOptions) => HTMLParseInterface` | Owns one document parse and projects its finished tree and provenance.                                                                                                                                                                   |
 | `HTMLStream` | class | `new (children: readonly HTMLNode[]) => HTMLStreamInterface`           | Owns the indexed cursor of one shallow document stream.                                                                                                                                                                                  |
+| `HTMLPruner` | class | `new (options?: HTMLPruneOptions) => HTMLPrunerInterface`              | Prunes boilerplate navigation chrome, cookie banners, script/style nodes, and low-density link-heavy containers from an HTML AST using composite text density (CETD).                                                                    |
 
 ### `HTML`
 
@@ -230,6 +242,12 @@ The public methods of each behavioral interface — one table per type, keyed by
 | `stream`   | `ReadableStream<HTMLNode>`            | Returns a web-standard `ReadableStream` over the root's direct children (shallow, source order) - a lazy, pull-based, backpressure-respecting source. A fresh, independently replayable stream every call; never mutates the document. |
 | `sanitize` | `HTMLInterface`                       | Removes every unsafe element, attribute, and URL and returns a new `HTMLInterface`. The floor documented on `HTMLSanitizeOptions` holds whatever the options say.                                                                      |
 | `distill`  | `HTMLInterface`                       | Extracts the page's content - pruning boilerplate regions and hidden chrome, then sanitizing with the defaults, then re-rooting and reducing to the content vocabulary per `HTMLDistillOptions` - and returns a new `HTMLInterface`.   |
+
+#### `HTMLPrunerInterface`
+
+| Method  | Returns           | Summary                                                          |
+| ------- | ----------------- | ---------------------------------------------------------------- |
+| `prune` | `HTMLPruneResult` | Prunes boilerplate from an HTML string or parsed `HTMLDocument`. |
 
 ## The AST model
 
@@ -798,11 +816,29 @@ renderHTML(createHTML(clean).sanitize().document) === renderHTML(clean) // true
 renderHTML(createHTML(renderHTML(clean)).sanitize().document) === renderHTML(clean) // true
 ```
 
+### Prune boilerplate with composite text density
+
+Remove navigation bars, cookie banners, scripts, styles, and link-heavy sidebars while preserving
+article prose, code blocks, lists, and data tables:
+
+```ts
+import { createHTMLPruner, pruneHTML, renderText } from '@orkestrel/html'
+
+const page =
+	'<nav><a href="/">Home</a><a href="/docs">Docs</a></nav><article><p>Core article prose.</p></article>'
+const pruner = createHTMLPruner({ density: 2, link: 0.5, minimum: 10 })
+const outcome = pruner.prune(page)
+outcome.dropped // 1
+renderText(outcome.document) // 'Core article prose.'
+pruneHTML(page).fallback // true
+```
+
 ## Tests
 
 - [`tests/src/core/parsers.test.ts`](../tests/src/core/parsers.test.ts) — returned provenance, the whole recovery table row by row, entity decoding, and a malformed-input corpus proving totality, the no-adjacent-text invariant, and guard soundness under untrusted floods.
 - [`tests/src/core/HTMLParse.test.ts`](../tests/src/core/HTMLParse.test.ts) — the parse walk's source spans, its error-free walk, its text identity, and the `script` data states.
 - [`tests/src/core/HTMLStream.test.ts`](../tests/src/core/HTMLStream.test.ts) — the indexed cursor's terminal slot and its close at the first hole.
+- [`tests/src/core/HTMLPruner.test.ts`](../tests/src/core/HTMLPruner.test.ts) — composite text-density boilerplate removal across article, docs, and table pages, tiny-snippet safe fallback, sanitize floor enforcement, and option bound refusals.
 - [`tests/src/core/validators.test.ts`](../tests/src/core/validators.test.ts) — the from-unknown leaf and recursive guards (cycles, throwing getters, revoked proxies, excessive depth, the void-element invariant).
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) — source normalization and span projection; ASCII case folding, entity decoding, the escaping, URL, attribute, and text leaves; the element-name, hidden-element, checkbox, empty-element, and URL predicates; `extractHTMLTableGrid` rectangular span projection and nested-table isolation; every exported recovering scanner and the strict start-tag source boundaries with their malformed-input refusals; `mergeText` / `collapseText` / `extractRegion` / `pruneDocument`; `renderHTML` and `renderText` including the hand-built-AST refusals; and the AST fixpoint and canonical idempotence laws.
 - [`tests/src/core/HTML.test.ts`](../tests/src/core/HTML.test.ts) — construction and adoption, `walk` / `find` / `filter` / `map` / `reduce` / `fold` / `stream`, the sanitize floor, its checkbox exception, and its laws against an untrusted-input corpus, and every pass of the distill pipeline including its idempotence.

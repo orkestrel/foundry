@@ -259,6 +259,7 @@ The classes the core, browser, and server faces export:
 | `readPDFEntries`                | function | `(document: PDFDocumentInterface, value: PDFObject \| undefined, signal?: AbortSignal) => Promise<ReadonlyArray<readonly [name: string, value: PDFObject]>>`                                                                                                             | Reads a resource sub-dictionary such as `/Font` or `/XObject` into its resolved entries.                                                            |
 | `readPDFResources`              | function | `(document: PDFDocumentInterface, resources: PDFDictionary \| undefined, load: (bytes: Uint8Array<ArrayBuffer>) => PDFFontProgramInterface, signal?: AbortSignal) => Promise<PDFResourceBundle>`                                                                         | Reads the fonts, XObjects, graphics-state dictionaries, and color spaces one resource dictionary names.                                             |
 | `buildPDFRasterStream`          | function | `(strips: AsyncIterable<PDFRasterStrip>) => AsyncGenerator<Raster<ArrayBuffer>, void, undefined>`                                                                                                                                                                        | Builds an async stream of `@orkestrel/image` RGB24 `Raster` strips from `PDFRasterStrip` windows.                                                   |
+| `pdfRasterToRaster`             | function | `(result: PDFRasterResult \| PDFRasterStrip) => Raster<ArrayBuffer>`                                                                                                                                                                                                     | Adapts a rendered `PDFRasterResult` or `PDFRasterStrip` into an `@orkestrel/image` RGB24 `Raster` without copying pixel bytes.                      |
 | `hashPDFBytes`                  | function | `(bytes: Uint8Array) => string`                                                                                                                                                                                                                                          | Computes a dual 32-bit FNV/Murmur fingerprint hex string for a byte buffer using bounded sampling past `PDF_WORKER_HASH_LIMIT`.                     |
 | `arePDFBytesEqual`              | function | `(left: Uint8Array, right: Uint8Array) => boolean`                                                                                                                                                                                                                       | Checks whether two `Uint8Array` views hold identical length and byte values.                                                                        |
 | `inflatePDFNative`              | function | `(bytes: Uint8Array, limit: number) => Uint8Array<ArrayBuffer>`                                                                                                                                                                                                          | Inflates raw RFC 1951 deflate bytes under an uncompressed byte limit through Node native zlib.                                                      |
@@ -649,7 +650,7 @@ generator yields at most `rows` rows at a time, `render` assembles them, and `pn
 result:
 
 ```ts
-import { createPDFDocument, createPDFPageRenderer } from '@orkestrel/pdf'
+import { createPDFDocument, createPDFPageRenderer, pdfRasterToRaster } from '@orkestrel/pdf'
 
 const document = await createPDFDocument(bytes)
 const page = await document.page(0)
@@ -661,6 +662,7 @@ heights // [16, 16, 16, 16]
 
 const raster = await renderer.render()
 raster.peak // 3072, one strip of 64 * 16 * 3 bytes
+pdfRasterToRaster(raster).samples === raster.pixels // true
 const png = await raster.png()
 png.slice(0, 4) // Uint8Array [137, 80, 78, 71]
 ```

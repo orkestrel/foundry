@@ -1,4 +1,5 @@
-// Traces: src/server/archives/ShardWriter.ts:124-272
+// Traces: src/server/archives/ShardWriter.ts:139-280
+// Traces: src/server/archives/ShardWriter.ts:291-428
 
 interface ShardWriterState {
 	activeRows: number

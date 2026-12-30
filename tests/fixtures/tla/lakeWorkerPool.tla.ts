@@ -1,4 +1,5 @@
-// Traces: src/server/pipelines/LakeWorkerPool.ts:108-284
+// Traces: src/server/pipelines/LakeWorkerPool.ts:154-322
+// Traces: src/server/pipelines/LakeWorkerPool.ts:346-384
 
 type WorkerSlot = 'starting' | 'idle' | 'busy' | 'dead'
 

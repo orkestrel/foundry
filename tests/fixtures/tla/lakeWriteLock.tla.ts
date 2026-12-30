@@ -1,4 +1,4 @@
-// Traces: src/server/helpers.ts:4043-4324
+// Traces: src/server/helpers.ts:4905-5186
 
 type LockHolder = 'none' | 'dead' | 'p0' | 'p1'
 type ProcPhase = 'idle' | 'sawStaleRec' | 'hasReclaim' | 'ownsLock'

@@ -912,7 +912,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'terminalErrorSticky',
 			'queueBound',
 		],
-		states: 1_000,
+		states: 36,
 		controls: [
 			{
 				target: 'noLostWakeupOnTerminal',
@@ -921,8 +921,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'boundedBackpressure',
-				from: 'if (state.queue < 2) {\n\t\t\tstate.drainWaiters = 0\n\t\t}',
-				to: 'if (state.queue < 0) {\n\t\t\tstate.drainWaiters = 0\n\t\t}',
+				from: '\t\tif (state.queue < 2) {\n\t\t\tstate.drainWaiters = 0\n\t\t}\n',
+				to: '',
 			},
 			{
 				target: 'terminalErrorSticky',
@@ -932,12 +932,12 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			{
 				target: 'queueBound',
 				from: 'if (state.done || state.errorSet || state.enqueued >= 2) return',
-				to: 'if (state.done || state.errorSet || state.enqueued >= 3) return',
+				to: 'if (state.done || state.errorSet) return',
 			},
 			{
 				target: 'deadlock',
-				from: 'if (!state.done || state.queue !== 0 || state.consumerWaiters !== 0 || state.drainWaiters !== 0) {',
-				to: 'if (true) {',
+				from: '\tstate.queue = 0\n\tstate.consumerWaiters = 0\n\tstate.drainWaiters = 0\n\tstate.done = false\n\tstate.errorSet = false\n\tstate.yielded = 0\n\tstate.enqueued = 0\n',
+				to: '',
 			},
 		],
 	},
@@ -946,7 +946,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/server/archives/ShardWriter.ts'],
 		deadlock: true,
 		invariants: ['noDanglingLocations', 'noOrphanShardOnDisk', 'cleanAfterAbortOrFinish'],
-		states: 1_000,
+		states: 12,
 		controls: [
 			{
 				target: 'noDanglingLocations',
@@ -955,8 +955,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'noOrphanShardOnDisk',
-				from: 'state.shards += state.activeRows',
-				to: 'state.shards += 0',
+				from: '\tstate.shards += state.activeRows\n',
+				to: '',
 			},
 			{
 				target: 'cleanAfterAbortOrFinish',
@@ -965,8 +965,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'deadlock',
-				from: 'if (!state.finished && !state.failed) return',
-				to: 'if (true) return',
+				from: '\tstate.activeRows = 0\n\tstate.stagingExists = false\n\tstate.tmpZstExists = false\n\tstate.zstExists = false\n\tstate.shards = 0\n\tstate.locations = 0\n\tstate.failed = false\n\tstate.finished = false\n',
+				to: '',
 			},
 		],
 	},
@@ -975,7 +975,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/server/pipelines/LakeWorkerPool.ts'],
 		deadlock: true,
 		invariants: ['noDeadWorkerIdleOrActive', 'closedPoolHasNoPending', 'noLiveWorkersRejectsAll'],
-		states: 2_000,
+		states: 32,
 		controls: [
 			{
 				target: 'noDeadWorkerIdleOrActive',
@@ -989,13 +989,13 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'noLiveWorkersRejectsAll',
-				from: "if (state.w1 === 'dead') {\n\t\t\tstate.fatal = true\n\t\t}",
-				to: "if (state.w1 === 'dead') {\n\t\t\tstate.fatal = false\n\t\t}",
+				from: "\t\tif (state.w1 === 'dead') {\n\t\t\tstate.fatal = true\n\t\t}\n",
+				to: '',
 			},
 			{
 				target: 'deadlock',
-				from: 'if (!state.closed && !state.fatal) return',
-				to: 'if (true) return',
+				from: "\tstate.w0 = 'starting'\n\tstate.w1 = 'starting'\n\tstate.active0 = false\n\tstate.active1 = false\n\tstate.readyWaiters = 2\n\tstate.queued = 0\n\tstate.closed = false\n\tstate.fatal = false\n",
+				to: '',
 			},
 		],
 	},
@@ -1004,27 +1004,27 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/server/helpers.ts'],
 		deadlock: true,
 		invariants: ['lockMutualExclusion', 'reclaimMutualExclusion', 'noLiveOwnerOverwritten'],
-		states: 2_000,
+		states: 29,
 		controls: [
 			{
 				target: 'lockMutualExclusion',
-				from: "if (state.lockOwner !== 'none') return",
-				to: "if (state.lockOwner === 'dead') return",
+				from: "\tif (state.lockOwner !== 'none') return\n",
+				to: '',
 			},
 			{
 				target: 'reclaimMutualExclusion',
-				from: "if (proc === 1 && state.p1 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead') {",
-				to: "if (proc === 1 && state.p1 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead' || state.reclaimOwner === 'p0') {",
+				from: "if (state.lockOwner !== 'dead' || state.reclaimOwner !== 'none') return",
+				to: "if (state.lockOwner !== 'dead') return",
 			},
 			{
 				target: 'noLiveOwnerOverwritten',
-				from: "if (proc === 0 && state.p0 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead') {",
-				to: "if (proc === 0 && state.p0 === 'sawStaleRec') {\n\t\tif (state.reclaimOwner === 'dead' || state.reclaimOwner === 'p1') {",
+				from: "\tif (state.lockOwner !== 'none') return\n",
+				to: '',
 			},
 			{
 				target: 'deadlock',
-				from: "if (proc === 0 && state.p0 === 'ownsLock' && state.lockOwner === 'p0') {",
-				to: "if (proc === 0 && state.p0 === 'idle' && state.lockOwner === 'p0') {",
+				from: "\t\tstate.lockOwner = 'none'\n\t\tstate.p0 = 'idle'\n\t\treturn\n",
+				to: '',
 			},
 		],
 	},
@@ -1037,7 +1037,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'sealDriftNeverMutatesLive',
 			'journalGuardsPartialSwap',
 		],
-		states: 1_000,
+		states: 17,
 		controls: [
 			{
 				target: 'noSplitBrainAfterRecovery',
@@ -1046,8 +1046,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'sealDriftNeverMutatesLive',
-				from: "if (state.sealDrifted) {\n\t\tstate.phase = 'aborted'\n\t\treturn\n\t}",
-				to: 'if (state.sealDrifted) {\n\t\tstate.journalExists = true\n\t}',
+				from: "\tif (state.sealDrifted) {\n\t\tstate.phase = 'aborted'\n\t\treturn\n\t}\n",
+				to: '',
 			},
 			{
 				target: 'journalGuardsPartialSwap',
@@ -1056,8 +1056,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'deadlock',
-				from: "if (state.phase !== 'committed' && state.phase !== 'recovered' && state.phase !== 'aborted') {",
-				to: 'if (true) {',
+				from: "\tstate.phase = 'staged'\n\tstate.journalExists = false\n\tstate.adapter = 'old'\n\tstate.stress = 'old'\n\tstate.sovereign = 'absent'\n\tstate.sealDrifted = false\n",
+				to: '',
 			},
 		],
 	},
@@ -1071,12 +1071,12 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'resumeRefusesDigestMismatch',
 			'sealOrWorkspaceDriftBlocksManifest',
 		],
-		states: 1_500,
+		states: 138,
 		controls: [
 			{
 				target: 'manifestUploadedStrictlyLast',
-				from: "if (state.step !== 'rechecked') return",
-				to: "if (state.step !== 'rechecked' && state.step !== 'listed') return",
+				from: "\tif (state.step !== 'rechecked') return\n",
+				to: '',
 			},
 			{
 				target: 'existingManifestAlwaysRefused',
@@ -1085,8 +1085,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'resumeRefusesDigestMismatch',
-				from: "if (state.remotePartial && state.remoteMismatch) {\n\t\tstate.step = 'refused'\n\t\treturn\n\t}",
-				to: "if (state.remotePartial && state.remoteMismatch && !state.resume) {\n\t\tstate.step = 'refused'\n\t\treturn\n\t}",
+				from: "\tif (state.remotePartial && state.remoteMismatch) {\n\t\tstate.step = 'refused'\n\t\treturn\n\t}\n",
+				to: '',
 			},
 			{
 				target: 'sealOrWorkspaceDriftBlocksManifest',
@@ -1095,8 +1095,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'deadlock',
-				from: "if (state.step !== 'committed' && state.step !== 'refused') return",
-				to: 'if (true) return',
+				from: "\tstate.step = 'config'\n\tstate.resume = false\n\tstate.remotePartial = false\n\tstate.remoteArtifacts = false\n\tstate.remoteManifest = false\n\tstate.remoteMismatch = false\n\tstate.sealDrifted = false\n\tstate.workspaceDirty = false\n",
+				to: '',
 			},
 		],
 	},
@@ -1109,7 +1109,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'rebuildAlwaysClosesCache',
 			'unthrottledReadNeverServesStale',
 		],
-		states: 1_500,
+		states: 51,
 		controls: [
 			{
 				target: 'closedClearsSensitiveState',
@@ -1118,18 +1118,18 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'rebuildAlwaysClosesCache',
-				from: "state.lastAction = 'build'\n\tstate.phase = 'closed'",
-				to: "state.lastAction = 'build'\n\tstate.phase = 'ready'",
+				from: "\tstate.lastAction = 'build'\n\tstate.phase = 'closed'\n",
+				to: "\tstate.lastAction = 'build'\n",
 			},
 			{
 				target: 'unthrottledReadNeverServesStale',
-				from: "export function readUnthrottled(): void {\n\tif (state.phase !== 'ready') return\n\tstate.throttle = false\n\tstate.lastAction = 'other'\n\tif (state.vaultStale) {",
-				to: "export function readUnthrottled(): void {\n\tif (state.phase !== 'ready') return\n\tstate.throttle = false\n\tstate.lastAction = 'other'\n\tif (state.vaultStale && !state.withinRecheck) {",
+				from: "\tif (state.vaultStale) {\n\t\tstate.dbOpen = false\n\t\tstate.keyLoaded = false\n\t\tstate.cacheValid = false\n\t\tstate.withinRecheck = false\n\t\tstate.servedStale = false\n\t\tstate.zeroDigest = true\n\t\tstate.phase = 'closed'\n\t\treturn\n\t}\n",
+				to: '',
 			},
 			{
 				target: 'deadlock',
-				from: "export function finishServe(): void {\n\tif (state.phase !== 'served') return",
-				to: "export function finishServe(): void {\n\tif (state.phase !== 'closed') return",
+				from: "\tstate.servedStale = false\n\tstate.phase = 'ready'\n",
+				to: '',
 			},
 		],
 	},

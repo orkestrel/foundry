@@ -1,4 +1,8 @@
-// Traces: src/server/seals/SealGuard.ts:184-263,599-612,615-674,827-849,948-953
+// Traces: src/server/seals/SealGuard.ts:217-299
+// Traces: src/server/seals/SealGuard.ts:678-682
+// Traces: src/server/seals/SealGuard.ts:742-744
+// Traces: src/server/seals/SealGuard.ts:945-971
+// Traces: src/server/seals/SealGuard.ts:1191-1195
 
 type GuardPhase = 'closed' | 'loading' | 'ready' | 'rebuilding' | 'served'
 type GuardAction = 'init' | 'build' | 'other'

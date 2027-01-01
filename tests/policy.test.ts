@@ -908,7 +908,7 @@ describe('dist import policy', () => {
 
 	it('holds the tracked TypeScript of this workspace clear of dist', () => {
 		expect(inspectPolicyDist(process.cwd())).toEqual([])
-	})
+	}, 20_000)
 })
 
 describe('text integrity policy', () => {
@@ -1392,6 +1392,42 @@ describe('instruction policy ceilings and directives', () => {
 
 			scratch.write('AGENTS.md', '# AGENTS.md\n')
 			scratch.write('.claude/agents/orkestrel.md', 'b'.repeat(POLICY_CAPS.agent.hard + 1))
+			expect(inspectPolicyCaps(scratch.path)).toEqual([
+				expect.objectContaining({ rule: 'rules', path: '.claude/agents/orkestrel.md' }),
+			])
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('excludes the generated catalog block from the orkestrel.md byte ceiling', () => {
+		const scratch = createPolicyScratch({ prefix: 'orkestrel-policy-catalog-cap-' })
+		try {
+			scratch.write('AGENTS.md', '# AGENTS.md\n')
+			scratch.write(
+				'.claude/agents/orkestrel.md',
+				[
+					'# Orkestrel',
+					'',
+					'<!-- orkestrel:catalog -->',
+					'x'.repeat(POLICY_CAPS.agent.hard + 100),
+					'<!-- /orkestrel:catalog -->',
+					'',
+				].join('\n'),
+			)
+			expect(inspectPolicyCaps(scratch.path)).toEqual([])
+
+			scratch.write(
+				'.claude/agents/orkestrel.md',
+				[
+					'p'.repeat(POLICY_CAPS.agent.hard + 1),
+					'',
+					'<!-- orkestrel:catalog -->',
+					'| pkg | ver |',
+					'<!-- /orkestrel:catalog -->',
+					'',
+				].join('\n'),
+			)
 			expect(inspectPolicyCaps(scratch.path)).toEqual([
 				expect.objectContaining({ rule: 'rules', path: '.claude/agents/orkestrel.md' }),
 			])

@@ -68,29 +68,32 @@ From [`types.ts`](../src/core/types.ts).
 
 From [`constants.ts`](../src/core/constants.ts).
 
-| Name                                | Kind  | Signature                                                 | Summary                                                                                       |
-| ----------------------------------- | ----- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `INTAKE_VERSION`                    | const | `1`                                                       | Identifies the fixed wire version stamped on structured `@orkestrel/intake` envelopes.        |
-| `INTAKE_CHANNELS`                   | const | `readonly ["contract", "format", "binary"]`               | Lists the admission channels supported by `@orkestrel/intake`.                                |
-| `INTAKE_OUTCOMES`                   | const | `readonly ["settled", "enriched", "passthrough"]`         | Lists the outcomes returned by `IntakeInterface.admit`.                                       |
-| `INTAKE_REASONS`                    | const | `readonly ["unrecognized", "ambiguous", "refused"]`       | Lists the refusal reasons carried by an `IntakePassthroughResult`.                            |
-| `INTAKE_ERROR_CODES`                | const | `readonly ["ARGUMENT", "DUPLICATE", "OPEN", "DESTROYED"]` | Lists the machine-readable error codes raised by `IntakeError`.                               |
-| `INTAKE_ERROR_BRAND`                | const | `unique symbol`                                           | Holds the internal identity symbol stamping genuine `IntakeError` instances.                  |
-| `PATTERN_BYTE_ALPHABET`             | const | `256`                                                     | Counts the distinct raw UTF-8 byte values compressed into active matcher classes.             |
-| `JSON_REPAIR_STACK_CAPACITY`        | const | `64`                                                      | Sets the initial `Uint8Array` delimiter-stack capacity used by `repairJSONEnvelope`.          |
-| `PATTERN_WORD_PATTERN`              | const | `RegExp`                                                  | Matches Unicode letters, digits, and underscore for non-ASCII word-boundary checks.           |
-| `TEXT_SKETCH_KERNEL_VERSION`        | const | `1`                                                       | Identifies the frozen hash and sketch layout version for the stateless text kernel.           |
-| `TEXT_SEARCH_DIMENSION`             | const | `256`                                                     | Holds the default width in signed int8 slots for character-hash search sketches.              |
-| `TEXT_SEARCH_ZONE_WEIGHTS`          | const | `Readonly<Record<string, number>>`                        | Holds the default BM25F field weights applied to standard search zones.                       |
-| `TEXT_SEARCH_STOPWORDS`             | const | `readonly string[]`                                       | Lists common stopwords excluded from lexical query coverage calculations.                     |
-| `FORMATTED_NUMBER_SCALES`           | const | `Readonly<Record<string, number>>`                        | Maps uppercase magnitude suffix letters to base-10 exponent shifts in `parseFormattedNumber`. |
-| `FORMATTED_NUMBER_CURRENCY_SYMBOLS` | const | `readonly string[]`                                       | Lists single-character currency symbols accepted by `parseFormattedNumber`.                   |
-| `FUZZY_LEXICON_DISTANCE`            | const | `2`                                                       | Sets the default maximum Damerau-Levenshtein distance indexed by `FuzzyLexicon`.              |
-| `FUZZY_LEXICON_PREFIX`              | const | `7`                                                       | Sets the default maximum prefix length indexed for SymSpell deletions in `FuzzyLexicon`.      |
-| `FUZZY_LEXICON_LIMIT`               | const | `5`                                                       | Sets the default maximum ranked match count returned by `FuzzyLexicon.match`.                 |
-| `STATIC_VECTORIZER_MAGIC`           | const | `827741007`                                               | Identifies the little-endian `OSV1` magic header (`'O','S','V','1'`).                         |
-| `STATIC_VECTORIZER_VERSION`         | const | `1`                                                       | Identifies the supported `OSV1` static vectorizer binary layout version.                      |
-| `STATIC_VECTORIZER_HEADER_BYTES`    | const | `24`                                                      | Counts the fixed header bytes at the start of an `OSV1` static vectorizer buffer.             |
+| Name                                | Kind  | Signature                                                 | Summary                                                                                        |
+| ----------------------------------- | ----- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `INTAKE_VERSION`                    | const | `1`                                                       | Identifies the fixed wire version stamped on structured `@orkestrel/intake` envelopes.         |
+| `INTAKE_CHANNELS`                   | const | `readonly ["contract", "format", "binary"]`               | Lists the admission channels supported by `@orkestrel/intake`.                                 |
+| `INTAKE_OUTCOMES`                   | const | `readonly ["settled", "enriched", "passthrough"]`         | Lists the outcomes returned by `IntakeInterface.admit`.                                        |
+| `INTAKE_REASONS`                    | const | `readonly ["unrecognized", "ambiguous", "refused"]`       | Lists the refusal reasons carried by an `IntakePassthroughResult`.                             |
+| `INTAKE_ERROR_CODES`                | const | `readonly ["ARGUMENT", "DUPLICATE", "OPEN", "DESTROYED"]` | Lists the machine-readable error codes raised by `IntakeError`.                                |
+| `INTAKE_ERROR_BRAND`                | const | `unique symbol`                                           | Holds the internal identity symbol stamping genuine `IntakeError` instances.                   |
+| `PATTERN_BYTE_ALPHABET`             | const | `256`                                                     | Counts the distinct raw UTF-8 byte values compressed into active matcher classes.              |
+| `JSON_REPAIR_STACK_CAPACITY`        | const | `64`                                                      | Sets the initial `Uint8Array` delimiter-stack capacity used by `repairJSONEnvelope`.           |
+| `PATTERN_WORD_PATTERN`              | const | `RegExp`                                                  | Matches Unicode letters, digits, and underscore for non-ASCII word-boundary checks.            |
+| `TEXT_SKETCH_KERNEL_VERSION`        | const | `1`                                                       | Identifies the frozen hash and sketch layout version for the stateless text kernel.            |
+| `TEXT_SEARCH_DIMENSION`             | const | `256`                                                     | Holds the default width in signed int8 slots for character-hash search sketches.               |
+| `TEXT_SEARCH_ZONE_WEIGHTS`          | const | `Readonly<Record<string, number>>`                        | Holds the default BM25F field weights applied to standard search zones.                        |
+| `TEXT_SEARCH_STOPWORDS`             | const | `readonly string[]`                                       | Lists common stopwords excluded from lexical query coverage calculations.                      |
+| `FORMATTED_NUMBER_SCALES`           | const | `Readonly<Record<string, number>>`                        | Maps uppercase magnitude suffix letters to base-10 exponent shifts in `parseFormattedNumber`.  |
+| `FORMATTED_NUMBER_CURRENCY_SYMBOLS` | const | `readonly string[]`                                       | Lists single-character currency symbols accepted by `parseFormattedNumber`.                    |
+| `FUZZY_LEXICON_DISTANCE`            | const | `2`                                                       | Sets the default maximum Damerau-Levenshtein distance indexed by `FuzzyLexicon`.               |
+| `FUZZY_LEXICON_PREFIX`              | const | `7`                                                       | Sets the default maximum prefix length indexed for SymSpell deletions in `FuzzyLexicon`.       |
+| `FUZZY_LEXICON_LIMIT`               | const | `5`                                                       | Sets the default maximum ranked match count returned by `FuzzyLexicon.match`.                  |
+| `STATIC_VECTORIZER_MAGIC`           | const | `827741007`                                               | Identifies the little-endian `OSV1` magic header (`'O','S','V','1'`).                          |
+| `STATIC_VECTORIZER_VERSION`         | const | `1`                                                       | Identifies the supported `OSV1` static vectorizer binary layout version.                       |
+| `STATIC_VECTORIZER_HEADER_BYTES`    | const | `24`                                                      | Counts the fixed header bytes at the start of an `OSV1` static vectorizer buffer.              |
+| `SECURITY_FOLD_CONFUSABLES`         | const | `Readonly<Record<string, string>>`                        | Maps common Cyrillic and Greek homoglyphs to lowercase ASCII letters for `foldSecurityText`.   |
+| `SECURITY_FOLD_IGNORABLE_PATTERN`   | const | `RegExp`                                                  | Matches control, format, and default-ignorable code points folded by `foldSecurityText`.       |
+| `SECURITY_FOLD_DELIMITER_PATTERN`   | const | `RegExp`                                                  | Matches split delimiters replaced with spaces by `foldSecurityText`, excluding underscore `_`. |
 
 ### Errors
 
@@ -158,6 +161,7 @@ From [`helpers.ts`](../src/core/helpers.ts).
 | `findEnvelopeStart`           | function | `(text: string) => number`                                                                                                                                                      | Finds the first `{` or `[` offset inside candidate JSON envelope text.                                                                                                       |
 | `repairJSONEnvelope`          | function | `(text: string, options?: JSONEnvelopeRepairOptions) => JSONEnvelopeRepairResult`                                                                                               | Repairs common LLM JSON-envelope defects deterministically in one linear pass without inventing keys or values.                                                              |
 | `normalizeText`               | function | `(text: string) => string`                                                                                                                                                      | Normalizes text with NFC composition, whitespace collapse, trimming, and lowercase folding.                                                                                  |
+| `foldSecurityText`            | function | `(text: string) => readonly string[]`                                                                                                                                           | Produces deduplicated lossy lowercase search variants for security scanning while leaving `normalizeText` unchanged for ordinary text.                                       |
 | `hashText`                    | function | `(text: string, seed?: number) => number`                                                                                                                                       | Hashes text deterministically with 32-bit FNV-1a followed by a Murmur3 `fmix32` finalizer.                                                                                   |
 | `tokenizeSearchText`          | function | `(text: string) => readonly string[]`                                                                                                                                           | Tokenizes search text into lowercase numeric and Unicode word tokens.                                                                                                        |
 | `extractSearchGrams`          | function | `(tokens: readonly string[]) => readonly string[]`                                                                                                                              | Extracts normalized word-padded character 3-to-5-grams for a token list.                                                                                                     |
@@ -313,15 +317,23 @@ import {
 	createFuzzyLexicon,
 	extractDigitSignature,
 	extractSearchGrams,
+	foldSecurityText,
 	hashText,
 	isFormattedNumberOptions,
 	matchesDigitSequence,
 	normalizeText,
 	parseFormattedNumber,
+	SECURITY_FOLD_CONFUSABLES,
+	SECURITY_FOLD_DELIMITER_PATTERN,
+	SECURITY_FOLD_IGNORABLE_PATTERN,
 	tokenizeSearchText,
 } from '@orkestrel/intake'
 
 normalizeText('  Hello   WORLD  ') // 'hello world'
+foldSecurityText('ig\u200bnore pre\u200bvious') // ['ignore previous', 'ig nore pre vious']
+Object.keys(SECURITY_FOLD_CONFUSABLES).length // 14
+SECURITY_FOLD_IGNORABLE_PATTERN.test('\u200b') // true
+SECURITY_FOLD_DELIMITER_PATTERN.test('-') // true
 hashText('alpha') // 2744486511
 const tokens = tokenizeSearchText('Valve 1,200 kPa')
 extractSearchGrams(tokens)

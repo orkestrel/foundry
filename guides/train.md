@@ -1215,7 +1215,7 @@ streaming merge (Claims `S4-C5` and `S4-C6`):
   WebGPU-trained adapter and section artifacts offline in Chromium within `<= 1e-4` logit difference
   and preserve unchanged tensors at zero scale.
 
-The sealed `studies/records/` pipeline in [`tests/services/ollama/finetune.test.ts`](../tests/services/ollama/finetune.test.ts)
+The sealed `studies/records/` pipeline in [`tests/studies/finetune.test.ts`](../tests/studies/finetune.test.ts)
 verifies `studies/records/seal.json` SHA-256 `a6d4e09c424675c5b66f1f4402f090f050fd9ecdb62aee0c74a773958f6518e3`
 intact, trains strictly on `berth`, `loan`, and `lease` rows passing `checkRowProvenance`, and holds
 out `shipment.jsonl` (all `40 / 40` verdicts and all `40 / 40` rewords) and `permit.jsonl`
@@ -2169,10 +2169,11 @@ The proofs behind this guide, by subject:
 - [`tests/src/browser/stores/IndexedDBCheckpointStore.test.ts`](../tests/src/browser/stores/IndexedDBCheckpointStore.test.ts):
   `HOST` availability refusal, lifecycle operations, identifier validation, and abort handling in Chromium IndexedDB.
 - [`tests/src/browser/factories.test.ts`](../tests/src/browser/factories.test.ts): `createIndexedDBCheckpointStore`.
-- [`tests/services/ollama/merged.test.ts`](../tests/services/ollama/merged.test.ts): live isolated
-  `ollama.exe` `0.40.19` merged GGUF serving (`C8`) over `qwen3.5:0.8b` (`q8_0`) under a 512 MiB
-  merge RSS ceiling and `smollm2:135m-instruct-q8_0`, matching `@orkestrel/infer`'s dynamic
-  `Backbone + Adapter` greedy tokens and failing the dropped-delta control.
+- [`tests/services/models/merged.test.ts`](../tests/services/models/merged.test.ts) and
+  [`tests/studies/mergedOllama.test.ts`](../tests/studies/mergedOllama.test.ts): Ollama-free streaming
+  merged GGUF checks (`qwen3.5:0.8b` under a 512 MiB merge RSS ceiling and `smollm2:135m-instruct-q8_0`
+  matching `@orkestrel/infer`'s dynamic `Backbone + Adapter` logits with a `scale: 0` control), plus
+  opt-in live isolated `ollama.exe` `0.40.19` serving (`C8`).
 
 ### Building a static vectorizer
 

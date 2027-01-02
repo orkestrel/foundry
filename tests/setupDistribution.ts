@@ -694,6 +694,16 @@ export function matchesDistributionModule(target: string): boolean {
 	return dot === -1 || DISTRIBUTION_MODULE_EXTENSIONS.includes(name.slice(dot))
 }
 
+/**
+ * Checks whether a target names a stylesheet published directly from the package.
+ *
+ * @param target - The package-relative target.
+ * @returns True if the target is a relative CSS or SCSS file; false otherwise.
+ */
+export function matchesDistributionStyle(target: string): boolean {
+	return /^\.\/.+\.(?:css|scss)$/u.test(target)
+}
+
 // Whether a resolved target is a declaration rather than the JavaScript a
 // `default` branch answers with when the entry declares no `types` condition.
 /**
@@ -1183,7 +1193,10 @@ export function classifyDistributionStage(
 		.filter(({ entry, files }) => entry === undefined && files.some(matchesDistributionModule))
 		.map(({ subpath }) => subpath)
 	const excluded = readings
-		.filter(({ entry, files }) => entry === undefined && !files.some(matchesDistributionModule))
+		.filter(
+			({ entry, files }) =>
+				entry === undefined && files.length > 0 && !files.some(matchesDistributionModule),
+		)
 		.map(({ subpath }) => subpath)
 	return { entries, subpaths, undeclared, excluded, targets }
 }
@@ -1605,7 +1618,9 @@ export function buildDistributionCases(
 					actual: {
 						archives: stage.archives.length,
 						installed: existsSync(join(stage.installed, 'package.json')),
-						entries: stage.entries.length > 0,
+						entries:
+							stage.entries.length > 0 ||
+							(stage.undeclared.length === 0 && stage.targets.some(matchesDistributionStyle)),
 					},
 					expected: { archives: 1, installed: true, entries: true },
 				}

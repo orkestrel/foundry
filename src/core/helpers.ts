@@ -1,6 +1,18 @@
 import type { Digest } from '@orkestrel/infer'
 import type { FinetuneRow, RowProvenance } from '@orkestrel/train'
 import type {
+	ArtifactStripResult,
+	AttributionInput,
+	AttributionRecord,
+	ContextRubricScore,
+	ContextVerdictProfile,
+	ContextVerdictResult,
+	DuplicateScorePair,
+	DuplicateStabilityResult,
+	EditAuditFinding,
+	EditAuditInput,
+	EditAuditorInterface,
+	EditAuditorOptions,
 	FoundryAdmission,
 	FoundryBar,
 	FoundryCandidate,
@@ -33,11 +45,22 @@ import type {
 	FoundryTier,
 	FoundryTrace,
 	FoundryTracebackInput,
+	HeadSalutationStripResult,
 	LakeLicenceClassification,
 	LakeSourceFormat,
 	LakeTokenBucket,
 	PIIScrubOptions,
 	PIIScrubResult,
+	ProseArtifactCode,
+	ProseArtifactRule,
+	ProseDefectRule,
+	ProseRubricScore,
+	ProseVerdictProfile,
+	ProseVerdictResult,
+	StructuredHeadingPlacement,
+	StructuredHeadingSpliceResult,
+	SynthesisAuditorOptions,
+	UnchangedRepairDisposition,
 } from './types.js'
 import {
 	attempt,
@@ -46,10 +69,12 @@ import {
 	isArray,
 	isFiniteNumber,
 	isNonEmptyString,
+	isNonNegativeInteger,
 	isRecord,
 	isSafeInteger,
 	isString,
 	optionFaultToError,
+	pickDefined,
 	resolveOptions,
 	seededRandom,
 } from '@orkestrel/contract'
@@ -57,10 +82,12 @@ import { renderCSV } from '@orkestrel/csv'
 import {
 	digestBytes,
 	finishSHA256,
+	scanRepetition,
 	SHA256_START,
 	updateSHA256,
 	UTF8_ENCODER,
 } from '@orkestrel/infer'
+import { collapseWhitespace } from '@orkestrel/interpret'
 import {
 	checkRowProvenance,
 	computeMinHashSignature,
@@ -71,6 +98,10 @@ import {
 	scanSealedOverlap,
 } from '@orkestrel/train'
 import {
+	ABBREV_END_PATTERN,
+	ALPHA_WORD_PATTERN,
+	EMPTY_STRING_SET,
+	ESCAPED_APOSTROPHE_PATTERN,
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_CHUNK_CHAR_LIMIT,
 	FOUNDRY_CODE_REPETITION_PATTERN,
@@ -98,9 +129,46 @@ import {
 	FOUNDRY_US_GOV_STATUTE_PATTERN,
 	FOUNDRY_VERSION_PREFIX_PATTERN,
 	FOUNDRY_ZERO_DIGEST,
+	NORM_WORD_PATTERN,
+	PROSE_ARTIFACT_RULES,
+	PROSE_ASSISTANT_OPENER_PATTERN,
+	PROSE_BACKTICK_PATTERN,
+	PROSE_BANNED_HEADINGS,
+	PROSE_CAP_NON_INITIAL_PATTERN,
+	PROSE_CURRENCY_SYMBOLS,
+	PROSE_DEFAULT_AUDITOR_BOUNDS,
+	PROSE_DEFAULT_SYNTHESIS_BOUNDS,
+	PROSE_DEFECT_RULES,
+	PROSE_ECHO_PATTERN,
+	PROSE_ENGLISH_STOP_PATTERN,
+	PROSE_H2_LINE_PATTERN,
+	PROSE_H3_PLUS_PATTERN,
+	PROSE_HEAD_SALUTATION_DETECT_PATTERN,
+	PROSE_HEAD_SALUTATION_STRIP_PATTERN,
+	PROSE_HTTP_ROUTE_PATTERN,
+	PROSE_INDONESIAN_STOP_PATTERN,
+	PROSE_NUMBER_TOKEN_PATTERN,
+	PROSE_NUMERIC_PATTERN,
+	PROSE_SLOP_PATTERN,
+	PROSE_SPACE_THOUSANDS_PATTERN,
+	PROSE_STOPWORDS,
+	PROSE_STYLE_WORDS_PATTERN,
+	PROSE_THINK_PATTERN,
+	PROSE_UNCHANGED_REPAIR_ADMITTED,
+	REGEX_ESCAPE_PATTERN,
+	SECTION_NUM_PREFIX_PATTERN,
+	TERMINAL_PUNCT_PATTERN,
+	TOKEN_BOUNDARY_SPLIT_PATTERN,
+	TOKEN_SCRIPT_RUN_PATTERN,
 } from './constants.js'
 import { FoundryError, isFoundryError } from './errors.js'
-import { isFoundryDigestString, isFoundryHygieneProfile, isLakeSourceFormat } from './validators.js'
+import {
+	isFoundryDigestString,
+	isFoundryHygieneProfile,
+	isLakeSourceFormat,
+	isStringSet,
+	isUnitNumber,
+} from './validators.js'
 
 /** Computes the canonical SHA-256 hex digest of any JSON-canonicalizable Foundry payload. */
 export async function computeCanonicalDigest(payload: unknown): Promise<Digest> {
@@ -2209,4 +2277,978 @@ export function computeFoundryTraces(input: FoundryTracebackInput): readonly Fou
 			})
 		}),
 	)
+}
+
+/** Clones a regular expression with the global flag enabled so `lastIndex` never leaks across calls. */
+export function cloneGlobalRegex(pattern: RegExp): RegExp {
+	const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
+	return new RegExp(pattern.source, flags)
+}
+
+/** Appends `code` into `target` only when not already recorded. */
+export function admitProseArtifactCode(
+	target: readonly ProseArtifactCode[],
+	code: ProseArtifactCode,
+): readonly ProseArtifactCode[] {
+	return target.includes(code) ? target : [...target, code]
+}
+
+/** Strips deterministic prose artifacts (`S1`–`S7`, back-matter, boilerplate) while preserving body wording. */
+export function stripProseArtifacts(
+	text: string,
+	rules: readonly ProseArtifactRule[] = PROSE_ARTIFACT_RULES,
+): ArtifactStripResult {
+	const lines = text.replace(/\r\n/gu, '\n').split('\n')
+	const headRules = rules.filter((rule) => rule.scope === 'head')
+	const tailRules = rules.filter((rule) => rule.scope === 'tail')
+	const lineRules = rules.filter((rule) => rule.scope === 'line')
+	const truncateRules = rules.filter((rule) => rule.scope === 'truncate')
+	const inlineRules = rules.filter((rule) => rule.scope === 'inline')
+	const emptyStrips: readonly ProseArtifactCode[] = []
+
+	const headScan = lines.slice(0, Math.min(8, lines.length)).reduce(
+		(acc, rawLine, index) => {
+			if (acc.stopped) return acc
+			const trimmed = rawLine.trim()
+			if (trimmed.length === 0) {
+				return { start: index + 1, stopped: false, strips: acc.strips }
+			}
+			const lineHit = lineRules.find((rule) => rule.pattern.test(trimmed))
+			if (lineHit !== undefined) {
+				return {
+					start: index + 1,
+					stopped: false,
+					strips: admitProseArtifactCode(acc.strips, lineHit.code),
+				}
+			}
+			const headHit = headRules.find((rule) => {
+				if (rule.code === 'lead_label') return false
+				if (rule.code === 'numbered_subhead' && TERMINAL_PUNCT_PATTERN.test(trimmed)) return false
+				return rule.pattern.test(trimmed)
+			})
+			if (headHit !== undefined) {
+				return {
+					start: index + 1,
+					stopped: false,
+					strips: admitProseArtifactCode(acc.strips, headHit.code),
+				}
+			}
+			return { start: acc.start, stopped: true, strips: acc.strips }
+		},
+		{ start: 0, stopped: false, strips: emptyStrips },
+	)
+
+	const emptyKept: readonly string[] = []
+	const bodyScan = lines.slice(headScan.start).reduce(
+		(acc, rawLine) => {
+			if (acc.stopped) return acc
+			const trimmed = rawLine.trim()
+			if (acc.kept.length >= 1) {
+				const truncHit = truncateRules.find((rule) => rule.pattern.test(trimmed))
+				if (truncHit !== undefined) {
+					return {
+						kept: acc.kept,
+						stopped: true,
+						strips: admitProseArtifactCode(acc.strips, truncHit.code),
+					}
+				}
+			}
+			const tailHit = tailRules.find((rule) => rule.pattern.test(trimmed))
+			if (tailHit !== undefined) {
+				return {
+					kept: acc.kept,
+					stopped: true,
+					strips: admitProseArtifactCode(acc.strips, tailHit.code),
+				}
+			}
+			const lineHit = lineRules.find((rule) => rule.pattern.test(trimmed))
+			if (lineHit !== undefined) {
+				return {
+					kept: acc.kept,
+					stopped: false,
+					strips: admitProseArtifactCode(acc.strips, lineHit.code),
+				}
+			}
+			return { kept: [...acc.kept, rawLine], stopped: false, strips: acc.strips }
+		},
+		{ kept: emptyKept, stopped: false, strips: headScan.strips },
+	)
+
+	const afterLead = headRules
+		.filter((rule) => rule.code === 'lead_label')
+		.reduce(
+			(acc, rule) => {
+				const updated = acc.body.replace(rule.pattern, '')
+				if (updated === acc.body) return acc
+				return { body: updated.trim(), strips: admitProseArtifactCode(acc.strips, rule.code) }
+			},
+			{ body: bodyScan.kept.join('\n').trim(), strips: bodyScan.strips },
+		)
+
+	const afterInline = inlineRules.reduce((acc, rule) => {
+		const updated = acc.body.replace(cloneGlobalRegex(rule.pattern), '')
+		if (updated === acc.body) return acc
+		return { body: updated, strips: admitProseArtifactCode(acc.strips, rule.code) }
+	}, afterLead)
+
+	const unescaped = afterInline.body.replace(ESCAPED_APOSTROPHE_PATTERN, "'")
+	const finalStrips =
+		unescaped !== afterInline.body
+			? admitProseArtifactCode(afterInline.strips, 'escaped_quote')
+			: afterInline.strips
+	const collapsed = unescaped
+		.replace(/[ \t]{2,}/gu, ' ')
+		.replace(/\n{3,}/gu, '\n\n')
+		.trim()
+	return { text: collapsed, strips: finalStrips }
+}
+
+/** Strips a leading correspondence salutation for long-context packing and re-tests the head fail-closed. */
+export function stripHeadSalutation(text: string): HeadSalutationStripResult {
+	const strippedText = text.replace(PROSE_HEAD_SALUTATION_STRIP_PATTERN, '')
+	const stripped = strippedText !== text
+	const blocked = PROSE_HEAD_SALUTATION_DETECT_PATTERN.test(strippedText.slice(0, 400))
+	return { text: strippedText, stripped, blocked }
+}
+
+/** Scans deterministic prose defects (`X1`–`X6`) independently of teacher blocker codes. */
+export function scanProseDefects(
+	text: string,
+	rules: readonly ProseDefectRule[] = PROSE_DEFECT_RULES,
+	embedPresent = false,
+): readonly FoundryFinding[] {
+	const findings: FoundryFinding[] = []
+	const normalized = text.replace(/\r\n/gu, '\n')
+	const headLimit = Math.min(400, normalized.length)
+	const headSlice = normalized.slice(0, headLimit)
+	const firstBreak = normalized.indexOf('\n')
+	const bodyStart = firstBreak >= 0 ? firstBreak + 1 : 0
+	const interiorSlice = normalized.slice(bodyStart)
+
+	for (const rule of rules) {
+		if (rule.code === 'embed_visual_ref' && !embedPresent) continue
+		const regex = cloneGlobalRegex(rule.pattern)
+		const target =
+			rule.scope === 'head'
+				? headSlice
+				: rule.scope === 'title'
+					? firstBreak >= 0
+						? normalized.slice(0, firstBreak)
+						: normalized
+					: rule.scope === 'interior'
+						? interiorSlice
+						: normalized
+		const baseOffset = rule.scope === 'interior' ? bodyStart : 0
+		for (const hit of target.matchAll(regex)) {
+			if (hit.index === undefined) continue
+			const matchText = hit[0] ?? ''
+			if (matchText.length === 0) continue
+			if (rule.code === 'interior_subhead' && TERMINAL_PUNCT_PATTERN.test(matchText.trim())) {
+				continue
+			}
+			const start = baseOffset + hit.index
+			findings.push({ code: rule.code, span: [start, start + matchText.length] })
+			break
+		}
+	}
+	return Object.freeze(findings)
+}
+
+/** Computes a deterministic three-way prose verdict from validated scores and a required profile. */
+export function computeProseVerdict(
+	score: ProseRubricScore,
+	profile: ProseVerdictProfile,
+): ProseVerdictResult {
+	const reasons: string[] = []
+	if (score.verdict === 'DROP') {
+		reasons.push(score.reason.length > 0 ? score.reason : 'teacher_drop')
+		return { verdict: 'DROP', reasons }
+	}
+	if (score.blockers.length > 0) {
+		for (const code of score.blockers) reasons.push(`blocker:${code}`)
+		return { verdict: 'DROP', reasons }
+	}
+	const blockedSet = new Set<string>(profile.blocked ?? [])
+	for (const tag of score.tags) {
+		if (blockedSet.has(tag)) reasons.push(`blocked_tag:${tag}`)
+	}
+	if (score.tags.length > profile.repair.tags) reasons.push('tag_limit_exceeded')
+	const floor = Math.min(
+		score.axes.clarity,
+		score.axes.self,
+		score.axes.neutrality,
+		score.axes.hygiene,
+		score.axes.structure,
+		score.axes.fit,
+	)
+	if (floor <= 0) reasons.push('zero_axis')
+	if (reasons.length > 0) return { verdict: 'DROP', reasons }
+
+	const total =
+		score.axes.clarity +
+		score.axes.self +
+		score.axes.neutrality +
+		score.axes.hygiene +
+		score.axes.structure +
+		score.axes.fit
+	const keepCheck =
+		score.verdict === 'KEEP_AS_IS' &&
+		score.tags.length === 0 &&
+		floor >= profile.keep.floor &&
+		total >= profile.keep.sum &&
+		(profile.keep.clarity === undefined || score.axes.clarity >= profile.keep.clarity) &&
+		(profile.keep.self === undefined || score.axes.self >= profile.keep.self) &&
+		(profile.keep.neutrality === undefined || score.axes.neutrality >= profile.keep.neutrality) &&
+		(profile.keep.hygiene === undefined || score.axes.hygiene >= profile.keep.hygiene) &&
+		(profile.keep.structure === undefined || score.axes.structure >= profile.keep.structure) &&
+		(profile.keep.fit === undefined || score.axes.fit >= profile.keep.fit)
+	if (keepCheck) return { verdict: 'KEEP_AS_IS', reasons: [] }
+
+	const repairCheck =
+		score.tags.length >= 1 &&
+		score.tags.length <= profile.repair.tags &&
+		floor >= profile.repair.floor &&
+		(profile.repair.sum === undefined || total >= profile.repair.sum) &&
+		(profile.repair.self === undefined || score.axes.self >= profile.repair.self) &&
+		(profile.repair.neutrality === undefined ||
+			score.axes.neutrality >= profile.repair.neutrality) &&
+		(profile.repair.hygiene === undefined || score.axes.hygiene >= profile.repair.hygiene)
+	if (repairCheck) return { verdict: 'REPAIR_LIGHT', reasons: [] }
+
+	return { verdict: 'DROP', reasons: ['below_profile_threshold'] }
+}
+
+/** Computes long-context eligibility from validated scores and a required profile. */
+export function computeContextVerdict(
+	score: ContextRubricScore,
+	profile: ContextVerdictProfile,
+): ContextVerdictResult {
+	if (score.verdict === 'DROP') {
+		return { verdict: 'DROP', reasons: [score.reason.length > 0 ? score.reason : 'teacher_drop'] }
+	}
+	const floor = Math.min(
+		score.axes.coherent,
+		score.axes.complete,
+		score.axes.answerable,
+		score.axes.english,
+	)
+	const total =
+		score.axes.coherent + score.axes.complete + score.axes.answerable + score.axes.english
+	if (floor < profile.floor || total < profile.sum) {
+		return { verdict: 'DROP', reasons: ['below_context_profile'] }
+	}
+	return { verdict: 'CONTEXT_OK', reasons: [] }
+}
+
+/** Measures duplicate verdict agreement, severe flips, and per-axis mean absolute delta without policy thresholds. */
+export function computeDuplicateStability(
+	pairs: readonly DuplicateScorePair[],
+): DuplicateStabilityResult {
+	const count = pairs.length
+	const totals = pairs.reduce(
+		(acc, pair) => {
+			const same = pair.first === pair.second
+			const isSevere =
+				!same &&
+				((pair.first === 'KEEP_AS_IS' && pair.second === 'DROP') ||
+					(pair.first === 'DROP' && pair.second === 'KEEP_AS_IS'))
+			return {
+				agreed: acc.agreed + (same ? 1 : 0),
+				severe: acc.severe + (isSevere ? 1 : 0),
+				mismatched: acc.mismatched + (same ? 0 : 1),
+				clarity: acc.clarity + Math.abs(pair.primary.axes.clarity - pair.repeat.axes.clarity),
+				self: acc.self + Math.abs(pair.primary.axes.self - pair.repeat.axes.self),
+				neutrality:
+					acc.neutrality + Math.abs(pair.primary.axes.neutrality - pair.repeat.axes.neutrality),
+				hygiene: acc.hygiene + Math.abs(pair.primary.axes.hygiene - pair.repeat.axes.hygiene),
+				structure:
+					acc.structure + Math.abs(pair.primary.axes.structure - pair.repeat.axes.structure),
+				fit: acc.fit + Math.abs(pair.primary.axes.fit - pair.repeat.axes.fit),
+			}
+		},
+		{
+			agreed: 0,
+			severe: 0,
+			mismatched: 0,
+			clarity: 0,
+			self: 0,
+			neutrality: 0,
+			hygiene: 0,
+			structure: 0,
+			fit: 0,
+		},
+	)
+	const divisor = count > 0 ? count : 1
+	return {
+		pairs: count,
+		agreed: totals.agreed,
+		severe: totals.severe,
+		mismatched: totals.mismatched,
+		deltas: {
+			clarity: Number((totals.clarity / divisor).toFixed(4)),
+			self: Number((totals.self / divisor).toFixed(4)),
+			neutrality: Number((totals.neutrality / divisor).toFixed(4)),
+			hygiene: Number((totals.hygiene / divisor).toFixed(4)),
+			structure: Number((totals.structure / divisor).toFixed(4)),
+			fit: Number((totals.fit / divisor).toFixed(4)),
+		},
+	}
+}
+
+/** Builds a portable attribution manifest row from validated domain inputs. */
+export function buildAttributionRecord(input: AttributionInput): AttributionRecord {
+	return {
+		source: input.source,
+		record: input.record,
+		content: input.content,
+		parent: input.parent,
+		licence: input.licence.identifier,
+		evidence: input.licence.evidence,
+		author: input.author,
+		modification: input.modification,
+		revision: input.revision,
+		edit: input.edit,
+		strips: [...input.strips],
+		scores: { ...input.scores },
+	}
+}
+
+/** Resolves edit auditor options using `@orkestrel/contract` `resolveOptions`. */
+export function resolveEditAuditorOptions(options: EditAuditorOptions | undefined): {
+	readonly overlap: number
+	readonly exact: number
+	readonly sentences: number
+	readonly version: string
+	readonly eval: ReadonlySet<string>
+} {
+	return resolveOptions(pickDefined(options), {
+		overlap: defaultOption(isUnitNumber, PROSE_DEFAULT_AUDITOR_BOUNDS.overlap),
+		exact: defaultOption(isUnitNumber, PROSE_DEFAULT_AUDITOR_BOUNDS.exact),
+		sentences: defaultOption(isNonNegativeInteger, PROSE_DEFAULT_AUDITOR_BOUNDS.sentences),
+		version: defaultOption(isNonEmptyString, PROSE_DEFAULT_AUDITOR_BOUNDS.version),
+		eval: defaultOption(isStringSet, EMPTY_STRING_SET),
+	})
+}
+
+/** Resolves synthesis auditor options using `@orkestrel/contract` `resolveOptions`. */
+export function resolveSynthesisAuditorOptions(options: SynthesisAuditorOptions | undefined): {
+	readonly version: string
+	readonly floor: number
+	readonly ceiling: number
+	readonly residual: number
+	readonly eval: ReadonlySet<string>
+} {
+	return resolveOptions(pickDefined(options), {
+		version: defaultOption(isNonEmptyString, PROSE_DEFAULT_SYNTHESIS_BOUNDS.version),
+		floor: defaultOption(isNonNegativeInteger, PROSE_DEFAULT_SYNTHESIS_BOUNDS.floor),
+		ceiling: defaultOption(isNonNegativeInteger, PROSE_DEFAULT_SYNTHESIS_BOUNDS.ceiling),
+		residual: defaultOption(isNonNegativeInteger, PROSE_DEFAULT_SYNTHESIS_BOUNDS.residual),
+		eval: defaultOption(isStringSet, EMPTY_STRING_SET),
+	})
+}
+
+/** Splits text into sentences without splitting numbered section labels such as `2.3.`. */
+export function splitProseSentences(text: string): readonly string[] {
+	const rawLines = text.replace(/\r\n/gu, '\n').split('\n')
+	const emptyList: readonly string[] = []
+	return rawLines.flatMap((line) => {
+		const trimmedLine = line.trim()
+		if (trimmedLine.length === 0) return emptyList
+		const split = trimmedLine.split(/\s+/u).reduce(
+			(acc, token) => {
+				const next = [...acc.current, token]
+				if (
+					!TERMINAL_PUNCT_PATTERN.test(token) ||
+					SECTION_NUM_PREFIX_PATTERN.test(token) ||
+					ABBREV_END_PATTERN.test(token)
+				) {
+					return { sentences: acc.sentences, current: next }
+				}
+				const sentence = next.join(' ').trim()
+				return {
+					sentences: sentence.length > 0 ? [...acc.sentences, sentence] : acc.sentences,
+					current: emptyList,
+				}
+			},
+			{ sentences: emptyList, current: emptyList },
+		)
+		const tail = split.current.join(' ').trim()
+		return tail.length > 0 ? [...split.sentences, tail] : split.sentences
+	})
+}
+
+/** Computes token-set Jaccard similarity using `@orkestrel/train` word normalization. */
+export function computeTokenJaccard(left: string, right: string): number {
+	const leftSet = new Set(extractNormalizedWords(left))
+	const rightSet = new Set(extractNormalizedWords(right))
+	if (leftSet.size === 0 && rightSet.size === 0) return 1
+	const shared = [...leftSet].reduce((count, token) => count + (rightSet.has(token) ? 1 : 0), 0)
+	const union = leftSet.size + rightSet.size - shared
+	return union > 0 ? shared / union : 0
+}
+
+/** Computes word-level longest common subsequence length between two word arrays. */
+export function computeWordLcsLength(left: readonly string[], right: readonly string[]): number {
+	const leftSize = left.length
+	const rightSize = right.length
+	if (leftSize === 0 || rightSize === 0) return 0
+	const previous = new Int32Array(rightSize + 1)
+	const current = new Int32Array(rightSize + 1)
+	for (let i = 1; i <= leftSize; i += 1) {
+		const leftWord = left[i - 1]
+		for (let j = 1; j <= rightSize; j += 1) {
+			if (leftWord === right[j - 1]) {
+				current[j] = (previous[j - 1] ?? 0) + 1
+			} else {
+				const top = previous[j] ?? 0
+				const side = current[j - 1] ?? 0
+				current[j] = top >= side ? top : side
+			}
+		}
+		previous.set(current)
+		current.fill(0)
+	}
+	return previous[rightSize] ?? 0
+}
+
+/** Returns true when every word in `candidate` appears in order inside `source`. */
+export function matchesWordSubsequence(
+	candidate: readonly string[],
+	source: readonly string[],
+): boolean {
+	if (candidate.length === 0) return true
+	const matched = source.reduce(
+		(cursor, word) =>
+			cursor < candidate.length && word === candidate[cursor] ? cursor + 1 : cursor,
+		0,
+	)
+	return matched >= candidate.length
+}
+
+/** Normalizes space, NBSP, or thin-space thousands separators without merging adjacent years. */
+export function normalizeSpaceThousands(text: string): string {
+	return text.replace(PROSE_SPACE_THOUSANDS_PATTERN, (match) =>
+		match.replace(/[\u00A0\u2009\u202F ]+/gu, ''),
+	)
+}
+
+/** Normalizes an extracted numeric token by removing commas, currency signs, and negative zero. */
+export function normalizeNumberToken(raw: string): string {
+	const base = raw.replaceAll(',', '').replaceAll('\u2212', '-')
+	const cleaned = PROSE_CURRENCY_SYMBOLS.reduce(
+		(acc, symbol) => acc.replaceAll(symbol, ''),
+		base,
+	).trim()
+	if (!PROSE_NUMERIC_PATTERN.test(cleaned)) return cleaned
+	const parsed = Number(cleaned)
+	if (!Number.isFinite(parsed)) return cleaned
+	return Object.is(parsed, -0) ? '0' : String(parsed)
+}
+
+/** Builds a normalized numeric token multiset after space-thousands normalization. */
+export function extractNumberMultiset(text: string): ReadonlyMap<string, number> {
+	const counts = new Map<string, number>()
+	const input = normalizeSpaceThousands(text)
+	for (const match of input.matchAll(cloneGlobalRegex(PROSE_NUMBER_TOKEN_PATTERN))) {
+		const token = match[0]
+		if (token === undefined) continue
+		const key = normalizeNumberToken(token).replace(/,/gu, '').trim()
+		if (key.length === 0) continue
+		counts.set(key, (counts.get(key) ?? 0) + 1)
+	}
+	return counts
+}
+
+/** Matches a capitalized token against context on alphanumeric token boundaries across dashes and inner whitespace. */
+export function matchesTokenBoundaryTerm(context: string, token: string): boolean {
+	const rawParts = token
+		.split(TOKEN_BOUNDARY_SPLIT_PATTERN)
+		.flatMap((part) => part.match(TOKEN_SCRIPT_RUN_PATTERN) ?? [])
+		.filter((part) => part.length > 0)
+	if (rawParts.length === 0) return false
+	const escaped = rawParts.map((part) => part.replace(REGEX_ESCAPE_PATTERN, '\\$&'))
+	const pattern = new RegExp(
+		`(?<![A-Za-z0-9])${escaped.join('[\\s\\u2010-\\u2015\\u2212-]{0,3}')}(?![A-Za-z0-9])`,
+		'iu',
+	)
+	return pattern.test(context)
+}
+
+/** Counts decorative style adverbs and synthetic cliché terms. */
+export function countStyleTerms(text: string): number {
+	const styleHits = (text.match(PROSE_STYLE_WORDS_PATTERN) ?? []).length
+	const slopHits = (text.match(PROSE_SLOP_PATTERN) ?? []).length
+	return styleHits + slopHits
+}
+
+/** Splits markdown level-2 heading titles from non-heading body lines. */
+export function extractMarkdownHeadings(text: string): {
+	readonly headings: readonly string[]
+	readonly body: string
+} {
+	const headings: string[] = []
+	const bodyLines: string[] = []
+	for (const line of text.replace(/\r\n/gu, '\n').split('\n')) {
+		const hit = PROSE_H2_LINE_PATTERN.exec(line)
+		if (hit !== null) {
+			headings.push((hit[1] ?? '').trim())
+		} else {
+			bodyLines.push(line)
+		}
+	}
+	return { headings, body: bodyLines.join('\n').trim() }
+}
+
+/** Computes headings added by `candidate` relative to `source`. */
+export function filterInsertedHeadings(
+	sourceHeadings: readonly string[],
+	candidateHeadings: readonly string[],
+): readonly string[] {
+	const sourceCounts = new Map<string, number>()
+	for (const title of sourceHeadings) {
+		const key = title.toLowerCase()
+		sourceCounts.set(key, (sourceCounts.get(key) ?? 0) + 1)
+	}
+	const added: string[] = []
+	for (const title of candidateHeadings) {
+		const key = title.toLowerCase()
+		const left = sourceCounts.get(key) ?? 0
+		if (left > 0) sourceCounts.set(key, left - 1)
+		else added.push(title)
+	}
+	return added
+}
+
+/** Checks that every line break added to `candidateBody` falls at a source sentence boundary. */
+export function matchesSentenceBoundaryBreaks(
+	sourceBody: string,
+	candidateBody: string,
+): { readonly clean: boolean; readonly added: number } {
+	const srcBreaks = (sourceBody.replace(/\r\n/gu, '\n').match(/\n+/gu) ?? []).length
+	const normalizedCand = candidateBody.replace(/\r\n/gu, '\n')
+	const candParts = normalizedCand
+		.split(/\n+/gu)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0)
+	const candBreaks = Math.max(0, candParts.length - 1)
+	if (candParts.length <= 1) return { clean: true, added: 0 }
+	for (let i = 0; i < candParts.length - 1; i += 1) {
+		const segment = candParts[i] ?? ''
+		if (!TERMINAL_PUNCT_PATTERN.test(segment)) {
+			return { clean: false, added: Math.max(0, candBreaks - srcBreaks) }
+		}
+	}
+	return { clean: true, added: Math.max(0, candBreaks - srcBreaks) }
+}
+
+/** Validates a heading list against count, uniqueness, length, banned list, and source grounding. */
+export function scanHeadingViolations(
+	headings: readonly string[],
+	sourceBody: string,
+	low: number,
+	high: number,
+): readonly EditAuditFinding[] {
+	const findings: EditAuditFinding[] = []
+	if (headings.length < low || headings.length > high) {
+		findings.push({
+			code: 'heading_count_out_of_range',
+			detail: `${String(headings.length)} not in ${String(low)}..${String(high)}`,
+		})
+	}
+	const seen = new Set<string>()
+	const sourceWords = new Set(extractNormalizedWords(sourceBody))
+	for (const title of headings) {
+		const key = title.toLowerCase()
+		if (seen.has(key)) findings.push({ code: 'heading_duplicate', detail: title })
+		seen.add(key)
+		const words = title.split(/\s+/u).filter((word) => word.length > 0)
+		if (words.length < 2 || words.length > 7) {
+			findings.push({ code: 'heading_word_count', detail: title })
+		}
+		if (PROSE_BANNED_HEADINGS.has(key)) {
+			findings.push({ code: 'heading_banned_generic', detail: title })
+		}
+		const normalized = extractNormalizedWords(title)
+		if (!normalized.some((word) => sourceWords.has(word))) {
+			findings.push({ code: 'heading_ungrounded', detail: title })
+		}
+		if (countStyleTerms(title) > 0) {
+			findings.push({ code: 'heading_style_or_slop', detail: title })
+		}
+	}
+	return findings
+}
+
+/** Locates monotonic UTF-16 start offsets for each split sentence inside normalized source text. */
+export function locateSentenceOffsets(
+	source: string,
+	sentences: readonly string[],
+): readonly number[] | undefined {
+	const emptyOffsets: readonly number[] = []
+	const located = sentences.reduce<
+		{ readonly cursor: number; readonly offsets: readonly number[] } | undefined
+	>(
+		(acc, sentence) => {
+			if (acc === undefined) return undefined
+			const tokens = sentence.split(/\s+/u).filter((token) => token.length > 0)
+			const firstToken = tokens[0]
+			if (firstToken === undefined) return undefined
+			const start = source.indexOf(firstToken, acc.cursor)
+			if (start < 0) return undefined
+			const nextCursor = tokens.slice(1).reduce<number | undefined>((scan, token) => {
+				if (scan === undefined) return undefined
+				const nextPos = source.indexOf(token, scan)
+				return nextPos < 0 ? undefined : nextPos + token.length
+			}, start + firstToken.length)
+			if (nextCursor === undefined) return undefined
+			return { cursor: nextCursor, offsets: [...acc.offsets, start] }
+		},
+		{ cursor: 0, offsets: emptyOffsets },
+	)
+	return located?.offsets
+}
+
+/** Validates structured heading placements and splices `## Title` deterministically into untouched source text. */
+export function spliceStructuredHeadings(
+	source: string,
+	headings: readonly StructuredHeadingPlacement[],
+): StructuredHeadingSpliceResult {
+	const countFindings: readonly EditAuditFinding[] =
+		headings.length < 2 || headings.length > 4
+			? [
+					{
+						code: 'heading_count_out_of_range',
+						detail: `${String(headings.length)} not in 2..4`,
+					},
+				]
+			: []
+	const normalizedSource = source.replace(/\r\n/gu, '\n').trim()
+	const sentences = splitProseSentences(normalizedSource)
+	const offsets = locateSentenceOffsets(normalizedSource, sentences)
+	if (offsets === undefined) {
+		return {
+			clean: false,
+			text: '',
+			findings: filterUniqueFindings([
+				...countFindings,
+				{ code: 'heading_sentence_map_failed', detail: 'offsets' },
+			]),
+		}
+	}
+	const emptyPlacements: ReadonlyArray<{
+		readonly idx: number
+		readonly offset: number
+		readonly title: string
+	}> = []
+	const validation = headings.reduce(
+		(acc, entry, i) => {
+			const idx = entry.sentence
+			const title = entry.title.trim()
+			if (!Number.isInteger(idx) || idx < 0 || idx >= sentences.length) {
+				return {
+					...acc,
+					findings: [...acc.findings, { code: 'heading_index_out_of_range', detail: String(idx) }],
+				}
+			}
+			if (idx <= acc.prevSentence) {
+				return {
+					...acc,
+					findings: [
+						...acc.findings,
+						{
+							code: 'heading_index_not_increasing',
+							detail: `${String(acc.prevSentence)}->${String(idx)}`,
+						},
+					],
+				}
+			}
+			if (
+				title.length === 0 ||
+				title.includes('\n') ||
+				title.includes('#') ||
+				PROSE_BACKTICK_PATTERN.test(title) ||
+				PROSE_THINK_PATTERN.test(title)
+			) {
+				return {
+					prevSentence: idx,
+					seenTitles: acc.seenTitles,
+					findings: [...acc.findings, { code: 'heading_markup_invalid', detail: title }],
+					placements: acc.placements,
+				}
+			}
+			const key = title.toLowerCase()
+			const rowFindings: EditAuditFinding[] = []
+			if (acc.seenTitles.has(key)) rowFindings.push({ code: 'heading_duplicate', detail: title })
+			const words = title.split(/\s+/u).filter((word) => word.length > 0)
+			if (words.length < 2 || words.length > 7) {
+				rowFindings.push({ code: 'heading_word_count', detail: title })
+			}
+			if (PROSE_BANNED_HEADINGS.has(key)) {
+				rowFindings.push({ code: 'heading_banned_generic', detail: title })
+			}
+			if (countStyleTerms(title) > 0) {
+				rowFindings.push({ code: 'heading_style_or_slop', detail: title })
+			}
+			const nextEntry = headings[i + 1]
+			const endIdx =
+				nextEntry !== undefined && Number.isInteger(nextEntry.sentence) && nextEntry.sentence > idx
+					? Math.min(sentences.length, nextEntry.sentence)
+					: sentences.length
+			const sectionWords = new Set(extractNormalizedWords(sentences.slice(idx, endIdx).join(' ')))
+			const titleWords = extractNormalizedWords(title)
+			if (!titleWords.some((word) => sectionWords.has(word))) {
+				rowFindings.push({ code: 'heading_ungrounded', detail: title })
+			}
+			const offset = offsets[idx]
+			const nextSeen = new Set(acc.seenTitles)
+			nextSeen.add(key)
+			return {
+				prevSentence: idx,
+				seenTitles: nextSeen,
+				findings: [...acc.findings, ...rowFindings],
+				placements:
+					offset !== undefined ? [...acc.placements, { idx, offset, title }] : acc.placements,
+			}
+		},
+		{
+			prevSentence: -1,
+			seenTitles: new Set<string>(),
+			findings: countFindings,
+			placements: emptyPlacements,
+		},
+	)
+	if (validation.findings.length > 0) {
+		return { clean: false, text: '', findings: filterUniqueFindings(validation.findings) }
+	}
+	const emptyPieces: readonly string[] = []
+	const spliced = validation.placements.reduce(
+		(acc, placement) => {
+			const prefix = normalizedSource.slice(acc.cursor, placement.offset).replace(/[ \t\n]+$/u, '')
+			const addition =
+				prefix.length > 0
+					? [prefix, `\n\n## ${placement.title}\n\n`]
+					: acc.pieces.length === 0
+						? [`## ${placement.title}\n\n`]
+						: [`\n\n## ${placement.title}\n\n`]
+			return { cursor: placement.offset, pieces: [...acc.pieces, ...addition] }
+		},
+		{ cursor: 0, pieces: emptyPieces },
+	)
+	const pieces = [...spliced.pieces, normalizedSource.slice(spliced.cursor)]
+	return { clean: true, text: pieces.join('').trim(), findings: [] }
+}
+
+/** Classifies a whitespace-identical repair output fail-closed as `KEEP_AS_IS` or `DROP`. */
+export function classifyUnchangedRepair(
+	input: EditAuditInput,
+	auditor: EditAuditorInterface,
+	embedPresent = false,
+): UnchangedRepairDisposition {
+	const unchanged = collapseWhitespace(input.source) === collapseWhitespace(input.candidate)
+	if (!unchanged) {
+		return { unchanged: false, verdict: 'DROP', reason: 'modified_output', findings: [] }
+	}
+	const copyResult = auditor.audit(input)
+	const defectFindings: EditAuditFinding[] = scanProseDefects(
+		input.candidate,
+		undefined,
+		embedPresent,
+	).map((entry) => ({ code: entry.code, detail: 'defect' }))
+	const combined = filterUniqueFindings([...copyResult.findings, ...defectFindings])
+	if (combined.length === 0) {
+		return {
+			unchanged: true,
+			verdict: 'KEEP_AS_IS',
+			reason: PROSE_UNCHANGED_REPAIR_ADMITTED,
+			findings: [],
+		}
+	}
+	return {
+		unchanged: true,
+		verdict: 'DROP',
+		reason: 'unchanged-repair-rejected',
+		findings: combined,
+	}
+}
+
+/** Checks sentence-repeat, paragraph-opener, and `@orkestrel/infer` repetition loops. */
+export function hasLoopDefect(text: string): boolean {
+	const seenSentences = new Set<string>()
+	for (const part of splitProseSentences(text)) {
+		const words = part.toLowerCase().match(NORM_WORD_PATTERN) ?? []
+		if (words.length < 8) continue
+		const key = words.join(' ')
+		if (seenSentences.has(key)) return true
+		seenSentences.add(key)
+	}
+	const seenOpeners = new Set<string>()
+	for (const paragraph of text.split(/\r?\n\s*\r?\n+/u)) {
+		const words = paragraph.toLowerCase().match(NORM_WORD_PATTERN) ?? []
+		if (words.length < 12) continue
+		const key = words.slice(0, 12).join(' ')
+		if (seenOpeners.has(key)) return true
+		seenOpeners.add(key)
+	}
+	return scanRepetition(text) !== undefined
+}
+
+/** Checks whether text shares any contiguous six-word window with `evalSet`. */
+export function hasSixGramOverlap(text: string, evalSet: ReadonlySet<string>): boolean {
+	if (evalSet.size === 0) return false
+	const words = extractNormalizedWords(text)
+	for (let i = 0; i + 6 <= words.length; i += 1) {
+		const gram = `${words[i] ?? ''} ${words[i + 1] ?? ''} ${words[i + 2] ?? ''} ${words[i + 3] ?? ''} ${words[i + 4] ?? ''} ${words[i + 5] ?? ''}`
+		if (evalSet.has(gram)) return true
+	}
+	return false
+}
+
+/** Scans shared markup, echo, language, loop, number, capital, novel-word, style, and prompt invariants. */
+export function scanSharedBodyFindings(
+	source: string,
+	candidateFull: string,
+	candidateBody: string,
+	evalSet: ReadonlySet<string>,
+	prompt: string | undefined,
+): {
+	readonly findings: readonly EditAuditFinding[]
+	readonly novel: number
+	readonly drift: number
+	readonly residual: number
+} {
+	const findings: EditAuditFinding[] = []
+	if (PROSE_THINK_PATTERN.test(candidateFull)) {
+		findings.push({ code: 'contains_think_tag', detail: 'think' })
+	}
+	if (PROSE_H3_PLUS_PATTERN.test(candidateFull)) {
+		findings.push({ code: 'contains_h3_or_h4', detail: 'h3+' })
+	}
+	if (PROSE_BACKTICK_PATTERN.test(candidateFull)) {
+		findings.push({ code: 'contains_backtick_or_fence', detail: 'backtick' })
+	}
+	if (PROSE_HTTP_ROUTE_PATTERN.test(candidateFull)) {
+		findings.push({ code: 'contains_http_route', detail: 'route' })
+	}
+	if (PROSE_ASSISTANT_OPENER_PATTERN.test(candidateFull)) {
+		findings.push({ code: 'assistant_opener', detail: 'opener' })
+	}
+	if (PROSE_ECHO_PATTERN.test(candidateFull)) {
+		findings.push({ code: 'prompt_echo_leak', detail: 'echo' })
+	}
+
+	const alphaWords = candidateBody.match(ALPHA_WORD_PATTERN) ?? []
+	const englishShare =
+		alphaWords.length > 0
+			? (candidateBody.match(PROSE_ENGLISH_STOP_PATTERN) ?? []).length / alphaWords.length
+			: 0
+	const indonesianShare =
+		alphaWords.length > 0
+			? (candidateBody.match(PROSE_INDONESIAN_STOP_PATTERN) ?? []).length / alphaWords.length
+			: 0
+	if (englishShare < 0.15 || indonesianShare > 0.005) {
+		findings.push({
+			code: 'language_fail',
+			detail: `${englishShare.toFixed(3)}/${indonesianShare.toFixed(3)}`,
+		})
+	}
+	if (hasSixGramOverlap(candidateFull, evalSet)) {
+		findings.push({ code: 'six_gram_overlap', detail: 'eval' })
+	}
+	if (hasLoopDefect(candidateBody)) {
+		findings.push({ code: 'loop_repeat', detail: 'loop' })
+	}
+
+	const sourceNumbers = extractNumberMultiset(source)
+	const candidateNumbers = extractNumberMultiset(candidateBody)
+	for (const [key, count] of candidateNumbers) {
+		if ((sourceNumbers.get(key) ?? 0) < count) {
+			findings.push({ code: 'novel_or_excess_number', detail: key })
+			break
+		}
+	}
+
+	const sourceCapitals = new Set(source.match(ALPHA_WORD_PATTERN) ?? [])
+	for (const hit of candidateBody.matchAll(PROSE_CAP_NON_INITIAL_PATTERN)) {
+		const token = hit[1] ?? ''
+		if (token.length > 0 && !sourceCapitals.has(token) && !source.includes(token)) {
+			findings.push({ code: 'novel_capitalized_name', detail: token })
+			break
+		}
+	}
+
+	const sourceContent = new Set(
+		extractNormalizedWords(source).filter((word) => word.length >= 4 && !PROSE_STOPWORDS.has(word)),
+	)
+	const candidateContent = extractNormalizedWords(candidateBody).filter(
+		(word) => word.length >= 4 && !PROSE_STOPWORDS.has(word),
+	)
+	const novelCount = candidateContent.reduce(
+		(count, word) => count + (sourceContent.has(word) ? 0 : 1),
+		0,
+	)
+	const novel =
+		alphaWords.length > 0 ? Number(((novelCount / alphaWords.length) * 100).toFixed(2)) : 0
+	if (novel > 2) findings.push({ code: 'novel_content_words_gt_2', detail: String(novel) })
+
+	const sourceStyle = countStyleTerms(source)
+	const candidateStyle = countStyleTerms(candidateBody)
+	const drift = candidateStyle - sourceStyle
+	if (drift > 0) findings.push({ code: 'new_style_or_slop_hit', detail: String(drift) })
+	if (candidateStyle > Math.max(1, sourceStyle)) {
+		findings.push({ code: 'residual_style_or_slop_gt_1', detail: String(candidateStyle) })
+	}
+
+	if (prompt !== undefined && prompt.trim().length > 0) {
+		const words = prompt
+			.trim()
+			.split(/\s+/u)
+			.filter((word) => word.length > 0)
+		if (words.length < 8 || words.length > 40) {
+			findings.push({ code: 'draft_prompt_word_bounds', detail: String(words.length) })
+		}
+		if (/\bthe\s+(?:passage|article|text)\b/iu.test(prompt)) {
+			findings.push({ code: 'draft_prompt_meta_ref', detail: 'meta' })
+		}
+		const responseGrams = new Set<string>()
+		const responseWords = extractNormalizedWords(candidateFull)
+		for (let i = 0; i + 6 <= responseWords.length; i += 1) {
+			responseGrams.add(
+				`${responseWords[i] ?? ''} ${responseWords[i + 1] ?? ''} ${responseWords[i + 2] ?? ''} ${responseWords[i + 3] ?? ''} ${responseWords[i + 4] ?? ''} ${responseWords[i + 5] ?? ''}`,
+			)
+		}
+		if (hasSixGramOverlap(prompt, responseGrams)) {
+			findings.push({ code: 'draft_prompt_6g_leak', detail: 'prompt' })
+		}
+	}
+
+	return { findings, novel, drift, residual: candidateStyle }
+}
+
+/** Deduplicates findings while preserving first-seen order. */
+export function filterUniqueFindings(
+	findings: readonly EditAuditFinding[],
+): readonly EditAuditFinding[] {
+	const seen = new Set<string>()
+	const out: EditAuditFinding[] = []
+	for (const entry of findings) {
+		if (seen.has(entry.code)) continue
+		seen.add(entry.code)
+		out.push(entry)
+	}
+	return Object.freeze(out)
+}
+
+/** Deduplicates findings by `(code, detail)` so distinct ungrounded tokens are never masked. */
+export function filterUniqueFindingDetails(
+	findings: readonly EditAuditFinding[],
+): readonly EditAuditFinding[] {
+	const seen = new Set<string>()
+	const out: EditAuditFinding[] = []
+	for (const entry of findings) {
+		const key = `${entry.code}\0${entry.detail}`
+		if (seen.has(key)) continue
+		seen.add(key)
+		out.push(entry)
+	}
+	return Object.freeze(out)
 }

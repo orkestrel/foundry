@@ -35,7 +35,11 @@ import {
 	isLakeSourceFormat,
 	isLakeStructure,
 	isLakeTokenBucket,
+	isProseArtifactCode,
+	isProseEditClass,
 	isSafeRelativeManifestPath,
+	isStringSet,
+	isUnitNumber,
 } from '@src/core'
 import {
 	buildFoundryChunkFixture,
@@ -256,5 +260,17 @@ describe('foundry core validators', () => {
 		expect(isSafeRelativeManifestPath(`shards/bad${String.fromCharCode(7)}.jsonl`)).toBe(false)
 		expect(isSafeRelativeManifestPath('shards/bad\nline.jsonl')).toBe(false)
 		expect(isSafeRelativeManifestPath(`shards/bad${String.fromCharCode(127)}.jsonl`)).toBe(false)
+	})
+
+	it('validates prose curation unit, artifact, edit, and string-set guards', () => {
+		expect(isUnitNumber(0)).toBe(true)
+		expect(isUnitNumber(1)).toBe(true)
+		expect(isUnitNumber(1.1)).toBe(false)
+		expect(isProseArtifactCode('escaped_quote')).toBe(true)
+		expect(isProseArtifactCode('unknown_strip')).toBe(false)
+		expect(isProseEditClass('synthesized')).toBe(true)
+		expect(isProseEditClass('legacy')).toBe(false)
+		expect(isStringSet(new Set(['a', 'b']))).toBe(true)
+		expect(isStringSet(new Set([1]))).toBe(false)
 	})
 })

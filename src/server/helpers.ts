@@ -1,9 +1,10 @@
-import type { Digest } from '@orkestrel/infer'
+import type { Digest, TokenizerInterface } from '@orkestrel/infer'
 import type { IntakeInterface } from '@orkestrel/intake'
 import type { DocumentDeclaration, ReadNumber } from '@orkestrel/interpret'
 import type { LayoutDocument, LayoutNode, LayoutTable } from '@orkestrel/markdown'
 import type { SQLiteDatabaseInterface, SQLiteRow, SQLiteValue } from '@orkestrel/sqlite'
 import type {
+	EditAuditorInterface,
 	FoundryErrorCode,
 	FoundryScore,
 	FoundryTier,
@@ -21,6 +22,10 @@ import type {
 	LakeSourceFormat,
 	LakeStructure,
 	LakeTokenCount,
+	ProseArtifactCode,
+	ProseEditClass,
+	ProseRepairTag,
+	ProseRubricScore,
 } from '@src/core'
 import type { FoundryHygieneProfile, PIIScrubOptions } from '@src/core'
 import type {
@@ -28,6 +33,7 @@ import type {
 	CatalogQuery,
 	CatalogStoreInterface,
 	DriveRemoteEntry,
+	FeedSlotPolicy,
 	FoundryFeedAuditFailure,
 	FoundryFeedAuditInput,
 	FoundryFeedAuditResult,
@@ -39,11 +45,13 @@ import type {
 	FoundryOperandOrigin,
 	FoundryPercentScale,
 	FoundryReading,
+	FreezeBandPolicy,
 	LakeCleanPrior,
 	LakeParquetFunction,
 	LakeRawInput,
 	LakeTokenizerFunction,
 	LakeZoneSwapPlan,
+	ProseCandidateWire,
 	RecleanScratchIndexInterface,
 	SealEntityMatchOptions,
 	SealGuardInterface,
@@ -66,7 +74,9 @@ import {
 	defaultOption,
 	instanceOf,
 	isArray,
+	isBoolean,
 	isFiniteNumber,
+	isNonNegativeInteger,
 	isObject,
 	isRecord,
 	isSafeInteger,
@@ -110,6 +120,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	readSync,
 	readlinkSync,
@@ -125,6 +136,7 @@ import { tmpdir } from 'node:os'
 import {
 	dirname,
 	isAbsolute,
+	join,
 	parse as parsePath,
 	relative,
 	resolve,
@@ -144,6 +156,7 @@ import {
 	classifyFoundryLicence,
 	classifyTokenBucket,
 	computeSampleKey,
+	extractNumberMultiset,
 	FOUNDRY_ADAPTER_LICENCES,
 	FOUNDRY_APPLICATION_IDS,
 	FOUNDRY_CHUNK_CHAR_LIMIT,
@@ -157,9 +170,16 @@ import {
 	isFoundryError,
 	isFoundryHygieneProfile,
 	isLakeReleaseManifest,
+	isProseArtifactCode,
+	isProseEditClass,
 	isSafeRelativeManifestPath,
 	normalizeFoundryText,
 	parseFoundryValue,
+	PROSE_BACKTICK_PATTERN,
+	PROSE_H2_LINE_PATTERN,
+	PROSE_H3_PLUS_PATTERN,
+	PROSE_MODIFICATION_DETERMINISTIC_STRIP,
+	PROSE_REWRITE_TAGS,
 	scanHygiene,
 	scrubFoundryPII,
 	splitFoundryTextChunks,
@@ -188,6 +208,8 @@ import {
 	PDF_MAGIC_PREFIX,
 	PIPELINE_WORKER_DEFAULT_LIMIT,
 	PIPELINE_WORKER_DEFAULTS,
+	PROSE_LIST_LINE_PATTERN,
+	PROSE_SEALS_PATH_PATTERN,
 	SEAL_BOILERPLATE_ABSTAIN_REASON_MAP,
 	SEAL_BOILERPLATE_HINT_PATTERN,
 	SEAL_IGNORED_METADATA_KEYS,
@@ -7581,4 +7603,514 @@ export async function verifyPublishShard(input: {
 		tokens: frameState.tokens,
 		bytes: frameState.bytes,
 	}
+}
+
+/** Refuses access to sealed evaluation or sidecar paths. */
+export function assertUnsealedPath(target: string): void {
+	if (PROSE_SEALS_PATH_PATTERN.test(target)) {
+		throw new FoundryError(`Refused sealed path: ${target}`, { code: 'ARGUMENT' })
+	}
+}
+
+/** Reads a string field safely from a plain record, returning `''` when absent or non-string. */
+export function readTextField(record: Readonly<Record<string, unknown>>, key: string): string {
+	const value = record[key]
+	return isString(value) ? value : ''
+}
+
+/** Reads a finite numeric field safely from a plain record, returning `0` when absent or non-finite. */
+export function readNumberField(record: Readonly<Record<string, unknown>>, key: string): number {
+	const value = record[key]
+	return isFiniteNumber(value) ? value : 0
+}
+
+/** Reads a string array safely from a plain record, dropping non-string elements. */
+export function readTextArrayField(
+	record: Readonly<Record<string, unknown>>,
+	key: string,
+): readonly string[] {
+	const value = record[key]
+	if (!isArray(value)) return []
+	return value.filter(isString)
+}
+
+/** Reads newline-delimited JSON objects from disk using `@orkestrel/ndjson` split strictly on `\n`. */
+export function readJsonlRecords(
+	filePath: string,
+): ReadonlyArray<Readonly<Record<string, unknown>>> {
+	assertUnsealedPath(filePath)
+	const parser = createNDJSONParser({ strict: true })
+	const content = readFileSync(filePath, 'utf8')
+	const parsed = [...parser.parse(content), ...parser.flush()]
+	return parsed.filter(isRecord)
+}
+
+/** Loads all shard files matching `prefix*.jsonl` sorted lexicographically. */
+export function readShardPrefix(
+	directory: string,
+	prefix: string,
+): ReadonlyArray<Readonly<Record<string, unknown>>> {
+	assertUnsealedPath(directory)
+	const names = readdirSync(directory)
+		.filter((name) => name.startsWith(prefix) && name.endsWith('.jsonl'))
+		.sort()
+	return names.flatMap((name) => readJsonlRecords(join(directory, name)))
+}
+
+/** Loads a normalized six-gram overlap index and its file SHA-256 digest. */
+export function readSixGramIndex(filePath: string): {
+	readonly grams: ReadonlySet<string>
+	readonly digest: string
+} {
+	assertUnsealedPath(filePath)
+	const parsed = parseJSON(readFileSync(filePath, 'utf8'))
+	if (!isRecord(parsed) || !isArray(parsed['sixGrams'])) {
+		throw new FoundryError(`Invalid six-gram index: ${filePath}`, { code: 'ARGUMENT' })
+	}
+	const grams = new Set<string>()
+	for (const entry of parsed['sixGrams']) {
+		if (isString(entry)) grams.add(entry)
+	}
+	return { grams, digest: computeFileDigestSync(filePath) }
+}
+
+/** Loads content and parent hashes from a read-only SQLite stress lake using `@orkestrel/sqlite`. */
+export function readStressHashes(dbPath: string): {
+	readonly content: ReadonlySet<string>
+	readonly parent: ReadonlySet<string>
+} {
+	assertUnsealedPath(dbPath)
+	const db = createSQLiteDatabase({ path: dbPath, readonly: true, timeout: 5000 })
+	const content = new Set<string>()
+	const parent = new Set<string>()
+	db.connect()
+	try {
+		const statement = db.prepare('SELECT content_sha256, parent_sha256 FROM records')
+		for (const row of statement.iterate()) {
+			const contentHash = readTextField(row, 'content_sha256')
+			const parentHash = readTextField(row, 'parent_sha256')
+			if (contentHash.length > 0) content.add(contentHash)
+			if (parentHash.length > 0) parent.add(parentHash)
+		}
+	} finally {
+		db.close()
+	}
+	return { content, parent }
+}
+
+/** Writes UTF-8 content atomically using a temporary sibling file and rename. */
+export function writeAtomicText(filePath: string, content: string): void {
+	assertUnsealedPath(filePath)
+	const tempPath = `${filePath}.${String(process.pid)}.tmp`
+	writeFileSync(tempPath, content, 'utf8')
+	renameSync(tempPath, filePath)
+}
+
+/** Increments a tally entry inside a mutable counter object. */
+export function bumpCounter(counts: Record<string, number>, key: string): void {
+	counts[key] = (counts[key] ?? 0) + 1
+}
+
+/** Counts tokens for text while stripping one prepended BOS token reported by GGUF metadata. */
+export function countGGUFTokens(
+	tokenizer: TokenizerInterface,
+	text: string,
+	bos?: { readonly id?: number; readonly prepend?: boolean },
+): number {
+	const encoded = tokenizer.encode(text)
+	if (bos?.prepend === true && bos.id !== undefined && encoded[0] === bos.id) {
+		return Math.max(0, encoded.length - 1)
+	}
+	return encoded.length
+}
+
+/** Validates one external candidate row strictly against `ProseCandidateWire`, throwing `FoundryError('ARGUMENT')` on absent or wrong-typed fields. */
+export function validateProseCandidateWire(
+	record: Readonly<Record<string, unknown>>,
+): ProseCandidateWire {
+	const stringKeys: readonly string[] = [
+		'row_id',
+		'band',
+		'source_key',
+		'record_id',
+		'content_sha256',
+		'parent_sha256',
+		'licence',
+		'evidence',
+		'author',
+		'publisher',
+		'outlet',
+		'source_group',
+		'modification',
+		'context',
+		'text',
+	]
+	for (const key of stringKeys) {
+		if (!isString(record[key])) {
+			throw new FoundryError(`Missing or invalid candidate field: ${key}`, { code: 'ARGUMENT' })
+		}
+	}
+	const hasNativeH2 = record['hasNativeH2']
+	if (!isBoolean(hasNativeH2)) {
+		throw new FoundryError('Missing or invalid candidate field: hasNativeH2', {
+			code: 'ARGUMENT',
+		})
+	}
+	const rawStrips = record['strips']
+	if (!isArray(rawStrips)) {
+		throw new FoundryError('Missing or invalid candidate field: strips', { code: 'ARGUMENT' })
+	}
+	const strips: ProseArtifactCode[] = []
+	for (const entry of rawStrips) {
+		if (!isProseArtifactCode(entry)) {
+			throw new FoundryError('Missing or invalid candidate field: strips', { code: 'ARGUMENT' })
+		}
+		strips.push(entry)
+	}
+	const paraCount = record['paraCount']
+	if (!isNonNegativeInteger(paraCount)) {
+		throw new FoundryError('Missing or invalid candidate field: paraCount', { code: 'ARGUMENT' })
+	}
+	const tokens = record['tokens']
+	if (!isNonNegativeInteger(tokens)) {
+		throw new FoundryError('Missing or invalid candidate field: tokens', { code: 'ARGUMENT' })
+	}
+	const ctxBucket = record['ctx_bucket']
+	if (ctxBucket !== undefined && !isString(ctxBucket)) {
+		throw new FoundryError('Missing or invalid candidate field: ctx_bucket', { code: 'ARGUMENT' })
+	}
+	const isSeedV1 = record['isSeedV1']
+	if (isSeedV1 !== undefined && !isBoolean(isSeedV1)) {
+		throw new FoundryError('Missing or invalid candidate field: isSeedV1', { code: 'ARGUMENT' })
+	}
+	const seedV1Origin = record['seedV1Origin']
+	if (seedV1Origin !== undefined && !isString(seedV1Origin)) {
+		throw new FoundryError('Missing or invalid candidate field: seedV1Origin', {
+			code: 'ARGUMENT',
+		})
+	}
+	return {
+		row_id: readTextField(record, 'row_id'),
+		band: readTextField(record, 'band'),
+		source_key: readTextField(record, 'source_key'),
+		record_id: readTextField(record, 'record_id'),
+		content_sha256: readTextField(record, 'content_sha256'),
+		parent_sha256: readTextField(record, 'parent_sha256'),
+		licence: readTextField(record, 'licence'),
+		evidence: readTextField(record, 'evidence'),
+		author: readTextField(record, 'author'),
+		publisher: readTextField(record, 'publisher'),
+		outlet: readTextField(record, 'outlet'),
+		source_group: readTextField(record, 'source_group'),
+		hasNativeH2,
+		strips,
+		modification: readTextField(record, 'modification'),
+		paraCount,
+		context: readTextField(record, 'context'),
+		text: readTextField(record, 'text'),
+		tokens,
+		...(ctxBucket !== undefined ? { ctx_bucket: ctxBucket } : {}),
+		...(isSeedV1 !== undefined ? { isSeedV1 } : {}),
+		...(seedV1Origin !== undefined ? { seedV1Origin } : {}),
+	}
+}
+
+/** Classifies a copyedit repair as `'rewrite'` when any rewrite tag is present, otherwise `'trim'`. */
+export function classifyCopyEdit(tags: readonly ProseRepairTag[]): ProseEditClass {
+	return tags.some((tag) => PROSE_REWRITE_TAGS.includes(tag)) ? 'rewrite' : 'trim'
+}
+
+/** Finds the matching token-length bucket label inside a freeze band policy. */
+export function findLongBucket(band: FreezeBandPolicy, tokens: number): string | undefined {
+	if (band.buckets === undefined) return undefined
+	return band.buckets.find((bucket) => tokens >= bucket.floor && tokens < bucket.ceiling)?.label
+}
+
+/** Checks that shard rows share one allowlisted teacher model and one revision. */
+export function checkModelUniformity(
+	rows: ReadonlyArray<Readonly<Record<string, unknown>>>,
+	teachers: readonly string[],
+	errors: string[],
+): { readonly model: string; readonly revision: string } {
+	const allowedTeachers = new Set(teachers)
+	const models = new Set<string>()
+	const revisions = new Set<string>()
+	for (const row of rows) {
+		const model = readTextField(row, 'model_id')
+		const revision = readTextField(row, 'revision')
+		if (model.length > 0) models.add(model)
+		if (revision.length > 0) revisions.add(revision)
+		if (model.length > 0 && !allowedTeachers.has(model)) {
+			errors.push(`unauthorized_teacher:${model}`)
+		}
+	}
+	if (models.size !== 1) errors.push(`mixed_or_absent_model:${[...models].sort().join(',')}`)
+	if (revisions.size !== 1) {
+		errors.push(`mixed_or_absent_revision:${[...revisions].sort().join(',')}`)
+	}
+	return { model: [...models][0] ?? '', revision: [...revisions][0] ?? '' }
+}
+
+/** Checks that text carries no markdown headings, backticks, or list markers. */
+export function matchesPlainText(text: string): boolean {
+	if (PROSE_H3_PLUS_PATTERN.test(text) || PROSE_BACKTICK_PATTERN.test(text)) return false
+	if (PROSE_LIST_LINE_PATTERN.test(text)) return false
+	return !text.split('\n').some((line) => PROSE_H2_LINE_PATTERN.test(line))
+}
+
+/** Checks that every normalized numeric token in `completion` appears inside `context` above `minChars`. */
+export function hasGroundedNumbers(completion: string, context: string, minChars: number): boolean {
+	if (context.trim().length < minChars) return false
+	const allowed = extractNumberMultiset(context)
+	for (const key of extractNumberMultiset(completion).keys()) {
+		if (!allowed.has(key)) return false
+	}
+	return true
+}
+
+/** Reads and validates a `ProseEditClass` strictly, throwing `FoundryError('ARGUMENT')` on unknown values. */
+export function readProseEditClass(row: Readonly<Record<string, unknown>>): ProseEditClass {
+	const value = row['edit']
+	if (!isProseEditClass(value)) {
+		throw new FoundryError(`Unknown prose edit class: ${String(value)}`, { code: 'ARGUMENT' })
+	}
+	return value
+}
+
+/** Maps a source key to a configured bucket label, defaulting to `sourceKey || 'other'`. */
+export function resolveSourceBucket(
+	sourceKey: string,
+	map: Readonly<Record<string, string>> | undefined,
+): string {
+	if (map !== undefined) {
+		for (const [needle, label] of Object.entries(map)) {
+			if (sourceKey.includes(needle)) return label
+		}
+	}
+	return sourceKey || 'other'
+}
+
+/** Returns true when a frozen prose row is excluded by flag or slot exclusion pattern. */
+export function matchesSlotExclusion(
+	row: Readonly<Record<string, unknown>>,
+	slot: FeedSlotPolicy,
+): boolean {
+	if (row['excluded'] === true) return true
+	if (slot.exclude === undefined) return false
+	return (
+		slot.exclude.test(readTextField(row, 'publisher')) ||
+		slot.exclude.test(readTextField(row, 'author'))
+	)
+}
+
+/** Resolves one candidate row's target band, text, edit class, modification, and tags during corpus freeze. */
+export function resolveFreezeCandidate(input: {
+	readonly candidate: ProseCandidateWire
+	readonly policy: FreezeBandPolicy
+	readonly score: ProseRubricScore | undefined
+	readonly verdict: 'KEEP_AS_IS' | 'REPAIR_LIGHT' | 'DROP' | undefined
+	readonly contextOk: boolean
+	readonly humanUsed: number
+	readonly humanCeiling: number | undefined
+	readonly counts: Readonly<Record<string, number>>
+	readonly bucketCounts: Readonly<Record<string, number>>
+	readonly tokenizer: TokenizerInterface
+	readonly bos: { readonly id?: number; readonly prepend?: boolean }
+	readonly headingReply: Readonly<Record<string, unknown>> | undefined
+	readonly repairReply: Readonly<Record<string, unknown>> | undefined
+	readonly headingAuditor: EditAuditorInterface
+	readonly copyAuditor: EditAuditorInterface
+	readonly mixedAuditor: EditAuditorInterface
+	readonly model: string
+	readonly revision: string
+}):
+	| {
+			readonly targetKey: string
+			readonly finalText: string
+			readonly finalPrompt: string
+			readonly edit: ProseEditClass
+			readonly modification: string
+			readonly tags: readonly ProseRepairTag[]
+			readonly isHuman: boolean
+			readonly bucket?: string
+	  }
+	| undefined {
+	const { candidate, policy, score, verdict } = input
+	const stripped = candidate.strips.length > 0
+	const baseEdit: ProseEditClass = stripped ? 'strip' : 'verbatim'
+	const baseMod =
+		candidate.modification.length > 0
+			? candidate.modification
+			: stripped
+				? PROSE_MODIFICATION_DETERMINISTIC_STRIP
+				: 'verbatim'
+	const basePrompt = score?.prompt.trim() ?? ''
+	const emptyTags: readonly ProseRepairTag[] = []
+
+	if (policy.synthesis === true) {
+		if (verdict !== 'KEEP_AS_IS' && !input.contextOk) return undefined
+		if (!policy.edits.includes(baseEdit)) return undefined
+		if (input.humanCeiling !== undefined && input.humanUsed >= input.humanCeiling) {
+			return undefined
+		}
+		if ((input.counts[policy.plain] ?? 0) >= policy.quota) return undefined
+		const tokCount =
+			candidate.tokens > 0
+				? candidate.tokens
+				: countGGUFTokens(input.tokenizer, candidate.text, input.bos)
+		const bucket = findLongBucket(policy, tokCount)
+		if (bucket !== undefined) {
+			const spec = policy.buckets?.find((entry) => entry.label === bucket)
+			if (spec !== undefined && (input.bucketCounts[bucket] ?? 0) >= spec.quota) return undefined
+		}
+		return {
+			targetKey: policy.plain,
+			finalText: candidate.text,
+			finalPrompt: basePrompt,
+			edit: baseEdit,
+			modification: baseMod,
+			tags: emptyTags,
+			isHuman: true,
+			...(bucket !== undefined ? { bucket } : {}),
+		}
+	}
+	if (score === undefined || verdict === undefined || verdict === 'DROP') return undefined
+	if (verdict === 'KEEP_AS_IS') {
+		if (candidate.hasNativeH2 && policy.headed !== undefined) {
+			if (!policy.edits.includes(baseEdit)) return undefined
+			return {
+				targetKey: policy.headed.label,
+				finalText: candidate.text,
+				finalPrompt: basePrompt,
+				edit: baseEdit,
+				modification: baseMod,
+				tags: emptyTags,
+				isHuman: false,
+			}
+		}
+		if (
+			policy.edits.includes('heading') &&
+			policy.headed !== undefined &&
+			input.headingReply !== undefined &&
+			readTextField(input.headingReply, 'status') === 'repaired' &&
+			(input.counts[policy.headed.label] ?? 0) < policy.headed.quota
+		) {
+			const repaired = readTextField(input.headingReply, 'repaired_text')
+			const audit = input.headingAuditor.audit({
+				source: candidate.text,
+				candidate: repaired,
+				tags: ['insert_headings'],
+				prompt: basePrompt,
+			})
+			if (!audit.clean) return undefined
+			return {
+				targetKey: policy.headed.label,
+				finalText: repaired,
+				finalPrompt: basePrompt,
+				edit: 'heading',
+				modification:
+					audit.metrics.breaks > 0
+						? `heading-insert+para-split:${input.model}@${input.revision}`
+						: `heading-insert:${input.model}@${input.revision}`,
+				tags: ['insert_headings'],
+				isHuman: false,
+			}
+		}
+		if (!policy.edits.includes(baseEdit)) return undefined
+		return {
+			targetKey: policy.plain,
+			finalText: candidate.text,
+			finalPrompt: basePrompt,
+			edit: baseEdit,
+			modification: baseMod,
+			tags: emptyTags,
+			isHuman: false,
+		}
+	}
+	if (
+		input.repairReply === undefined ||
+		readTextField(input.repairReply, 'status') !== 'repaired'
+	) {
+		return undefined
+	}
+	const repaired = readTextField(input.repairReply, 'repaired_text')
+	const isMixed = score.tags.includes('insert_headings') && score.tags.length > 1
+	const editKind: ProseEditClass = isMixed ? 'mixed' : classifyCopyEdit(score.tags)
+	if (!policy.edits.includes(editKind)) return undefined
+	const audit = isMixed
+		? input.mixedAuditor.audit({
+				source: candidate.text,
+				candidate: repaired,
+				tags: score.tags,
+				prompt: basePrompt,
+			})
+		: input.copyAuditor.audit({
+				source: candidate.text,
+				candidate: repaired,
+				tags: score.tags,
+				prompt: basePrompt,
+			})
+	if (!audit.clean) return undefined
+	return {
+		targetKey: policy.plain,
+		finalText: repaired,
+		finalPrompt: basePrompt,
+		edit: editKind,
+		modification: `copyedit:${input.model}@${input.revision}`,
+		tags: score.tags,
+		isHuman: false,
+	}
+}
+
+/** Selects the prompt, completion, and sub-mode label for one candidate row in `FeedAssembler`. */
+export function selectFeedRow(input: {
+	readonly slot: FeedSlotPolicy
+	readonly slotSubmix: Readonly<Record<string, number>>
+	readonly isHeaded: boolean
+	readonly isNative: boolean
+	readonly text: string
+	readonly context: string
+	readonly basePrompt: string
+}): { readonly chosen: string; readonly prompt: string; readonly completion: string } | undefined {
+	const { slot, slotSubmix, text, context, basePrompt } = input
+	const defaultChosen = input.isHeaded
+		? input.isNative
+			? 'headed_native'
+			: 'headed_insert'
+		: 'plain'
+	if (slot.submix === undefined) {
+		return { chosen: defaultChosen, prompt: basePrompt, completion: text }
+	}
+	const nums = [...extractNumberMultiset(text).values()].reduce((sum, count) => sum + count, 0)
+	if ((slotSubmix['direct'] ?? 0) < slot.submix.direct && nums <= (slot.numbers?.ceiling ?? 2)) {
+		return { chosen: 'direct', prompt: basePrompt, completion: text }
+	}
+	const minChars = slot.context?.floor ?? 100
+	if (
+		(slotSubmix['grounded'] ?? 0) < slot.submix.grounded &&
+		hasGroundedNumbers(text, context, minChars)
+	) {
+		return {
+			chosen: 'grounded',
+			prompt: basePrompt.includes(context)
+				? basePrompt
+				: `${context}\n\n${basePrompt || 'Summarize the facts above clearly in plain prose.'}`,
+			completion: text,
+		}
+	}
+	if ((slotSubmix['continuation'] ?? 0) < slot.submix.continuation) {
+		const parts = text.split(/(?<=[.!?])\s+/u)
+		if (parts.length >= 2) {
+			return {
+				chosen: 'continuation',
+				prompt: `Continue the following text naturally in plain prose:\n\n${parts[0] ?? ''}`,
+				completion: parts.slice(1).join(' ').trim(),
+			}
+		}
+		return { chosen: 'continuation', prompt: basePrompt, completion: text }
+	}
+	if (slot.relax === true) {
+		return { chosen: 'direct', prompt: basePrompt, completion: text }
+	}
+	return undefined
 }

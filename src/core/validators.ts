@@ -28,6 +28,7 @@ import {
 	isString,
 	literalOf,
 	matchesCalendarDate,
+	setOf,
 } from '@orkestrel/contract'
 import { isRowProvenance } from '@orkestrel/train'
 import {
@@ -52,6 +53,8 @@ import {
 	FOUNDRY_ZONES,
 	LAKE_MODALITIES,
 	LAKE_STRUCTURES,
+	PROSE_ARTIFACT_CODES,
+	PROSE_EDIT_CLASSES,
 } from './constants.js'
 import { FOUNDRY_CONTRACTS } from './contracts.js'
 
@@ -315,3 +318,17 @@ export function isFoundryManifest(value: unknown): value is FoundryManifest {
 		return true
 	})
 }
+
+/** Checks whether a value is a finite number in the closed unit interval `[0, 1]`. */
+export function isUnitNumber(value: unknown): value is number {
+	return isFiniteNumber(value) && value >= 0 && value <= 1
+}
+
+/** Checks whether a value is a declared `ProseArtifactCode` literal. */
+export const isProseArtifactCode = literalOf(PROSE_ARTIFACT_CODES)
+
+/** Checks whether a value is a declared `ProseEditClass` literal. */
+export const isProseEditClass = literalOf(PROSE_EDIT_CLASSES)
+
+/** Checks whether a value is a `ReadonlySet` containing only strings. */
+export const isStringSet = setOf(isString)

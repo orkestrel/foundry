@@ -410,3 +410,25 @@ export const FOUNDRY_SHARD_ROW_KEY_MAP: Readonly<Record<string, true>> = Object.
 	characters: true,
 	tokens: true,
 })
+
+/** Guards against accidental reads inside sealed evaluation directories or sidecar files. */
+export const PROSE_SEALS_PATH_PATTERN =
+	/(?:^|[\\/])seals(?:-backups)?(?:[\\/]|$)|decontam-sidecar/iu
+
+/** Holds the Phase 2 manifest schema literal emitted by `CorpusFreezer`. */
+export const PROSE_FREEZE_MANIFEST_SCHEMA = 'orkestrel.prose-freeze-manifest/v2.1'
+
+/** Holds the Phase 2 manifest schema literal emitted by `FeedAssembler`. */
+export const PROSE_FEED_MANIFEST_SCHEMA = 'orkestrel.feed-assembly-manifest/v2.1'
+
+/** Holds default output filenames used when `CorpusFreezer` or `FeedAssembler` callers omit overrides. */
+export const PROSE_SERVER_DEFAULT_FILENAMES = Object.freeze({
+	dataset: 'frozen-prose.jsonl',
+	attribution: 'attribution-manifest.jsonl',
+	manifest: 'freeze-manifest.json',
+	feed: 'assembled-feed.jsonl',
+	feedManifest: 'assembled-manifest.json',
+})
+
+/** Matches markdown bullet or numbered list lines rejected by plain-text feed selection. */
+export const PROSE_LIST_LINE_PATTERN = /(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/u

@@ -19,6 +19,15 @@ import {
 	FOUNDRY_SOVEREIGN_LICENCES,
 	FOUNDRY_ZERO_DIGEST,
 	FoundryError,
+	HeadingEditAuditor,
+	MixedEditAuditor,
+	SynthesisAuditor,
+	CopyEditAuditor,
+	createCopyEditAuditor,
+	createHeadingEditAuditor,
+	createMixedEditAuditor,
+	createSynthesisAuditor,
+	extractNumberMultiset,
 	isFoundryError,
 	normalizeCanonicalText,
 	renderAttribution,
@@ -57,6 +66,15 @@ describe('foundry core surface', () => {
 		).toThrow(/FoundryError: context/)
 		expect(FOUNDRY_LOOK_LIMIT).toBe(2)
 		expect(FOUNDRY_SOVEREIGN_LICENCES.includes('LicenseRef-US-Gov-PD')).toBe(true)
+		expect(typeof CopyEditAuditor).toBe('function')
+		expect(typeof HeadingEditAuditor).toBe('function')
+		expect(typeof MixedEditAuditor).toBe('function')
+		expect(typeof SynthesisAuditor).toBe('function')
+		expect(createCopyEditAuditor().name).toBe('copy-edit')
+		expect(createHeadingEditAuditor().name).toBe('heading-edit')
+		expect(createMixedEditAuditor().name).toBe('mixed-edit')
+		expect(createSynthesisAuditor().name).toBe('synthesis')
+		expect(extractNumberMultiset('10\u00a0967').get('10967')).toBe(1)
 	})
 
 	it('preserves numeric GitTables cells while scrubbing real PII and secret tokens', () => {

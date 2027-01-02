@@ -6,10 +6,14 @@ import type {
 	AsyncRowChannelOptions,
 	CatalogStoreInterface,
 	CatalogStoreOptions,
+	CorpusFreezerInterface,
+	CorpusFreezerOptions,
 	DriveClientInterface,
 	DrivePublisherInterface,
 	DrivePublisherOptions,
 	ExportScratchIndexInterface,
+	FeedAssemblerInterface,
+	FeedAssemblerOptions,
 	FoundryInterpretScorerOptions,
 	FoundryStopwatchInterface,
 	FoundryStopwatchOptions,
@@ -58,6 +62,8 @@ import { RecleanScratchIndex } from './indexes/RecleanScratchIndex.js'
 import { SourceAccumulator } from './indexes/SourceAccumulator.js'
 import { StreamingDedupIndex } from './indexes/StreamingDedupIndex.js'
 import { AsyncRowChannel } from './pipelines/AsyncRowChannel.js'
+import { CorpusFreezer } from './pipelines/CorpusFreezer.js'
+import { FeedAssembler } from './pipelines/FeedAssembler.js'
 import { LakeCleaner } from './pipelines/LakeCleaner.js'
 import { LakeExporter } from './pipelines/LakeExporter.js'
 import { LakePipeline } from './pipelines/LakePipeline.js'
@@ -217,4 +223,14 @@ export function createZipArchiveStream(
 	options?: ZipArchiveStreamOptions,
 ): ZipArchiveStreamInterface {
 	return new ZipArchiveStream(archivePath, options)
+}
+
+/** Creates a {@link CorpusFreezer} implementing {@link CorpusFreezerInterface}. */
+export function createCorpusFreezer(options: CorpusFreezerOptions): CorpusFreezerInterface {
+	return new CorpusFreezer(options)
+}
+
+/** Creates a {@link FeedAssembler} implementing {@link FeedAssemblerInterface}. */
+export function createFeedAssembler(options: FeedAssemblerOptions): FeedAssemblerInterface {
+	return new FeedAssembler(options)
 }

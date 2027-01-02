@@ -1,3 +1,4 @@
+import type { GGUFValue } from '@orkestrel/infer'
 import type { TLACase } from '@orkestrel/test'
 import type {
 	FoundryZone,
@@ -20,6 +21,7 @@ import type {
 	LakeRawInput,
 	SealGuardInterface,
 } from '@src/server'
+import { buildGGUF } from '@orkestrel/infer'
 import { createSQLiteDatabase } from '@orkestrel/sqlite'
 import { computeCanonicalDigest, FoundryError } from '@src/core'
 import { computeFileDigestSync, readProcessorTime } from '@src/server'
@@ -1195,5 +1197,83 @@ export function wrapSealWithBlockedToken(
 				: baseSeal.scan(candidate),
 		ledgers: (paths, expected) => baseSeal.ledgers(paths, expected),
 		close: () => baseSeal.close(),
+	}
+}
+
+/** Writes a minimal valid byte-level GPT-2 GGUF tokenizer file with configurable BOS metadata. */
+export function buildSyntheticTokenizerGGUF(filePath: string): void {
+	const direct = new Set<number>()
+	for (let b = 0x21; b <= 0x7e; b += 1) direct.add(b)
+	for (let b = 0xa1; b <= 0xac; b += 1) direct.add(b)
+	for (let b = 0xae; b <= 0xff; b += 1) direct.add(b)
+	const byteTokens = Array.from({ length: 256 }, (_unused, index) => index).reduce<{
+		readonly tokens: readonly string[]
+		readonly extra: number
+	}>(
+		(acc, byte) => {
+			if (direct.has(byte)) {
+				return { tokens: [...acc.tokens, String.fromCharCode(byte)], extra: acc.extra }
+			}
+			return {
+				tokens: [...acc.tokens, String.fromCharCode(256 + acc.extra)],
+				extra: acc.extra + 1,
+			}
+		},
+		{ tokens: [], extra: 0 },
+	)
+	const tokens: readonly string[] = [...byteTokens.tokens, '<bos>', '<eos>']
+	const types: readonly number[] = [...Array.from({ length: 256 }, () => 1), 3, 3]
+	const emptyMerges: readonly string[] = []
+	const metadata = new Map<string, GGUFValue>([
+		['general.architecture', { encoding: 'string', value: 'llama' }],
+		['tokenizer.ggml.model', { encoding: 'string', value: 'gpt2' }],
+		['tokenizer.ggml.pre', { encoding: 'string', value: 'gpt-2' }],
+		['tokenizer.ggml.tokens', { encoding: 'array', element: 'string', value: tokens }],
+		['tokenizer.ggml.merges', { encoding: 'array', element: 'string', value: emptyMerges }],
+		['tokenizer.ggml.token_type', { encoding: 'array', element: 'int32', value: types }],
+		['tokenizer.ggml.bos_token_id', { encoding: 'uint32', value: 256 }],
+		['tokenizer.ggml.eos_token_id', { encoding: 'uint32', value: 257 }],
+		['tokenizer.ggml.add_bos_token', { encoding: 'bool', value: true }],
+	])
+	writeFileSync(filePath, buildGGUF(metadata, [], new Uint8Array()))
+}
+
+/** Creates an empty SQLite stress-hash database matching `readStressHashes`'s schema. */
+export function buildStressDatabase(filePath: string): void {
+	const db = createSQLiteDatabase({ path: filePath })
+	db.connect()
+	try {
+		db.execute('CREATE TABLE records (content_sha256 TEXT NOT NULL, parent_sha256 TEXT NOT NULL)')
+	} finally {
+		db.close()
+	}
+}
+
+/** Builds a valid `ProseCandidateWire` fixture row with caller overrides. */
+export function buildProseCandidateRow(
+	baseText: string,
+	overrides: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+	return {
+		row_id: 'cand-1',
+		band: 'b_100_240',
+		source_key: 'pmcoa',
+		record_id: 'r1',
+		content_sha256: '1'.repeat(64),
+		parent_sha256: '2'.repeat(64),
+		licence: 'CC-BY-4.0',
+		evidence: 'oa',
+		author: 'Alice',
+		publisher: 'ncbi-pmcoa',
+		outlet: 'ncbi-pmcoa',
+		source_group: 'pmcoa',
+		hasNativeH2: false,
+		strips: [],
+		modification: 'verbatim',
+		paraCount: 1,
+		context: '',
+		text: baseText,
+		tokens: 120,
+		...overrides,
 	}
 }

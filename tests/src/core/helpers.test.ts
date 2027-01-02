@@ -5,6 +5,7 @@ import {
 	assertFoundryInterpretBars,
 	assertFoundryNoOverlap,
 	buildChunk,
+	buildAttributionRecord,
 	buildFoundryManifest,
 	buildReceipt,
 	checkCleanLowShare,
@@ -14,16 +15,23 @@ import {
 	classifyDiagnosticBucket,
 	classifyFoundryLicence,
 	classifyTokenBucket,
+	classifyUnchangedRepair,
 	collectLineage,
 	computeAdmission,
 	computeCanonicalDigest,
+	computeContextVerdict,
+	computeDuplicateStability,
 	computeFoundryTraces,
 	computeHygieneMetrics,
+	computeProseVerdict,
 	computeSampleKey,
 	countDiagnosticBuckets,
+	createCopyEditAuditor,
+	createHeadingEditAuditor,
 	deduplicateFoundryRecords,
 	describeFinding,
 	evaluateFoundryBars,
+	extractNumberMultiset,
 	filterAdmitted,
 	formatFoundryRecordText,
 	FOUNDRY_CODE_SPACING_PATTERN,
@@ -49,15 +57,28 @@ import {
 	isFoundryHygieneProfile,
 	isFoundryRecord,
 	matchesFoundryScope,
+	matchesTokenBoundaryTerm,
 	measureMinHashSimilarity,
 	normalizeCanonicalText,
 	normalizeFoundryText,
+	normalizeNumberToken,
+	normalizeSpaceThousands,
 	normalizeUSGovEvidence,
+	parseProseRubricScore,
+	PROSE_ARTIFACT_VERSION,
+	PROSE_MODIFICATION_DETERMINISTIC_STRIP,
+	PROSE_UNCHANGED_REPAIR_ADMITTED,
 	recordToProvenance,
 	recordToRow,
 	renderAttribution,
 	renderRecordId,
 	resolveFoundryScorerOptions,
+	scanHeadingViolations,
+	scanProseDefects,
+	scanSharedBodyFindings,
+	spliceStructuredHeadings,
+	stripHeadSalutation,
+	stripProseArtifacts,
 	scanFoundryOverlap,
 	scanFoundryRecordHygiene,
 	scanHygiene,
@@ -1376,5 +1397,396 @@ describe('foundry core helpers', () => {
 		]) {
 			expect(pattern.lastIndex).toBe(0)
 		}
+	})
+
+	it('strips prose S1-S7 artifacts, structured labels, escaped apostrophes, and spaced cites while preserving code, math, and years', () => {
+		const s123 = stripProseArtifacts(
+			[
+				'Title - 360',
+				'Published on March 4, 2026',
+				'EMBED START chart-123',
+				'Editors Note: Minor update.',
+				'2.3. Overview of urban heat',
+				'Abstract: Urban trees cool streets during summer [1,2].',
+				'Shade lowers surface heat by measurable margins in dense districts.',
+				'References',
+				'Smith 2020.',
+			].join('\n'),
+		)
+		expect(s123.strips).toContain('lead_header')
+		expect(s123.strips).toContain('embed_marker')
+		expect(s123.strips).toContain('editorial_note')
+		expect(s123.strips).toContain('numbered_subhead')
+		expect(s123.strips).toContain('lead_label')
+		expect(s123.strips).toContain('inline_cite')
+		expect(s123.strips).toContain('back_matter')
+		expect(s123.text).not.toContain('Smith 2020')
+
+		const s1 = stripProseArtifacts(
+			'Public transit lowers emissions.\nOriginally published under Creative Commons by 360info™.\nFooter text.',
+		)
+		expect(s1.strips).toContain('cc_footer')
+		expect(s1.text).not.toContain('Footer text')
+		expect(
+			stripProseArtifacts('Clean sentence with no artifacts. Another clear sentence follows.')
+				.strips,
+		).toStrictEqual([])
+
+		const escPos = stripProseArtifacts(
+			'An error in affiliation \\[3\\]. Reported trends \\[12, 14\\] match spaced cites \\[ 1 , 2 \\] after polymerization.\\[ 8 , 9 , 10 \\] and Virginia)\\[ 31 \\].',
+		)
+		expect(escPos.strips).toContain('inline_cite')
+		expect(escPos.text).not.toContain('\\[3\\]')
+		expect(escPos.text).toContain('affiliation.')
+		expect(escPos.text).toContain('polymerization.')
+		expect(escPos.text).toContain('Virginia).')
+
+		const escNeg: readonly string[] = [
+			'Code indexes arr\\[0\\] and arr\\[3\\] in sequence.',
+			'Call func()\\[3\\] returns the element.',
+			'Macrocycles such as calix\\[4\\]pyrroles and bis\\[1,2\\]oxaphosphe remain intact.',
+			'Math exponent *k*^-*θ*^\\[15\\] stays intact.',
+			'Equation x = \\[ 1 \\] + 2 keeps its bracketed term.',
+			'Display math line:\n\\[ 1 + 2 = 3 \\]\nremains unchanged.',
+			'Variable \\[x = 1\\] stays intact.',
+		]
+		for (const sample of escNeg) {
+			expect(stripProseArtifacts(sample).text).toBe(sample)
+		}
+
+		expect(PROSE_ARTIFACT_VERSION).toBe('2.1.0')
+		expect(PROSE_MODIFICATION_DETERMINISTIC_STRIP).toBe('deterministic-strip:v2.1')
+
+		const labelOut = stripProseArtifacts(
+			'Introduction: Urban cooling matters. Methods: We sampled ten parks. Results: Shade lowered heat. Discussion: Trees helped cities. Materials and Methods: Sensors ran daily. Conclusion: Expand canopy.',
+		)
+		expect(labelOut.strips).toContain('lead_label')
+		expect(labelOut.text).not.toContain('Introduction:')
+		expect(labelOut.text).not.toContain('Materials and Methods:')
+		const labelNeg =
+			'We analyzed the methods: each run lasted ten days and table notes list the results: steady heat.'
+		expect(stripProseArtifacts(labelNeg).text).toBe(labelNeg)
+
+		const unescOut = stripProseArtifacts("Whiskers don\\'t fossilize, so it\\'s hard to date them.")
+		expect(unescOut.strips).toContain('escaped_quote')
+		expect(unescOut.text).toBe("Whiskers don't fossilize, so it's hard to date them.")
+
+		const cite0013 = stripProseArtifacts(
+			'Continue therapy with LMWH ( Zakaryan, 2014 ; Douketis et al., 2022 ; Shah et al., 2023 ).',
+		)
+		expect(cite0013.strips).toContain('inline_cite')
+		expect(cite0013.text).toBe('Continue therapy with LMWH.')
+		const cite0043 =
+			'The Moveable School (1890s–1915) and the Commission (RSC, 1909–1914) operated regionally.'
+		expect(stripProseArtifacts(cite0043).text).toBe(cite0043)
+	})
+
+	it('scans prose X1-X6 defects, strips leading salutations fail-closed, and evaluates verdicts and stability', () => {
+		const defText =
+			'Correction: study *fi* rst seen in Fig. 2 using Sigma-Aldrich reagents.\n\n3.2 Interior Heading\n\nSee this chart for values.'
+		const codes = new Set(scanProseDefects(defText, undefined, true).map((entry) => entry.code))
+		expect(codes.has('ocr_ligature')).toBe(true)
+		expect(codes.has('xref_absent')).toBe(true)
+		expect(codes.has('wetlab_stats')).toBe(true)
+		expect(codes.has('interior_subhead')).toBe(true)
+		expect(codes.has('embed_visual_ref')).toBe(true)
+		expect(codes.has('notice_or_frontmatter')).toBe(true)
+		expect(scanProseDefects('See this chart for clear trends.', undefined, false)).toStrictEqual([])
+
+		const noticeSamples: readonly string[] = [
+			'This is a correction to our earlier report.',
+			'In the published article, there was an error in table headers.',
+			'Dear Editor , we report a burn wound observation.',
+			'Dear Valued Readers, this issue reviews policy.',
+			'The Research Topic aims to gather manuscripts on coastal ecology.',
+		]
+		for (const sample of noticeSamples) {
+			expect(scanProseDefects(sample).some((hit) => hit.code === 'notice_or_frontmatter')).toBe(
+				true,
+			)
+		}
+
+		expect(stripHeadSalutation('Dear Editor,\n\nBody paragraph.')).toStrictEqual({
+			text: 'Body paragraph.',
+			stripped: true,
+			blocked: false,
+		})
+		expect(stripHeadSalutation('Dear Editor ,\n\nBody paragraph.')).toStrictEqual({
+			text: 'Body paragraph.',
+			stripped: true,
+			blocked: false,
+		})
+		expect(stripHeadSalutation('Dear Editor, single line with no break.')).toStrictEqual({
+			text: 'Dear Editor, single line with no break.',
+			stripped: false,
+			blocked: true,
+		})
+		expect(stripHeadSalutation('Regular article opening without salutation.')).toStrictEqual({
+			text: 'Regular article opening without salutation.',
+			stripped: false,
+			blocked: false,
+		})
+
+		const validWire = {
+			verdict: 'KEEP_AS_IS',
+			scores: {
+				clarity: 3,
+				self_contained: 3,
+				neutrality: 2,
+				factual_hygiene: 3,
+				structure: 2,
+				prompt_fit: 2,
+			},
+			repair_tags: [],
+			blockers: [],
+			draft_prompt: 'How do urban trees reduce street surface heat during summer?',
+			drop_reason: '',
+		}
+		const parsed = parseProseRubricScore(validWire)
+		if (parsed === undefined) throw new Error('Expected parsed prose rubric score.')
+		expect(
+			computeProseVerdict(parsed, {
+				keep: { floor: 2, sum: 16 },
+				repair: { floor: 2, tags: 2, sum: 12 },
+			}).verdict,
+		).toBe('DROP')
+		expect(
+			computeProseVerdict(parsed, {
+				keep: { floor: 2, sum: 15 },
+				repair: { floor: 2, tags: 2, sum: 12 },
+			}).verdict,
+		).toBe('KEEP_AS_IS')
+		const blocked = parseProseRubricScore({ ...validWire, blockers: ['truncated'] })
+		expect(
+			blocked !== undefined &&
+				computeProseVerdict(blocked, {
+					keep: { floor: 2, sum: 15 },
+					repair: { floor: 2, tags: 2, sum: 12 },
+				}).verdict,
+		).toBe('DROP')
+		expect(
+			computeContextVerdict(
+				{
+					verdict: 'CONTEXT_OK',
+					axes: { coherent: 3, complete: 2, answerable: 2, english: 2 },
+					question: 'Explain why trees lower summer surface heat.',
+					absent: '',
+					reason: '',
+				},
+				{ floor: 2, sum: 9 },
+			).verdict,
+		).toBe('CONTEXT_OK')
+
+		expect(
+			computeDuplicateStability([
+				{ id: 'd1', primary: parsed, repeat: parsed, first: 'KEEP_AS_IS', second: 'KEEP_AS_IS' },
+				{
+					id: 'd2',
+					primary: parsed,
+					repeat: { ...parsed, axes: { ...parsed.axes, clarity: 1 } },
+					first: 'KEEP_AS_IS',
+					second: 'DROP',
+				},
+			]),
+		).toStrictEqual({
+			pairs: 2,
+			agreed: 1,
+			severe: 1,
+			mismatched: 1,
+			deltas: { clarity: 1, self: 0, neutrality: 0, hygiene: 0, structure: 0, fit: 0 },
+		})
+
+		const attr = buildAttributionRecord({
+			source: 'pmcoa',
+			record: 'rec-1',
+			content: 'a'.repeat(64),
+			parent: 'b'.repeat(64),
+			licence: { identifier: 'CC-BY-4.0', evidence: 'pmcoa-oa' },
+			author: 'Alice',
+			modification: PROSE_MODIFICATION_DETERMINISTIC_STRIP,
+			revision: 'r1',
+			edit: 'strip',
+			strips: ['cc_footer'],
+			scores: { clarity: 3 },
+		})
+		expect(attr.modification).toBe('deterministic-strip:v2.1')
+		expect(attr.edit).toBe('strip')
+	})
+
+	it('matches frozen @orkestrel/cortex numeric extraction golden vectors and linear digit+letter timing', () => {
+		expect(normalizeNumberToken('-0')).toBe('0')
+		expect(normalizeNumberToken('$1,234.50')).toBe('1234.5')
+		expect(normalizeNumberToken('\u221242')).toBe('-42')
+
+		// Frozen @orkestrel/cortex golden vectors verified against extractNumberMatches with space-thousands normalization.
+		const vectors: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, number]>]> = [
+			['10\u00a0967 samples', [['10967', 1]]],
+			['1.5e6 bytes', [['1.5e6', 1]]],
+			['.5 -.5', []],
+			[
+				'1.2.3 2.1.0',
+				[
+					['1.2', 1],
+					['2.1', 1],
+				],
+			],
+			['10kg 25MB', []],
+			[
+				'2010 -2015',
+				[
+					['-2015', 1],
+					['2010', 1],
+				],
+			],
+			[
+				'2010\u20132015',
+				[
+					['2010', 1],
+					['2015', 1],
+				],
+			],
+			[
+				'-0 and $1,234.50 and \u221242',
+				[
+					['-42', 1],
+					['0', 1],
+					['1234.5', 1],
+				],
+			],
+			[
+				'Studies ran in 2020 300 patients with 1 234 567 reads.',
+				[
+					['1234567', 1],
+					['2020', 1],
+					['300', 1],
+				],
+			],
+			[`${'9'.repeat(1600)}a`, []],
+		]
+		for (const [sample, expected] of vectors) {
+			const actual = [...extractNumberMultiset(sample).entries()].sort((left, right) =>
+				left[0].localeCompare(right[0]),
+			)
+			expect(actual).toStrictEqual(expected)
+		}
+
+		const years = normalizeSpaceThousands('Studies ran in 2020 300 patients with 1 234 567 reads.')
+		expect(years).toContain('2020 300')
+		expect(years).toContain('1234567')
+		expect(matchesTokenBoundaryTerm('N -acetyl cysteine', 'N-acetyl')).toBe(true)
+		expect(matchesTokenBoundaryTerm('A direct comparison', 'Paris')).toBe(false)
+
+		const start400 = performance.now()
+		expect(extractNumberMultiset(`${'9'.repeat(400)}a`).size).toBe(0)
+		const ms400 = Math.max(0.001, performance.now() - start400)
+		const start1600 = performance.now()
+		expect(extractNumberMultiset(`${'9'.repeat(1600)}a`).size).toBe(0)
+		const ms1600 = performance.now() - start1600
+		expect(ms1600).toBeLessThan(Math.max(25, ms400 * 30))
+	})
+
+	it('splices structured headings, checks relative slop, and classifies unchanged repairs fail-closed', () => {
+		const headingAud = createHeadingEditAuditor()
+		const copyAud = createCopyEditAuditor()
+		const emptyEvalSet: ReadonlySet<string> = new Set()
+		const spliceSrc = [
+			'Water moves through the soil layers during the spring runoff season, carrying sediment into clay horizons below the surface.',
+			'These clay layers hold onto moisture so that plant roots survive when summer weeks are warm and dry.',
+			'Later in the year, deep channels along the ridge carry surplus flow down toward the coastal river valleys.',
+			'Winter storms refill the upper watershed basins and reset the annual balance across the forest floor.',
+		].join(' ')
+		const splicedOk = spliceStructuredHeadings(spliceSrc, [
+			{ sentence: 0, title: 'Spring Soil Layers' },
+			{ sentence: 2, title: 'Deep Ridge Channels' },
+		])
+		expect(splicedOk.clean).toBe(true)
+		expect(
+			headingAud.audit({
+				source: spliceSrc,
+				candidate: splicedOk.text,
+				tags: ['insert_headings'],
+			}).clean,
+		).toBe(true)
+		expect(
+			spliceStructuredHeadings(spliceSrc, [
+				{ sentence: 2, title: 'Deep Ridge Channels' },
+				{ sentence: 1, title: 'Clay Moisture Layers' },
+			]).clean,
+		).toBe(false)
+		expect(
+			spliceStructuredHeadings(spliceSrc, [
+				{ sentence: 0, title: 'Spring Soil Layers' },
+				{ sentence: 9, title: 'Deep Ridge Channels' },
+			]).clean,
+		).toBe(false)
+		expect(
+			spliceStructuredHeadings(spliceSrc, [
+				{ sentence: 0, title: 'Spring Soil Layers' },
+				{ sentence: 2, title: 'Spring Runoff' },
+			]).clean,
+		).toBe(false)
+		expect(
+			scanHeadingViolations(['Pivotal Water Layers'], spliceSrc, 1, 4).some(
+				(entry) => entry.code === 'heading_style_or_slop',
+			),
+		).toBe(true)
+
+		const twoSlopSrc =
+			'The team ran two pivotal trials and compared crucial baseline metrics across the study sites to evaluate steady recovery rates in patients over time.'
+		const threeSlopCand =
+			'The team ran two pivotal trials and compared crucial baseline metrics across a comprehensive set of study sites to evaluate steady recovery rates in patients over time.'
+		expect(
+			scanSharedBodyFindings(
+				twoSlopSrc,
+				twoSlopSrc,
+				twoSlopSrc,
+				emptyEvalSet,
+				undefined,
+			).findings.some((entry) => entry.code.includes('style_or_slop')),
+		).toBe(false)
+		expect(
+			scanSharedBodyFindings(
+				twoSlopSrc,
+				threeSlopCand,
+				threeSlopCand,
+				emptyEvalSet,
+				undefined,
+			).findings.some((entry) => entry.code === 'new_style_or_slop_hit'),
+		).toBe(true)
+
+		const cleanRepairSrc =
+			'Coastal marshes trap fine sediment carried downstream by tidal currents during seasonal storms along the shore.'
+		const admitted = classifyUnchangedRepair(
+			{ source: cleanRepairSrc, candidate: cleanRepairSrc, tags: ['trim_dateline'] },
+			copyAud,
+		)
+		expect(admitted).toStrictEqual({
+			unchanged: true,
+			verdict: 'KEEP_AS_IS',
+			reason: PROSE_UNCHANGED_REPAIR_ADMITTED,
+			findings: [],
+		})
+		const rejected = classifyUnchangedRepair(
+			{
+				source:
+					'As shown in Fig. 2, coastal marshes trap fine sediment carried downstream by tidal currents.',
+				candidate:
+					'As shown in Fig. 2, coastal marshes trap fine sediment carried downstream by tidal currents.',
+				tags: ['trim_dateline'],
+			},
+			copyAud,
+		)
+		expect(rejected.unchanged).toBe(true)
+		expect(rejected.verdict).toBe('DROP')
+		const modified = classifyUnchangedRepair(
+			{
+				source: cleanRepairSrc,
+				candidate: `${cleanRepairSrc} Extra.`,
+				tags: ['trim_dateline'],
+			},
+			copyAud,
+		)
+		expect(modified.unchanged).toBe(false)
+		expect(modified.verdict).toBe('DROP')
 	})
 })

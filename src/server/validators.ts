@@ -15,6 +15,7 @@ import type {
 	LakeRawInput,
 	LakeTokenizerDescriptor,
 	LakeWorkerTelemetry,
+	ProseCandidateWire,
 	SealGuardInterface,
 	ShardStoreOptions,
 	TarByteQueueInterface,
@@ -22,6 +23,7 @@ import type {
 import type { LakeLicenceProof } from '@src/core'
 import {
 	holds,
+	isArray,
 	isBoolean,
 	isFiniteNumber,
 	isFunction,
@@ -42,6 +44,7 @@ import {
 	isLakeModality,
 	isLakeSourceFormat,
 	isLakeStructure,
+	isProseArtifactCode,
 } from '@src/core'
 import {
 	DEFAULT_CATALOG_BATCH_LIMIT,
@@ -513,4 +516,41 @@ export function isTarByteQueue(value: unknown): value is TarByteQueueInterface {
 			isFunction(Reflect.get(value, 'take')) &&
 			isFunction(Reflect.get(value, 'skip')),
 	)
+}
+
+/** Checks whether an unknown value conforms strictly to `ProseCandidateWire`. */
+export function isProseCandidateWire(value: unknown): value is ProseCandidateWire {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		const stringKeys: readonly string[] = [
+			'row_id',
+			'band',
+			'source_key',
+			'record_id',
+			'content_sha256',
+			'parent_sha256',
+			'licence',
+			'evidence',
+			'author',
+			'publisher',
+			'outlet',
+			'source_group',
+			'modification',
+			'context',
+			'text',
+		]
+		if (!stringKeys.every((key) => isString(value[key]))) return false
+		if (!isBoolean(value['hasNativeH2'])) return false
+		const strips = value['strips']
+		if (!isArray(strips) || !strips.every(isProseArtifactCode)) return false
+		if (!isNonNegativeInteger(value['paraCount']) || !isNonNegativeInteger(value['tokens'])) {
+			return false
+		}
+		const ctxBucket = value['ctx_bucket']
+		if (ctxBucket !== undefined && !isString(ctxBucket)) return false
+		const isSeedV1 = value['isSeedV1']
+		if (isSeedV1 !== undefined && !isBoolean(isSeedV1)) return false
+		const seedV1Origin = value['seedV1Origin']
+		return seedV1Origin === undefined || isString(seedV1Origin)
+	})
 }

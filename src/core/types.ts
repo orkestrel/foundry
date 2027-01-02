@@ -682,3 +682,354 @@ export interface LakeRecleanDiff {
 		readonly after: number
 	}
 }
+
+/** Names one canonical prose repair tag matching the external teacher JSONL contract (`rewrite_dangling_opener` mirrors wire format). */
+export type ProseRepairTag =
+	| 'trim_dateline'
+	| 'trim_quote_attribution'
+	| 'trim_residual_cite_or_header'
+	| 'rewrite_dangling_opener'
+	| 'rewrite_person_to_impersonal'
+	| 'insert_headings'
+
+/** Names one teacher-reported blocker code from the external grading wire format. */
+export type ProseBlockerCode =
+	| 'truncated'
+	| 'markup_or_math'
+	| 'unresolved_xref'
+	| 'non_expository'
+	| 'corrupt_or_non_english'
+	| 'needs_rewrite'
+
+/** Names one deterministic prose artifact strip rule identifier. */
+export type ProseArtifactCode =
+	| 'cc_footer'
+	| 'editorial_note'
+	| 'embed_marker'
+	| 'lead_header'
+	| 'numbered_subhead'
+	| 'lead_label'
+	| 'inline_cite'
+	| 'back_matter'
+	| 'boilerplate_line'
+	| 'escaped_quote'
+
+/** Names one deterministic prose defect code scanned prior to teacher grading. */
+export type ProseDefectCode =
+	| 'ocr_ligature'
+	| 'xref_absent'
+	| 'wetlab_stats'
+	| 'interior_subhead'
+	| 'embed_visual_ref'
+	| 'notice_or_frontmatter'
+
+/** Names the provenance edit class recorded on a frozen prose entry. */
+export type ProseEditClass =
+	| 'verbatim'
+	| 'strip'
+	| 'trim'
+	| 'rewrite'
+	| 'heading'
+	| 'mixed'
+	| 'synthesized'
+
+/** Names a three-way prose curation verdict matching external teacher wire labels. */
+export type ProseVerdict = 'KEEP_AS_IS' | 'REPAIR_LIGHT' | 'DROP'
+
+/** Names a two-way long-context eligibility verdict matching external teacher wire labels. */
+export type ContextVerdict = 'CONTEXT_OK' | 'DROP'
+
+/** Pairs one deterministic artifact strip code with its regular expression and scope. */
+export interface ProseArtifactRule {
+	readonly code: ProseArtifactCode
+	readonly pattern: RegExp
+	readonly scope: 'head' | 'tail' | 'line' | 'inline' | 'truncate'
+}
+
+/** Pairs one deterministic defect code with its regular expression and scan scope. */
+export interface ProseDefectRule {
+	readonly code: ProseDefectCode
+	readonly pattern: RegExp
+	readonly scope: 'full' | 'head' | 'title' | 'interior'
+}
+
+/** Holds cleaned text and ordered deterministic strip codes emitted by `stripProseArtifacts`. */
+export interface ArtifactStripResult {
+	readonly text: string
+	readonly strips: readonly ProseArtifactCode[]
+}
+
+/** Mirrors the external teacher JSONL score map for prose passages. */
+export interface ProseRubricAxesWire {
+	readonly clarity: number
+	readonly self_contained: number
+	readonly neutrality: number
+	readonly factual_hygiene: number
+	readonly structure: number
+	readonly prompt_fit: number
+}
+
+/** Mirrors the external teacher JSONL grading response payload verbatim. */
+export interface ProseRubricWire {
+	readonly verdict: string
+	readonly scores: ProseRubricAxesWire
+	readonly repair_tags: readonly string[]
+	readonly blockers?: readonly string[]
+	readonly draft_prompt?: string
+	readonly drop_reason?: string
+}
+
+/** Mirrors the external teacher JSONL context-eligibility response payload verbatim. */
+export interface ContextRubricWire {
+	readonly context_verdict: string
+	readonly scores: {
+		readonly coherent: number
+		readonly complete: number
+		readonly answerable: number
+		readonly english_clean: number
+	}
+	readonly question?: string
+	readonly absent_detail?: string
+	readonly drop_reason?: string
+}
+
+/** Holds validated domain integer scores (0..3) projected from `ProseRubricWire`. */
+export interface ProseRubricAxes {
+	readonly clarity: number
+	readonly self: number
+	readonly neutrality: number
+	readonly hygiene: number
+	readonly structure: number
+	readonly fit: number
+}
+
+/** Holds a validated domain prose rubric evaluation projected from `ProseRubricWire`. */
+export interface ProseRubricScore {
+	readonly verdict: ProseVerdict
+	readonly axes: ProseRubricAxes
+	readonly tags: readonly ProseRepairTag[]
+	readonly blockers: readonly ProseBlockerCode[]
+	readonly prompt: string
+	readonly reason: string
+}
+
+/** Holds validated domain integer scores (0..3) projected from `ContextRubricWire`. */
+export interface ContextRubricAxes {
+	readonly coherent: number
+	readonly complete: number
+	readonly answerable: number
+	readonly english: number
+}
+
+/** Holds a validated domain long-context evaluation projected from `ContextRubricWire`. */
+export interface ContextRubricScore {
+	readonly verdict: ContextVerdict
+	readonly axes: ContextRubricAxes
+	readonly question: string
+	readonly absent: string
+	readonly reason: string
+}
+
+/** Declares required threshold constraints for `computeProseVerdict`. */
+export interface ProseVerdictProfile {
+	readonly keep: {
+		readonly floor: number
+		readonly sum: number
+		readonly clarity?: number
+		readonly self?: number
+		readonly neutrality?: number
+		readonly hygiene?: number
+		readonly structure?: number
+		readonly fit?: number
+	}
+	readonly repair: {
+		readonly floor: number
+		readonly tags: number
+		readonly sum?: number
+		readonly self?: number
+		readonly neutrality?: number
+		readonly hygiene?: number
+	}
+	readonly blocked?: readonly ProseRepairTag[]
+}
+
+/** Declares required threshold constraints for `computeContextVerdict`. */
+export interface ContextVerdictProfile {
+	readonly floor: number
+	readonly sum: number
+}
+
+/** Carries the deterministic verdict and refusal reasons from `computeProseVerdict`. */
+export interface ProseVerdictResult {
+	readonly verdict: ProseVerdict
+	readonly reasons: readonly string[]
+}
+
+/** Carries the deterministic eligibility verdict and refusal reasons from `computeContextVerdict`. */
+export interface ContextVerdictResult {
+	readonly verdict: ContextVerdict
+	readonly reasons: readonly string[]
+}
+
+/** Pairs one primary prose evaluation with its duplicate repeat evaluation. */
+export interface DuplicateScorePair {
+	readonly id: string
+	readonly primary: ProseRubricScore
+	readonly repeat: ProseRubricScore
+	readonly first: ProseVerdict
+	readonly second: ProseVerdict
+}
+
+/** Summarizes duplicate stability measurements with per-axis mean absolute deltas. */
+export interface DuplicateStabilityResult {
+	readonly pairs: number
+	readonly agreed: number
+	readonly severe: number
+	readonly mismatched: number
+	readonly deltas: Readonly<Record<keyof ProseRubricAxes, number>>
+}
+
+/** Carries one row-level edit or synthesis audit finding with no character span. */
+export interface EditAuditFinding {
+	readonly code: string
+	readonly detail: string
+}
+
+/** Carries numeric diagnostics reported alongside `EditAuditResult`. */
+export interface EditAuditMetrics {
+	readonly exact: number
+	readonly retention: number
+	readonly jaccard: number
+	readonly novel: number
+	readonly drift: number
+	readonly residual: number
+	readonly ratio: number
+	readonly headings: number
+	readonly rewritten: number
+	readonly sentences: number
+	readonly breaks: number
+}
+
+/** Reports deterministic edit or synthesis audit status where `clean` equals zero findings. */
+export interface EditAuditResult {
+	readonly clean: boolean
+	readonly findings: readonly EditAuditFinding[]
+	readonly metrics: EditAuditMetrics
+}
+
+/** Configures numeric fidelity bounds shared across copy, heading, and mixed edit auditors. */
+export interface EditAuditorOptions {
+	readonly overlap?: number
+	readonly exact?: number
+	readonly sentences?: number
+	readonly version?: string
+	readonly eval?: ReadonlySet<string>
+}
+
+/** Configures bounds for `SynthesisAuditor`. */
+export interface SynthesisAuditorOptions {
+	readonly version?: string
+	readonly floor?: number
+	readonly ceiling?: number
+	readonly residual?: number
+	readonly eval?: ReadonlySet<string>
+}
+
+/** Supplies one source and candidate edit pair to an `EditAuditorInterface`. */
+export interface EditAuditInput {
+	readonly source: string
+	readonly candidate: string
+	readonly tags: readonly ProseRepairTag[]
+	readonly prompt?: string
+}
+
+/** Carries the result of stripping a leading salutation before long-context packing. */
+export interface HeadSalutationStripResult {
+	readonly text: string
+	readonly stripped: boolean
+	readonly blocked: boolean
+}
+
+/** Mirrors the external JSONL wire shape of one structured heading placement. */
+export interface StructuredHeadingWire {
+	readonly before_sentence: number
+	readonly title: string
+}
+
+/** Declares one domain structured heading insertion point validated before deterministic splicing. */
+export interface StructuredHeadingPlacement {
+	readonly sentence: number
+	readonly title: string
+}
+
+/** Carries the deterministically spliced output or refusal findings from `spliceStructuredHeadings`. */
+export interface StructuredHeadingSpliceResult {
+	readonly clean: boolean
+	readonly text: string
+	readonly findings: readonly EditAuditFinding[]
+}
+
+/** Classifies a whitespace-identical repair output as admitted `KEEP_AS_IS` or `DROP`. */
+export interface UnchangedRepairDisposition {
+	readonly unchanged: boolean
+	readonly verdict: 'KEEP_AS_IS' | 'DROP'
+	readonly reason: string
+	readonly findings: readonly EditAuditFinding[]
+}
+
+/** Supplies context passages and a synthesized answer to `SynthesisAuditorInterface`, with `absent` selecting absence mode and carrying its detail string. */
+export interface SynthesisAuditInput {
+	readonly sources: readonly string[]
+	readonly candidate: string
+	readonly absent?: string
+}
+
+/** Exposes `audit` evaluation over a single source and candidate edit pair. */
+export interface EditAuditorInterface {
+	readonly name: string
+	readonly version: string
+	/** Evaluates deterministic edit fidelity for one source and candidate pair. */
+	audit(input: EditAuditInput): EditAuditResult
+}
+
+/** Exposes `audit` evaluation over synthesized answers grounded in source passages. */
+export interface SynthesisAuditorInterface {
+	readonly name: string
+	readonly version: string
+	/** Evaluates grounding and absence fidelity for one synthesized answer. */
+	audit(input: SynthesisAuditInput): EditAuditResult
+}
+
+/** Supplies attribution metadata fields for `buildAttributionRecord`. */
+export interface AttributionInput {
+	readonly source: string
+	readonly record: string
+	readonly content: Digest
+	readonly parent: Digest
+	readonly licence: FoundryLicence
+	readonly author: string
+	readonly modification: string
+	readonly revision: string
+	readonly edit: ProseEditClass
+	readonly strips: readonly ProseArtifactCode[]
+	readonly scores: Readonly<Record<string, number>>
+}
+
+/** Carries a portable attribution record aligned with external licence manifests. */
+export interface AttributionRecord {
+	readonly source: string
+	readonly record: string
+	readonly content: Digest
+	readonly parent: Digest
+	readonly licence: string
+	readonly evidence: string
+	readonly author: string
+	readonly modification: string
+	readonly revision: string
+	readonly edit: ProseEditClass
+	readonly strips: readonly ProseArtifactCode[]
+	readonly scores: Readonly<Record<string, number>>
+}
+
+/** Aliases `FoundryFinding` for callers inspecting deterministic prose defect spans. */
+export type ProseDefectFinding = FoundryFinding

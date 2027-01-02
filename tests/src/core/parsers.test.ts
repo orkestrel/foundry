@@ -8,9 +8,12 @@ import {
 	parseFoundryRecord,
 	parseFoundryTombstone,
 	parseFoundryValue,
+	parseContextRubricScore,
 	parseLakeFeedRow,
 	parseLakeReleaseManifest,
 	parseLakeShard,
+	parseProseRubricScore,
+	parseStructuredHeadingPlacement,
 } from '@src/core'
 import {
 	buildFoundryFeedRowCoreFixture,
@@ -198,6 +201,56 @@ describe('foundry core parsers', () => {
 				(candidate): candidate is Record<string, unknown> =>
 					typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate),
 			),
+		).toBeUndefined()
+	})
+
+	it('parses prose rubric, context rubric, and structured heading wire payloads strictly', () => {
+		const validWire = {
+			verdict: 'KEEP_AS_IS',
+			scores: {
+				clarity: 3,
+				self_contained: 3,
+				neutrality: 2,
+				factual_hygiene: 3,
+				structure: 2,
+				prompt_fit: 2,
+			},
+			repair_tags: [],
+			blockers: [],
+			draft_prompt: 'How do urban trees reduce street surface heat during summer?',
+			drop_reason: '',
+		}
+		const parsed = parseProseRubricScore(validWire)
+		expect(parsed).toBeDefined()
+		expect(parsed?.axes.self).toBe(3)
+		expect(
+			parseProseRubricScore({ ...validWire, scores: { ...validWire.scores, clarity: true } }),
+		).toBeUndefined()
+		expect(
+			parseProseRubricScore({ ...validWire, verdict: 'REPAIR_LIGHT', repair_tags: ['bad_tag'] }),
+		).toBeUndefined()
+		expect(parseProseRubricScore({ ...validWire, blockers: ['made_up'] })).toBeUndefined()
+
+		const validCtx = {
+			context_verdict: 'CONTEXT_OK',
+			scores: { coherent: 3, complete: 2, answerable: 2, english_clean: 2 },
+			question: 'Explain why trees lower summer surface heat.',
+			absent_detail: '',
+		}
+		expect(parseContextRubricScore(validCtx)).toBeDefined()
+		expect(
+			parseContextRubricScore({ ...validCtx, scores: { ...validCtx.scores, coherent: true } }),
+		).toBeUndefined()
+
+		expect(
+			parseStructuredHeadingPlacement({ before_sentence: 2, title: 'Soil Layers' }),
+		).toStrictEqual({
+			sentence: 2,
+			title: 'Soil Layers',
+		})
+		expect(parseStructuredHeadingPlacement({ before_sentence: -1, title: 'Bad' })).toBeUndefined()
+		expect(
+			parseStructuredHeadingPlacement({ sentence: 1, title: 'Missing wire key' }),
 		).toBeUndefined()
 	})
 })

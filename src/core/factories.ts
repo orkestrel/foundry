@@ -1,12 +1,20 @@
 import type { TokenizerInterface } from '@orkestrel/infer'
 import type {
+	EditAuditorInterface,
+	EditAuditorOptions,
 	FoundryInterface,
 	FoundryOptions,
 	FoundryScorerInterface,
 	FoundryScorerOptions,
+	SynthesisAuditorInterface,
+	SynthesisAuditorOptions,
 } from './types.js'
+import { CopyEditAuditor } from './CopyEditAuditor.js'
 import { Foundry } from './Foundry.js'
+import { HeadingEditAuditor } from './HeadingEditAuditor.js'
 import { HygieneScorer } from './HygieneScorer.js'
+import { MixedEditAuditor } from './MixedEditAuditor.js'
+import { SynthesisAuditor } from './SynthesisAuditor.js'
 import { TokenScorer } from './TokenScorer.js'
 
 /**
@@ -69,4 +77,26 @@ export function createTokenScorer(
 	options?: FoundryScorerOptions,
 ): FoundryScorerInterface {
 	return new TokenScorer(tokenizer, options)
+}
+
+/** Creates a deterministic {@link CopyEditAuditor} implementing {@link EditAuditorInterface}. */
+export function createCopyEditAuditor(options?: EditAuditorOptions): EditAuditorInterface {
+	return new CopyEditAuditor(options)
+}
+
+/** Creates a deterministic {@link HeadingEditAuditor} implementing {@link EditAuditorInterface}. */
+export function createHeadingEditAuditor(options?: EditAuditorOptions): EditAuditorInterface {
+	return new HeadingEditAuditor(options)
+}
+
+/** Creates a deterministic {@link MixedEditAuditor} implementing {@link EditAuditorInterface}. */
+export function createMixedEditAuditor(options?: EditAuditorOptions): EditAuditorInterface {
+	return new MixedEditAuditor(options)
+}
+
+/** Creates a deterministic {@link SynthesisAuditor} implementing {@link SynthesisAuditorInterface}. */
+export function createSynthesisAuditor(
+	options?: SynthesisAuditorOptions,
+): SynthesisAuditorInterface {
+	return new SynthesisAuditor(options)
 }

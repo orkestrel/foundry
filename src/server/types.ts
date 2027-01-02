@@ -2,7 +2,9 @@ import type { IntakeInterface } from '@orkestrel/intake'
 import type { Digest, TokenizerInterface } from '@orkestrel/infer'
 import type { SQLiteDatabaseInterface, SQLiteStatementInterface } from '@orkestrel/sqlite'
 import type {
+	ContextVerdictProfile,
 	FoundryHygieneProfile,
+	FoundryLicence,
 	FoundryOrigin,
 	FoundryRevocation,
 	FoundryScorerOptions,
@@ -23,6 +25,10 @@ import type {
 	LakeStructure,
 	LakeTokenBucket,
 	LakeTokenCount,
+	ProseArtifactCode,
+	ProseEditClass,
+	ProseRepairTag,
+	ProseVerdictProfile,
 } from '@src/core'
 import type { FOUNDRY_DEDUP_MODES, FOUNDRY_METRICS } from './constants.js'
 
@@ -1417,4 +1423,277 @@ export interface FoundryFeedAuditResult {
 		readonly rows: number
 		readonly replacements: number
 	}
+}
+
+/** Mirrors one external candidate JSONL row consumed as input by `CorpusFreezer`. */
+export interface ProseCandidateWire {
+	readonly row_id: string
+	readonly band: string
+	readonly source_key: string
+	readonly record_id: string
+	readonly content_sha256: string
+	readonly parent_sha256: string
+	readonly licence: string
+	readonly evidence: string
+	readonly author: string
+	readonly publisher: string
+	readonly outlet: string
+	readonly source_group: string
+	readonly hasNativeH2: boolean
+	readonly strips: readonly ProseArtifactCode[]
+	readonly modification: string
+	readonly paraCount: number
+	readonly context: string
+	readonly text: string
+	readonly tokens: number
+	readonly ctx_bucket?: string
+	readonly isSeedV1?: boolean
+	readonly seedV1Origin?: string
+}
+
+/** Mirrors one Phase 2 frozen corpus JSONL row emitted as output by `CorpusFreezer`. */
+export interface FrozenProseWire {
+	readonly row_id: string
+	readonly band: string
+	readonly source_key: string
+	readonly record_id: string
+	readonly content_sha256: string
+	readonly parent_sha256: string
+	readonly licence: string
+	readonly evidence: string
+	readonly author: string
+	readonly publisher: string
+	/** Reserved boolean flag held `false` across current corpus candidates. */
+	readonly excluded: boolean
+	readonly native: boolean
+	readonly stripped: boolean
+	readonly strips: readonly ProseArtifactCode[]
+	readonly edit: ProseEditClass
+	readonly modification: string
+	readonly tags: readonly ProseRepairTag[]
+	readonly prompt: string
+	readonly text: string
+	readonly context?: string
+	readonly source_row_ids?: readonly string[]
+	readonly synth_kind?: string
+	readonly tokens: number
+}
+
+/** Records one domain frozen corpus entry projected from `FrozenProseWire`. */
+export interface FrozenProseEntry {
+	readonly row: string
+	readonly band: string
+	readonly source: string
+	readonly record: string
+	readonly content: Digest
+	readonly parent: Digest
+	readonly licence: string
+	readonly evidence: string
+	readonly author: string
+	readonly publisher: string
+	/** Reserved boolean flag mirroring `FrozenProseWire.excluded`. */
+	readonly excluded: boolean
+	readonly native: boolean
+	readonly stripped: boolean
+	readonly strips: readonly ProseArtifactCode[]
+	readonly edit: ProseEditClass
+	readonly modification: string
+	readonly tags: readonly ProseRepairTag[]
+	readonly prompt: string
+	readonly text: string
+	readonly context?: string
+	/** Lists referenced context row IDs for synthesized entries, distinct from `source`. */
+	readonly references?: readonly string[]
+	/** Records the synthesis form projected from `FrozenProseWire.synth_kind`. */
+	readonly form?: string
+	readonly tokens: number
+}
+
+/** Declares one declarative source-band routing rule inside `CorpusFreezePolicy`. */
+export interface FreezeBandPolicy {
+	readonly source: string
+	readonly plain: string
+	readonly quota: number
+	readonly headed?: {
+		readonly label: string
+		readonly quota: number
+	}
+	readonly edits: readonly ProseEditClass[]
+	readonly synthesis?: boolean
+	readonly buckets?: ReadonlyArray<{
+		readonly label: string
+		readonly floor: number
+		readonly ceiling: number
+		readonly quota: number
+	}>
+}
+
+/** Declares duplicate-control thresholds evaluated offline during corpus freeze. */
+export interface FreezeDuplicatePolicy {
+	readonly floor: number
+	readonly agreement: number
+	readonly severe: number
+}
+
+/** Declares shard-prefix bindings and policy constraints for `CorpusFreezer`. */
+export interface CorpusFreezePolicy {
+	readonly rubric: string
+	readonly verdict: ProseVerdictProfile
+	readonly context?: ContextVerdictProfile
+	readonly bands: readonly FreezeBandPolicy[]
+	readonly prefixes: {
+		readonly negatives: string
+		readonly duplicates: string
+		readonly graded: readonly string[]
+		readonly headings: string
+		readonly repairs: string
+		readonly synthesis?: string
+	}
+	readonly parse: {
+		readonly floor: number
+	}
+	readonly negative: {
+		readonly floor: number
+	}
+	readonly duplicate: FreezeDuplicatePolicy
+	readonly teachers: readonly string[]
+	readonly licence: FoundryLicence
+	readonly verify?: boolean
+	readonly shortfall?: boolean
+	readonly synthesis?: {
+		readonly ceiling: number
+	}
+	readonly human?: {
+		readonly ceiling: number
+	}
+}
+
+/** Configures `CorpusFreezer` with policy and optional auditor version bounds. */
+export interface CorpusFreezerOptions {
+	readonly policy: CorpusFreezePolicy
+	readonly version?: string
+	readonly overlap?: number
+	readonly exact?: number
+	readonly sentences?: number
+}
+
+/** Supplies host filesystem paths for one `CorpusFreezer.execute` run. */
+export interface CorpusFreezeInput {
+	readonly shards: string
+	readonly output: string
+	readonly candidates: string
+	readonly controls: string
+	readonly grams: string
+	readonly stress: string
+	readonly tokenizer: string
+}
+
+/** Summarizes the outputs and diagnostics of one `CorpusFreezer.execute` run. */
+export interface CorpusFreezeResult {
+	readonly clean: boolean
+	readonly errors: readonly string[]
+	readonly model: string
+	readonly revision: string
+	readonly total: number
+	readonly counts: Readonly<Record<string, number>>
+	readonly dataset: string
+	readonly attribution: string
+	readonly manifest: string
+}
+
+/** Exposes `execute` orchestration for `CorpusFreezer`. */
+export interface CorpusFreezerInterface {
+	readonly policy: CorpusFreezePolicy
+	/** Runs offline corpus freeze orchestration against shard and candidate paths. */
+	execute(input: CorpusFreezeInput): Promise<CorpusFreezeResult>
+}
+
+/** Declares one declarative slot assembly specification inside `FeedAssemblyPolicy`. */
+export interface FeedSlotPolicy {
+	readonly pool: string
+	readonly prefix: string
+	readonly family: number
+	readonly level: number
+	readonly eos: number
+	readonly framed: boolean
+	readonly quota: number
+	readonly bands: readonly string[]
+	readonly edits: readonly ProseEditClass[]
+	readonly plain: boolean
+	readonly native?: boolean
+	readonly headed?: {
+		readonly ceiling: number
+	}
+	readonly split?: {
+		readonly ceiling: number
+	}
+	readonly outlet?: {
+		readonly ceiling: number
+	}
+	readonly sources?: {
+		readonly ceilings?: Readonly<Record<string, number>>
+		readonly buckets?: Readonly<Record<string, string>>
+	}
+	readonly trim?: {
+		readonly share: number
+	}
+	readonly exclude?: RegExp
+	readonly context?: {
+		readonly floor: number
+	}
+	readonly numbers?: {
+		readonly ceiling: number
+	}
+	readonly submix?: {
+		readonly direct: number
+		readonly grounded: number
+		readonly continuation: number
+	}
+	readonly relax?: boolean
+}
+
+/** Declares policy rules governing `FeedAssembler.execute`. */
+export interface FeedAssemblyPolicy {
+	readonly total: number
+	readonly framed: number
+	readonly raw: number
+	readonly abstain: number
+	readonly slots: readonly FeedSlotPolicy[]
+	readonly fallback?: boolean
+}
+
+/** Configures `FeedAssembler` with a declarative `FeedAssemblyPolicy`. */
+export interface FeedAssemblerOptions {
+	readonly policy: FeedAssemblyPolicy
+}
+
+/** Supplies host filesystem paths for one `FeedAssembler.execute` run. */
+export interface FeedAssemblyInput {
+	readonly prose: string
+	readonly base: string
+	readonly output: string
+	readonly filename?: string
+	readonly manifest?: string
+}
+
+/** Summarizes the outputs and balance metrics of one `FeedAssembler.execute` run. */
+export interface FeedAssemblyResult {
+	readonly clean: boolean
+	readonly errors: readonly string[]
+	readonly total: number
+	readonly framed: number
+	readonly raw: number
+	readonly abstain: number
+	readonly pools: Readonly<Record<string, number>>
+	readonly sources: Readonly<Record<string, Readonly<Record<string, number>>>>
+	readonly submix: Readonly<Record<string, Readonly<Record<string, number>>>>
+	readonly dataset: string
+	readonly manifest: string
+}
+
+/** Exposes `execute` orchestration for `FeedAssembler`. */
+export interface FeedAssemblerInterface {
+	readonly policy: FeedAssemblyPolicy
+	/** Assembles a balanced feed dataset from frozen prose and base rows. */
+	execute(input: FeedAssemblyInput): Promise<FeedAssemblyResult>
 }

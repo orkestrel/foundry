@@ -1,4 +1,5 @@
 import type {
+	ContextRubricScore,
 	FoundryManifest,
 	FoundryObservation,
 	FoundryPolicy,
@@ -8,8 +9,13 @@ import type {
 	LakeFeedRow,
 	LakeReleaseManifest,
 	LakeShard,
+	ProseBlockerCode,
+	ProseRepairTag,
+	ProseRubricScore,
+	StructuredHeadingPlacement,
 } from './types.js'
-import { isArray, isRecord, isString, parseJSON } from '@orkestrel/contract'
+import { isArray, isRecord, isSafeInteger, isString, parseJSON } from '@orkestrel/contract'
+import { BLOCKER_CODE_MAP, REPAIR_TAG_MAP } from './constants.js'
 import {
 	isFoundryManifest,
 	isFoundryObservation,
@@ -138,4 +144,114 @@ export function parseLakeReleaseManifest(value: unknown): LakeReleaseManifest | 
 /** Parses an unknown value or JSON string as a strict {@link LakeFeedRow}. */
 export function parseLakeFeedRow(value: unknown): LakeFeedRow | undefined {
 	return parseFoundryValue(value, isLakeFeedRow)
+}
+
+/** Parses one rubric axis integer (`0..3`) from a validated record object. */
+export function parseProseAxisValue(
+	record: Readonly<Record<string, unknown>>,
+	key: string,
+): number | undefined {
+	const value = record[key]
+	if (!isSafeInteger(value) || value < 0 || value > 3) {
+		return undefined
+	}
+	return value
+}
+
+/** Parses an external teacher prose rubric JSON payload (`ProseRubricWire`) into a validated domain score. */
+export function parseProseRubricScore(raw: unknown): ProseRubricScore | undefined {
+	if (!isRecord(raw)) return undefined
+	const rawVerdict = raw['verdict']
+	if (rawVerdict !== 'KEEP_AS_IS' && rawVerdict !== 'REPAIR_LIGHT' && rawVerdict !== 'DROP') {
+		return undefined
+	}
+	const scores = raw['scores']
+	if (!isRecord(scores)) return undefined
+	const clarity = parseProseAxisValue(scores, 'clarity')
+	const self = parseProseAxisValue(scores, 'self_contained')
+	const neutrality = parseProseAxisValue(scores, 'neutrality')
+	const hygiene = parseProseAxisValue(scores, 'factual_hygiene')
+	const structure = parseProseAxisValue(scores, 'structure')
+	const fit = parseProseAxisValue(scores, 'prompt_fit')
+	if (
+		clarity === undefined ||
+		self === undefined ||
+		neutrality === undefined ||
+		hygiene === undefined ||
+		structure === undefined ||
+		fit === undefined
+	) {
+		return undefined
+	}
+	const rawTags = raw['repair_tags']
+	if (!isArray(rawTags)) return undefined
+	const tags: ProseRepairTag[] = []
+	for (const entry of rawTags) {
+		if (!isString(entry)) return undefined
+		const mapped = REPAIR_TAG_MAP.get(entry)
+		if (mapped === undefined) return undefined
+		tags.push(mapped)
+	}
+	const blockers: ProseBlockerCode[] = []
+	const rawBlockers = raw['blockers']
+	if (rawBlockers !== undefined) {
+		if (!isArray(rawBlockers)) return undefined
+		for (const entry of rawBlockers) {
+			if (!isString(entry)) return undefined
+			const mapped = BLOCKER_CODE_MAP.get(entry)
+			if (mapped === undefined) return undefined
+			blockers.push(mapped)
+		}
+	}
+	const prompt = isString(raw['draft_prompt']) ? raw['draft_prompt'] : ''
+	const reason = isString(raw['drop_reason']) ? raw['drop_reason'] : ''
+	return {
+		verdict: rawVerdict,
+		axes: { clarity, self, neutrality, hygiene, structure, fit },
+		tags,
+		blockers,
+		prompt,
+		reason,
+	}
+}
+
+/** Parses an external long-context teacher rubric JSON payload (`ContextRubricWire`) into a validated domain score. */
+export function parseContextRubricScore(raw: unknown): ContextRubricScore | undefined {
+	if (!isRecord(raw)) return undefined
+	const rawVerdict = raw['context_verdict']
+	if (rawVerdict !== 'CONTEXT_OK' && rawVerdict !== 'DROP') return undefined
+	const scores = raw['scores']
+	if (!isRecord(scores)) return undefined
+	const coherent = parseProseAxisValue(scores, 'coherent')
+	const complete = parseProseAxisValue(scores, 'complete')
+	const answerable = parseProseAxisValue(scores, 'answerable')
+	const english = parseProseAxisValue(scores, 'english_clean')
+	if (
+		coherent === undefined ||
+		complete === undefined ||
+		answerable === undefined ||
+		english === undefined
+	) {
+		return undefined
+	}
+	return {
+		verdict: rawVerdict,
+		axes: { coherent, complete, answerable, english },
+		question: isString(raw['question']) ? raw['question'] : '',
+		absent: isString(raw['absent_detail']) ? raw['absent_detail'] : '',
+		reason: isString(raw['drop_reason']) ? raw['drop_reason'] : '',
+	}
+}
+
+/** Parses an external structured heading wire payload (`StructuredHeadingWire`) into a domain placement. */
+export function parseStructuredHeadingPlacement(
+	raw: unknown,
+): StructuredHeadingPlacement | undefined {
+	if (!isRecord(raw)) return undefined
+	const sentence = raw['before_sentence']
+	const title = raw['title']
+	if (!isSafeInteger(sentence) || sentence < 0 || !isString(title)) {
+		return undefined
+	}
+	return { sentence, title }
 }

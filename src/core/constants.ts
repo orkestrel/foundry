@@ -1,4 +1,15 @@
-import type { FoundryFinding, FoundryHygieneRule, FoundryScope } from './types.js'
+import type {
+	FoundryFinding,
+	FoundryHygieneRule,
+	FoundryScope,
+	ProseArtifactCode,
+	ProseArtifactRule,
+	ProseBlockerCode,
+	ProseDefectCode,
+	ProseDefectRule,
+	ProseEditClass,
+	ProseRepairTag,
+} from './types.js'
 
 /** Lists supported Foundry curation tracks (`symbolic` vs `language`). */
 export const FOUNDRY_TRACKS = Object.freeze(['symbolic', 'language'] as const)
@@ -355,3 +366,383 @@ export const FOUNDRY_LETTER_OR_NUM_PATTERN = /[\p{L}\p{N}]/u
 
 /** Matches any non-whitespace character without allocating a trimmed copy. */
 export const FOUNDRY_NON_WHITESPACE_PATTERN = /\S/u
+
+/** Holds the version string bound to `PROSE_MODIFICATION_DETERMINISTIC_STRIP`. */
+export const PROSE_ARTIFACT_VERSION = '2.1.0'
+
+/** Holds the modification tag bound strictly to `PROSE_ARTIFACT_VERSION`. */
+export const PROSE_MODIFICATION_DETERMINISTIC_STRIP = 'deterministic-strip:v2.1'
+
+/** Labels a clean whitespace-identical repair output admitted as `KEEP_AS_IS`. */
+export const PROSE_UNCHANGED_REPAIR_ADMITTED = 'unchanged-repair-admitted'
+
+/** Lists all six canonical teacher repair tags (`rewrite_dangling_opener` mirrors external wire format). */
+export const PROSE_REPAIR_TAGS: readonly ProseRepairTag[] = Object.freeze([
+	'trim_dateline',
+	'trim_quote_attribution',
+	'trim_residual_cite_or_header',
+	'rewrite_dangling_opener',
+	'rewrite_person_to_impersonal',
+	'insert_headings',
+])
+
+/** Lists the four trim and rewrite tags disallowed in pure verbatim checks. */
+export const PROSE_REWRITE_TRIM_TAGS: readonly ProseRepairTag[] = Object.freeze([
+	'trim_dateline',
+	'trim_quote_attribution',
+	'rewrite_dangling_opener',
+	'rewrite_person_to_impersonal',
+])
+
+/** Lists the three deletion-only trim tags eligible under fallback policy. */
+export const PROSE_TRIM_TAGS: readonly ProseRepairTag[] = Object.freeze([
+	'trim_dateline',
+	'trim_quote_attribution',
+	'trim_residual_cite_or_header',
+])
+
+/** Lists the two sentence-rewrite tags. */
+export const PROSE_REWRITE_TAGS: readonly ProseRepairTag[] = Object.freeze([
+	'rewrite_dangling_opener',
+	'rewrite_person_to_impersonal',
+])
+
+/** Lists the six canonical teacher blocker codes from the external grading wire format. */
+export const PROSE_BLOCKER_CODES: readonly ProseBlockerCode[] = Object.freeze([
+	'truncated',
+	'markup_or_math',
+	'unresolved_xref',
+	'non_expository',
+	'corrupt_or_non_english',
+	'needs_rewrite',
+])
+
+/** Lists all ten deterministic prose artifact strip codes. */
+export const PROSE_ARTIFACT_CODES: readonly ProseArtifactCode[] = Object.freeze([
+	'cc_footer',
+	'editorial_note',
+	'embed_marker',
+	'lead_header',
+	'numbered_subhead',
+	'lead_label',
+	'inline_cite',
+	'back_matter',
+	'boilerplate_line',
+	'escaped_quote',
+])
+
+/** Lists all seven provenance edit classes representable across auditors. */
+export const PROSE_EDIT_CLASSES: readonly ProseEditClass[] = Object.freeze([
+	'verbatim',
+	'strip',
+	'trim',
+	'rewrite',
+	'heading',
+	'mixed',
+	'synthesized',
+])
+
+/** Lists the six deterministic defect codes scanned independently of teacher blocker codes. */
+export const PROSE_DEFECT_CODES: readonly ProseDefectCode[] = Object.freeze([
+	'ocr_ligature',
+	'xref_absent',
+	'wetlab_stats',
+	'interior_subhead',
+	'embed_visual_ref',
+	'notice_or_frontmatter',
+])
+
+/** Lists deterministic artifact strip rules (`S1`–`S7` plus back-matter and boilerplate). */
+export const PROSE_ARTIFACT_RULES: readonly ProseArtifactRule[] = Object.freeze([
+	Object.freeze({
+		code: 'cc_footer',
+		pattern:
+			/^(?:Originally published under Creative Commons\b.*|This (?:article|story) (?:was )?(?:originally )?(?:published|appeared) (?:in|on|under|by)\b.*|Republished (?:from|under)\b.*|Read the (?:full|original) (?:article|story|version)\b.*|Licensed under CC\b.*)$/iu,
+		scope: 'tail',
+	}),
+	Object.freeze({
+		code: 'editorial_note',
+		pattern:
+			/^(?:Editors['’]?\s*Note:?.*|This is a corrected repeat\..*|Correction:.*|Minor fix to.*|Update\s*\([^)]*\):.*)$/iu,
+		scope: 'line',
+	}),
+	Object.freeze({
+		code: 'embed_marker',
+		pattern: /^EMBED (?:START|END)\b.*$/iu,
+		scope: 'line',
+	}),
+	Object.freeze({
+		code: 'lead_header',
+		pattern:
+			/^(?:Published(?:\s+on)?|Updated(?:\s+on)?|Posted(?:\s+on)?|Written\s+by|By)\s+|^#\s+\S.{0,160}$| - (?:360|The Conversation)$/iu,
+		scope: 'head',
+	}),
+	Object.freeze({
+		code: 'boilerplate_line',
+		pattern:
+			/^(?:This article is republished from|Read the original article|Sign up for our|Follow us on|Share this article|Click here|All rights reserved|Copyright\s|Photo:|Image:|Credit:|Source:|Creative Commons|Licensed under|Tags:|Categories:)/iu,
+		scope: 'line',
+	}),
+	Object.freeze({
+		code: 'back_matter',
+		pattern:
+			/^(?:#{1,6}\s*)?(?:References|Bibliography|Works Cited|Literature Cited|Acknowledgments?|Acknowledgements?|Funding|Author Contributions?|Conflict of Interest|Data Availability|Publisher['’]s Note)\b/iu,
+		scope: 'truncate',
+	}),
+	Object.freeze({
+		code: 'numbered_subhead',
+		pattern: /^[*#_\s]*\d+(?:\.\d+){0,2}\.?\s+\S.{0,120}$/u,
+		scope: 'head',
+	}),
+	Object.freeze({
+		code: 'lead_label',
+		pattern: /^(?:ABSTRACT|Abstract|Key Points|Simple Summary)[:\s]+/u,
+		scope: 'head',
+	}),
+	Object.freeze({
+		code: 'lead_label',
+		pattern:
+			/(?:^|(?<=[.!?]["”’')\]]?[ \t])|(?<=\n))[ \t]*(?:Introduction|Background|Objectives?|Methods?|Materials and Methods|Results|Discussion|Conclusions?):[ \t]+/gu,
+		scope: 'inline',
+	}),
+	Object.freeze({
+		code: 'inline_cite',
+		pattern:
+			/(?:[ \t]+|(?<=[A-Za-z][.)]))\\\[\s*[1-9]\d{0,3}(?:\s*[,–-]\s*[1-9]\d{0,3})*\s*\\\](?![A-Za-z0-9_[/=+\-*^]|[ \t]*[=+\-*/^])|\s*(?:\[?\[@[A-Za-z0-9_.:-]+\]\]?(?:\s*,\s*\[?\[@[A-Za-z0-9_.:-]+\]\]?)*|\[\s*\d{1,4}(?:\s*[,–-]\s*\d{1,4})*\s*\]|\(\s*[A-Z][A-Za-z\s.&]+,\s*\d{4}[a-z]?(?:\s*;\s*[A-Z][A-Za-z\s.&]+,\s*\d{4}[a-z]?)*\s*\)|\{ref-type="[^"]+"\}|\(#(?:tbl|fig|sec|Sec|Tab|Fig)[A-Za-z0-9_-]*\))/gu,
+		scope: 'inline',
+	}),
+])
+
+/** Lists deterministic defect rules (`X1`–`X6`) evaluated by `scanProseDefects`. */
+export const PROSE_DEFECT_RULES: readonly ProseDefectRule[] = Object.freeze([
+	Object.freeze({
+		code: 'ocr_ligature',
+		pattern: /(?:\*{1,2}|_)(?:ff|fi|fl|ffi|ffl)(?:\*{1,2}|_)/gu,
+		scope: 'full',
+	}),
+	Object.freeze({
+		code: 'xref_absent',
+		pattern:
+			/\b(?:Fig(?:ure)?s?\.?\s*\d|Table\s*S?\d|Appendix\s+[A-Z0-9]|Section\s+\d+(?:\.\d+)?|Supplementary\s+(?:Table|Fig|Material|File|Data|Information)|as shown in|described (?:elsewhere|above|below)|see\s+(?:Fig|Table|Section|above|below))/giu,
+		scope: 'full',
+	}),
+	Object.freeze({
+		code: 'wetlab_stats',
+		pattern:
+			/\b(?:Sigma[- ]Aldrich|Thermo\s*Fisher|Qiagen|Invitrogen|Bio-Rad|purchased from|ANOVA|q?RT-?PCR|ELISA|Western blot|centrifuged at|\d+\s*rpm|\bmM\b|μ[LMg]|mg\/mL)\b|p\s*[<>=]\s*0\.\d+/giu,
+		scope: 'full',
+	}),
+	Object.freeze({
+		code: 'interior_subhead',
+		pattern: /(?:^|\n)\s*[*#]*\s*\d+\.\d+(?:\.\d+)?\.?\s+[A-Z][^\n]{0,120}/gu,
+		scope: 'interior',
+	}),
+	Object.freeze({
+		code: 'embed_visual_ref',
+		pattern: /\b(?:this|the)\s+(?:chart|map|graph|graphic|interactive)\b/giu,
+		scope: 'full',
+	}),
+	Object.freeze({
+		code: 'notice_or_frontmatter',
+		pattern:
+			/^(?:#\s*)?(?:Correction|Erratum|Corrigendum|Retraction|Author Correction|Publisher Correction|Expression of Concern|Complete genome sequence of|Draft genome sequence of)\b|\b(?:Edited by|ISBN\s*[\d-]+|Table of Contents|Preface|Reprinted from|This is a correction to|In the published article,\s+there was an error|Dear Editor|The Research Topic aims to gather)\b|\bDear\s+[^\n]{1,60}\s+Readers,/gimu,
+		scope: 'head',
+	}),
+])
+
+/** Matches decorative style adverbs penalized by edit auditors. */
+export const PROSE_STYLE_WORDS_PATTERN =
+	/\b(?:gently|softly|smoothly|calmly|quietly|evenly|steadily|lightly|cleanly|crisp|blistering|sluggish|fluffy|unhurried|spotless|lingering|delicate|fragile|silently|neatly)\b/giu
+
+/** Matches synthetic cliché terms penalized by edit auditors. */
+export const PROSE_SLOP_PATTERN =
+	/\b(?:adhering|refrain|comprehensive|key elements|strict compliance|delve|tapestry|crucial|landscape|underscores|pivotal|nuanced|multifaceted)\b/giu
+
+/** Lists generic headings barred from heading-insertion outputs. */
+export const PROSE_BANNED_HEADINGS: ReadonlySet<string> = new Set([
+	'introduction',
+	'methods',
+	'results',
+	'discussion',
+	'references',
+	'contract',
+	'types',
+	'purpose',
+])
+
+/** Matches prompt-echo markers leaked into model repair outputs. */
+export const PROSE_ECHO_PATTERN = /\*\*Original text:\*\*|Allowed edit tags:/iu
+
+/** Matches reasoning tags that must never survive in curated outputs. */
+export const PROSE_THINK_PATTERN = /<\s*\/?\s*think\b/iu
+
+/** Matches level-3 or deeper markdown headings. */
+export const PROSE_H3_PLUS_PATTERN = /(?:^|\n)\s*#{3,}\s+\S/u
+
+/** Matches level-2 markdown heading lines. */
+export const PROSE_H2_LINE_PATTERN = /^\s*##\s+(.+)$/u
+
+/** Matches backticks or fenced code delimiters. */
+export const PROSE_BACKTICK_PATTERN = /`/u
+
+/** Matches HTTP route signatures leaked into prose. */
+export const PROSE_HTTP_ROUTE_PATTERN = /\b(?:GET|POST|PUT|DELETE|PATCH)\s+\/[A-Za-z0-9_./:-]+/u
+
+/** Matches conversational assistant opener framing. */
+export const PROSE_ASSISTANT_OPENER_PATTERN =
+	/^\s*(?:sure,|certainly,|here is\b|here are\b|below is\b|i'd be happy\b|of course,|as requested\b|let me\b)/iu
+
+/** Matches explicit absence phrasing required for partial-absence syntheses. */
+export const PROSE_ABSENCE_PATTERN =
+	/\b(?:not\s+(?:stated|mentioned|specified|provided|reported|included|available|covered)|does\s+not\s+(?:mention|state|specify|provide|report|include)|no\s+(?:mention|information|detail|data|record)|cannot\s+be\s+determined|absent\s+from|omits?)\b/iu
+
+/** Lists high-frequency English function words for language checks. */
+export const PROSE_ENGLISH_STOP_PATTERN =
+	/\b(?:the|a|an|and|or|but|if|of|in|to|for|with|on|at|from|by|about|as|into|through|during|before|after|between|under|over|while|is|am|are|was|were|be|been|being|have|has|had|do|does|did|will|would|should|could|can|may|might|that|this|these|those|it|its|they|them|their|we|our|you|your|which|who|not|no|so|than|too|very|also|more|most|some|such)\b/giu
+
+/** Lists Indonesian and Malay function words rejecting mislabeled non-English rows. */
+export const PROSE_INDONESIAN_STOP_PATTERN =
+	/\b(?:laporan|khusus|yang|dengan|tidak|untuk|dari|pada|dalam|adalah|oleh)\b/giu
+
+/** Lists high-frequency English stopwords excluded from novel content word tallies. */
+export const PROSE_STOPWORDS: ReadonlySet<string> = new Set([
+	'the',
+	'and',
+	'for',
+	'that',
+	'with',
+	'this',
+	'from',
+	'have',
+	'has',
+	'were',
+	'was',
+	'are',
+	'been',
+	'will',
+	'would',
+	'could',
+	'should',
+	'into',
+	'about',
+	'after',
+	'before',
+	'over',
+	'under',
+	'also',
+	'more',
+	'most',
+	'some',
+	'such',
+	'than',
+	'then',
+	'when',
+	'where',
+	'which',
+	'while',
+	'they',
+	'them',
+	'their',
+	'there',
+	'these',
+	'those',
+	'only',
+	'both',
+	'each',
+	'very',
+	'just',
+	'like',
+	'because',
+	'between',
+	'through',
+	'during',
+	'without',
+	'within',
+	'against',
+	'among',
+	'many',
+	'much',
+	'other',
+])
+
+/** Matches non-sentence-initial capitalized tokens checked for source grounding. */
+export const PROSE_CAP_NON_INITIAL_PATTERN =
+	/(?<![.!?]["”’']?\s+)(?<!^)(?<!\n)\b([A-Z][a-zA-Z0-9-]{2,})\b/gu
+
+/** Matches a leading correspondence salutation block strippable before long-context packing. */
+export const PROSE_HEAD_SALUTATION_STRIP_PATTERN =
+	/^\s*Dear\s+(?:Editor|[^\n]{1,60}Readers)\s*[,:]?\s*\n+/iu
+
+/** Detects residual correspondence salutations at the start of a long-context document. */
+export const PROSE_HEAD_SALUTATION_DETECT_PATTERN = /^\s*Dear\s+(?:Editor|[^\n]{1,60}Readers)\b/iu
+
+/** Matches space, NBSP, or thin-space grouped thousands digits without merging adjacent years. */
+export const PROSE_SPACE_THOUSANDS_PATTERN =
+	/(?<![\d.,])(\d{1,3})([\u00A0\u2009\u202F ](\d{3})(?:[\u00A0\u2009\u202F ]\d{3})*)(?!\d)/gu
+
+/** Matches standalone numeric tokens with optional currency signs, commas, decimals, and exponents. */
+export const PROSE_NUMBER_TOKEN_PATTERN =
+	/(?<![A-Za-z0-9_.])(?:[-−][$€£¥]?|[$€£¥][-−]?)?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])/gu
+
+/** Matches canonical unsigned or signed decimal number text after symbol stripping. */
+export const PROSE_NUMERIC_PATTERN = /^-?\d+(?:\.\d+)?$/u
+
+/** Lists currency symbols removed while normalizing extracted numeric tokens. */
+export const PROSE_CURRENCY_SYMBOLS: readonly string[] = Object.freeze(['$', '€', '£', '¥'])
+
+/** Matches ASCII alphabetic word runs during prose grounding scans. */
+export const ALPHA_WORD_PATTERN = /[A-Za-z]+/gu
+
+/** Matches lowercase ASCII alphanumeric word runs during loop detection. */
+export const NORM_WORD_PATTERN = /[a-z0-9]+/gu
+
+/** Matches backslash-escaped apostrophes stripped by artifact normalization. */
+export const ESCAPED_APOSTROPHE_PATTERN = /\\'/gu
+
+/** Splits tokens on whitespace and Unicode dash separators during boundary matching. */
+export const TOKEN_BOUNDARY_SPLIT_PATTERN = /[\s\u2010-\u2015\u2212-]+/u
+
+/** Extracts contiguous letter or digit runs from split boundary tokens. */
+export const TOKEN_SCRIPT_RUN_PATTERN = /[A-Za-z]+|\d+/gu
+
+/** Matches regular-expression metacharacters requiring literal escaping. */
+export const REGEX_ESCAPE_PATTERN = /[.*+?^${}()|[\]\\]/gu
+
+/** Matches terminal sentence punctuation with optional closing quotes or brackets. */
+export const TERMINAL_PUNCT_PATTERN = /[.!?]["”’')\]]*$/u
+
+/** Matches common abbreviation endings that do not terminate prose sentences. */
+export const ABBREV_END_PATTERN =
+	/\b(?:Mr|Mrs|Ms|Dr|Prof|St|vs|etc|e\.g|i\.e|al|Fig|Eq|No|Sec|Vol)\.$/u
+
+/** Matches numbered section prefixes such as `2.3.` that do not end sentences. */
+export const SECTION_NUM_PREFIX_PATTERN = /^\*?(\d+(?:\.\d+)*)\.$/u
+
+/** Holds an immutable empty string set shared by option resolvers. */
+export const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
+
+/** Maps canonical teacher repair tag names for `O(1)` parser lookup. */
+export const REPAIR_TAG_MAP: ReadonlyMap<string, ProseRepairTag> = new Map(
+	PROSE_REPAIR_TAGS.map((tag) => [tag, tag]),
+)
+
+/** Maps canonical teacher blocker code names for `O(1)` parser lookup. */
+export const BLOCKER_CODE_MAP: ReadonlyMap<string, ProseBlockerCode> = new Map(
+	PROSE_BLOCKER_CODES.map((code) => [code, code]),
+)
+
+/** Holds default fidelity bounds for copy, heading, and mixed edit auditors. */
+export const PROSE_DEFAULT_AUDITOR_BOUNDS = Object.freeze({
+	overlap: 0.9,
+	exact: 0.7,
+	sentences: 10,
+	version: '2.1.0',
+})
+
+/** Holds default bounds for `SynthesisAuditor`. */
+export const PROSE_DEFAULT_SYNTHESIS_BOUNDS = Object.freeze({
+	floor: 120,
+	ceiling: 450,
+	residual: 1,
+	version: '2.1.0',
+})

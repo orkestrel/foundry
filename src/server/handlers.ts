@@ -63,7 +63,7 @@ export async function serveLakeCleanWorker(
 		})
 	}
 	const windowsProbe = attempt(() => {
-		const probeDb = createSQLiteDatabase({ path: database, readonly: true })
+		const probeDb = createSQLiteDatabase({ path: database, readonly: true, timeout: 5000 })
 		try {
 			probeDb.connect()
 			const row = probeDb.prepare('SELECT windows_json FROM seal_snapshot WHERE id = 1').get()
@@ -238,7 +238,7 @@ export async function servePublishGateWorker(
 		})
 	}
 	const windowsProbe = attempt(() => {
-		const probeDb = createSQLiteDatabase({ path: database, readonly: true })
+		const probeDb = createSQLiteDatabase({ path: database, readonly: true, timeout: 5000 })
 		try {
 			probeDb.connect()
 			const row = probeDb.prepare('SELECT windows_json FROM seal_snapshot WHERE id = 1').get()

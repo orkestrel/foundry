@@ -61,7 +61,7 @@ import {
 	measureMinHashSimilarity,
 	normalizeCanonicalText,
 	normalizeFoundryText,
-	normalizeNumberToken,
+	normalizeProseNumber,
 	normalizeSpaceThousands,
 	normalizeUSGovEvidence,
 	parseProseRubricScore,
@@ -1614,9 +1614,9 @@ describe('foundry core helpers', () => {
 	})
 
 	it('matches frozen @orkestrel/cortex numeric extraction golden vectors and linear digit+letter timing', () => {
-		expect(normalizeNumberToken('-0')).toBe('0')
-		expect(normalizeNumberToken('$1,234.50')).toBe('1234.5')
-		expect(normalizeNumberToken('\u221242')).toBe('-42')
+		expect(normalizeProseNumber('-0')).toBe('0')
+		expect(normalizeProseNumber('$1,234.50')).toBe('1234.5')
+		expect(normalizeProseNumber('\u221242')).toBe('-42')
 
 		// Frozen @orkestrel/cortex golden vectors verified against extractNumberMatches with space-thousands normalization.
 		const vectors: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, number]>]> = [

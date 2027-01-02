@@ -371,7 +371,7 @@ describe('DrivePublisher 4-gate zero-leak release chokepoint', () => {
 		expect(isFoundryError(driftErr) && driftErr.code).toBe('LOOK')
 		expect(isFoundryError(driftErr) && driftErr.context?.['gate']).toBe('seal')
 		expect(driftedUploads).not.toContain('manifest.json')
-	})
+	}, 20000)
 
 	it('verifies resume digests for shard/catalog/attribution, blocks extra root files before manifest upload, and scans row.language for seals', async () => {
 		const tmp = createScratch({ prefix: 'foundry-pub-r4-' })

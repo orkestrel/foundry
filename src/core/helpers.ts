@@ -2735,7 +2735,7 @@ export function normalizeSpaceThousands(text: string): string {
 }
 
 /** Normalizes an extracted numeric token by removing commas, currency signs, and negative zero. */
-export function normalizeNumberToken(raw: string): string {
+export function normalizeProseNumber(raw: string): string {
 	const base = raw.replaceAll(',', '').replaceAll('\u2212', '-')
 	const cleaned = PROSE_CURRENCY_SYMBOLS.reduce(
 		(acc, symbol) => acc.replaceAll(symbol, ''),
@@ -2754,7 +2754,7 @@ export function extractNumberMultiset(text: string): ReadonlyMap<string, number>
 	for (const match of input.matchAll(cloneGlobalRegex(PROSE_NUMBER_TOKEN_PATTERN))) {
 		const token = match[0]
 		if (token === undefined) continue
-		const key = normalizeNumberToken(token).replace(/,/gu, '').trim()
+		const key = normalizeProseNumber(token).replace(/,/gu, '').trim()
 		if (key.length === 0) continue
 		counts.set(key, (counts.get(key) ?? 0) + 1)
 	}

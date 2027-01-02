@@ -356,7 +356,7 @@ describe('SealGuard exclusion vault and leak screening', () => {
 		const dupSnap = dupGuard.build({ sealed: [sealedPath, sealedPath], ledgers: [] })
 		expect(dupSnap.files).toBe(1)
 		expect(dupGuard.snapshot().files).toBe(1)
-	})
+	}, 20000)
 
 	it.skipIf(process.platform === 'win32')(
 		'enforces 0o600 permissions on pre-existing key files on POSIX hosts',

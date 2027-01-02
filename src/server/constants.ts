@@ -432,3 +432,6 @@ export const PROSE_SERVER_DEFAULT_FILENAMES = Object.freeze({
 
 /** Matches markdown bullet or numbered list lines rejected by plain-text feed selection. */
 export const PROSE_LIST_LINE_PATTERN = /(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/u
+
+/** Matches chunked shard filenames paired with a consolidated `<stem>.jsonl` shard file. */
+export const PROSE_CHUNK_SHARD_PATTERN = /^(.*)-chunk-(\d+)\.jsonl$/u

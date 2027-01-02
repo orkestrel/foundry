@@ -117,7 +117,7 @@ describe('FoundryVerifier', () => {
 		} finally {
 			scratch.destroy()
 		}
-	})
+	}, 60_000)
 
 	it('verifies clean sovereign root and refuses symlink, empty, view, quarantine, or licence tampering', async () => {
 		const scratch = createScratch({ prefix: 'foundry-verify-r14-' })

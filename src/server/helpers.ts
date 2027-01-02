@@ -181,6 +181,7 @@ import {
 	PROSE_MODIFICATION_DETERMINISTIC_STRIP,
 	PROSE_REWRITE_TAGS,
 	scanHygiene,
+	scanPromptHygiene,
 	scrubFoundryPII,
 	splitFoundryTextChunks,
 	stripLatexPreamble,
@@ -208,6 +209,7 @@ import {
 	PDF_MAGIC_PREFIX,
 	PIPELINE_WORKER_DEFAULT_LIMIT,
 	PIPELINE_WORKER_DEFAULTS,
+	PROSE_CHUNK_SHARD_PATTERN,
 	PROSE_LIST_LINE_PATTERN,
 	PROSE_SEALS_PATH_PATTERN,
 	SEAL_BOILERPLATE_ABSTAIN_REASON_MAP,
@@ -7645,16 +7647,80 @@ export function readJsonlRecords(
 	return parsed.filter(isRecord)
 }
 
-/** Loads all shard files matching `prefix*.jsonl` sorted lexicographically. */
+/** Loads shard files matching `prefix*.jsonl`, preferring consolidated `<stem>.jsonl` over `<stem>-chunk-<digits>.jsonl` after verifying equal row counts and sorting chunk-only stems numerically. */
 export function readShardPrefix(
 	directory: string,
 	prefix: string,
 ): ReadonlyArray<Readonly<Record<string, unknown>>> {
 	assertUnsealedPath(directory)
-	const names = readdirSync(directory)
-		.filter((name) => name.startsWith(prefix) && name.endsWith('.jsonl'))
-		.sort()
-	return names.flatMap((name) => readJsonlRecords(join(directory, name)))
+	const names = readdirSync(directory).filter(
+		(name) => name.startsWith(prefix) && name.endsWith('.jsonl'),
+	)
+	const consolidatedNames = new Map<string, string>()
+	const chunkGroups = new Map<string, Array<{ readonly index: number; readonly name: string }>>()
+	for (const name of names) {
+		const hit = PROSE_CHUNK_SHARD_PATTERN.exec(name)
+		if (hit !== null) {
+			const stem = hit[1] ?? ''
+			const index = Number(hit[2] ?? '0')
+			const group = chunkGroups.get(stem) ?? []
+			group.push({ index, name })
+			chunkGroups.set(stem, group)
+		} else {
+			const stem = name.slice(0, -'.jsonl'.length)
+			consolidatedNames.set(stem, name)
+		}
+	}
+	const allStems = [...new Set([...consolidatedNames.keys(), ...chunkGroups.keys()])].sort()
+	const output: Array<Readonly<Record<string, unknown>>> = []
+	for (const stem of allStems) {
+		const consolidatedFile = consolidatedNames.get(stem)
+		const chunks = chunkGroups.get(stem)
+		const sortedChunks =
+			chunks !== undefined
+				? [...chunks].sort(
+						(left, right) => left.index - right.index || left.name.localeCompare(right.name),
+					)
+				: undefined
+		if (consolidatedFile !== undefined && sortedChunks !== undefined) {
+			const consolidatedRows = readJsonlRecords(join(directory, consolidatedFile))
+			const chunkRows = sortedChunks.flatMap((entry) =>
+				readJsonlRecords(join(directory, entry.name)),
+			)
+			if (consolidatedRows.length !== chunkRows.length) {
+				throw new FoundryError(
+					`Shard row count mismatch for ${stem}: consolidated=${String(consolidatedRows.length)} chunks=${String(chunkRows.length)}`,
+					{ code: 'ARGUMENT' },
+				)
+			}
+			output.push(...consolidatedRows)
+		} else if (consolidatedFile !== undefined) {
+			output.push(...readJsonlRecords(join(directory, consolidatedFile)))
+		} else if (sortedChunks !== undefined) {
+			for (const entry of sortedChunks) {
+				output.push(...readJsonlRecords(join(directory, entry.name)))
+			}
+		}
+	}
+	return output
+}
+
+/** Collects `duplicate_row:<rid>` error labels for non-empty `row_id` values repeated within one shard family. */
+export function collectDuplicateShardRows(
+	rows: ReadonlyArray<Readonly<Record<string, unknown>>>,
+): readonly string[] {
+	const seen = new Set<string>()
+	const duplicates: string[] = []
+	for (const row of rows) {
+		const rid = readTextField(row, 'row_id')
+		if (rid.length === 0) continue
+		if (seen.has(rid)) {
+			duplicates.push(`duplicate_row:${rid}`)
+		} else {
+			seen.add(rid)
+		}
+	}
+	return Object.freeze(duplicates)
 }
 
 /** Loads a normalized six-gram overlap index and its file SHA-256 digest. */
@@ -7976,6 +8042,7 @@ export function resolveFreezeCandidate(input: {
 	}
 	if (score === undefined || verdict === undefined || verdict === 'DROP') return undefined
 	if (verdict === 'KEEP_AS_IS') {
+		if (scanPromptHygiene(basePrompt, candidate.text).length > 0) return undefined
 		if (candidate.hasNativeH2 && policy.headed !== undefined) {
 			if (!policy.edits.includes(baseEdit)) return undefined
 			return {
@@ -7988,32 +8055,39 @@ export function resolveFreezeCandidate(input: {
 				isHuman: false,
 			}
 		}
+		const headingStatus =
+			input.headingReply !== undefined ? readTextField(input.headingReply, 'status') : ''
 		if (
 			policy.edits.includes('heading') &&
 			policy.headed !== undefined &&
 			input.headingReply !== undefined &&
-			readTextField(input.headingReply, 'status') === 'repaired' &&
+			(headingStatus === 'headed' || headingStatus === 'repaired') &&
 			(input.counts[policy.headed.label] ?? 0) < policy.headed.quota
 		) {
-			const repaired = readTextField(input.headingReply, 'repaired_text')
-			const audit = input.headingAuditor.audit({
-				source: candidate.text,
-				candidate: repaired,
-				tags: ['insert_headings'],
-				prompt: basePrompt,
-			})
-			if (!audit.clean) return undefined
-			return {
-				targetKey: policy.headed.label,
-				finalText: repaired,
-				finalPrompt: basePrompt,
-				edit: 'heading',
-				modification:
-					audit.metrics.breaks > 0
-						? `heading-insert+para-split:${input.model}@${input.revision}`
-						: `heading-insert:${input.model}@${input.revision}`,
-				tags: ['insert_headings'],
-				isHuman: false,
+			const repaired =
+				readTextField(input.headingReply, 'spliced_text') ||
+				readTextField(input.headingReply, 'repaired_text')
+			if (repaired.length > 0) {
+				const audit = input.headingAuditor.audit({
+					source: candidate.text,
+					candidate: repaired,
+					tags: ['insert_headings'],
+					prompt: basePrompt,
+				})
+				if (audit.clean) {
+					return {
+						targetKey: policy.headed.label,
+						finalText: repaired,
+						finalPrompt: basePrompt,
+						edit: 'heading',
+						modification:
+							audit.metrics.breaks > 0
+								? `heading-insert+para-split:${input.model}@${input.revision}`
+								: `heading-insert:${input.model}@${input.revision}`,
+						tags: ['insert_headings'],
+						isHuman: false,
+					}
+				}
 			}
 		}
 		if (!policy.edits.includes(baseEdit)) return undefined
@@ -8034,6 +8108,9 @@ export function resolveFreezeCandidate(input: {
 		return undefined
 	}
 	const repaired = readTextField(input.repairReply, 'repaired_text')
+	if (repaired.trim().length === 0 || repaired.trim() === candidate.text.trim()) {
+		return undefined
+	}
 	const isMixed = score.tags.includes('insert_headings') && score.tags.length > 1
 	const editKind: ProseEditClass = isMixed ? 'mixed' : classifyCopyEdit(score.tags)
 	if (!policy.edits.includes(editKind)) return undefined

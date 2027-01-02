@@ -139,6 +139,8 @@ import {
 	PROSE_DEFAULT_AUDITOR_BOUNDS,
 	PROSE_DEFAULT_SYNTHESIS_BOUNDS,
 	PROSE_DEFECT_RULES,
+	PROSE_DRAFT_EDIT_OPENER_PATTERN,
+	PROSE_DRAFT_META_PATTERN,
 	PROSE_ECHO_PATTERN,
 	PROSE_ENGLISH_STOP_PATTERN,
 	PROSE_H2_LINE_PATTERN,
@@ -3199,29 +3201,41 @@ export function scanSharedBodyFindings(
 	}
 
 	if (prompt !== undefined && prompt.trim().length > 0) {
-		const words = prompt
-			.trim()
-			.split(/\s+/u)
-			.filter((word) => word.length > 0)
-		if (words.length < 8 || words.length > 40) {
-			findings.push({ code: 'draft_prompt_word_bounds', detail: String(words.length) })
-		}
-		if (/\bthe\s+(?:passage|article|text)\b/iu.test(prompt)) {
-			findings.push({ code: 'draft_prompt_meta_ref', detail: 'meta' })
-		}
-		const responseGrams = new Set<string>()
-		const responseWords = extractNormalizedWords(candidateFull)
-		for (let i = 0; i + 6 <= responseWords.length; i += 1) {
-			responseGrams.add(
-				`${responseWords[i] ?? ''} ${responseWords[i + 1] ?? ''} ${responseWords[i + 2] ?? ''} ${responseWords[i + 3] ?? ''} ${responseWords[i + 4] ?? ''} ${responseWords[i + 5] ?? ''}`,
-			)
-		}
-		if (hasSixGramOverlap(prompt, responseGrams)) {
-			findings.push({ code: 'draft_prompt_6g_leak', detail: 'prompt' })
-		}
+		findings.push(...scanPromptHygiene(prompt, candidateFull))
 	}
 
 	return { findings, novel, drift, residual: candidateStyle }
+}
+
+/** Scans a draft user prompt for empty/out-of-bounds length, meta-references, edit imperatives, and six-gram leaks against `responseText`. */
+export function scanPromptHygiene(
+	prompt: string | undefined,
+	responseText: string,
+): readonly EditAuditFinding[] {
+	const findings: EditAuditFinding[] = []
+	const trimmed = prompt !== undefined ? prompt.trim() : ''
+	if (trimmed.length === 0) {
+		findings.push({ code: 'draft_prompt_word_bounds', detail: '0' })
+		return Object.freeze(findings)
+	}
+	const words = trimmed.split(/\s+/u).filter((word) => word.length > 0)
+	if (words.length < 8 || words.length > 40) {
+		findings.push({ code: 'draft_prompt_word_bounds', detail: String(words.length) })
+	}
+	if (PROSE_DRAFT_META_PATTERN.test(trimmed) || PROSE_DRAFT_EDIT_OPENER_PATTERN.test(trimmed)) {
+		findings.push({ code: 'draft_prompt_meta_ref', detail: 'meta' })
+	}
+	const responseGrams = new Set<string>()
+	const responseWords = extractNormalizedWords(responseText)
+	for (let i = 0; i + 6 <= responseWords.length; i += 1) {
+		responseGrams.add(
+			`${responseWords[i] ?? ''} ${responseWords[i + 1] ?? ''} ${responseWords[i + 2] ?? ''} ${responseWords[i + 3] ?? ''} ${responseWords[i + 4] ?? ''} ${responseWords[i + 5] ?? ''}`,
+		)
+	}
+	if (hasSixGramOverlap(trimmed, responseGrams)) {
+		findings.push({ code: 'draft_prompt_6g_leak', detail: 'prompt' })
+	}
+	return Object.freeze(findings)
 }
 
 /** Deduplicates findings while preserving first-seen order. */

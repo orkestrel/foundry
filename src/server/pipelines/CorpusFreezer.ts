@@ -39,6 +39,7 @@ import {
 	assertUnsealedPath,
 	bumpCounter,
 	checkModelUniformity,
+	collectDuplicateShardRows,
 	computeFileDigestSync,
 	countGGUFTokens,
 	readJsonlRecords,
@@ -122,16 +123,23 @@ export class CorpusFreezer implements CorpusFreezerInterface {
 		}
 
 		const negRows = readShardPrefix(input.shards, this.policy.prefixes.negatives)
+		errors.push(...collectDuplicateShardRows(negRows))
 		const dupRows = readShardPrefix(input.shards, this.policy.prefixes.duplicates)
-		const gradedRows = this.policy.prefixes.graded.flatMap((prefix) =>
-			readShardPrefix(input.shards, prefix),
-		)
+		errors.push(...collectDuplicateShardRows(dupRows))
+		const gradedRows = this.policy.prefixes.graded.flatMap((prefix) => {
+			const prefixRows = readShardPrefix(input.shards, prefix)
+			errors.push(...collectDuplicateShardRows(prefixRows))
+			return prefixRows
+		})
 		const headingRows = readShardPrefix(input.shards, this.policy.prefixes.headings)
+		errors.push(...collectDuplicateShardRows(headingRows))
 		const repairRows = readShardPrefix(input.shards, this.policy.prefixes.repairs)
+		errors.push(...collectDuplicateShardRows(repairRows))
 		const synthRows =
 			this.policy.prefixes.synthesis !== undefined
 				? readShardPrefix(input.shards, this.policy.prefixes.synthesis)
 				: []
+		errors.push(...collectDuplicateShardRows(synthRows))
 
 		const allRows = [
 			...negRows,
@@ -147,11 +155,25 @@ export class CorpusFreezer implements CorpusFreezerInterface {
 			(acc, row) => {
 				const rid = readTextField(row, 'row_id')
 				if (row['void_think'] === true) errors.push(`void_think:${rid}`)
+				const isExemptInvalidJson =
+					row['json_attempted'] === true &&
+					row['json_ok'] === false &&
+					!isRecord(row['teacher']) &&
+					!negativeIds.has(rid) &&
+					!dupMap.has(rid)
 				if (readTextField(row, 'status') === 'graded' && !isRecord(row['teacher'])) {
-					errors.push(`absent_teacher:${rid}`)
+					if (isExemptInvalidJson) {
+						const localVerdict = readTextField(row, 'local_verdict')
+						if (localVerdict.length > 0 && localVerdict !== 'DROP') {
+							errors.push(`unparseable_teacher_non_drop:${rid}`)
+						}
+					} else {
+						errors.push(`absent_teacher:${rid}`)
+					}
 				}
 				const checkText = [
 					readTextField(row, 'repaired_text'),
+					readTextField(row, 'spliced_text'),
 					readTextField(row, 'synth_text'),
 					JSON.stringify(row['teacher'] ?? ''),
 				]
@@ -220,6 +242,15 @@ export class CorpusFreezer implements CorpusFreezerInterface {
 				}
 				continue
 			}
+			if (
+				row['json_attempted'] === true &&
+				row['json_ok'] === false &&
+				!isRecord(teacher) &&
+				!negativeIds.has(rid) &&
+				!dupMap.has(rid)
+			) {
+				continue
+			}
 			const score = parseProseRubricScore(teacher)
 			if (score === undefined) {
 				errors.push(`unparseable_teacher:${rid}`)
@@ -243,7 +274,11 @@ export class CorpusFreezer implements CorpusFreezerInterface {
 			const primary = gradedScoreMap.get(targetId)
 			const primaryVerdict = gradedVerdictMap.get(targetId)
 			const repeat = parseProseRubricScore(row['teacher'])
-			if (primary === undefined || primaryVerdict === undefined || repeat === undefined) continue
+			if (repeat === undefined) {
+				errors.push(`unparseable_duplicate:${cid}`)
+				continue
+			}
+			if (primary === undefined || primaryVerdict === undefined) continue
 			const repeatVerdict = computeProseVerdict(repeat, this.policy.verdict).verdict
 			dupPairs.push({ id: cid, primary, repeat, first: primaryVerdict, second: repeatVerdict })
 		}
@@ -405,16 +440,46 @@ export class CorpusFreezer implements CorpusFreezerInterface {
 								.filter((slice) => slice.length > 0)
 				if (contextParts.length === 0) continue
 				const synthText = readTextField(row, 'synth_text')
+				if (hasSixGramOverlap(synthText, gramsIndex.grams)) continue
+				const parentHashes = readTextArrayField(row, 'parent_sha256s')
+				if (parentHashes.length === 0) continue
+				if (parentHashes.some((hash) => stress.parent.has(hash))) continue
+				if (
+					sourceIds.some((sid) => {
+						const parentHash = candidateById.get(sid)?.parent_sha256 ?? ''
+						return parentHash.length > 0 && stress.parent.has(parentHash)
+					})
+				) {
+					continue
+				}
 				const synthForm = readTextField(row, 'synth_kind')
 				const isAbsence = synthForm === 'partial_absence'
-				const joinedAbsent = isAbsence
+				const directAbsent = isAbsence ? readTextField(row, 'absent_detail').trim() : ''
+				const mapDetails = isAbsence
 					? [
 							...new Set(
 								sourceIds
 									.map((sid) => (contextAbsentMap.get(sid) ?? '').trim())
 									.filter((detail) => detail.length > 0),
 							),
-						].join('; ')
+						]
+					: []
+				const joinedMap = mapDetails.join('; ')
+				const rid = readTextField(row, 'row_id')
+				if (
+					isAbsence &&
+					directAbsent.length > 0 &&
+					joinedMap.length > 0 &&
+					directAbsent !== joinedMap &&
+					!mapDetails.includes(directAbsent)
+				) {
+					errors.push(`absent_detail_mismatch:${rid}`)
+					continue
+				}
+				const joinedAbsent = isAbsence
+					? directAbsent.length > 0
+						? directAbsent
+						: joinedMap
 					: undefined
 				const audit = this.#synthesis.audit({
 					sources: contextParts,
@@ -422,7 +487,6 @@ export class CorpusFreezer implements CorpusFreezerInterface {
 					...(joinedAbsent !== undefined ? { absent: joinedAbsent } : {}),
 				})
 				if (!audit.clean) continue
-				const rid = readTextField(row, 'row_id')
 				const question = readTextField(row, 'question')
 				tallies.synth += 1
 				bumpCounter(counts, synthBand.plain)

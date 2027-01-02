@@ -573,6 +573,14 @@ export const PROSE_BANNED_HEADINGS: ReadonlySet<string> = new Set([
 /** Matches prompt-echo markers leaked into model repair outputs. */
 export const PROSE_ECHO_PATTERN = /\*\*Original text:\*\*|Allowed edit tags:/iu
 
+/** Matches meta-references and harness metadata nouns disallowed in standalone `draft_prompt` values. */
+export const PROSE_DRAFT_META_PATTERN =
+	/\bthe\s+(?:passage|article|text)\b|\b(?:(?:band|source)\s+(?:and\s+(?:band|source)\s+)?(?:identifiers?|labels?|tags?|headers?|metadata)|metadata\s+lines?)\b/iu
+
+/** Matches edit-instruction imperative openers disallowed in standalone `draft_prompt` values. */
+export const PROSE_DRAFT_EDIT_OPENER_PATTERN =
+	/^(?:rewrite|remove|delete|fix|revise|replace|strip|clean\s+up|add|insert|edit|rephrase)\b/iu
+
 /** Matches reasoning tags that must never survive in curated outputs. */
 export const PROSE_THINK_PATTERN = /<\s*\/?\s*think\b/iu
 
